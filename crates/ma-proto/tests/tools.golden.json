@@ -1,0 +1,414 @@
+{
+  "master": [
+    {
+      "description": "Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses (ASK). Taking over a live focus needs user_quote.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attach": {
+            "description": "existing focus id or title to attach to",
+            "type": "string"
+          },
+          "force": {
+            "description": "take over a focus another master holds (needs user_quote)",
+            "type": "boolean"
+          },
+          "new": {
+            "description": "create a new focus even when one matches",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "focus title to create or attach to",
+            "type": "string"
+          },
+          "user_quote": {
+            "description": "the user's own words, copied from a prompt they typed to you, that allow the take-over",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "master_start"
+    },
+    {
+      "description": "Focus, workers and their state (busy/idle/dialog/dead/gone), claims, open items, pending events. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "master_status"
+    },
+    {
+      "description": "Start (or resume) a claude worker in a new pane of the window. It works on the brief; end your turn and wait for the event message.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "brief": {
+            "description": "what the worker must do, self-contained",
+            "type": "string"
+          },
+          "claim": {
+            "description": "paths or areas this worker owns (overlap with another worker is refused)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "absolute folder the worker runs in",
+            "type": "string"
+          },
+          "job": {
+            "description": "stop the worker after its report",
+            "type": "boolean"
+          },
+          "keep": {
+            "description": "keep the pane after the worker stops",
+            "type": "boolean"
+          },
+          "model": {
+            "description": "model alias or id",
+            "type": "string"
+          },
+          "name": {
+            "description": "worker name, unique in the focus",
+            "type": "string"
+          },
+          "resume": {
+            "description": "resume the worker's earlier session",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "cwd",
+          "brief"
+        ],
+        "type": "object"
+      },
+      "name": "worker_start"
+    },
+    {
+      "description": "Type a message into a worker. Refused while the worker is busy, dead, in a dialog or has a typed draft.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "any_focus": {
+            "description": "another focus's worker (needs user_quote)",
+            "type": "boolean"
+          },
+          "buffered": {
+            "description": "type the brief held for a trust dialog instead of text",
+            "type": "boolean"
+          },
+          "force": {
+            "description": "send into a dialog or a held screen (needs user_quote)",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "worker name",
+            "type": "string"
+          },
+          "queue": {
+            "description": "send even when busy: it is read after the current turn",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "the message",
+            "type": "string"
+          },
+          "user_quote": {
+            "description": "the user's own words that allow force or any_focus",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "worker_send"
+    },
+    {
+      "description": "Read a worker: its screen, its last full turn, or its transcript. Redacted.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "lines": {
+            "description": "how many lines (screen) or records (history)",
+            "type": "integer"
+          },
+          "mode": {
+            "description": "what to read",
+            "enum": [
+              "screen",
+              "turn",
+              "history"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "worker name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "name": "worker_read"
+    },
+    {
+      "description": "Stop a worker's pane, or just disown it (keep).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "any_focus": {
+            "description": "another focus's worker (needs user_quote)",
+            "type": "boolean"
+          },
+          "keep": {
+            "description": "leave the pane running, only drop ownership",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "worker name",
+            "type": "string"
+          },
+          "user_quote": {
+            "description": "the user's own words that allow any_focus",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "worker_stop"
+    },
+    {
+      "description": "Window layout: show or hide the worker column, zoom or focus a worker, rebalance.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "layout action",
+            "enum": [
+              "show",
+              "hide",
+              "zoom",
+              "focus",
+              "rebalance"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "description": "worker for zoom / focus",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "worker_view"
+    },
+    {
+      "description": "The shared plain-text notes of the project: add a line, read them, or edit (replace old by new).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "what to do",
+            "enum": [
+              "add",
+              "read",
+              "edit"
+            ],
+            "type": "string"
+          },
+          "new": {
+            "description": "replacement (edit)",
+            "type": "string"
+          },
+          "old": {
+            "description": "text to replace (edit)",
+            "type": "string"
+          },
+          "text": {
+            "description": "the note to add",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "memory"
+    },
+    {
+      "description": "Open items (todo list with optional due time): add, mark done, or list.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "what to do",
+            "enum": [
+              "add",
+              "done",
+              "list"
+            ],
+            "type": "string"
+          },
+          "due": {
+            "description": "due time, ISO 8601 (add)",
+            "type": "string"
+          },
+          "id": {
+            "description": "item id (done)",
+            "type": "string"
+          },
+          "text": {
+            "description": "the item (add)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "items"
+    },
+    {
+      "description": "Claims and ownership inside the focus: claim or release paths, own a worker, move a worker to another focus, join, prune.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "what to do",
+            "enum": [
+              "claim",
+              "release",
+              "own",
+              "move",
+              "join",
+              "prune"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "description": "paths or areas (claim / release)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "worker name",
+            "type": "string"
+          },
+          "to": {
+            "description": "target focus (move / join)",
+            "type": "string"
+          },
+          "user_quote": {
+            "description": "the user's own words that allow moving another focus's worker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "focus"
+    },
+    {
+      "description": "Catch up on window events (worker stopped, results, questions, CI, due items) you may have missed.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "since": {
+            "description": "event cursor from an earlier call",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "events"
+    },
+    {
+      "description": "Show the user a banner in the window and ring the bell.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "level": {
+            "description": "urgency",
+            "enum": [
+              "info",
+              "warn",
+              "error"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "the message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "notify_user"
+    }
+  ],
+  "worker": [
+    {
+      "description": "Ask the master a question. It arrives as an event; the answer comes back as a message typed into your session.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "question": {
+            "description": "the question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "type": "object"
+      },
+      "name": "ask_master"
+    },
+    {
+      "description": "Report your result (or progress) to the master.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "description": "the report",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "report"
+    }
+  ]
+}

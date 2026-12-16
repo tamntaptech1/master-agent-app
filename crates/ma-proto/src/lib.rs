@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub mod tool;
+
 pub const PROTO: u32 = 1;
 
 /// Error codes (the "code" field of a failed reply). Python maps them to its ERROR texts.
@@ -20,6 +22,9 @@ pub mod code {
     pub const NO_HOLD: &str = "no_hold";
     pub const SPAWN_FAILED: &str = "spawn_failed";
     pub const INTERNAL: &str = "internal";
+    /// the caller's role may not call this tool (a worker calling a master tool)
+    pub const FORBIDDEN: &str = "forbidden";
+    pub const UNKNOWN_TOOL: &str = "unknown_tool";
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -95,7 +100,13 @@ pub enum Request {
     Colors { colors: Value },
     /// End the daemon and every pane in it.
     Shutdown {},
-    /// From `master-agent hook <event>` (run by claude): no token needed, the pane id says which pane.
+    /// Who am I: the role by process ancestry of the caller (no token needed): {"role","pane"}, or unauthorized when the caller
+    /// descends from no pane (a connection that said hello with the token is then the master).
+    Whoami {},
+    /// Call a tool of the surface (ma_proto::tool::defs) as the caller's role. Reply {"text","is_error"}; "forbidden" when the
+    /// role may not call it. No token: the role comes from the caller's process ancestry.
+    Tool { name: String, #[serde(default)] args: Value },
+    /// From `master-agent hook <event>` (run by claude): no token needed, the pane id says which pane. Reply {} or {"reply": HookReply}.
     Hook { pane: u32, event: String, #[serde(default)] payload: Value },
 }
 

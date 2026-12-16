@@ -1,0 +1,483 @@
+//! The seam between the control socket and the worker-session tools (lanes B-F code against this file).
+//!
+//! * [`ToolDef`] / [`defs`]: the tool names, roles and flat JSON schemas. The names are frozen; a lane may refine the schema of its own tools.
+//! * [`ToolLayer`]: what answers a call. The socket (ma-core) resolves WHO is calling (role by process ancestry), checks that the role
+//!   may call the tool, and hands the call to the layer. The layer never sees an unauthorised call.
+//! * [`Router`]: one layer per group of tools (notes, workers, events, gates), assembled in one place (main.rs).
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Who is calling: the pane the caller's process descends from decides (LOCAL_PEERPID + ppid walk), never anything the caller says.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Master,
+    Worker,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Master => "master",
+            Role::Worker => "worker",
+        }
+    }
+}
+
+/// The authenticated caller of a tool call or a hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallCtx {
+    pub role: Role,
+    /// the pane the caller descends from (the master pane for a master)
+    pub pane: u32,
+}
+
+/// What a tool returns: text (the skill's `TAG\t…` lines) or an error message the model reads.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ToolOut {
+    pub text: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+impl ToolOut {
+    pub fn ok(text: impl Into<String>) -> Self {
+        ToolOut { text: text.into(), is_error: false }
+    }
+    pub fn err(text: impl Into<String>) -> Self {
+        ToolOut { text: text.into(), is_error: true }
+    }
+}
+
+/// What a hook run by claude (`master-agent hook <event>`) prints and exits with. All parts optional.
+/// A PreToolUse deny is `{exit: 2, stderr: "why"}`, or a JSON `stdout` per claude's hook protocol.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    #[serde(default)]
+    pub exit: i32,
+}
+
+/// The tool layer. Implementations must be quick (the socket thread of the caller waits) and must not block on the user.
+pub trait ToolLayer: Send + Sync {
+    /// Run tool `name` (a name from [`defs`] that `ctx.role` may call) with its arguments (a JSON object, not schema-checked).
+    fn call(&self, ctx: &CallCtx, name: &str, args: &Value) -> ToolOut;
+
+    /// A claude hook of pane `ctx.pane` (after the pane's own state tracking saw it). The reply is printed by the hook process.
+    fn on_hook(&self, _ctx: &CallCtx, _event: &str, _payload: &Value) -> Option<HookReply> {
+        None
+    }
+}
+
+/// Answers every tool with an error: what a daemon has until a layer is registered.
+pub struct NoTools;
+
+impl ToolLayer for NoTools {
+    fn call(&self, _: &CallCtx, name: &str, _: &Value) -> ToolOut {
+        ToolOut::err(format!("{name}: not implemented"))
+    }
+}
+
+/// Routes each tool name to the layer registered for it; hooks go to every registered hook layer.
+#[derive(Default)]
+pub struct Router {
+    routes: BTreeMap<&'static str, Arc<dyn ToolLayer>>,
+    hooks: Vec<Arc<dyn ToolLayer>>,
+    fallback: Option<Arc<dyn ToolLayer>>,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Router::default()
+    }
+
+    /// `layer` answers these tools (a name that is not in [`defs`] is a programming error: panics).
+    pub fn route(mut self, names: &[&'static str], layer: Arc<dyn ToolLayer>) -> Self {
+        for n in names {
+            assert!(def(n).is_some(), "Router::route: {n} is not a tool of ma_proto::tool::defs()");
+            self.routes.insert(n, layer.clone());
+        }
+        self
+    }
+
+    /// `layer` also sees every hook (`on_hook`).
+    pub fn hook(mut self, layer: Arc<dyn ToolLayer>) -> Self {
+        self.hooks.push(layer);
+        self
+    }
+
+    /// Answers the tools nobody routed (the stub in the binary until every lane has landed).
+    pub fn fallback(mut self, layer: Arc<dyn ToolLayer>) -> Self {
+        self.fallback = Some(layer);
+        self
+    }
+}
+
+impl ToolLayer for Router {
+    fn call(&self, ctx: &CallCtx, name: &str, args: &Value) -> ToolOut {
+        match self.routes.get(name).or(self.fallback.as_ref()) {
+            Some(l) => l.call(ctx, name, args),
+            None => ToolOut::err(format!("{name}: not implemented")),
+        }
+    }
+
+    /// Every hook layer runs; a reply that blocks (exit != 0) wins, else the first reply.
+    fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) -> Option<HookReply> {
+        let replies: Vec<HookReply> = self.hooks.iter().filter_map(|l| l.on_hook(ctx, event, payload)).collect();
+        match replies.iter().position(|r| r.exit != 0) {
+            Some(i) => replies.into_iter().nth(i),
+            None => replies.into_iter().next(),
+        }
+    }
+}
+
+/// One tool of the surface.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolDef {
+    pub name: &'static str,
+    /// the roles that may call it
+    pub roles: &'static [Role],
+    pub description: &'static str,
+    /// flat JSON schema (type object, scalar / enum / array-of-string properties only)
+    pub schema: fn() -> Value,
+}
+
+impl ToolDef {
+    pub fn input_schema(&self) -> Value {
+        (self.schema)()
+    }
+    pub fn allows(&self, role: Role) -> bool {
+        self.roles.contains(&role)
+    }
+}
+
+const M: &[Role] = &[Role::Master];
+const W: &[Role] = &[Role::Worker];
+
+fn s(desc: &str) -> Value {
+    json!({"type": "string", "description": desc})
+}
+fn b(desc: &str) -> Value {
+    json!({"type": "boolean", "description": desc})
+}
+fn n(desc: &str) -> Value {
+    json!({"type": "integer", "description": desc})
+}
+fn e(vals: &[&str], desc: &str) -> Value {
+    json!({"type": "string", "enum": vals, "description": desc})
+}
+fn arr(desc: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": desc})
+}
+fn obj(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    let props: serde_json::Map<String, Value> = props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+}
+
+/// Every tool, master tools first. Names are the contract between the lanes: do not rename.
+pub fn defs() -> &'static [ToolDef] {
+    const DEFS: &[ToolDef] = &[
+        ToolDef {
+            name: "master_start",
+            roles: M,
+            description: "Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses (ASK). Taking over a live focus needs user_quote.",
+            schema: || {
+                obj(
+                    vec![
+                        ("title", s("focus title to create or attach to")),
+                        ("attach", s("existing focus id or title to attach to")),
+                        ("new", b("create a new focus even when one matches")),
+                        ("force", b("take over a focus another master holds (needs user_quote)")),
+                        ("user_quote", s("the user's own words, copied from a prompt they typed to you, that allow the take-over")),
+                    ],
+                    &[],
+                )
+            },
+        },
+        ToolDef {
+            name: "master_status",
+            roles: M,
+            description: "Focus, workers and their state (busy/idle/dialog/dead/gone), claims, open items, pending events. Read-only.",
+            schema: || obj(vec![], &[]),
+        },
+        ToolDef {
+            name: "worker_start",
+            roles: M,
+            description: "Start (or resume) a claude worker in a new pane of the window. It works on the brief; end your turn and wait for the event message.",
+            schema: || {
+                obj(
+                    vec![
+                        ("name", s("worker name, unique in the focus")),
+                        ("cwd", s("absolute folder the worker runs in")),
+                        ("brief", s("what the worker must do, self-contained")),
+                        ("model", s("model alias or id")),
+                        ("resume", b("resume the worker's earlier session")),
+                        ("keep", b("keep the pane after the worker stops")),
+                        ("job", b("stop the worker after its report")),
+                        ("claim", arr("paths or areas this worker owns (overlap with another worker is refused)")),
+                    ],
+                    &["name", "cwd", "brief"],
+                )
+            },
+        },
+        ToolDef {
+            name: "worker_send",
+            roles: M,
+            description: "Type a message into a worker. Refused while the worker is busy, dead, in a dialog or has a typed draft.",
+            schema: || {
+                obj(
+                    vec![
+                        ("name", s("worker name")),
+                        ("text", s("the message")),
+                        ("queue", b("send even when busy: it is read after the current turn")),
+                        ("force", b("send into a dialog or a held screen (needs user_quote)")),
+                        ("buffered", b("type the brief held for a trust dialog instead of text")),
+                        ("any_focus", b("another focus's worker (needs user_quote)")),
+                        ("user_quote", s("the user's own words that allow force or any_focus")),
+                    ],
+                    &["name", "text"],
+                )
+            },
+        },
+        ToolDef {
+            name: "worker_read",
+            roles: M,
+            description: "Read a worker: its screen, its last full turn, or its transcript. Redacted.",
+            schema: || {
+                obj(
+                    vec![
+                        ("name", s("worker name")),
+                        ("mode", e(&["screen", "turn", "history"], "what to read")),
+                        ("lines", n("how many lines (screen) or records (history)")),
+                    ],
+                    &["name", "mode"],
+                )
+            },
+        },
+        ToolDef {
+            name: "worker_stop",
+            roles: M,
+            description: "Stop a worker's pane, or just disown it (keep).",
+            schema: || {
+                obj(
+                    vec![
+                        ("name", s("worker name")),
+                        ("keep", b("leave the pane running, only drop ownership")),
+                        ("any_focus", b("another focus's worker (needs user_quote)")),
+                        ("user_quote", s("the user's own words that allow any_focus")),
+                    ],
+                    &["name"],
+                )
+            },
+        },
+        ToolDef {
+            name: "worker_view",
+            roles: M,
+            description: "Window layout: show or hide the worker column, zoom or focus a worker, rebalance.",
+            schema: || {
+                obj(
+                    vec![
+                        ("action", e(&["show", "hide", "zoom", "focus", "rebalance"], "layout action")),
+                        ("name", s("worker for zoom / focus")),
+                    ],
+                    &["action"],
+                )
+            },
+        },
+        ToolDef {
+            name: "memory",
+            roles: M,
+            description: "The shared plain-text notes of the project: add a line, read them, or edit (replace old by new).",
+            schema: || {
+                obj(
+                    vec![
+                        ("action", e(&["add", "read", "edit"], "what to do")),
+                        ("text", s("the note to add")),
+                        ("old", s("text to replace (edit)")),
+                        ("new", s("replacement (edit)")),
+                    ],
+                    &["action"],
+                )
+            },
+        },
+        ToolDef {
+            name: "items",
+            roles: M,
+            description: "Open items (todo list with optional due time): add, mark done, or list.",
+            schema: || {
+                obj(
+                    vec![
+                        ("action", e(&["add", "done", "list"], "what to do")),
+                        ("text", s("the item (add)")),
+                        ("id", s("item id (done)")),
+                        ("due", s("due time, ISO 8601 (add)")),
+                    ],
+                    &["action"],
+                )
+            },
+        },
+        ToolDef {
+            name: "focus",
+            roles: M,
+            description: "Claims and ownership inside the focus: claim or release paths, own a worker, move a worker to another focus, join, prune.",
+            schema: || {
+                obj(
+                    vec![
+                        ("action", e(&["claim", "release", "own", "move", "join", "prune"], "what to do")),
+                        ("name", s("worker name")),
+                        ("claim", arr("paths or areas (claim / release)")),
+                        ("to", s("target focus (move / join)")),
+                        ("user_quote", s("the user's own words that allow moving another focus's worker")),
+                    ],
+                    &["action"],
+                )
+            },
+        },
+        ToolDef {
+            name: "events",
+            roles: M,
+            description: "Catch up on window events (worker stopped, results, questions, CI, due items) you may have missed.",
+            schema: || obj(vec![("since", n("event cursor from an earlier call"))], &[]),
+        },
+        ToolDef {
+            name: "notify_user",
+            roles: M,
+            description: "Show the user a banner in the window and ring the bell.",
+            schema: || obj(vec![("text", s("the message")), ("level", e(&["info", "warn", "error"], "urgency"))], &["text"]),
+        },
+        ToolDef {
+            name: "ask_master",
+            roles: W,
+            description: "Ask the master a question. It arrives as an event; the answer comes back as a message typed into your session.",
+            schema: || obj(vec![("question", s("the question"))], &["question"]),
+        },
+        ToolDef {
+            name: "report",
+            roles: W,
+            description: "Report your result (or progress) to the master.",
+            schema: || obj(vec![("text", s("the report"))], &["text"]),
+        },
+    ];
+    DEFS
+}
+
+pub fn def(name: &str) -> Option<&'static ToolDef> {
+    defs().iter().find(|d| d.name == name)
+}
+
+/// The tools a role sees.
+pub fn defs_for(role: Role) -> impl Iterator<Item = &'static ToolDef> {
+    defs().iter().filter(move |d| d.allows(role))
+}
+
+/// Names of the tools a role calls (master 12, worker 2).
+pub fn names_for(role: Role) -> Vec<&'static str> {
+    defs_for(role).map(|d| d.name).collect()
+}
+
+/// The MCP server name (so tools are `mcp__master__<name>`) and the allow rule that covers all of them.
+pub const SERVER_NAME: &str = "master";
+pub const ALLOW_RULE: &str = "mcp__master__*";
+
+/// The `tools/list` entries of a role, as MCP wants them.
+pub fn mcp_tools(role: Role) -> Vec<Value> {
+    defs_for(role).map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.input_schema()})).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_is_12_master_and_2_worker_tools() {
+        assert_eq!(
+            names_for(Role::Master),
+            ["master_start", "master_status", "worker_start", "worker_send", "worker_read", "worker_stop", "worker_view", "memory", "items", "focus", "events", "notify_user"]
+        );
+        assert_eq!(names_for(Role::Worker), ["ask_master", "report"]);
+        let mut all: Vec<_> = defs().iter().map(|d| d.name).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 14, "names are unique");
+    }
+
+    #[test]
+    fn schemas_are_flat_objects() {
+        for d in defs() {
+            let sc = d.input_schema();
+            assert_eq!(sc["type"], "object", "{}", d.name);
+            assert_eq!(sc["additionalProperties"], false, "{}", d.name);
+            for (k, p) in sc["properties"].as_object().unwrap() {
+                let t = p["type"].as_str().unwrap_or_else(|| panic!("{}.{k} has no type", d.name));
+                assert!(["string", "boolean", "integer", "array"].contains(&t), "{}.{k}: {t}", d.name);
+                if t == "array" {
+                    assert_eq!(p["items"]["type"], "string", "{}.{k}", d.name);
+                }
+            }
+            for r in sc["required"].as_array().unwrap() {
+                assert!(sc["properties"][r.as_str().unwrap()].is_object(), "{}: required {r} is not a property", d.name);
+            }
+        }
+    }
+
+    /// The names and schemas are a contract between lanes and with the model: a change must show up in review.
+    /// Refresh with UPDATE_GOLDEN=1 cargo test -p ma-proto.
+    #[test]
+    fn tool_list_golden() {
+        let got = serde_json::to_string_pretty(&json!({
+            "master": mcp_tools(Role::Master),
+            "worker": mcp_tools(Role::Worker),
+        }))
+        .unwrap()
+            + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tools.golden.json");
+        if std::env::var("UPDATE_GOLDEN").is_ok() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &got).unwrap();
+        }
+        let want = std::fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(got, want, "tool names/schemas changed: review, then UPDATE_GOLDEN=1 cargo test -p ma-proto");
+    }
+
+    struct Fixed(&'static str, Option<HookReply>);
+    impl ToolLayer for Fixed {
+        fn call(&self, _: &CallCtx, name: &str, _: &Value) -> ToolOut {
+            ToolOut::ok(format!("{}:{name}", self.0))
+        }
+        fn on_hook(&self, _: &CallCtx, _: &str, _: &Value) -> Option<HookReply> {
+            self.1.clone()
+        }
+    }
+
+    #[test]
+    fn router_sends_each_tool_to_its_layer_and_unrouted_to_the_fallback() {
+        let ctx = CallCtx { role: Role::Master, pane: 1 };
+        let r = Router::new().route(&["memory", "items"], Arc::new(Fixed("notes", None))).fallback(Arc::new(Fixed("stub", None)));
+        assert_eq!(r.call(&ctx, "items", &json!({})).text, "notes:items");
+        assert_eq!(r.call(&ctx, "events", &json!({})).text, "stub:events");
+        assert!(Router::new().call(&ctx, "events", &json!({})).is_error);
+    }
+
+    #[test]
+    fn router_hook_reply_that_blocks_wins() {
+        let ctx = CallCtx { role: Role::Worker, pane: 2 };
+        let info = HookReply { stdout: Some("note".into()), ..Default::default() };
+        let deny = HookReply { stderr: Some("no".into()), exit: 2, ..Default::default() };
+        let r = Router::new().hook(Arc::new(Fixed("a", Some(info.clone())))).hook(Arc::new(Fixed("b", None))).hook(Arc::new(Fixed("c", Some(deny.clone()))));
+        assert_eq!(r.on_hook(&ctx, "PreToolUse", &json!({})), Some(deny));
+        let r = Router::new().hook(Arc::new(Fixed("a", None))).hook(Arc::new(Fixed("b", Some(info.clone()))));
+        assert_eq!(r.on_hook(&ctx, "Stop", &json!({})), Some(info));
+        assert_eq!(Router::new().on_hook(&ctx, "Stop", &json!({})), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a tool")]
+    fn routing_an_unknown_tool_panics() {
+        let _ = Router::new().route(&["nope"], Arc::new(NoTools));
+    }
+}

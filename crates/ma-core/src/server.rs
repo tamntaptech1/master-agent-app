@@ -180,6 +180,7 @@ fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Valu
             m.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({}))
         }
+        Request::Whoami {} | Request::Tool { .. } => Err(ApiErr::new(code::INTERNAL, "tool op: not wired yet")),
         Request::Hello { .. } | Request::Hook { .. } | Request::Attach {} => unreachable!(),
     })();
     match r {
