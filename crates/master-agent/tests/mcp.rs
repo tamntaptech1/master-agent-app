@@ -297,7 +297,14 @@ fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
 
 #[test]
 fn doctor_outside_a_window_says_so_and_does_not_fail() {
-    let o = Command::new(BIN).arg("doctor").env_remove("MASTER_AGENT_SOCK").output().unwrap();
+    // the claude check needs a claude on PATH (it is a FAIL without one): a fake, so the test does not depend on the machine having claude
+    let fake = PathBuf::from(format!("/tmp/ma-mcp-fx-doctor-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("claude"), "#!/bin/sh\necho '2.1.348 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(fake.join("claude"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
+    let o = Command::new(BIN).arg("doctor").env("PATH", path).env_remove("MASTER_AGENT_SOCK").output().unwrap();
+    std::fs::remove_dir_all(&fake).ok();
     let t = String::from_utf8_lossy(&o.stdout);
     assert!(t.contains("INFO window: MASTER_AGENT_SOCK is not set"), "{t}");
     assert!(o.status.success(), "{t}");
