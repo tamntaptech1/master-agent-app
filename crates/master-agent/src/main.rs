@@ -23,7 +23,7 @@ struct Cli {
     /// the master's width in percent
     #[arg(long, default_value_t = 55)]
     master_pct: u16,
-    /// the master's command (default: claude); everything after --
+    /// the master pane's command (default: your login shell, where you start claude yourself); everything after --
     #[arg(last = true)]
     claude: Vec<String>,
 }
@@ -172,6 +172,13 @@ fn main() -> Result<()> {
     }
 }
 
+/// No `-- <cmd>`: the master pane says "please start claude code", then runs the user's interactive login shell in the current
+/// directory; they type claude (or their alias, with their flags) themselves. Nothing here starts claude.
+fn default_master_argv() -> Vec<String> {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    vec!["/bin/sh".into(), "-c".into(), "printf 'please start claude code\\n\\n'; exec \"$0\" -l -i".into(), shell]
+}
+
 fn ui(cli: Cli) -> Result<()> {
     let caps = match ma_ui::caps::from_env() {
         Ok(c) => c,
@@ -182,7 +189,7 @@ fn ui(cli: Cli) -> Result<()> {
     };
     let prefix = parse_prefix(&cli.prefix)?;
     let (m, sock, token) = boot(None, &cli.state_file, caps.depth == ma_ui::caps::Depth::True)?;
-    let mut argv = if cli.claude.is_empty() { vec!["claude".to_string()] } else { cli.claude.clone() };
+    let mut argv = if cli.claude.is_empty() { default_master_argv() } else { cli.claude.clone() };
     // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
     if is_claude && !argv.iter().any(|a| a == "--settings") {
@@ -202,4 +209,23 @@ fn ui(cli: Cli) -> Result<()> {
         let _ = std::fs::remove_file(f);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_master_is_the_banner_then_the_login_shell_never_claude() {
+        std::env::set_var("SHELL", "/bin/fish");
+        let a = default_master_argv();
+        assert_eq!(&a[..2], ["/bin/sh", "-c"]);
+        assert!(a[2].starts_with("printf 'please start claude code") && a[2].ends_with("exec \"$0\" -l -i"), "{}", a[2]);
+        assert_eq!(a[3], "/bin/fish");
+        std::env::set_var("SHELL", "");
+        assert_eq!(default_master_argv()[3], "/bin/zsh");
+        std::env::remove_var("SHELL");
+        assert_eq!(default_master_argv()[3], "/bin/zsh");
+        assert!(!default_master_argv().iter().any(|x| x.contains("claude") && !x.contains("please start claude code")));
+    }
 }

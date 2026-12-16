@@ -41,6 +41,11 @@ fn fake_path() -> PathBuf {
 impl Outer {
     /// env: extra variables for master-agent (and so for the master pane)
     fn launch(name: &str, cols: u16, rows: u16, env: &[(&str, &str)]) -> Outer {
+        Outer::launch_with(name, cols, rows, env, true)
+    }
+
+    /// master_cmd: false = no `-- <cmd>` at all (the default master pane)
+    fn launch_with(name: &str, cols: u16, rows: u16, env: &[(&str, &str)], master_cmd: bool) -> Outer {
         let dir = PathBuf::from(format!("/tmp/ma-ui-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -50,7 +55,7 @@ impl Outer {
         std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new("/bin/sh");
-        cmd.args(["-c", &format!("exec {BIN} --state-file {d}/state.json -- {w} 2>{d}/stderr.txt", d = dir.display(), w = wrapper.display())]);
+        cmd.args(["-c", &format!("exec {BIN} --state-file {d}/state.json {tail} 2>{d}/stderr.txt", d = dir.display(), tail = if master_cmd { format!("-- {}", wrapper.display()) } else { String::new() })]);
         cmd.cwd(&dir);
         cmd.env_clear();
         for (k, v) in [("PATH", std::env::var("PATH").unwrap()), ("HOME", std::env::var("HOME").unwrap()), ("TERM", "xterm-256color".into()),
@@ -829,4 +834,35 @@ fn ui_resize_fuzz_never_panics() {
     o.resize(160, 40);
     o.wait("recovers", |t| t.contains("○ master") || t.contains("master"));
     assert!(o.exited(0).is_none());
+}
+
+/// No `-- <cmd>`: the master pane says "please start claude code", then the login shell ($SHELL -l -i) in the current
+/// directory. Nothing runs claude by itself (a `claude` on PATH records it if anything does).
+#[test]
+fn ui_default_master_is_the_banner_and_a_shell_not_claude() {
+    let dir = PathBuf::from("/tmp/ma-fx-shelldefault"); // fixtures: launch_with wipes /tmp/ma-ui-shelldefault
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let exec = |p: PathBuf, body: String| {
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    exec(dir.join("bin/claude"), format!("#!/bin/sh\necho ran > {}/claude.ran\nexec sleep 60\n", dir.display()));
+    exec(dir.join("myshell"), format!("#!/bin/sh\necho \"$@ | $PWD\" > {d}/shell.args\nprintf 'SHELL-PROMPT> '\nexec sleep 60\n", d = dir.display()));
+    let path = format!("{}/bin:{}", dir.display(), std::env::var("PATH").unwrap());
+    let shell = dir.join("myshell").display().to_string();
+    let mut o = Outer::launch_with("shelldefault", 100, 30, &[("PATH", &path), ("SHELL", &shell)], false);
+    o.wait_for("SHELL-PROMPT>");
+    std::thread::sleep(Duration::from_millis(1500)); // long enough for a wrongly started claude to have run
+    let t = snap(&o);
+    assert!(!dir.join("claude.ran").exists(), "start must not run claude");
+    let args = std::fs::read_to_string(dir.join("shell.args")).unwrap();
+    assert!(args.starts_with("-l -i | ") && args.contains("ma-ui-shelldefault"), "login, interactive, current dir: {args}");
+    let lines: Vec<&str> = t.lines().collect();
+    let banner = lines.iter().position(|l| l.contains("please start claude code")).unwrap_or_else(|| panic!("banner:\n{t}"));
+    let prompt = lines.iter().position(|l| l.contains("SHELL-PROMPT>")).unwrap();
+    assert!(banner < prompt, "the banner is above the shell prompt:\n{t}");
+    assert!(lines[0].contains("shell") && !lines[0].contains("starting") && !lines[0].contains("idle") && !lines[0].contains("busy"), "header:\n{t}");
+    insta::assert_snapshot!("default_master_banner_100x30", t);
+    let _ = o.child.kill();
 }
