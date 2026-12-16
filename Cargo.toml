@@ -7,6 +7,11 @@ exclude = ["spike"]
 edition = "2021"
 version = "0.1.0"
 license = "MIT"
+repository = "https://github.com/trmquang93/master-agent"
+homepage = "https://github.com/trmquang93/master-agent"
+readme = "README.md"
+keywords = ["claude", "tui", "terminal", "mcp", "agents"]
+categories = ["command-line-utilities", "development-tools"]
 
 [profile.release]
 opt-level = 3

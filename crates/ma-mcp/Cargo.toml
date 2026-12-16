@@ -3,6 +3,12 @@ name = "ma-mcp"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+description = "The stdio MCP server and the claude argument injection of Master Agent"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 ma-core = { version = "0.1.0", path = "../ma-core" }

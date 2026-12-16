@@ -3,6 +3,12 @@ name = "ma-core"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+description = "PTY panes, screen state, session detection and the control socket of Master Agent"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 base64 = "0.23.1"

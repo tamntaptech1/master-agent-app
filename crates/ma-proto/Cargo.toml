@@ -3,6 +3,12 @@ name = "ma-proto"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+description = "Wire types and tool definitions shared by the Master Agent crates"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
