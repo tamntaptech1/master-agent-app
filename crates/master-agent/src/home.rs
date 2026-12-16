@@ -528,7 +528,17 @@ impl Home {
                     y += 1;
                 }
                 if hint_row {
-                    let hint = ["↑↓ select · enter run · 1-9 quick start · click a row", "↑↓ select · enter run · 1-9 quick start", "↑↓ select · enter run"].into_iter().find(|h| width(h) <= tw).unwrap_or("↑↓ · enter");
+                    // most important first; the lowest-priority items go first on a narrow pane
+                    let mut items = vec!["↑↓ select", "enter run"];
+                    if !self.store.entries.is_empty() {
+                        items.extend(["ctrl+e edit", "ctrl+d delete"]);
+                    }
+                    items.extend(["1-9 quick start", "click a row"]);
+                    while items.len() > 2 && width(&items.join(" · ")) > tw {
+                        items.pop();
+                    }
+                    let joined = items.join(" · ");
+                    let hint = if width(&joined) <= tw { joined } else { "↑↓ · enter".to_string() };
                     put(y + 1, Line::from(Span::styled(hint, dim())));
                 }
             }

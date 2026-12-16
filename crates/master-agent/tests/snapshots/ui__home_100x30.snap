@@ -22,7 +22,7 @@ expression: t
  │    ⠳⣄        ⡠⠎       Run a one-off command…                                           ctrl+o  │
  │      ⠑⠒⠤⠤⠤⠤⠒⠊         Quit                                                             ctrl+q  │
  │                                                                                                │
- │                     ↑↓ select · enter run · 1-9 quick start · click a row                      │
+ │                     ↑↓ select · enter run · ctrl+e edit · ctrl+d delete · 1-9 quick start      │
  │                                                                                                │
  ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
 
