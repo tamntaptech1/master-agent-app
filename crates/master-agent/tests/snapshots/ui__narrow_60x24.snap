@@ -1,0 +1,28 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ○ master  ○ ana
+ ▐▛███▛█   Claude Code v2.1.348 (fake)
+▝▜██████▀  Sonnet 5.5 with high effort
+ ▝▝   ▝▝   <dir>
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────
+❯ Try "edit <filepath> to…"
+───────────────────────────────────────────────────────────
+  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high
+  v2.1.348  ◇ Concise
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for age
+
+ ○master [○ana]                      prefix: Ctrl-]  ? help

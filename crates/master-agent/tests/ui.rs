@@ -49,8 +49,8 @@ impl Outer {
         std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
         std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
-        let mut cmd = CommandBuilder::new(BIN);
-        cmd.args(["--state-file", dir.join("state.json").to_str().unwrap(), "--", wrapper.to_str().unwrap()]);
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", &format!("exec {BIN} --state-file {d}/state.json -- {w} 2>{d}/stderr.txt", d = dir.display(), w = wrapper.display())]);
         cmd.cwd(&dir);
         cmd.env_clear();
         for (k, v) in [("PATH", std::env::var("PATH").unwrap()), ("HOME", std::env::var("HOME").unwrap()), ("TERM", "xterm-256color".into()),
@@ -123,8 +123,10 @@ impl Outer {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).unwrap();
-        self.writer.flush().unwrap();
+        if self.writer.write_all(bytes).is_err() || self.writer.flush().is_err() {
+            let code = self.exited(3);
+            panic!("the pty is gone: master-agent exited with {code:?}; stderr:\n{}", std::fs::read_to_string(self.dir.join("stderr.txt")).unwrap_or_default());
+        }
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -592,4 +594,239 @@ fn ui_capability_profiles_same_screen_and_colour_reduction() {
         let mask = |s: &str| s.replace("○ rgb", "◌ rgb");
         assert_eq!(mask(&texts[0].1).lines().count(), mask(t).lines().count(), "{p}: same layout as full");
     }
+}
+
+
+// ---- P4: portability hardening ----
+
+/// Input arrives in arbitrary pieces over ssh or from an IME: a UTF-8 character or a bracketed paste split at any byte
+/// must reach the child unchanged.
+#[test]
+fn ui_input_split_at_any_byte() {
+    let mut o = Outer::launch("split", 160, 40, &[]);
+    o.wait_for("○ master");
+    let text = "Việt Nam ế 日本 🙂 e\u{301}";
+    for b in text.as_bytes() {
+        o.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    o.wait_for("❯ Việt Nam ế 日本 🙂");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(contains(&raw_of(&o, "master"), text.as_bytes()), "typed one byte at a time, the child still gets the same bytes");
+    o.send(b"\x15");
+    let paste = "\x1b[200~dòng một\nkhác ế 🙂 tiếp\x1b[201~";
+    for chunk in paste.as_bytes().chunks(3) {
+        o.send(chunk);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    o.wait_for("tiếp");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(contains(&raw_of(&o, "master"), paste.as_bytes()), "a paste cut into 3-byte pieces arrives whole and wrapped");
+}
+
+/// A window dragged around, or a tiling manager, sends many sizes in a row: the last one wins, nothing panics.
+#[test]
+fn ui_resize_storm_ends_consistent() {
+    let mut o = Outer::launch("storm", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    let sizes = [(100u16, 30u16), (60, 24), (200, 60), (40, 10), (99, 20), (101, 21), (300, 80), (80, 24), (120, 36), (30, 8)];
+    for i in 0..60 {
+        let (c, r) = sizes[i % sizes.len()];
+        o.resize(c, r);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    o.resize(160, 40);
+    let t = o.wait("two columns again after the storm", |t| !t.contains('◌') && t.contains("○ master") && t.contains("○ ana") && t.contains('│'));
+    o.settle();
+    assert!(o.exited(0).is_none(), "still running");
+    o.send(b"ok");
+    o.wait_for("❯ ok");
+    assert!(t.lines().count() <= 40);
+}
+
+#[test]
+fn ui_narrow_60x24_is_usable() {
+    let mut o = Outer::launch("n60", 60, 24, &[]);
+    o.wait_for("master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    let t = o.wait("tab bar lists both panes", |t| t.lines().next().map_or(false, |l| l.contains("master") && l.contains("ana")));
+    assert!(!t.contains('│'), "one pane at a time: {t}");
+    o.settle();
+    o.send("xin chào".as_bytes());
+    o.wait_for("❯ xin chào");
+    o.send(PREFIX);
+    o.send(b"2");
+    o.wait("worker tab focused", |t| t.contains("[○ana]") || t.contains("[ ○ ana ]") || t.contains("ana"));
+    o.settle();
+    insta::assert_snapshot!("narrow_60x24", snap(&o));
+}
+
+fn tmux_bin() -> Option<String> {
+    ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"].iter().find(|p| Path::new(p).exists()).map(|s| s.to_string())
+}
+
+struct Tmux {
+    bin: String,
+    sock: String,
+    dir: PathBuf,
+}
+
+impl Tmux {
+    fn run(&self, args: &[&str]) -> String {
+        let o = std::process::Command::new(&self.bin).args(["-L", &self.sock, "-f", "/dev/null"]).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+    }
+    fn screen(&self) -> String {
+        self.run(&["capture-pane", "-p", "-t", "ma"]).replace('\u{a0}', " ").lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n").trim_end().to_string()
+    }
+    fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let t = self.screen();
+            if pred(&t) {
+                return t;
+            }
+            assert!(Instant::now() < end, "timeout waiting for {what}; tmux pane:\n{t}");
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        let _ = self.run(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// master-agent inside tmux (TERM=tmux-256color or screen-256color, no COLORTERM): the 256color profile is picked
+/// by itself, mouse reaches it when tmux's mouse is on, a copy goes to tmux's buffer over OSC 52, resize follows.
+#[test]
+fn ui_inside_tmux() {
+    let Some(bin) = tmux_bin() else {
+        eprintln!("tmux not installed: skipped");
+        return;
+    };
+    let dir = PathBuf::from("/tmp/ma-ui-tmux");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wrapper = dir.join("claude");
+    std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let t = Tmux { bin, sock: format!("ma-test-{}", std::process::id()), dir: dir.clone() };
+    let conf = dir.join("tmux.conf");
+    std::fs::write(&conf, "set -g mouse on\nset -g set-clipboard on\nset -g default-terminal tmux-256color\nset -ga terminal-features ',*:clipboard'\n").unwrap();
+    let cmd = format!(
+        "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+        d = dir.display(), bin = BIN, w = wrapper.display()
+    );
+    let o = std::process::Command::new(&t.bin)
+        .args(["-L", &t.sock, "-f", conf.to_str().unwrap(), "new-session", "-d", "-s", "ma", "-x", "160", "-y", "40", &cmd])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    t.wait("master drawn", |s| s.contains("○ master") && s.contains("Claude Code"));
+    assert_eq!(t.run(&["display-message", "-p", "-t", "ma", "#{pane_current_command}"]).trim().is_empty(), false);
+    // a worker, then both columns
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
+    let mut c = Ctl { r: BufReader::new(s.try_clone().unwrap()), w: s, hook_settings: String::new(), dir: dir.clone() };
+    let r = c.call(json!({"op": "hello", "proto": 1, "token": st["token"]}));
+    c.hook_settings = r["hook_settings"].as_str().unwrap().to_string();
+    c.worker("ana", "idle", &[]);
+    let two = t.wait("two columns inside tmux", |s| s.contains("○ ana") && s.contains('│') && !s.contains('◌'));
+    assert!(two.lines().next().unwrap().contains("master"), "{two}");
+    // keys and a paste reach the focused child through tmux
+    t.run(&["send-keys", "-t", "ma", "-l", "Việt ế"]);
+    t.wait("typed text", |s| s.contains("❯ Việt ế"));
+    t.run(&["send-keys", "-t", "ma", "C-u"]);
+    t.run(&["set-buffer", "-b", "p", "dòng một\nkhác"]);
+    t.run(&["paste-buffer", "-p", "-r", "-b", "p", "-t", "ma"]);
+    t.wait("pasted text", |s| s.contains("khác"));
+    std::thread::sleep(Duration::from_millis(300));
+    let raw = std::fs::read(dir.join("master.raw")).unwrap_or_default();
+    assert!(contains(&raw, "\x1b[200~dòng một\nkhác\x1b[201~".as_bytes()), "tmux's bracketed paste is forwarded whole to claude");
+    // resize follows
+    t.run(&["resize-window", "-t", "ma", "-x", "90", "-y", "30"]);
+    t.wait("narrow after resize-window", |s| !s.contains('│') && s.lines().next().map_or(false, |l| l.contains("ana")));
+    t.run(&["resize-window", "-t", "ma", "-x", "160", "-y", "40"]);
+    t.wait("wide again", |s| s.contains('│') && !s.contains('◌'));
+    // copy mode (prefix [): select the first line and copy: tmux gets an OSC 52 and holds it in a buffer
+    t.run(&["send-keys", "-t", "ma", "C-]", "["]);
+    t.wait("copy mode", |s| s.contains("COPY") || s.contains("copy"));
+    t.run(&["send-keys", "-t", "ma", "g", "V", "y"]);
+    std::thread::sleep(Duration::from_millis(500));
+    let buf = t.run(&["show-buffer"]);
+    assert!(!buf.trim().is_empty() && !buf.contains("no buffers"), "OSC 52 copy reached tmux's paste buffer: {buf:?}");
+}
+
+/// The wheel scrolls the pane under the pointer, focused or not (focus stays where it was).
+#[test]
+fn ui_wheel_scrolls_the_pane_under_the_pointer() {
+    let mut o = Outer::launch("wheel", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let r = c.call(json!({"op": "spawn", "name": "log", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "seq 1 300; sleep 60"]}));
+    assert_eq!(r["ok"], true);
+    o.wait_for("300");
+    for _ in 0..3 {
+        o.send(&mouse(64, 120, 10, true));
+    }
+    o.wait("log pane scrolled while master keeps the focus", |t| t.contains("[scroll +9]") && t.contains("[○master]"));
+    o.send(b"hi");
+    o.wait_for("❯ hi");
+}
+
+/// Every size from degenerate to huge, in a pseudo-random order, with scrollback, a selection drag and copy mode in the
+/// way: master-agent must never panic (a debug build also traps arithmetic overflow).
+#[test]
+fn ui_resize_fuzz_never_panics() {
+    let mut o = Outer::launch("fuzz", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    let r = c.call(json!({"op": "spawn", "name": "log", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "seq 1 300; sleep 60"]}));
+    assert_eq!(r["ok"], true);
+    o.wait_for("300");
+    let mut seed: u64 = std::env::var("FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x2545F4914F6CDD1D);
+    let mut next = move |m: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % m
+    };
+    for i in 0..400 {
+        let (cols, rows) = (1 + next(250) as u16, 1 + next(80) as u16);
+        o.resize(cols, rows);
+        match i % 7 {
+            0 => o.send(&mouse(64, next(cols as u64) as u16, next(rows as u64) as u16, true)),
+            1 => {
+                o.send(&mouse(0, next(cols as u64) as u16, next(rows as u64) as u16, true));
+                o.send(&mouse(32, next(cols as u64) as u16, next(rows as u64) as u16, true));
+                o.send(&mouse(0, next(cols as u64) as u16, next(rows as u64) as u16, false));
+            }
+            2 => {
+                o.send(PREFIX);
+                o.send(b"[");
+            }
+            3 => o.send(b"gVjly"),
+            4 => {
+                o.send(PREFIX);
+                o.send(b"z");
+            }
+            5 => o.send(&mouse(65, next(cols as u64) as u16, next(rows as u64) as u16, true)),
+            _ => o.send(b"x"),
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        if let Some(code) = o.exited(0) {
+            panic!("master-agent exited with {code} at step {i} ({cols}x{rows}); stderr:\n{}", std::fs::read_to_string(o.dir.join("stderr.txt")).unwrap_or_default());
+        }
+    }
+    o.resize(160, 40);
+    o.wait("recovers", |t| t.contains("○ master") || t.contains("master"));
+    assert!(o.exited(0).is_none());
 }

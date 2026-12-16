@@ -20,10 +20,11 @@ fn pipe(cmd: &str, args: &[&str], text: &str) -> bool {
     c.wait().map_or(false, |s| s.success())
 }
 
-pub fn osc52(text: &str, tmux: bool) -> String {
+/// Plain OSC 52, also inside tmux: tmux reads it itself (set-clipboard on|external). A DCS passthrough wrapper would
+/// need allow-passthrough, which tmux >= 3.3 leaves off.
+pub fn osc52(text: &str) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(text);
-    let seq = format!("\x1b]52;c;{b64}\x07");
-    if tmux { format!("\x1bPtmux;\x1b{}\x1b\\", seq.replace('\x1b', "\x1b\x1b")) } else { seq }
+    format!("\x1b]52;c;{b64}\x07")
 }
 
 /// Returns the method used ("pbcopy", "xclip", "osc52", "register").
@@ -41,7 +42,7 @@ pub fn copy(text: &str, caps: &Caps, out: &mut dyn Write) -> &'static str {
         }
     }
     if caps.osc52 && text.len() <= OSC52_MAX {
-        let _ = out.write_all(osc52(text, caps.tmux).as_bytes());
+        let _ = out.write_all(osc52(text).as_bytes());
         let _ = out.flush();
         return "osc52";
     }
@@ -54,9 +55,8 @@ mod tests {
 
     #[test]
     fn osc52_is_base64_write_only() {
-        let s = osc52("héllo", false);
+        let s = osc52("héllo");
         assert_eq!(s, "\x1b]52;c;aMOpbGxv\x07");
         assert!(!s.contains(";?"), "never a read request");
-        assert!(osc52("x", true).starts_with("\x1bPtmux;"));
     }
 }

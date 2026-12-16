@@ -17,7 +17,7 @@ use ratatui::{DefaultTerminal, Frame};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct UiOpts {
@@ -80,6 +80,8 @@ struct App {
     title: String,
     input_tx: Sender<(u32, Vec<u8>)>,
     column_visible: Arc<AtomicBool>,
+    /// what `layout {action: "info"}` answers: size, focus, pane rectangles (tests and the terminal matrix click by it)
+    info_json: Arc<Mutex<serde_json::Value>>,
     out: std::io::Stdout,
 }
 
@@ -170,6 +172,12 @@ impl App {
         }
         let ws = self.workers();
         self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
+        let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
+        *self.info_json.lock().unwrap() = serde_json::json!({
+            "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
+            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit" },
+            "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content)})).collect::<Vec<_>>(),
+        });
         let now = Instant::now();
         for pr in self.layout.panes.clone() {
             let Ok(p) = self.m.pane(pr.id) else { continue };
@@ -559,7 +567,26 @@ impl App {
             return;
         }
         let Some((id, rect, header)) = hit else { return };
-        if header || id != self.focus {
+        if header {
+            return;
+        }
+        if id != self.focus {
+            // the wheel scrolls the pane under the pointer without moving the focus (its own scrollback; the
+            // focused pane is the one whose program gets mouse reports)
+            if let Ok(p) = self.m.pane(id) {
+                let sb_len = p.st.lock().unwrap().screen.scrollback_len();
+                match m.kind {
+                    MouseEventKind::ScrollUp => {
+                        let o = self.scroll.entry(id).or_insert(0);
+                        *o = (*o + 3).min(sb_len);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        let o = self.scroll.entry(id).or_insert(0);
+                        *o = o.saturating_sub(3);
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         let Ok(p) = self.m.pane(id) else { return };
@@ -777,9 +804,14 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
     let ui_rx: Receiver<UiEvent> = m.take_events().expect("one UI per manager");
     let (cmd_tx, cmd_rx) = unbounded::<Cmd>();
     let column_visible = Arc::new(AtomicBool::new(true));
+    let info_json = Arc::new(Mutex::new(serde_json::json!({})));
     {
         let cv = column_visible.clone();
+        let ij = info_json.clone();
         *m.layout.lock().unwrap() = Some(Box::new(move |action, pane| {
+            if action == "info" {
+                return Ok(ij.lock().unwrap().clone());
+            }
             let was = cv.load(Ordering::SeqCst);
             cmd_tx.send(Cmd::Layout(action.to_string(), pane)).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({"was_visible": was}))
@@ -807,6 +839,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         title: String::new(),
         input_tx: key_tx,
         column_visible,
+        info_json,
         out: std::io::stdout(),
     };
     let started = Instant::now();
@@ -854,7 +887,14 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             let size = terminal.size()?;
             app.relayout(Rect { x: 0, y: 0, width: size.width, height: size.height });
             let _ = execute!(std::io::stdout(), cterm::BeginSynchronizedUpdate);
-            terminal.draw(|f| app.render(f))?;
+            terminal.draw(|f| {
+                // the window may have been resized between size() and draw(): lay out for the buffer being drawn
+                let area = f.area();
+                if area.width != size.width || area.height != size.height {
+                    app.relayout(area);
+                }
+                app.render(f)
+            })?;
             let _ = execute!(std::io::stdout(), cterm::EndSynchronizedUpdate);
             last_draw = Instant::now();
             dirty = false;

@@ -42,6 +42,8 @@ enum Cmd {
     },
     /// Run by claude's hooks: forward the event (stdin JSON) to the pane's master-agent; never fails
     Hook { event: String },
+    /// Print what this terminal was detected to support (from the environment only) and exit
+    Caps,
     /// Send one raw JSON request to the control socket and print the reply (debugging)
     Ctl {
         json: String,
@@ -156,6 +158,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
+        Some(Cmd::Caps) => match ma_ui::caps::from_env() {
+            Ok(c) => {
+                println!("CAPS depth={:?} mouse={} paste={} osc52={} ssh={} tmux={} profile={}", c.depth, c.mouse, c.paste, c.osc52, c.ssh, c.tmux, c.profile);
+                Ok(())
+            }
+            Err(e) => {
+                println!("ERROR {e}");
+                std::process::exit(2)
+            }
+        },
         None => ui(cli),
     }
 }
