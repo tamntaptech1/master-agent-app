@@ -73,9 +73,9 @@ pub struct Snap {
 fn child_env(cfg: &Config, spec: &SpawnReq, id: u32) -> std::collections::BTreeMap<String, String> {
     let mut env: std::collections::BTreeMap<String, String> =
         spec.env.iter().filter(|(k, _)| !is_terminal_identity(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-    env.insert("TERM".into(), "xterm-256color".into());
+    env.insert("TERM".into(), cfg.term.clone().unwrap_or_else(|| "xterm-256color".into()));
     if cfg.truecolor {
-        env.insert("COLORTERM".into(), "truecolor".into());
+        env.insert("COLORTERM".into(), cfg.colorterm.clone().unwrap_or_else(|| "truecolor".into()));
     }
     env.insert("MASTER_AGENT_PANE".into(), id.to_string());
     if let Some(s) = &cfg.sock {
@@ -284,7 +284,7 @@ impl Pane {
                 let end = f.end.min(data.len()).max(last);
                 st.screen.process(&data[last..end]);
                 last = end;
-                if let Some(r) = crate::responder::reply(&f.seq, st.screen.cursor(), st.screen.size()) {
+                if let Some(r) = crate::responder::reply(&f.seq, st.screen.cursor(), st.screen.size(), &self.cfg.colors.read().unwrap()) {
                     replies.push(r);
                 }
             }

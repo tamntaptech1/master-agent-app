@@ -1,5 +1,6 @@
 //! Answers the terminal queries the child sends (the emulator is the terminal it talks to). P0: claude 2.1.348
 //! sends DA1, XTVERSION and the kitty-keyboard query; the rest is answered for other versions.
+use crate::palette::TermColors;
 
 /// A complete escape sequence found in the output: where it ends in the chunk, and its bytes.
 pub struct Found {
@@ -64,10 +65,15 @@ pub fn scan(carry: &mut Vec<u8>, data: &[u8]) -> Vec<Found> {
     found
 }
 
-/// The reply to one query sequence, if it is one. cursor = (row, col) 0-based, size = (rows, cols).
-pub fn reply(seq: &[u8], cursor: (u16, u16), size: (u16, u16)) -> Option<Vec<u8>> {
+/// The reply to one query sequence, if it is one. cursor = (row, col) 0-based, size = (rows, cols); colors = what the outer
+/// terminal told at start (a colour query it did not answer stays unanswered, like on that terminal itself).
+pub fn reply(seq: &[u8], cursor: (u16, u16), size: (u16, u16), colors: &TermColors) -> Option<Vec<u8>> {
     let s = String::from_utf8_lossy(seq);
     let s = s.as_ref();
+    if let Some(osc) = s.strip_prefix("\x1b]") {
+        let bel = osc.ends_with('\x07');
+        return colors.answer(osc.trim_end_matches('\x07').trim_end_matches("\x1b\\"), bel);
+    }
     Some(match s {
         "\x1b[c" | "\x1b[0c" => b"\x1b[?62;22c".to_vec(),
         "\x1b[>c" | "\x1b[>0c" => b"\x1b[>1;10;0c".to_vec(),
@@ -77,8 +83,6 @@ pub fn reply(seq: &[u8], cursor: (u16, u16), size: (u16, u16)) -> Option<Vec<u8>
         "\x1b[?6n" => format!("\x1b[?{};{}R", cursor.0 + 1, cursor.1 + 1).into_bytes(),
         "\x1b[?u" => b"\x1b[?0u".to_vec(),
         "\x1b[18t" => format!("\x1b[8;{};{}t", size.0, size.1).into_bytes(),
-        "\x1b]10;?\x07" | "\x1b]10;?\x1b\\" => b"\x1b]10;rgb:cccc/cccc/cccc\x1b\\".to_vec(),
-        "\x1b]11;?\x07" | "\x1b]11;?\x1b\\" => b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec(),
         _ => {
             // DECRQM: CSI ? Ps $ p  ->  CSI ? Ps ; 0 $ y (mode not recognised)
             if let Some(mid) = s.strip_prefix("\x1b[?").and_then(|r| r.strip_suffix("$p")) {
@@ -100,7 +104,7 @@ mod tests {
         let mut carry = vec![];
         let data = b"\x1b[?2004h\x1b[c\x1b[>0q\x1b[?u\x1b]7501;?\x07text";
         let f = scan(&mut carry, data);
-        let replies: Vec<_> = f.iter().filter_map(|x| reply(&x.seq, (0, 0), (40, 120))).collect();
+        let replies: Vec<_> = f.iter().filter_map(|x| reply(&x.seq, (0, 0), (40, 120), &TermColors::default())).collect();
         assert_eq!(replies.len(), 3);
         assert_eq!(replies[0], b"\x1b[?62;22c");
         assert!(replies[1].starts_with(b"\x1bP>|master-agent"));
@@ -114,6 +118,6 @@ mod tests {
         let f = scan(&mut carry, b"6nxyz");
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].end, 2);
-        assert_eq!(reply(&f[0].seq, (4, 9), (40, 120)).unwrap(), b"\x1b[5;10R");
+        assert_eq!(reply(&f[0].seq, (4, 9), (40, 120), &TermColors::default()).unwrap(), b"\x1b[5;10R");
     }
 }

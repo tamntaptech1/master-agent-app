@@ -91,6 +91,8 @@ pub enum Request {
     Resize { pane: u32, rows: u16, cols: u16 },
     /// The attached UI's answer to a streamed {"ev":"layout","rid":N}.
     LayoutReply { rid: u64, #[serde(default)] result: Value, error: Option<String> },
+    /// The attached terminal's own colours (a serialised ma_core TermColors), for the child's OSC 10/11/12/4 queries.
+    Colors { colors: Value },
     /// End the daemon and every pane in it.
     Shutdown {},
     /// From `master-agent hook <event>` (run by claude): no token needed, the pane id says which pane.

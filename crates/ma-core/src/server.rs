@@ -171,6 +171,11 @@ fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Valu
             });
             Ok(json!({}))
         }
+        Request::Colors { colors } => {
+            let c = serde_json::from_value(colors).map_err(|e| ApiErr::new(code::BAD_REQUEST, e.to_string()))?;
+            *m.cfg.colors.write().unwrap() = c;
+            Ok(json!({}))
+        }
         Request::Shutdown {} => {
             m.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({}))

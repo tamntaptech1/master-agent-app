@@ -79,9 +79,13 @@ fn random_token() -> Result<String> {
 
 /// Core + control socket (+ the discovery file): shared by the UI and the headless server.
 fn boot(sock: Option<PathBuf>, state_file: &Option<PathBuf>, truecolor: bool) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {
+    boot_with(sock, state_file, Config { truecolor, ..Config::default() })
+}
+
+fn boot_with(sock: Option<PathBuf>, state_file: &Option<PathBuf>, base: Config) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {
     let sock = sock.unwrap_or_else(|| server::socket_dir().join(format!("{}.sock", std::process::id())));
     let token = random_token()?;
-    let m = Manager::new(Config { sock: Some(sock.clone()), token: Some(token.clone()), truecolor, ..Config::default() });
+    let m = Manager::new(Config { sock: Some(sock.clone()), token: Some(token.clone()), ..base });
     let listener = server::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     server::serve(m.clone(), listener);
     if let Some(f) = state_file {
@@ -263,6 +267,20 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     Ok((pane.id, ask.then_some(shim), ask))
 }
 
+fn shared_colors(c: ma_core::palette::TermColors) -> std::sync::Arc<std::sync::RwLock<ma_core::palette::TermColors>> {
+    std::sync::Arc::new(std::sync::RwLock::new(c))
+}
+
+/// What the master-pane child is told about the terminal: the colour support of the real one (TERM only differs from
+/// xterm-256color when the real terminal has no 256 colours, so the child does not print more than it can show).
+fn child_term_config(caps: &ma_ui::caps::Caps, get: &dyn Fn(&str) -> Option<String>) -> Config {
+    use ma_ui::caps::Depth;
+    let outer = get("TERM").unwrap_or_default();
+    let colorterm = get("COLORTERM").map(|v| v.to_lowercase()).filter(|v| v == "truecolor" || v == "24bit");
+    let term = (caps.depth == Depth::C16).then(|| if outer.contains("256color") { "xterm".to_string() } else { outer });
+    Config { truecolor: caps.depth == Depth::True, colorterm, term, ..Config::default() }
+}
+
 fn ui(cli: Cli) -> Result<()> {
     let caps = match ma_ui::caps::from_env() {
         Ok(c) => c,
@@ -272,7 +290,8 @@ fn ui(cli: Cli) -> Result<()> {
         }
     };
     let prefix = parse_prefix(&cli.prefix)?;
-    let (m, sock, token) = boot(None, &cli.state_file, caps.depth == ma_ui::caps::Depth::True)?;
+    let base = child_term_config(&caps, &|k| std::env::var(k).ok());
+    let (m, sock, token) = boot_with(None, &cli.state_file, Config { colors: shared_colors(ma_ui::termprobe::probe()), ..base })?;
     let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
     let (master, shim, ask) = spawn_master(&m, &token, &cli.claude, size)?;
     let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask });
@@ -300,8 +319,18 @@ fn daemon(claude: Vec<String>) -> Result<()> {
         libc::signal(libc::SIGINT, on_term as *const () as usize);
     }
     let (sock, state) = daemon_files();
-    let truecolor = std::env::var("MASTER_AGENT_TRUECOLOR").map_or(true, |v| v != "0");
-    let (m, sock, token) = boot(Some(sock), &Some(state.clone()), truecolor)?;
+    // the daemon was started from the window's terminal and has its environment (and its probed colours in MASTER_AGENT_COLORS)
+    let mut base = match ma_ui::caps::from_env() {
+        Ok(caps) => child_term_config(&caps, &|k| std::env::var(k).ok()),
+        Err(_) => Config::default(),
+    };
+    if let Ok(v) = std::env::var("MASTER_AGENT_TRUECOLOR") {
+        base.truecolor = v != "0";
+    }
+    if let Some(c) = std::env::var("MASTER_AGENT_COLORS").ok().and_then(|v| serde_json::from_str(&v).ok()) {
+        base.colors = shared_colors(c);
+    }
+    let (m, sock, token) = boot_with(Some(sock), &Some(state.clone()), base)?;
     let (master, shim, ask) = spawn_master(&m, &token, &claude, (40, 120))?;
     m.master.store(master, Ordering::SeqCst);
     m.ask_master.store(ask, Ordering::SeqCst);
@@ -324,7 +353,7 @@ fn daemon(claude: Vec<String>) -> Result<()> {
 }
 
 /// The daemon's socket and token if one answers; otherwise start one (detached, its own session) and wait for it.
-fn ensure_daemon(claude: &[String], truecolor: bool) -> Result<(PathBuf, String)> {
+fn ensure_daemon(claude: &[String], truecolor: bool, colors: &ma_core::palette::TermColors) -> Result<(PathBuf, String)> {
     let (_, state) = daemon_files();
     let alive = |state: &std::path::Path| -> Option<(PathBuf, String)> {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(state).ok()?).ok()?;
@@ -349,6 +378,9 @@ fn ensure_daemon(claude: &[String], truecolor: bool) -> Result<(PathBuf, String)
         c.arg("--").args(claude);
     }
     c.env("MASTER_AGENT_TRUECOLOR", if truecolor { "1" } else { "0" });
+    if !colors.is_empty() {
+        c.env("MASTER_AGENT_COLORS", serde_json::to_string(colors)?);
+    }
     c.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut c, || {
@@ -377,8 +409,9 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()
     };
     let prefix = parse_prefix(&prefix)?;
     let truecolor = caps.depth == ma_ui::caps::Depth::True;
-    let (sock, token) = ensure_daemon(&claude, truecolor)?;
-    let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let colors = ma_ui::termprobe::probe();
+    let (sock, token) = ensure_daemon(&claude, truecolor, &colors)?;
+    let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, colors: shared_colors(colors), ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
     ma_ui::run(a.manager, ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master })
 }
 

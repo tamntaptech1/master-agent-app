@@ -1,6 +1,7 @@
 pub mod config;
 pub mod detect;
 pub mod manager;
+pub mod palette;
 pub mod pane;
 pub mod pty;
 pub mod responder;

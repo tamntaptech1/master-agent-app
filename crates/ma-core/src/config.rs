@@ -9,6 +9,12 @@ pub struct Config {
     pub token: Option<String>,
     /// the outer terminal has 24-bit colour: then (only then) the child gets COLORTERM=truecolor
     pub truecolor: bool,
+    /// COLORTERM as the outer terminal has it ("truecolor" / "24bit"); the child gets it when truecolor is on
+    pub colorterm: Option<String>,
+    /// TERM for the child; None = xterm-256color (the emulator, not the outer terminal, is what the child talks to)
+    pub term: Option<String>,
+    /// the outer terminal's own colours, asked once at start: the answers to the child's OSC 10/11/12/4 queries
+    pub colors: std::sync::Arc<std::sync::RwLock<crate::palette::TermColors>>,
     pub scrollback: usize,
     pub default_size: (u16, u16),
     /// between the paste and Enter (worker_tmux PAUSE_S)
@@ -27,6 +33,9 @@ impl Default for Config {
             sock: None,
             token: None,
             truecolor: true,
+            colorterm: None,
+            term: None,
+            colors: Default::default(),
             scrollback: 10_000,
             default_size: (40, 120),
             paste_pause_ms: 400,

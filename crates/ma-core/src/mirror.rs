@@ -98,6 +98,10 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
             line.clear();
         }
     });
+    // the terminal the window is in: the daemon answers the panes' colour queries with its colours
+    if !cfg.colors.read().unwrap().is_empty() {
+        let _ = tx.send(json!({"id": 0, "op": "colors", "colors": serde_json::to_value(&*cfg.colors.read().unwrap()).unwrap_or_default()}));
+    }
     let remote: Arc<dyn Remote> = Arc::new(Conn { tx });
     let m = Manager::new_mirror(cfg, remote.clone());
     // 2. the stream connection: its first reply carries the snapshots
