@@ -386,18 +386,60 @@ fn the_window_shim_runs_the_flag_adder_for_a_typed_claude_command() {
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     // no "-- cmd": the home screen lists the saved commands (a private commands file, never the user's own); Enter runs the selected one
     let cfg = dir.join("commands.toml");
-    std::fs::write(&cfg, "[[command]]\nname = \"hi\"\nline = \"claude -p hi\"\n").unwrap();
+    // a decoy first: arrow Down + Enter must run the second saved command, never the first
+    std::fs::write(&cfg, format!("[[command]]\nname = \"decoy\"\nline = \"echo decoy > {}/decoy.ran\"\n\n[[command]]\nname = \"hi\"\nline = \"claude -p hi\"\n", dir.display())).unwrap();
     let d = Daemon::start("typed", &[], &[("PATH", &path), ("ARGS_OUT", out.to_str().unwrap()), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", cfg.to_str().unwrap())]);
     let mut c = d.ctl();
     wait_for("the home screen", 10, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("Start an agent in this folder").then_some(()));
     use base64::Engine;
-    let typed = base64::engine::general_purpose::STANDARD.encode("\r");
-    assert_eq!(c.req("input", json!({"pane": 1, "data": typed}))["ok"], true);
+    let key = |c: &mut Conn, k: &str| assert_eq!(c.req("input", json!({"pane": 1, "data": base64::engine::general_purpose::STANDARD.encode(k)}))["ok"], true);
+    key(&mut c, "\x1b[B");
+    std::thread::sleep(Duration::from_millis(300));
+    key(&mut c, "\r");
     let a: Vec<String> = wait_for("claude args via the shim", 15, || std::fs::read_to_string(&out).ok().map(|t| t.lines().map(str::to_string).collect()));
     assert!(a[0].starts_with("--mcp-config={"), "{a:?}");
     assert_eq!(&a[a.len() - 2..], ["-p", "hi"], "{a:?}");
     assert!(a.iter().any(|x| x.contains("mcp__master__*") && x.contains("hook Stop")), "{a:?}");
+    assert!(!dir.join("decoy.ran").exists(), "the first saved command was not the one chosen");
     drop(d);
+}
+
+/// 6.6 home screen: the master is chosen from the home screen (arrow Down + Enter on a saved command whose line is the REAL claude), and that
+/// claude gets the MCP tools through the window's shim: master_status answers over the real socket, and the window knows the pane has MCP.
+/// Opt-in (spends a haiku turn).
+#[test]
+#[ignore]
+fn real_claude_master_chosen_from_the_home_screen_gets_the_mcp_tools_through_the_shim() {
+    let dir = PathBuf::from(format!("/tmp/ma-mcp-fx-home-real-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("commands.toml");
+    let line = "claude -p 'Call the MCP tool master_status exactly once and print its output verbatim, nothing else.' --setting-sources project --permission-mode default --model haiku --max-turns 4";
+    std::fs::write(&cfg, format!("[[command]]\nname = \"decoy\"\nline = \"echo decoy > {d}/decoy.ran\"\n\n[[command]]\nname = \"real\"\nline = \"{line}\"\n", d = dir.display())).unwrap();
+    let mut env: Vec<(String, String)> = vec![("SHELL".into(), "/bin/sh".into()), ("MASTER_AGENT_CONFIG".into(), cfg.display().to_string())];
+    for k in ["CLAUDE_CONFIG_DIR", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start_with("home-real", &[], &env, false); // no "-- cmd": the home screen
+    let mut c = d.ctl();
+    wait_for("the home screen", 15, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("Start an agent in this folder").then_some(()));
+    use base64::Engine;
+    let key = |c: &mut Conn, k: &str| assert_eq!(c.req("input", json!({"pane": 1, "data": base64::engine::general_purpose::STANDARD.encode(k)}))["ok"], true);
+    key(&mut c, "\x1b[B");
+    std::thread::sleep(Duration::from_millis(300));
+    key(&mut c, "\r");
+    let text = wait_for("claude's answer on the pane's screen", 150, || {
+        let rows = c.req("screen", json!({"pane": 1, "lines": 60}))["rows"].to_string();
+        (rows.contains("LAYERS") && rows.contains("NO_CLI_WORKERS")).then_some(rows)
+    });
+    assert!(text.contains("notes=ok"), "{text}");
+    assert!(!dir.join("decoy.ran").exists(), "the first saved command was not the one chosen");
+    assert_eq!(c.req("state", json!({"pane": 1}))["mcp"], true, "the window knows this master's claude has MCP");
+    drop(d);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A tool layer that records who called and answers hooks: a deny for PreToolUse, a note for UserPromptSubmit, nothing else.
