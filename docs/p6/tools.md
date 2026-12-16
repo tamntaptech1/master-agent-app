@@ -1,0 +1,194 @@
+# Tool reference
+
+Generated from `ma_proto::tool::defs()` by `cargo test -p ma-docs` (refresh: `UPDATE_DOCS=1 cargo test -p ma-docs`). Do not edit by hand.
+
+The MCP server is `master`, so a tool is called `mcp__master__<name>`.
+
+| Tool | Callable by |
+| --- | --- |
+| [`master_start`](#master_start) | master |
+| [`master_status`](#master_status) | master |
+| [`worker_start`](#worker_start) | master |
+| [`worker_send`](#worker_send) | master |
+| [`worker_read`](#worker_read) | master |
+| [`worker_stop`](#worker_stop) | master |
+| [`worker_view`](#worker_view) | master |
+| [`memory`](#memory) | master |
+| [`items`](#items) | master |
+| [`focus`](#focus) | master |
+| [`events`](#events) | master |
+| [`notify_user`](#notify_user) | master |
+| [`ask_master`](#ask_master) | worker |
+| [`report`](#report) | worker |
+
+## master_start
+
+Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses (ASK). Taking over a live focus needs user_quote.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `attach` | string | no | existing focus id or title to attach to |
+| `force` | boolean | no | take over a focus another master holds (needs user_quote) |
+| `new` | boolean | no | create a new focus even when one matches |
+| `title` | string | no | focus title to create or attach to |
+| `user_quote` | string | no | the user's own words, copied from a prompt they typed to you, that allow the take-over |
+
+## master_status
+
+Focus, workers and their state (busy/idle/dialog/dead/gone), claims, open items, pending events. Read-only.
+
+Callable by: master.
+
+No parameters.
+
+## worker_start
+
+Start (or resume) a claude worker in a new pane of the window. It works on the brief; end your turn and wait for the event message.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `brief` | string | yes | what the worker must do, self-contained |
+| `claim` | array of string | no | paths or areas this worker owns (overlap with another worker is refused) |
+| `cwd` | string | yes | absolute folder the worker runs in |
+| `job` | boolean | no | stop the worker after its report |
+| `keep` | boolean | no | keep the pane after the worker stops |
+| `model` | string | no | model alias or id |
+| `name` | string | yes | worker name, unique in the focus |
+| `resume` | boolean | no | resume the worker's earlier session |
+
+## worker_send
+
+Type a message into a worker. Refused while the worker is busy, dead, in a dialog or has a typed draft.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `any_focus` | boolean | no | another focus's worker (needs user_quote) |
+| `buffered` | boolean | no | type the brief held for a trust dialog instead of text |
+| `force` | boolean | no | send into a dialog or a held screen (needs user_quote) |
+| `name` | string | yes | worker name |
+| `queue` | boolean | no | send even when busy: it is read after the current turn |
+| `text` | string | yes | the message |
+| `user_quote` | string | no | the user's own words that allow force or any_focus |
+
+## worker_read
+
+Read a worker: its screen, its last full turn, or its transcript. Redacted.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `lines` | integer | no | how many lines (screen) or records (history) |
+| `mode` | one of `screen`, `turn`, `history` | yes | what to read |
+| `name` | string | yes | worker name |
+
+## worker_stop
+
+Stop a worker's pane, or just disown it (keep).
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `any_focus` | boolean | no | another focus's worker (needs user_quote) |
+| `keep` | boolean | no | leave the pane running, only drop ownership |
+| `name` | string | yes | worker name |
+| `user_quote` | string | no | the user's own words that allow any_focus |
+
+## worker_view
+
+Window layout: show or hide the worker column, zoom or focus a worker, rebalance.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `action` | one of `show`, `hide`, `zoom`, `focus`, `rebalance` | yes | layout action |
+| `name` | string | no | worker for zoom / focus |
+
+## memory
+
+The shared plain-text notes of the project: add a line, read them, or edit (replace old by new).
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `action` | one of `add`, `read`, `edit` | yes | what to do |
+| `new` | string | no | replacement (edit) |
+| `old` | string | no | text to replace (edit) |
+| `text` | string | no | the note to add |
+
+## items
+
+Open items (todo list with optional due time): add, mark done, or list.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `action` | one of `add`, `done`, `list` | yes | what to do |
+| `due` | string | no | due time, ISO 8601 (add) |
+| `id` | string | no | item id (done) |
+| `text` | string | no | the item (add) |
+
+## focus
+
+Claims and ownership inside the focus: claim or release paths, own a worker, move a worker to another focus, join, prune.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `action` | one of `claim`, `release`, `own`, `move`, `join`, `prune` | yes | what to do |
+| `claim` | array of string | no | paths or areas (claim / release) |
+| `name` | string | no | worker name |
+| `to` | string | no | target focus (move / join) |
+| `user_quote` | string | no | the user's own words that allow moving another focus's worker |
+
+## events
+
+Catch up on window events (worker stopped, results, questions, CI, due items) you may have missed.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `since` | integer | no | event cursor from an earlier call |
+
+## notify_user
+
+Show the user a banner in the window and ring the bell.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `level` | one of `info`, `warn`, `error` | no | urgency |
+| `text` | string | yes | the message |
+
+## ask_master
+
+Ask the master a question. It arrives as an event; the answer comes back as a message typed into your session.
+
+Callable by: worker.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `question` | string | yes | the question |
+
+## report
+
+Report your result (or progress) to the master.
+
+Callable by: worker.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `text` | string | yes | the report |
