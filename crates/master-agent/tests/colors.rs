@@ -19,9 +19,11 @@ fn nz(n: u16) -> NonZeroU16 {
 struct Theme {
     fg: (u8, u8, u8),
     bg: (u8, u8, u8),
+    /// the 16 theme colours; None = a made-up distinct palette (pal)
+    ansi: Option<[(u8, u8, u8); 16]>,
 }
 
-const LIGHT: Theme = Theme { fg: (0x11, 0x22, 0x33), bg: (0xfa, 0xf0, 0xe6) };
+const LIGHT: Theme = Theme { fg: (0x11, 0x22, 0x33), bg: (0xfa, 0xf0, 0xe6), ansi: None };
 
 fn rgb16(c: (u8, u8, u8)) -> String {
     format!("rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}", c.0, c.1, c.2)
@@ -80,7 +82,11 @@ fn answer(buf: &[u8], mut from: usize, theme: Option<Theme>) -> (Vec<u8>, usize)
             } else if body == "11;?" {
                 out.extend_from_slice(format!("\x1b]11;{}{st}", rgb16(t.bg)).as_bytes());
             } else if let Some(n) = body.strip_prefix("4;").and_then(|r| r.strip_suffix(";?")).and_then(|n| n.parse::<u8>().ok()) {
-                out.extend_from_slice(format!("\x1b]4;{n};{}{st}", rgb16(pal(n))).as_bytes());
+                let c = match theme.and_then(|t| t.ansi) {
+                    Some(a) if n < 16 => a[n as usize],
+                    _ => pal(n),
+                };
+                out.extend_from_slice(format!("\x1b]4;{n};{}{st}", rgb16(c)).as_bytes());
             }
         }
         i = e;
@@ -95,6 +101,7 @@ struct Outer {
     raw: Arc<Mutex<Vec<u8>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     dir: PathBuf,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 impl Outer {
@@ -106,12 +113,19 @@ impl Outer {
     /// attach: the real path, `master-agent attach` (panes live in a daemon the window mirrors) instead of the in-process window
     fn launch_mode(name: &str, cols: u16, rows: u16, env: &[(&str, &str)], theme: Option<Theme>, master_cmd: &str, attach: bool) -> Outer {
         let dir = PathBuf::from(format!("/tmp/ma-colors-{name}"));
+        let sub = if attach { "attach" } else { "--state-file {d}/state.json" };
+        let sh = format!("exec {BIN} {sub} -- /bin/sh -c '{master_cmd}'").replace("{d}", &dir.display().to_string());
+        Outer::launch_sh(name, cols, rows, env, theme, &sh)
+    }
+
+    /// sh_cmd: the whole shell command that runs in the outer terminal (master-agent, or a program directly)
+    fn launch_sh(name: &str, cols: u16, rows: u16, env: &[(&str, &str)], theme: Option<Theme>, sh_cmd: &str) -> Outer {
+        let dir = PathBuf::from(format!("/tmp/ma-colors-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new("/bin/sh");
-        let sub = if attach { "attach" } else { "--state-file {d}/state.json" };
-        cmd.args(["-c", &format!("exec {BIN} {sub} -- /bin/sh -c '{master_cmd}' 2>{d}/stderr.txt", d = dir.display()).replace("{d}", &dir.display().to_string())]);
+        cmd.args(["-c", &format!("{sh_cmd} 2>{d}/stderr.txt", d = dir.display())]);
         cmd.cwd(&dir);
         cmd.env_clear();
         let mut vars: Vec<(String, String)> = vec![("PATH".into(), std::env::var("PATH").unwrap()), ("HOME".into(), std::env::var("HOME").unwrap()),
@@ -128,7 +142,8 @@ impl Outer {
         let child = pty.slave.spawn_command(cmd).unwrap();
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().unwrap();
-        let mut writer = pty.master.take_writer().unwrap();
+        let writer = Arc::new(Mutex::new(pty.master.take_writer().unwrap()));
+        let w2 = writer.clone();
         let term = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let (t2, r2) = (term.clone(), raw.clone());
@@ -147,12 +162,13 @@ impl Outer {
                 };
                 from = f;
                 if !reply.is_empty() {
-                    let _ = writer.write_all(&reply);
-                    let _ = writer.flush();
+                    let mut w = w2.lock().unwrap();
+                    let _ = w.write_all(&reply);
+                    let _ = w.flush();
                 }
             }
         });
-        Outer { master: pty.master, term, raw, child, dir }
+        Outer { master: pty.master, term, raw, child, dir, writer }
     }
 
     fn text(&self) -> String {
@@ -170,6 +186,34 @@ impl Outer {
             }
             assert!(Instant::now() < end, "timeout waiting for {needle:?}; outer screen:\n{t}\nstderr: {}", std::fs::read_to_string(self.dir.join("stderr.txt")).unwrap_or_default());
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(bytes).unwrap();
+        w.flush().unwrap();
+    }
+
+    /// the screen has not changed for `quiet` (and at least `min` has passed): what the user would be looking at
+    fn settle(&self, min: Duration, quiet: Duration) -> String {
+        self.settle_in(min, quiet, &|| self.text())
+    }
+
+    /// same, looking only at what `look` returns (the pane, not the window's clock)
+    fn settle_in(&self, min: Duration, quiet: Duration, look: &dyn Fn() -> String) -> String {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(60);
+        let mut last = (look(), Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let t = look();
+            if t != last.0 {
+                last = (t, Instant::now());
+            } else if last.1.elapsed() >= quiet && start.elapsed() >= min {
+                return t;
+            }
+            assert!(Instant::now() < end, "screen never settled:\n{}", last.0);
         }
     }
 
@@ -371,4 +415,156 @@ fn chrome_has_no_hard_coded_rgb() {
     let s = String::from_utf8_lossy(&raw);
     assert!(!s.contains("38;2;") && !s.contains("48;2;"), "the header, borders and status bar use the user's palette, not RGB");
     assert!(s.contains("\x1b[39m") || s.contains("\x1b[49m") || s.contains("\x1b[0m"), "default colours are set with SGR reset codes");
+}
+
+
+// ---- the real claude (2.1.348), once directly in the fake outer terminal and once through master-agent attach -------------------
+// Needs the claude binary and a PTY; run: cargo test -p master-agent --test colors -- --ignored --nocapture
+
+const CWD: &str = "/private/tmp/ma-claude-cwd";
+const CFG: &str = "/tmp/ma-claude-cfg";
+
+fn claude_env() -> Vec<(&'static str, String)> {
+    std::fs::create_dir_all(CWD).unwrap();
+    std::fs::create_dir_all(CFG).unwrap();
+    // the theme is auto: claude asks the terminal (OSC 11) which one to use
+    std::fs::write(format!("{CFG}/.claude.json"), format!(r#"{{"theme":"auto","hasCompletedOnboarding":true,"numStartups":20,"projects":{{"{CWD}":{{"hasTrustDialogAccepted":true}}}}}}"#)).unwrap();
+    // what iTerm2 sets, so the only difference between the two runs is master-agent
+    vec![("CLAUDE_CONFIG_DIR", CFG.into()), ("TERM_PROGRAM", "iTerm.app".into()), ("TERM_PROGRAM_VERSION", "3.5.0".into()), ("LC_TERMINAL", "iTerm2".into()),
+         ("DISABLE_AUTOUPDATER", "1".into()), ("DISABLE_TELEMETRY", "1".into())]
+}
+
+/// The user's real iTerm2 default profile (tools/iterm_colors.py reads the prefs file, read-only).
+fn iterm_theme() -> Option<Theme> {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/iterm_colors.py");
+    let out = std::process::Command::new("python3").arg("-I").arg(script).output().ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let rgb = |x: &serde_json::Value| (x[0].as_u64().unwrap() as u8, x[1].as_u64().unwrap() as u8, x[2].as_u64().unwrap() as u8);
+    let mut ansi = [(0, 0, 0); 16];
+    for i in 0..16 {
+        ansi[i] = rgb(&v["idx"][i]);
+    }
+    Some(Theme { fg: rgb(&v["fg"]), bg: rgb(&v["bg"]), ansi: Some(ansi) })
+}
+
+fn col(c: vt100::Color) -> String {
+    match c {
+        vt100::Color::Default => "d".into(),
+        vt100::Color::Idx(i) => format!("i{i}"),
+        vt100::Color::Rgb(r, g, b) => format!("r{r},{g},{b}"),
+    }
+}
+
+fn grid(o: &Outer, origin: (u16, u16), rows: u16, cols: u16) -> Vec<Vec<Cell>> {
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    (0..rows).map(|y| (0..cols).map(|x| cell(s.cell(origin.0 + y, origin.1 + x).unwrap())).collect()).collect()
+}
+
+fn dump(name: &str, theme: &str, rows: &[Vec<Cell>]) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/colors");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cells: Vec<Vec<serde_json::Value>> = rows.iter().map(|r| r.iter().map(|c| serde_json::json!([c.ch, col(c.fg), col(c.bg), c.flags.iter().map(|f| if *f { '1' } else { '0' }).collect::<String>()])).collect()).collect();
+    std::fs::write(dir.join(format!("{name}.json")), serde_json::json!({"theme": theme, "cells": cells}).to_string()).unwrap();
+}
+
+/// (cells whose text differs, cells with the same text whose colours or attributes differ)
+fn diff(a: &[Vec<Cell>], b: &[Vec<Cell>]) -> (Vec<String>, Vec<String>) {
+    let (mut text, mut attr) = (vec![], vec![]);
+    for (y, (ra, rb)) in a.iter().zip(b).enumerate() {
+        for (x, (ca, cb)) in ra.iter().zip(rb).enumerate() {
+            if ca.ch != cb.ch {
+                text.push(format!("({y},{x}) {:?} vs {:?}", ca.ch, cb.ch));
+            } else if ca != cb {
+                attr.push(format!("({y},{x}) {:?}: direct {:?}/{:?}/{:?} vs master-agent {:?}/{:?}/{:?}", ca.ch, ca.fg, ca.bg, ca.flags, cb.fg, cb.bg, cb.flags));
+            }
+        }
+    }
+    (text, attr)
+}
+
+/// the pane's size and its top-left cell on the outer screen of a 200x50 master-agent window
+fn calibrate(theme: Theme) -> (u16, u16, (u16, u16)) {
+    let o = Outer::launch_mode("calib", 200, 50, &[], Some(theme), r#"sleep 1.5; stty size > $OUTDIR/size.txt; printf "\033[H\033[2JMARK"; sleep 600"#, true);
+    let sz = o.file("size.txt");
+    let mut it = sz.split_whitespace().map(|v| v.parse::<u16>().unwrap());
+    let (rows, cols) = (it.next().unwrap(), it.next().unwrap());
+    o.wait_for("MARK");
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    for y in 0..50u16 {
+        for x in 0..196u16 {
+            let m: String = (0..4).map(|k| s.cell(y, x + k).map_or(String::new(), |c| c.contents().to_string())).collect();
+            if m == "MARK" {
+                return (rows, cols, (y, x));
+            }
+        }
+    }
+    panic!("MARK not found");
+}
+
+fn detected(log: &str) -> String {
+    let s = std::fs::read_to_string(log).unwrap_or_default();
+    s.lines().filter_map(|l| l.split("systemTheme: OSC 11 response=").nth(1)).last().unwrap_or("no OSC 11 answer").to_string()
+}
+
+fn side_by_side(label: &str, theme: Theme, want_theme: &str) {
+    let env = claude_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // claude shows some notices only the first times it starts: use them up so both runs show the same screen
+    for i in 0..2 {
+        let o = Outer::launch_sh(&format!("{label}-warm{i}"), 120, 40, &env, Some(theme), &format!("cd {CWD} && exec claude"));
+        o.settle(Duration::from_secs(5), Duration::from_secs(2));
+    }
+    let (rows, cols, origin) = calibrate(theme);
+    eprintln!("[{label}] master pane {rows}x{cols} at {origin:?}");
+    let mut grids = vec![];
+    let mut themes = vec![];
+    for mode in ["direct", "tui"] {
+        let log = format!("/tmp/ma-claude-{label}.log"); // the same name in both runs: it is on the screen
+        let _ = std::fs::remove_file(&log);
+        let run = format!("cd {CWD} && exec claude --debug-file {log}");
+        let (o, org) = if mode == "direct" {
+            (Outer::launch_sh(&format!("{label}-{mode}"), cols, rows, &env, Some(theme), &run), (0, 0))
+        } else {
+            (Outer::launch_mode(&format!("{label}-{mode}"), 200, 50, &env, Some(theme), &run, true), origin)
+        };
+        let look = || format!("{:?}", grid(&o, org, rows, cols));
+        o.settle_in(Duration::from_secs(6), Duration::from_secs(2), &look);
+        let a = grid(&o, org, rows, cols);
+        o.send(b"/theme");
+        std::thread::sleep(Duration::from_millis(800));
+        o.send(b"\r");
+        o.settle_in(Duration::from_secs(2), Duration::from_secs(2), &look);
+        let b = grid(&o, org, rows, cols);
+        dump(&format!("{label}-{mode}-startup"), label, &a);
+        dump(&format!("{label}-{mode}-theme-picker"), label, &b);
+        themes.push(detected(&log));
+        grids.push((a, b));
+    }
+    eprintln!("[{label}] claude's theme detection: direct: {} | through master-agent: {}", themes[0], themes[1]);
+    for (stage, (d, t)) in [("startup", (&grids[0].0, &grids[1].0)), ("theme picker", (&grids[0].1, &grids[1].1))] {
+        let (text, attr) = diff(d, t);
+        eprintln!("[{label}] {stage}: {} cells, text differs in {}, colours/attributes differ in {}", rows as usize * cols as usize, text.len(), attr.len());
+        for l in attr.iter().chain(&text).take(12) {
+            eprintln!("    {l}");
+        }
+        assert!(attr.is_empty(), "{label} {stage}: same text, different colours or attributes");
+        assert!(text.len() <= 6, "{label} {stage}: text differs in {} cells", text.len());
+    }
+    assert!(themes[0].contains(&format!("detected={want_theme}")), "{label}: direct: {}", themes[0]);
+    assert!(themes[1].contains(&format!("detected={want_theme}")), "{label}: through master-agent: {}", themes[1]);
+}
+
+#[test]
+#[ignore]
+fn real_claude_in_the_users_iterm2_colours_looks_the_same_through_master_agent() {
+    let Some(theme) = iterm_theme() else { panic!("no iTerm2 prefs: cannot read the user's profile") };
+    side_by_side("iterm2-dark", theme, "dark");
+}
+
+#[test]
+#[ignore]
+fn real_claude_in_a_light_terminal_picks_the_light_theme_through_master_agent_too() {
+    side_by_side("light", LIGHT, "light");
 }
