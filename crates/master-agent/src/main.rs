@@ -1,5 +1,6 @@
 mod commands;
 mod home;
+mod restart;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -110,7 +111,10 @@ fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool:
     let assembled = ma_master::assemble(m.clone(), ma_master::MasterOpts::new(project, Some(m.cfg.exe.clone())), events.slots(), stub);
     events.attach(&assembled);
     events.start();
-    std::sync::Arc::new(assembled.router)
+    let workers = assembled.workers.clone();
+    let router: std::sync::Arc<dyn ma_proto::tool::ToolLayer> = std::sync::Arc::new(assembled.router);
+    let _ = restart::TOOLS.set(restart::Tools { router: router.clone(), workers, events });
+    router
 }
 
 fn boot_with(sock: Option<PathBuf>, state_file: &Option<PathBuf>, base: Config) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {
@@ -281,7 +285,10 @@ while :; do
   n=$(stty size 2>/dev/null | cut -d' ' -f1); i=0; n=$(( ${n:-50} * 2 ))
   while [ "$i" -lt "$n" ]; do printf '\n'; i=$((i+1)); done; printf '\033[H'
   rm -f "$3"
-  if "$2" home --out "$3"; then
+  if [ -n "$MASTER_AGENT_RESUME_LINE" ]; then
+    # a restart: the command the old window ran (with --resume), once, without asking
+    cmd=$MASTER_AGENT_RESUME_LINE; unset MASTER_AGENT_RESUME_LINE
+  elif "$2" home --out "$3"; then
     [ -s "$3" ] || exit 0
     cmd=$(cat "$3")
   else
@@ -413,9 +420,17 @@ fn ui(cli: Cli) -> Result<()> {
     let base = child_term_config(&caps, &|k| std::env::var(k).ok());
     let (m, sock, token) = boot_with(None, &cli.state_file, Config { colors: shared_colors(ma_ui::termprobe::probe()), ..base })?;
     let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
-    let (master, shim, ask) = spawn_master(&m, &token, &cli.claude, size)?;
+    let restarted = restart::take_from_env();
+    let claude = restart::master_argv(&cli.claude, restarted.as_ref());
+    let (master, shim, ask) = spawn_master(&m, &token, &claude, size)?;
+    restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
-    let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask });
+    if let Some(mf) = restarted {
+        restart::after_boot(m.clone(), mf);
+    }
+    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)) });
+    // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
+    let manifest = if matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
     let _ = std::fs::remove_file(&sock);
     if let Some(s) = shim {
         let _ = std::fs::remove_dir_all(s);
@@ -423,7 +438,33 @@ fn ui(cli: Cli) -> Result<()> {
     if let Some(f) = &cli.state_file {
         let _ = std::fs::remove_file(f);
     }
-    r
+    if let Some(path) = manifest {
+        return Err(restart::exec_again(path.as_deref()));
+    }
+    r.map(|_| ())
+}
+
+/// End every pane at once (SIGTERM, claude exits cleanly): quit and restart of the daemon, and the standalone restart. The shutdown flag goes up first,
+/// so the worker watchers stay quiet (no "pane ended" events for what we end). With `restart`, the manifest the next start needs is written
+/// before the panes end (their state is read from them); its path is returned.
+fn wind_down(m: &std::sync::Arc<Manager>, restart: bool, shim: Option<&std::path::Path>) -> Option<PathBuf> {
+    m.shutdown.store(true, Ordering::SeqCst);
+    let manifest = restart.then(|| {
+        let workers = restart::TOOLS.get().map(|t| t.workers.taken_along()).unwrap_or_default();
+        let path = restart::manifest_path(std::process::id());
+        match restart::write_manifest(&path, &restart::snapshot(m, workers, shim)) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                eprintln!("restart: cannot write {}: {e}; the master starts fresh", path.display());
+                None
+            }
+        }
+    });
+    let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    manifest.flatten()
 }
 
 // ---- the daemon: panes live here, the window is a client ---------------------------------------------------------
@@ -452,19 +493,21 @@ fn daemon(claude: Vec<String>) -> Result<()> {
         base.colors = shared_colors(c);
     }
     let (m, sock, token) = boot_with(Some(sock), &Some(state.clone()), base)?;
+    let restarted = restart::take_from_env();
+    let claude = restart::master_argv(&claude, restarted.as_ref());
     let (master, shim, ask) = spawn_master(&m, &token, &claude, (40, 120))?;
+    restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     m.ask_master.store(ask, Ordering::SeqCst);
     m.spawn_state_ticker();
+    if let Some(mf) = restarted {
+        restart::after_boot(m.clone(), mf);
+    }
     while !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    m.shutdown.store(true, Ordering::SeqCst);
-    // every pane gets SIGTERM at once (claude exits cleanly), then the daemon ends
-    let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();
-    for h in handles {
-        let _ = h.join();
-    }
+    // every pane gets SIGTERM at once (claude exits cleanly), then the daemon ends (a restart: the window starts everything again)
+    wind_down(&m, m.restart.load(Ordering::SeqCst), shim.as_deref());
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&state);
     if let Some(s) = shim {
@@ -532,8 +575,26 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()
     let truecolor = caps.depth == ma_ui::caps::Depth::True;
     let colors = ma_ui::termprobe::probe();
     let (sock, token) = ensure_daemon(&claude, truecolor, &colors)?;
+    let daemon_pid = std::fs::read_to_string(daemon_files().1).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_u64()).unwrap_or(0) as u32;
     let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, colors: shared_colors(colors), ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
-    ma_ui::run(a.manager, ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master })
+    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)) };
+    if ma_ui::run(a.manager, opts)? == ma_ui::Exit::Restart {
+        // the daemon ends the panes and writes the manifest (named by its pid); when its files are gone, the same binary starts again here
+        let end = std::time::Instant::now() + Duration::from_secs(15);
+        while daemon_files().1.exists() {
+            if std::time::Instant::now() > end {
+                bail!("restart failed: the daemon did not end in 15 s (nothing was started again)");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // the old daemon was started by this process: reap it (else it stays a zombie of the process that is about to become the new window)
+        let reap = std::time::Instant::now() + Duration::from_secs(3);
+        while daemon_pid != 0 && unsafe { libc::waitpid(daemon_pid as i32, std::ptr::null_mut(), libc::WNOHANG) } == 0 && std::time::Instant::now() < reap {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return Err(restart::exec_again(Some(&restart::manifest_path(daemon_pid))));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -554,6 +615,32 @@ mod tests {
         let s = PROMPT_SCRIPT;
         assert!(!s.contains("claude"), "{s}");
         assert!(s.find("home --out").unwrap() < s.find("-ic").unwrap() && s.contains("[ -n \"$cmd\" ] || continue"), "{s}");
+        // a restart's saved line runs first, once, without the home screen; it is the only other way to a command
+        assert!(s.find("MASTER_AGENT_RESUME_LINE").unwrap() < s.find("home --out").unwrap() && s.contains("unset MASTER_AGENT_RESUME_LINE"), "{s}");
+    }
+
+    /// The shutdown flag is up (the worker watchers stay quiet) and the restart manifest is on disk BEFORE the first pane has ended:
+    /// the pane here ignores SIGTERM until the grace period ends, so "before" is observable.
+    #[test]
+    fn wind_down_raises_the_shutdown_flag_and_writes_the_manifest_before_the_panes_end() {
+        let dir = std::env::temp_dir().join(format!("ma-winddown-{}", std::process::id()));
+        std::env::set_var("MASTER_AGENT_DIR", &dir);
+        let m = Manager::new(Config { kill_grace_ms: 1500, ..Config::default() });
+        let pane = m
+            .spawn(ma_proto::SpawnReq { name: "w".into(), argv: vec!["sh".into(), "-c".into(), "trap '' TERM; while :; do sleep 1; done".into()], cwd: "/tmp".into(), env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(), ..Default::default() })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(400)); // the shell has set its trap
+        let m2 = m.clone();
+        let t = std::thread::spawn(move || wind_down(&m2, true, None));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(m.shutdown.load(Ordering::SeqCst), "the flag is up while the panes are being ended");
+        assert_eq!(pane.state()["proc"], "alive", "the pane is still running (the test would prove nothing otherwise): {}", pane.state());
+        let path = restart::manifest_path(std::process::id());
+        assert!(path.exists(), "the manifest was written before the pane ended");
+        let path2 = t.join().unwrap().expect("wind_down names the manifest");
+        assert_eq!(path2, path);
+        assert_ne!(pane.state()["proc"], "alive", "and the pane was ended");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

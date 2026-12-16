@@ -286,7 +286,10 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             *m.cfg.colors.write().unwrap() = c;
             Ok(json!({}))
         }
-        Request::Shutdown {} => {
+        Request::Shutdown { restart } => {
+            if restart {
+                m.restart.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             m.broadcast(json!({"ev": "quit"})); // a window attached to this daemon ends with it, without an error
             m.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({}))

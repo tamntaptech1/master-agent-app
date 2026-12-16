@@ -338,3 +338,25 @@ fn tool_wording_names_tools_not_the_skill_s_commands() {
     let t = h.refused("worker_send", json!({"name": "api", "text": "/x"}));
     assert!(!t.contains("--raw") && !t.contains("worker.py"), "{t}");
 }
+
+
+/// What a window restart takes along: the workers of this window that are running (alive, waiting on a dialog) or whose process ended,
+/// not the ones the master stopped and not the ones with no pane any more. Sorted by name, with the folder each runs in.
+#[test]
+fn taken_along_lists_alive_dialog_dead_workers_not_stopped_or_gone() {
+    let mut h = H::new();
+    let repo = h.repo.display().to_string();
+    h.start("api", "alive one");
+    h.start("old", "to be stopped");
+    h.ok("worker_stop", json!({"name": "old"}));
+    h.start("died", "its process ends");
+    h.m.kill(h.pane("died") as u32, false, true).unwrap(); // the process ends, the pane stays: "dead"
+    h.start("vanished", "its pane is removed");
+    h.m.kill(h.pane("vanished") as u32, true, true).unwrap(); // pane removed: "gone"
+    h.set_env(&[("FAKE_MODE", "trust")]);
+    h.start("asks", "waits on the folder-trust question");
+    h.until("the dialog shows", || h.state("asks")["ui"] == "trust");
+    assert_eq!(h.state("died")["proc"], "dead");
+    let want: Vec<(String, String)> = ["api", "asks", "died"].iter().map(|n| (n.to_string(), repo.clone())).collect();
+    assert_eq!(h.layer.taken_along(), want);
+}

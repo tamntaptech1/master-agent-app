@@ -8,4 +8,4 @@ pub mod overlay;
 pub mod render;
 pub mod termprobe;
 
-pub use app::{run, UiOpts};
+pub use app::{run, Exit, UiOpts};

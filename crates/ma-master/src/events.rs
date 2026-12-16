@@ -208,6 +208,7 @@ fn hint(tag: &str) -> Option<String> {
         "MERGED" => "a PR was merged: tell the user in one line",
         "DUE" => "an open item's time has come (items)",
         "MEMORY" => "the shared notes changed: use them; no reply",
+        "RESTARTED" => "the window restarted and your session resumed; the line says which workers resumed: check master_status, no reply needed",
         _ => {
             let w = with_do(&[tag.to_string()], Words::Tool);
             return w.get(1).and_then(|l| l.strip_prefix(&format!("do {tag}: "))).map(String::from);

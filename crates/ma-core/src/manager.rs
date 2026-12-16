@@ -44,6 +44,8 @@ pub struct Manager {
     pub ask_master: AtomicBool,
     /// daemon: a client asked to end the daemon
     pub shutdown: AtomicBool,
+    /// daemon: the shutdown is a restart (the manifest is written before the panes end)
+    pub restart: AtomicBool,
     /// UI side: this manager mirrors a daemon
     remote: Option<Arc<dyn Remote>>,
 }
@@ -74,6 +76,7 @@ impl Manager {
             master: AtomicU32::new(0),
             ask_master: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
             remote,
         })
     }

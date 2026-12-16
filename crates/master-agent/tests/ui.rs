@@ -1937,3 +1937,317 @@ fn ui_fullscreen_dump_grids() {
     dump(&o, "5-no-button-no-mouse", 160, 40);
     let _ = o.child.kill();
 }
+
+// ---- restart and quit from inside the window (docs/restart/README.md) ---------------------------------------------------------------------
+
+fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A window with its own socket dir (where the restart manifest goes) and a log of every start of the fake claude (argv.log).
+fn restartable(name: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer {
+    let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
+    let (sock_dir, argv) = (format!("{d}/ma"), format!("{d}/argv.log"));
+    let mut env = vec![("MASTER_AGENT_DIR", sock_dir.as_str()), ("FAKE_ARGV", argv.as_str())];
+    env.extend_from_slice(extra);
+    Outer::launch(name, cols, rows, &env)
+}
+
+fn argv_starts(o: &Outer) -> Vec<Vec<String>> {
+    std::fs::read_to_string(o.dir.join("argv.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+fn pane_pids(c: &mut Ctl) -> Vec<(String, i64)> {
+    c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["pid"].as_i64().unwrap())).collect()
+}
+
+fn pid_alive(pid: i64) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// the session id claude's hooks reported for pane 1 (the master)
+fn master_sid(c: &mut Ctl) -> Option<String> {
+    c.call(json!({"op": "state", "pane": 1}))["session_id"].as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+fn wait_master_sid(c: &mut Ctl) -> String {
+    let mut sid = None;
+    until("the master's session id (SessionStart hook)", 20, || {
+        sid = master_sid(c);
+        sid.is_some()
+    });
+    sid.unwrap()
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn ui_prefix_R_shows_the_restart_box_and_any_other_key_stays() {
+    let mut o = restartable("rbox", 100, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    let (before, win) = (pane_pids(&mut c), o.child.process_id());
+    o.send(PREFIX);
+    o.wait_for("PREFIX:");
+    o.settle();
+    insta::assert_snapshot!("prefix_hint_100x30", snap(&o).lines().last().unwrap().trim_end());
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.settle();
+    let t = o.text();
+    assert!(t.contains("Ends every pane, then starts master-agent again here.") && t.contains("The master resumes its session; 1 worker(s) resume."), "{t}");
+    insta::assert_snapshot!("restart_box_100x30", snap(&o));
+    o.send(b"x");
+    o.wait("the box closed", |t| !t.contains("restart?"));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(pane_pids(&mut c), before, "no pane was touched");
+    assert!(o.exited(0).is_none() && o.child.process_id() == win, "the window process is the same and running");
+    assert_eq!(argv_starts(&o).len(), 1, "nothing was started again");
+}
+
+#[test]
+fn ui_restart_re_execs_in_place_and_resumes_the_master_session() {
+    let mut o = restartable("rexec", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let sid1 = wait_master_sid(&mut c);
+    let (win, old) = (o.child.process_id().unwrap(), pane_pids(&mut c));
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    until("the master started a second time", 30, || argv_starts(&o).len() >= 2);
+    let second = argv_starts(&o)[1].clone();
+    let i = second.iter().position(|a| a == "--resume").unwrap_or_else(|| panic!("no --resume in {second:?}"));
+    assert_eq!(second[i + 1], sid1, "the same session: {second:?}");
+    assert!(second.iter().any(|a| a == "--settings"), "the window's hooks flags came along: {second:?}");
+    o.wait_for("restarted: master resumed");
+    o.wait("the master is idle again", |t| t.contains("○ master"));
+    assert_eq!(o.child.process_id().unwrap(), win, "the window process was re-exec'd in place (same pid)");
+    assert!(o.exited(0).is_none(), "and is still running");
+    assert!(o.term.lock().unwrap().screen().alternate_screen(), "the terminal is back on the alternate screen");
+    let mut c2 = o.ctl();
+    assert_eq!(wait_master_sid(&mut c2), sid1, "the master claude has the same session id");
+    assert!(old.iter().all(|(_, p)| !pid_alive(*p)), "the old panes ended: {old:?}");
+    assert_ne!(pane_pids(&mut c2)[0].1, old[0].1, "a new master process");
+    // the manifest is taken once and gone
+    let left: Vec<_> = std::fs::read_dir(o.dir.join("ma")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("restart-")).collect();
+    assert!(left.is_empty(), "restart manifest left behind: {left:?}");
+}
+
+/// The choice made on the home screen is what runs again, with the session of the old claude, and the home screen is not asked first.
+#[test]
+fn ui_restart_from_a_home_screen_choice_runs_the_same_saved_command_with_resume() {
+    let fx = Fx::new("rhome");
+    // the stub shell records what it was asked to run, then runs it like a shell would; "claude" is the fake one (the window's shim puts its hooks on it)
+    stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {d}/runs.txt\n[ \"$1\" = -ic ] && exec /bin/sh -c \"$2\"\n", d = fx.dir.display()));
+    stub(fx.dir.join("bin/claude"), format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display()));
+    let path = format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap());
+    let (shell, cfg) = (fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string());
+    let (sock_dir, argv) = (format!("/tmp/ma-ui-{}-rhome-a/ma", std::process::id()), format!("/tmp/ma-ui-{}-rhome-a/argv.log", std::process::id()));
+    let mut o = Outer::launch_with("rhome-a", 100, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("FAKE_ARGV", &argv)], false);
+    o.wait_for(HOME);
+    o.send(b"\r"); // the first row: claude
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let sid1 = wait_master_sid(&mut c);
+    assert_eq!(fx.runs().len(), 1, "{:?}", fx.runs());
+    let raw_at = o.raw.lock().unwrap().len();
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    until("the saved command ran a second time", 30, || fx.runs().len() >= 2);
+    let runs = fx.runs();
+    assert!(runs[1].starts_with(&format!("-ic claude --resume {sid1} | ")), "{runs:?}");
+    o.wait_for("Claude Code");
+    let shown = String::from_utf8_lossy(&o.raw.lock().unwrap()[raw_at..]).into_owned();
+    assert!(!shown.contains(HOME), "the home screen was not shown before the saved command ran");
+    let mut c2 = o.ctl();
+    assert_eq!(wait_master_sid(&mut c2), sid1, "same session id");
+    // when that claude ends, the home screen comes back as usual and nothing runs by itself
+    o.send(b"/exit\r");
+    o.wait_for(HOME);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fx.runs().len(), 2, "{:?}", fx.runs());
+}
+
+#[test]
+fn ui_restart_aborts_when_the_new_binary_does_not_start() {
+    let mut o = restartable("rabort", 120, 30, &[("MASTER_AGENT_TEST_EXE", "/bin/false")]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    let (before, win) = (pane_pids(&mut c), o.child.process_id());
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("restart aborted");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(pane_pids(&mut c), before, "every pane is still the same process");
+    assert!(before.iter().all(|(_, p)| pid_alive(*p)));
+    assert!(o.exited(0).is_none() && o.child.process_id() == win);
+    assert_eq!(argv_starts(&o).len(), 1);
+    // the same refusal for the ctl request
+    let r = c.call(json!({"op": "layout", "action": "restart"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("restart aborted"), "{r}");
+}
+
+#[test]
+fn ui_quit_box_names_what_ends_and_y_exits_0() {
+    let mut o = restartable("qbox", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[("FAKE_WORK_S", "60")]);
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    let r = c.call(json!({"op": "send", "pane": ana, "text": "work"}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("ana busy", |t| t.contains("● ana"));
+    let pids = pane_pids(&mut c);
+    o.send(PREFIX);
+    o.send(b"q");
+    let t = o.wait_for("quit?");
+    for want in ["Ends the master and 1 worker(s) now.", "Busy: ana (their turn is cut).", "Worker sessions stay on disk: worker_start resume continues them.", "y  quit      any other key  stay"] {
+        assert!(t.contains(want), "{want:?} missing:\n{t}");
+    }
+    o.send(b"y");
+    assert_eq!(o.exited(10), Some(0));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_restored(&o);
+    until("every pane process gone", 10, || pids.iter().all(|(_, p)| !pid_alive(*p)));
+}
+
+fn tool_call(c: &mut Ctl, name: &str, args: Value) -> String {
+    let r = c.call(json!({"op": "tool", "name": name, "args": args}));
+    assert!(r["ok"] == true && r["is_error"] == false, "{name}: {r}");
+    r["text"].as_str().unwrap().to_string()
+}
+
+fn find_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(find_files(&p, name));
+        } else if p.file_name().map_or(false, |n| n == name) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// One window process: the workers the old window took along (worker_start) run again with their own --resume, the master hears about it,
+/// and the wind-down of the old panes leaves no "pane ended" event behind (the window set its shutdown flag before it ended them).
+#[test]
+fn ui_restart_resumes_the_workers_and_leaves_no_stale_events() {
+    let bridge = format!("/tmp/ma-ui-{}-rwork/claude", std::process::id());
+    let mut o = restartable("rwork", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
+    o.wait_for("○ master");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    let mut c = o.ctl();
+    let sid1 = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "restart test"}));
+    let started = tool_call(&mut c, "worker_start", json!({"name": "ana", "cwd": o.dir, "brief": "hello ana"}));
+    let wsid = started.lines().find(|l| l.starts_with("STARTED\t")).unwrap().split('\t').nth(2).unwrap().to_string();
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("restarted: master resumed, workers resumed: ana");
+    // (the fake claude logs its argv a moment after its pane exists)
+    let resumed = |starts: &[Vec<String>], sid: &str| starts.iter().any(|a| a.iter().position(|x| x == "--resume").map_or(false, |i| a[i + 1] == sid));
+    until("master and ana started with their own --resume", 20, || {
+        let s = argv_starts(&o);
+        resumed(&s, &sid1) && resumed(&s, &wsid)
+    });
+    let mut c2 = o.ctl();
+    let status = tool_call(&mut c2, "master_status", json!({}));
+    assert!(status.contains("CLI_WORKER\tana\talive\ttui"), "{status}");
+    until("the RESTARTED event reached the master", 30, || std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default().lines().filter(|l| l.contains("RESTARTED")).count() == 1);
+    let buses = find_files(&o.dir.join(".claude"), "events.jsonl");
+    assert!(!buses.is_empty());
+    for f in buses {
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(!t.contains("pane ended"), "stale wind-down event in {}:\n{t}", f.display());
+    }
+}
+
+/// Opt-in (spends a few haiku turns): the master is a REAL interactive claude, started from the home screen. The user tells it a word,
+/// the window restarts, and the master answers with the word from the same session: its session id is unchanged and its history was resumed.
+/// Fresh HOME with only the Keychains symlink (as scripts/ship-check.sh); CLAUDE_CONFIG_DIR must name the existing login.
+/// Run: CLAUDE_CONFIG_DIR=... cargo test -p master-agent --test ui -- --ignored --nocapture real_claude_master_remembers
+#[test]
+#[ignore]
+fn real_claude_master_remembers_across_a_restart() {
+    let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR").expect("CLAUDE_CONFIG_DIR: the existing claude login");
+    let real_home = std::env::var("HOME").unwrap();
+    let tag = format!("/tmp/ma-ui-{}-rreal", std::process::id());
+    let home = format!("{tag}-home");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(format!("{home}/Library")).unwrap();
+    std::os::unix::fs::symlink(format!("{real_home}/Library/Keychains"), format!("{home}/Library/Keychains")).unwrap();
+    let cfg = format!("{tag}-commands.toml");
+    std::fs::write(&cfg, "[[command]]\nname = \"haiku\"\nline = \"claude --model haiku --permission-mode default --setting-sources project\"\n").unwrap();
+    let sock_dir = format!("{tag}/ma");
+    let mut o = Outer::launch_with("rreal", 140, 40, &[("HOME", &home), ("CLAUDE_CONFIG_DIR", &cfg_dir), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir)], false);
+    o.wait_for(HOME);
+    o.send(b"\r");
+    let mut c = o.ctl();
+    // the real claude starts; the folder-trust question is answered like a user would: Down to "Yes, I trust", Enter
+    let wait_idle = |o: &mut Outer, c: &mut Ctl| {
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            let ui = c.call(json!({"op": "state", "pane": 1}))["ui"].as_str().unwrap_or("").to_string();
+            if ui == "idle" {
+                return;
+            }
+            if ui == "trust" {
+                std::thread::sleep(Duration::from_secs(2));
+                let t = o.text();
+                if t.contains("❯ Yes, I trust") || t.contains("❯ 1. Yes, I trust") { o.send(b"\r") } else { o.send(DOWN) }
+            }
+            assert!(Instant::now() < end, "the master never showed its input box:\n{}", o.text());
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    };
+    wait_idle(&mut o, &mut c);
+    let type_line = |o: &mut Outer, text: &str| {
+        o.send(text.as_bytes());
+        std::thread::sleep(Duration::from_millis(700));
+        o.send(b"\r");
+    };
+    type_line(&mut o, "Remember this secret word for later: PINEAPPLE-4217. Reply with only the word OK.");
+    until("the first turn is over", 120, || {
+        let s = c.call(json!({"op": "state", "pane": 1}));
+        let t = std::fs::read_to_string(s["transcript"].as_str().unwrap_or("")).unwrap_or_default();
+        s["ui"] == "idle" && t.contains("\"type\":\"assistant\"")
+    });
+    let sid1 = wait_master_sid(&mut c);
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("restarted: master resumed");
+    let mut c2 = o.ctl();
+    wait_idle(&mut o, &mut c2);
+    assert_eq!(wait_master_sid(&mut c2), sid1, "the same claude session");
+    type_line(&mut o, "What was the secret word I told you before? Answer with the word only.");
+    let transcript = c2.call(json!({"op": "state", "pane": 1}))["transcript"].as_str().unwrap().to_string();
+    until("the master answers with the word", 120, || {
+        let recs: Vec<Value> = std::fs::read_to_string(&transcript).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let q = recs.iter().position(|r| r.to_string().contains("What was the secret word"));
+        q.map_or(false, |q| recs[q + 1..].iter().any(|r| r["type"] == "assistant" && r.to_string().contains("PINEAPPLE-4217")))
+    });
+    println!("EVIDENCE session {sid1} transcript {transcript}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_file(&cfg);
+}

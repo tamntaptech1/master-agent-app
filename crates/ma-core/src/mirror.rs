@@ -37,6 +37,10 @@ impl Remote for Conn {
         // give the writer thread a moment to put it on the wire before the process ends
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    fn restart(&self) {
+        let _ = self.tx.send(json!({"id": 0, "op": "shutdown", "restart": true}));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     fn layout_reply(&self, rid: u64, r: Result<Value, String>) {
         let v = match r {
             Ok(result) => json!({"id": 0, "op": "layout_reply", "rid": rid, "result": result}),

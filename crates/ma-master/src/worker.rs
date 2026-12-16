@@ -140,6 +140,11 @@ impl WorkerLayer {
     }
 
     /// `CLI_WORKER` lines (+ `PANE_GONE` / `NEEDS_USER`) of the window workers: for master_status.
+    /// The workers a window restart takes along: (name, cwd), sorted by name.
+    pub fn taken_along(&self) -> Vec<(String, String)> {
+        self.0.taken_along()
+    }
+
     pub fn status_lines(&self, only: Option<&str>) -> Vec<String> {
         self.0.status_lines(only)
     }

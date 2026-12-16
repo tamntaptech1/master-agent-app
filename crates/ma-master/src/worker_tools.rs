@@ -779,6 +779,24 @@ impl Inner {
     }
 
     // -- status, results (for master_status and the events lane) -----------------------------------------------------------
+    /// The window workers a restart takes along (what the skill's `resume --all` took): started by this window (a pane of that name exists)
+    /// and not stopped, whether the claude in it is running, waits on a dialog or has ended. Not the stopped ones, not the gone ones.
+    pub fn taken_along(&self) -> Vec<(String, String)> {
+        let Ok(rd) = std::fs::read_dir(self.root().join("workers")) else { return vec![] };
+        let mut names: Vec<String> = rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|n| {
+                let meta = load_json(&meta_path(&self.dir(&n).ok()?)).ok()??;
+                if meta["backend"] != "tui" || !matches!(self.state_and_busy(&meta).0, "alive" | "dialog" | "dead") {
+                    return None;
+                }
+                Some((n, meta["cwd"].as_str().unwrap_or("").to_string()))
+            })
+            .collect()
+    }
+
     /// `CLI_WORKER` lines (and `PANE_GONE` / `NEEDS_USER` after one that needs it) of every window worker of the notes folder.
     pub fn status_text(&self, only: Option<&str>) -> String {
         let mut o = Out::new(self.cfg.words);

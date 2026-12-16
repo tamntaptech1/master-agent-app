@@ -98,8 +98,12 @@ pub enum Request {
     LayoutReply { rid: u64, #[serde(default)] result: Value, error: Option<String> },
     /// The attached terminal's own colours (a serialised ma_core TermColors), for the child's OSC 10/11/12/4 queries.
     Colors { colors: Value },
-    /// End the daemon and every pane in it.
-    Shutdown {},
+    /// End the daemon and every pane in it. `restart`: the window will start master-agent again (the daemon writes what it needs to
+    /// the restart manifest first, see master-agent's restart.rs).
+    Shutdown {
+        #[serde(default)]
+        restart: bool,
+    },
     /// Who am I: the role by process ancestry of the caller (no token needed): {"role","pane"}, or unauthorized when the caller
     /// descends from no pane (a connection that said hello with the token is then the master).
     Whoami {},

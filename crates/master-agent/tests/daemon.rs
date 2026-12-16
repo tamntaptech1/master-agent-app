@@ -70,6 +70,11 @@ impl World {
     }
 
     fn attach_cmd(&self, cols: u16, rows: u16, master: Option<PathBuf>) -> Win {
+        self.attach_env(cols, rows, master, &[])
+    }
+
+    /// extra: more variables for the window (and so for the daemon it starts and the panes in it)
+    fn attach_env(&self, cols: u16, rows: u16, master: Option<PathBuf>, extra: &[(&str, &str)]) -> Win {
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new(BIN);
         cmd.arg("attach");
@@ -79,6 +84,9 @@ impl World {
         cmd.cwd(&self.dir);
         cmd.env_clear();
         for (k, v) in self.base_env() {
+            cmd.env(k, v);
+        }
+        for (k, v) in extra {
             cmd.env(k, v);
         }
         let child = pty.slave.spawn_command(cmd).unwrap();
@@ -274,7 +282,7 @@ impl Ctl {
         self.call(json!({"op": "list"}))["panes"].as_array().cloned().unwrap_or_default()
     }
 
-    fn until(&mut self, what: &str, pred: impl Fn(&mut Ctl) -> bool) {
+    fn until(&mut self, what: &str, mut pred: impl FnMut(&mut Ctl) -> bool) {
         let end = Instant::now() + Duration::from_secs(15);
         while !pred(self) {
             assert!(Instant::now() < end, "timeout waiting for {what}");
@@ -612,4 +620,129 @@ fn fullscreen_button_works_through_attach() {
     let win2 = w.attach(160, 40, false);
     win2.wait("split again", |t| t.contains('│') && t.contains("[ full ]") && !t.contains("[ back ]"));
     c.until("ana back to its split size", |c| c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"] == split);
+}
+
+// ---- restart and quit (docs/restart/README.md) ------------------------------------------------------------------------------------------
+
+fn daemon_pid_now(w: &World) -> Option<i32> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(w.dir.join("daemon.json")).ok()?).ok()?;
+    Some(v["pid"].as_i64()? as i32)
+}
+
+fn started_argvs(w: &World) -> Vec<Vec<String>> {
+    std::fs::read_to_string(w.dir.join("argv.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// the argument after --resume / --session-id in a start of the fake claude
+fn resumed(argv: &[String]) -> Option<&str> {
+    argv.iter().position(|a| a == "--resume").map(|i| argv[i + 1].as_str())
+}
+
+fn tool(c: &mut Ctl, name: &str, args: Value) -> String {
+    let r = c.call(json!({"op": "tool", "name": name, "args": args}));
+    assert!(r["ok"] == true && r["is_error"] == false, "{name}: {r}");
+    r["text"].as_str().unwrap().to_string()
+}
+
+fn pane_named(c: &mut Ctl, name: &str) -> Option<Value> {
+    c.list().into_iter().find(|p| p["name"] == name)
+}
+
+#[test]
+fn restart_in_attach_mode_replaces_the_daemon_and_resumes_the_workers() {
+    let w = World::new("restart");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&w.dir).status().unwrap().success()); // the notes live in the project's repository
+    let (argv_log, wrapper) = (w.dir.join("argv.log").display().to_string(), w.wrapper.display().to_string());
+    let mut win = w.attach_env(160, 40, Some(w.wrapper.clone()), &[("FAKE_ARGV", &argv_log), ("BRIDGE_CLAUDE", &wrapper)]);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let mut sid1 = String::new();
+    c.until("the master's session id", |c| {
+        sid1 = c.state(1)["session_id"].as_str().unwrap_or("").to_string();
+        !sid1.is_empty()
+    });
+    tool(&mut c, "master_start", json!({"title": "restart test"}));
+    let started = tool(&mut c, "worker_start", json!({"name": "ana", "cwd": w.dir, "brief": "hello ana"}));
+    let wsid = started.lines().find(|l| l.starts_with("STARTED\t")).unwrap().split('\t').nth(2).unwrap().to_string();
+    c.until("ana idle", |c| pane_named(c, "ana").map_or(false, |p| p["ui"] == "idle"));
+    let (win_pid, daemon1, old_pids) = (win.child.process_id().unwrap(), w.daemon_pid(), c.list().iter().map(|p| p["pid"].as_i64().unwrap()).collect::<Vec<_>>());
+
+    let r = c.call(json!({"op": "layout", "action": "restart"}));
+    assert_eq!(r["ok"], true, "{r}");
+    c.until("a new daemon", |_| daemon_pid_now(&w).map_or(false, |p| p != daemon1));
+    let daemon2 = w.daemon_pid();
+    assert!(unsafe { libc::kill(daemon1, 0) } != 0, "the old daemon is gone");
+    assert!(old_pids.iter().all(|p| unsafe { libc::kill(*p as i32, 0) } != 0), "and its panes: {old_pids:?}");
+    let mut c = w.ctl();
+    c.until("the master and ana run again", |c| {
+        pane_named(c, "ana").map_or(false, |p| p["proc"] == "alive") && pane_named(c, "master").map_or(false, |p| p["proc"] == "alive")
+    });
+    assert!(win.exited(0).is_none() && win.child.process_id() == Some(win_pid), "the window process is the same one");
+    // (the fake claude writes its argument list when its python has started: a moment after the pane shows as alive)
+    c.until("the fake claudes logged their --resume", |_| {
+        let starts = started_argvs(&w);
+        starts.iter().any(|a| resumed(a) == Some(sid1.as_str())) && starts.iter().any(|a| resumed(a) == Some(wsid.as_str()))
+    });
+    // same focus: master_status (as the master) shows ana alive under it
+    let mut status = String::new();
+    c.until("master_status knows the session again", |c| {
+        let r = c.call(json!({"op": "tool", "name": "master_status", "args": {}}));
+        status = r["text"].as_str().unwrap_or("").to_string();
+        status.contains("CLI_WORKER\tana\t")
+    });
+    assert!(status.contains("CLI_WORKER\tana\talive\ttui"), "{status}");
+    win.wait_for("restarted: master resumed, workers resumed: ana");
+    // the master hears it once (when idle), and no stale "pane ended" event of the wind-down is in the bus
+    let heard = |n: usize| {
+        let log = std::fs::read_to_string(w.dir.join("master.log")).unwrap_or_default();
+        log.lines().filter(|l| l.contains("RESTARTED")).count() == n
+    };
+    c.until("the RESTARTED event reached the master", |_| heard(1));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(heard(1), "delivered once");
+    for f in find_files(&w.dir.join(".claude"), "events.jsonl") {
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(!t.contains("pane ended"), "stale wind-down event in {}:\n{t}", f.display());
+    }
+    // a second restart in a row works the same way
+    let r = c.call(json!({"op": "layout", "action": "restart"}));
+    assert_eq!(r["ok"], true, "{r}");
+    c.until("a third daemon", |_| daemon_pid_now(&w).map_or(false, |p| p != daemon2));
+    let mut c = w.ctl();
+    c.until("ana runs a third time", |c| pane_named(c, "ana").map_or(false, |p| p["proc"] == "alive"));
+    c.until("the second RESTARTED reached the master", |_| heard(2));
+    c.until("ana resumed once per restart", |_| started_argvs(&w).iter().filter(|a| resumed(a) == Some(wsid.as_str())).count() == 2);
+    assert!(win.exited(0).is_none() && win.child.process_id() == Some(win_pid));
+}
+
+fn find_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(find_files(&p, name));
+        } else if p.file_name().map_or(false, |n| n == name) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// the same end state whether the window asks (prefix q, y: quitting_the_window_with_q_ends_the_daemon_and_its_panes) or ctl does ("shutdown")
+#[test]
+fn quit_from_ctl_and_from_the_window_end_the_same_things() {
+    let (w, mut win) = busy_world("quitctl");
+    let mut c = w.ctl();
+    let pids: Vec<i64> = c.list().iter().map(|p| p["pid"].as_i64().unwrap()).collect();
+    let pid = w.daemon_pid();
+    let r = c.call(json!({"op": "shutdown"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(win.exited(10), Some(0), "the window ends with the daemon, without an error:\n{}", win.text());
+    let end = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
+    assert!(pids.iter().all(|p| unsafe { libc::kill(*p as i32, 0) } != 0), "and its panes");
+    assert!(!w.dir.join("daemon.json").exists() && !w.dir.join("daemon.sock").exists(), "no files left");
 }

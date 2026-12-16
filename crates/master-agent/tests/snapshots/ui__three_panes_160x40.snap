@@ -41,4 +41,4 @@ expression: t
   v2.1.348  ◇ Concise                                                                   │  v2.1.348  ◇ Concise
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                          │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
                                                                                         │
-[○master] ○ana  ○bob                                                                                                                     prefix: Ctrl-]  ? help
+[○master] ○ana  ○bob                                                                                                  prefix: Ctrl-]  q quit  R restart  ? help

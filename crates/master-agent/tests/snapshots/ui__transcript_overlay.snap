@@ -1,6 +1,6 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: "norm(&t).replace(&format!(\"/private{}\", o.dir.display()), \"<dir>\")"
+expression: "dir_placeholder(&o, norm(&t))"
 ---
  transcript: master · j/k scroll · g/G top/bottom · Esc close
 ▌ Chạy ls giúp tôi
@@ -37,4 +37,4 @@ expression: "norm(&t).replace(&format!(\"/private{}\", o.dir.display()), \"<dir>
 
 
 
-[○master]                                                                                                            prefix: Ctrl-]  ? help
+[○master]                                                                                         prefix: Ctrl-]  q quit  R restart  ? help

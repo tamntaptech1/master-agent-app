@@ -11,7 +11,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
      FAKE_HOOKS=1    run the hooks of the --settings JSON argument like claude does (stdin JSON payload)
      FAKE_TRANSCRIPT a file that grows on every submit (the transcript)
-     FAKE_EXIT_CODE  status of /exit (default 0)"""
+     FAKE_EXIT_CODE  status of /exit (default 0)
+     FAKE_ARGV       a file that gets the argument list (json, one line) of every start; --resume / --session-id X sets the session id"""
 import fcntl
 import json
 import os
@@ -29,6 +30,12 @@ tty.setraw(fd)
 MODE = os.environ.get("FAKE_MODE", "idle")
 WORK = float(os.environ.get("FAKE_WORK_S", "1"))
 SID = "00000000-0000-4000-8000-%012d" % os.getpid()
+for _flag in ("--resume", "--session-id"):  # like claude: the session id it was told to use (a restart resumes the same one)
+    if _flag in sys.argv[:-1]:
+        SID = sys.argv[sys.argv.index(_flag) + 1]
+if os.environ.get("FAKE_ARGV"):  # one json line per start: what the window launched this claude with
+    with open(os.environ["FAKE_ARGV"], "a") as _f:
+        _f.write(json.dumps(sys.argv[1:]) + "\n")
 NBSP = " "
 HOOKS = {}
 if os.environ.get("FAKE_HOOKS") and "--settings" in sys.argv:

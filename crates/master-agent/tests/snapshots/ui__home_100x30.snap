@@ -31,4 +31,4 @@ expression: t
 
 
 
-[◌master]                                                                    prefix: Ctrl-]  ? help
+[◌master]                                                 prefix: Ctrl-]  q quit  R restart  ? help

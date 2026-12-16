@@ -27,6 +27,16 @@ pub struct UiOpts {
     pub col_pct: u16,
     /// the master pane asks for the claude command first: while no claude shows in it, say so instead of "starting"
     pub ask_master: bool,
+    /// Checked before a restart ends anything: Err(why) aborts it ("the new binary does not start"). None: always allowed.
+    pub can_restart: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+}
+
+/// How `run` ended. Restart: the panes are still running (standalone) or the daemon was told to restart (attach); the caller winds
+/// down and starts the program again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Quit,
+    Restart,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -46,6 +56,7 @@ enum Mode {
     Transcript(Overlay),
     Help,
     Quit,
+    Restart,
 }
 
 enum Drag {
@@ -84,6 +95,9 @@ struct App {
     quit: bool,
     /// leaving ends every pane (false: a detach, the daemon's panes keep running)
     quit_all: bool,
+    /// leaving is a restart: nothing is ended here, the caller does it and starts the program again
+    restart: bool,
+    can_restart: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// the daemon went away, or another UI attached: why
     lost: Option<String>,
     info: HashMap<u32, Info>,
@@ -223,7 +237,7 @@ impl App {
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit" },
+            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
         });
         let now = Instant::now();
@@ -288,7 +302,20 @@ impl App {
                 render::overlay_view(buf, body, o);
             }
             Mode::Help => render::text_box(buf, body, "master-agent keys", &HELP),
-            Mode::Quit => render::text_box(buf, body, "quit?", &["All panes end (master and workers).", "", "y  quit      any other key  stay"]),
+            Mode::Quit => {
+                let n = self.workers().len();
+                let mut l = vec![format!("Ends the master and {n} worker(s) now.")];
+                l.extend(self.busy_line());
+                l.extend(["Worker sessions stay on disk: worker_start resume continues them.".into(), String::new(), "y  quit      any other key  stay".into()]);
+                render::text_box(buf, body, "quit?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+            Mode::Restart => {
+                let n = self.workers().len();
+                let mut l = vec!["Ends every pane, then starts master-agent again here.".to_string(), format!("The master resumes its session; {n} worker(s) resume.")];
+                l.extend(self.busy_line());
+                l.extend([String::new(), "y  restart   any other key  stay".into()]);
+                render::text_box(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+            }
             _ => {}
         }
         self.status(buf);
@@ -313,6 +340,12 @@ impl App {
                 }
             }
         }
+    }
+
+    /// "Busy: ana, bob (their turn is cut)." when a pane is in the middle of a turn
+    fn busy_line(&self) -> Option<String> {
+        let busy: Vec<String> = self.all().iter().filter_map(|id| self.info.get(id)).filter(|i| i.ui == "busy").map(|i| i.name.clone()).collect();
+        (!busy.is_empty()).then(|| format!("Busy: {} (their turn is cut).", busy.join(", ")))
     }
 
     fn header(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, focused: bool, tabs: &[u32]) {
@@ -358,7 +391,7 @@ impl App {
         render::fill(buf, r, bar);
         let mut x = r.x;
         let right = if self.prefix_pending {
-            " PREFIX: Tab next · 1-9 pane · z fullscreen · [ copy · t transcript · c column · ? help ".to_string()
+            " PREFIX: Tab pane · 1-9 · z fullscreen · [ copy · t log · c col · q quit · R restart · ? help ".to_string()
         } else if let Mode::Copy(c, _) = &self.mode {
             match &c.typing {
                 Some((fwd, t)) => format!(" {}{} ", if *fwd { "/" } else { "?" }, t),
@@ -367,7 +400,11 @@ impl App {
         } else if self.lopts.zoom {
             format!(" prefix: {}  z back  ? help ", prefix_name(self.prefix))
         } else {
-            format!(" prefix: {}  ? help ", prefix_name(self.prefix))
+            if r.width >= 64 {
+                format!(" prefix: {}  q quit  R restart  ? help ", prefix_name(self.prefix))
+            } else {
+                format!(" prefix: {}  ? help ", prefix_name(self.prefix)) // a narrow bar keeps its room for the panes
+            }
         };
         let rw = right.chars().count() as u16;
         let left_max = r.x + r.width.saturating_sub(rw);
@@ -463,6 +500,13 @@ impl App {
                 self.mode = Mode::Normal;
                 return;
             }
+            Mode::Restart => {
+                self.mode = Mode::Normal;
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.begin_restart();
+                }
+                return;
+            }
             Mode::Normal => {}
         }
         if self.prefix_pending {
@@ -530,6 +574,7 @@ impl App {
                 }
             }
             KeyCode::Char('q') => self.mode = Mode::Quit,
+            KeyCode::Char('R') => self.mode = Mode::Restart,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => {
                 let dead = self.info.get(&self.focus).map_or(false, |i| i.dead);
@@ -544,6 +589,17 @@ impl App {
             }
             KeyCode::Esc => {}
             _ => self.banner(format!("unknown prefix key (? for help)")),
+        }
+    }
+
+    /// Leave for a restart, unless the program could not start again (then nothing is touched and the user is told why).
+    fn begin_restart(&mut self) {
+        match self.can_restart.as_ref().map_or(Ok(()), |f| f()) {
+            Ok(()) => {
+                self.restart = true;
+                self.quit = true;
+            }
+            Err(e) => self.banner(format!("restart aborted: {e}")),
         }
     }
 
@@ -803,13 +859,18 @@ impl App {
                     }
                 }
                 "zoom" => self.toggle_zoom(pane),
+                // the request was checked (preflight) where it came in; no box: an explicit request
+                "restart" => {
+                    self.restart = true;
+                    self.quit = true;
+                }
                 _ => {}
             },
         }
     }
 }
 
-const HELP: [&str; 19] = [
+const HELP: [&str; 21] = [
     "prefix (default Ctrl-]) then:",
     "  Tab / o     next pane          1-9   pane by number (1 = master)",
     "  z           fullscreen the focused pane (again: back)",
@@ -819,7 +880,9 @@ const HELP: [&str; 19] = [
     "  ]           send the prefix key itself to the pane",
     "  p           paste the in-app register (last copy)",
     "  r           restart the master pane when it has ended",
-    "  q           quit (all panes end)       ?  this help      d  detach (attach mode)",
+    "  q           quit: ends the master and every worker (asks first)",
+    "  R           restart the app: same binary again, master + workers resume (asks first)",
+    "  d           detach (attach mode): panes keep running     ?  this help",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
     "       click [ full ] in a pane header = fullscreen ([ back ] = restore)",
@@ -849,7 +912,7 @@ fn restore_modes(out: &mut impl Write) {
 }
 
 /// Run the window until quit. The caller has spawned the master pane (id = opts.master) and the control server.
-pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<()> {
+pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     unsafe {
         for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             libc::signal(s, on_signal as *const () as usize);
@@ -882,7 +945,7 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<()> {
     r
 }
 
-fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<()> {
+fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     let (in_tx, in_rx) = unbounded::<Event>();
     std::thread::spawn(move || {
         while let Ok(ev) = event::read() {
@@ -910,9 +973,13 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
     {
         let cv = column_visible.clone();
         let ij = info_json.clone();
+        let can_restart = opts.can_restart.clone();
         *m.layout.lock().unwrap() = Some(Box::new(move |action, pane| {
             if action == "info" {
                 return Ok(ij.lock().unwrap().clone());
+            }
+            if action == "restart" {
+                can_restart.as_ref().map_or(Ok(()), |f| f()).map_err(|e| format!("restart aborted: {e}"))?;
             }
             let was = cv.load(Ordering::SeqCst);
             cmd_tx.send(Cmd::Layout(action.to_string(), pane)).map_err(|e| e.to_string())?;
@@ -938,6 +1005,8 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         drag: None,
         quit: false,
         quit_all: true,
+        restart: false,
+        can_restart: opts.can_restart,
         lost: None,
         info: HashMap::new(),
         info_at: Instant::now() - Duration::from_secs(10),
@@ -1005,6 +1074,13 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             dirty = false;
         }
     }
+    if app.restart && app.lost.is_none() {
+        // restart: the daemon is told (attach), or the caller ends the panes itself (standalone); nothing is ended here
+        if let Some(remote) = m.remote() {
+            remote.restart();
+        }
+        return Ok(Exit::Restart);
+    }
     if let Some(remote) = m.remote() {
         // attached to a daemon: leaving is a detach; only quit (prefix q, y) ends the daemon and its panes
         if app.quit && app.quit_all && app.lost.is_none() {
@@ -1012,15 +1088,16 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
         return match app.lost.take() {
             Some(why) => Err(anyhow::anyhow!("{why}")),
-            None => Ok(()),
+            None => Ok(Exit::Quit),
         };
     }
-    // quit: every pane gets SIGTERM at once (claude exits cleanly), then the process ends
+    // quit: no pane-ended events for what we end now; every pane gets SIGTERM at once (claude exits cleanly), then the process ends
+    m.shutdown.store(true, Ordering::SeqCst);
     let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();
     for h in handles {
         let _ = h.join();
     }
-    Ok(())
+    Ok(Exit::Quit)
 }
 
 #[cfg(test)]

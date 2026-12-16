@@ -1,0 +1,34 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ○ master  idle Ns                             [ full ]│ ○ ana  idle Ns                     [ full ]
+ ▐▛███▛█   Claude Code v2.1.348 (fake)                 │ ▐▛███▛█   Claude Code v2.1.348 (fake)
+▝▜██████▀  Sonnet 5.5 with high effort                 │▝▜██████▀  Sonnet 5.5 with high effort
+ ▝▝   ▝▝   <dir>                                       │ ▝▝   ▝▝   <dir>
+                                                       │
+                                                       │
+                                                       │
+                                                       │
+                                                       │
+                                                       │
+                                                       │
+                      restart?
+                      Ends every pane, then starts master-agent again here.
+                      The master resumes its session; 1 worker(s) resume.
+
+                      y  restart   any other key  stay
+
+                                                       │
+                                                       │
+                                                       │
+                                                       │
+                                                       │
+────────────────────────────────────────────────────── │───────────────────────────────────────────
+❯ Try "edit <filepath> to…"                            │❯ Try "edit <filepath> to…"
+────────────────────────────────────────────────────── │───────────────────────────────────────────
+  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                │  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high
+  v2.1.348  ◇ Concise                                  │  v2.1.348  ◇ Concise
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← fo │  ⏵⏵ bypass permissions on (shift+tab to cy
+                                                       │
+[○master] ○ana                                            prefix: Ctrl-]  q quit  R restart  ? help

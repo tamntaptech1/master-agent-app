@@ -28,3 +28,4 @@ Workers can call only `ask_master` (a question: it arrives as an event, answer w
 ## Notes
 - A tool error is the answer: read it, do not retry the same call.
 - Each worker has one owner focus; claims that overlap another worker are refused.
+- After a window restart your session resumes and the window resumes your workers; a `[master-agent events` message (RESTARTED) says which.
