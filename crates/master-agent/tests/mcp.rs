@@ -286,7 +286,7 @@ fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
     let t = wait_for("doctor output", 20, || std::fs::read_to_string(&out).ok().filter(|t| t.contains("exit=")));
     assert!(t.contains("OK   claude: 2.1.348 at "), "{t}");
     assert!(t.contains("OK   window: pane 1, role master, socket "), "{t}");
-    assert!(t.contains("WARN shim: claude resolves to ") && t.contains("not the window's shim"), "{t}");
+    assert!(t.contains("WARN shim: claude resolves to ") && t.contains("not the window's shim") && t.contains("absolute path"), "{t}");
     assert!(t.contains("OK   mcp: master-agent answered, 12 tools"), "{t}");
     // each layer of the tool surface
     assert!(t.contains("OK   layer notes: answering, /") && t.contains("OK   layer workers: answering"), "{t}");
@@ -404,6 +404,103 @@ fn the_window_shim_runs_the_flag_adder_for_a_typed_claude_command() {
     drop(d);
 }
 
+/// A user's shell rc that does what `export PATH="$HOME/.local/bin:$PATH"` does: puts a folder with its own `claude` first on PATH, after the
+/// window put its shim there. `alias_body` is the alias `claude-x` (the user's own accounts / flags). The fake claude answers --version and
+/// dumps its arguments to $ARGS_OUT and its $CLAUDE_CONFIG_DIR to $ARGS_OUT.cfg. Returns (folder, the fake's folder, env for the daemon).
+fn hostile_world(name: &str, line: &str, alias_body: impl Fn(&Path) -> String) -> (PathBuf, PathBuf, Vec<(String, String)>) {
+    let dir = PathBuf::from(format!("/tmp/ma-mcp-fx-hostile-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("local-bin");
+    let (zdot, home) = (dir.join("zdot"), dir.join("home"));
+    for d in [&bin, &zdot, &home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\n[ \"$1\" = --version ] && { echo '2.1.348 (Claude Code)'; exit 0; }\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$ARGS_OUT\"\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > \"$ARGS_OUT.cfg\"\n").unwrap();
+    std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let rc = format!("export PATH=\"{}:$PATH\"\nalias claude-x='{}'\n", bin.display(), alias_body(&bin));
+    std::fs::write(zdot.join(".zshrc"), &rc).unwrap();
+    std::fs::write(home.join(".bashrc"), &rc).unwrap();
+    let cfg = dir.join("commands.toml");
+    std::fs::write(&cfg, format!("[[command]]\nname = \"x\"\nline = \"{}\"\n", line.replace('\\', "\\\\").replace('"', "\\\""))).unwrap();
+    let env = vec![
+        ("PATH".to_string(), std::env::var("PATH").unwrap()),
+        ("ARGS_OUT".to_string(), dir.join("args.txt").display().to_string()),
+        ("MASTER_AGENT_CONFIG".to_string(), cfg.display().to_string()),
+        ("HOME".to_string(), home.display().to_string()),
+        ("ZDOTDIR".to_string(), zdot.display().to_string()),
+    ];
+    (dir, bin, env)
+}
+
+/// Starts a daemon whose master pane shows the home screen, in `shell`, and presses Enter on the one saved command.
+fn run_saved_command(name: &str, shell: &str, mut env: Vec<(String, String)>) -> Daemon {
+    env.push(("SHELL".into(), shell.into()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start(name, &[], &env);
+    let mut c = d.ctl();
+    wait_for("the home screen", 15, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("Start an agent in this folder").then_some(()));
+    use base64::Engine;
+    assert_eq!(c.req("input", json!({"pane": 1, "data": base64::engine::general_purpose::STANDARD.encode("\r")}))["ok"], true);
+    d
+}
+
+fn args_of(dir: &Path) -> Vec<String> {
+    wait_for("the fake claude's arguments", 15, || std::fs::read_to_string(dir.join("args.txt")).ok().filter(|t| !t.is_empty()).map(|t| t.lines().map(str::to_string).collect()))
+}
+
+/// Pass: with a shell rc that puts another `claude` first on PATH, the claude an alias starts from the home screen is still the window's shim
+/// (its argv has --mcp-config, the allow rule and the hooks, and the user's own arguments and CLAUDE_CONFIG_DIR stay), in zsh and in bash.
+#[test]
+fn a_hostile_zshrc_cannot_push_the_shim_off_the_front_of_path() {
+    let (dir, _, env) = hostile_world("zsh", "claude-x -p hi", |_| "CLAUDE_CONFIG_DIR=/tmp/ma-x claude".into());
+    let d = run_saved_command("hostile-zsh", "/bin/zsh", env);
+    let a = args_of(&dir);
+    assert!(a[0].starts_with("--mcp-config={"), "{a:?}");
+    assert_eq!(&a[a.len() - 2..], ["-p", "hi"], "{a:?}");
+    assert!(a.iter().any(|x| x.contains("mcp__master__*") && x.contains("hook Stop")), "{a:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("args.txt.cfg")).unwrap().trim(), "/tmp/ma-x", "the alias's own env survives");
+    drop(d);
+}
+
+#[test]
+fn a_hostile_bashrc_cannot_push_the_shim_off_the_front_of_path() {
+    let (dir, _, env) = hostile_world("bash", "claude-x -p hi", |_| "CLAUDE_CONFIG_DIR=/tmp/ma-x claude".into());
+    let d = run_saved_command("hostile-bash", "/bin/bash", env);
+    let a = args_of(&dir);
+    assert!(a[0].starts_with("--mcp-config={"), "{a:?}");
+    assert_eq!(&a[a.len() - 2..], ["-p", "hi"], "{a:?}");
+    assert!(a.iter().any(|x| x.contains("mcp__master__*") && x.contains("hook Stop")), "{a:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("args.txt.cfg")).unwrap().trim(), "/tmp/ma-x", "the alias's own env survives");
+    drop(d);
+}
+
+/// Pass: `master-agent doctor` run from the home screen under the same rc says the window's shim is what `claude` resolves to.
+#[test]
+fn doctor_shows_ok_shim_after_a_hostile_rc() {
+    for (shell, tag) in [("/bin/zsh", "zsh"), ("/bin/bash", "bash")] {
+        let (dir, _, env) = hostile_world(&format!("doctor-{tag}"), "", |_| String::new());
+        let out = dir.join("doctor.txt");
+        let line = format!("'{BIN}' doctor > '{o}'; echo \"exit=$?\" >> '{o}'", o = out.display());
+        std::fs::write(dir.join("commands.toml"), format!("[[command]]\nname = \"d\"\nline = \"{}\"\n", line.replace('"', "\\\""))).unwrap();
+        let d = run_saved_command(&format!("hostile-doctor-{tag}"), shell, env);
+        let t = wait_for("doctor output", 30, || std::fs::read_to_string(&out).ok().filter(|t| t.contains("exit=")));
+        assert!(t.contains("OK   shim: claude resolves to the window's shim"), "{shell}:\n{t}");
+        assert!(t.ends_with("exit=0\n"), "{shell}:\n{t}");
+        drop(d);
+    }
+}
+
+/// The accepted limit, written down: an alias that names claude by absolute path never looks at PATH, so it skips the shim.
+#[test]
+fn absolute_path_alias_stays_unshimmed() {
+    let (dir, _, env) = hostile_world("abs", "claude-x -p hi", |bin| format!("{}/claude", bin.display()));
+    let d = run_saved_command("hostile-abs", "/bin/zsh", env);
+    let a = args_of(&dir);
+    assert_eq!(a, ["-p", "hi"], "no flags: nothing between the alias and the real claude");
+    drop(d);
+}
+
 /// 6.6 home screen: the master is chosen from the home screen (arrow Down + Enter on a saved command whose line is the REAL claude), and that
 /// claude gets the MCP tools through the window's shim: master_status answers over the real socket, and the window knows the pane has MCP.
 /// Opt-in (spends a haiku turn).
@@ -424,6 +521,48 @@ fn real_claude_master_chosen_from_the_home_screen_gets_the_mcp_tools_through_the
     }
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let d = Daemon::start_with("home-real", &[], &env, false); // no "-- cmd": the home screen
+    let mut c = d.ctl();
+    wait_for("the home screen", 15, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("Start an agent in this folder").then_some(()));
+    use base64::Engine;
+    let key = |c: &mut Conn, k: &str| assert_eq!(c.req("input", json!({"pane": 1, "data": base64::engine::general_purpose::STANDARD.encode(k)}))["ok"], true);
+    key(&mut c, "\x1b[B");
+    std::thread::sleep(Duration::from_millis(300));
+    key(&mut c, "\r");
+    let text = wait_for("claude's answer on the pane's screen", 150, || {
+        let rows = c.req("screen", json!({"pane": 1, "lines": 60}))["rows"].to_string();
+        (rows.contains("LAYERS") && rows.contains("NO_CLI_WORKERS")).then_some(rows)
+    });
+    assert!(text.contains("notes=ok"), "{text}");
+    assert!(!dir.join("decoy.ran").exists(), "the first saved command was not the one chosen");
+    assert_eq!(c.req("state", json!({"pane": 1}))["mcp"], true, "the window knows this master's claude has MCP");
+    drop(d);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 6.6 hostile rc, real claude: like the test above, but the shell is zsh and its rc puts the real claude's folder first on PATH again, and the
+/// saved command is an alias with its own CLAUDE_CONFIG_DIR. The master still gets the MCP tools (master_status answers, the pane has mcp).
+/// Opt-in (spends a haiku turn). Needs the real login (CLAUDE_CONFIG_DIR, HOME with the real Library/Keychains).
+#[test]
+#[ignore]
+fn real_claude_master_chosen_from_the_home_screen_gets_the_mcp_tools_under_a_hostile_rc() {
+    let dir = PathBuf::from(format!("/tmp/ma-mcp-fx-home-hostile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let zdot = dir.join("zdot");
+    std::fs::create_dir_all(&zdot).unwrap();
+    let real_claude = ma_mcp::doctor::which("claude", &std::env::var("PATH").unwrap(), true).expect("a real claude on PATH");
+    let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+    std::fs::write(zdot.join(".zshrc"), format!("export PATH=\"{}:$PATH\"\nalias claude-r='CLAUDE_CONFIG_DIR=\"{cfg_dir}\" claude'\n", real_claude.parent().unwrap().display())).unwrap();
+    let cfg = dir.join("commands.toml");
+    let line = "claude-r -p 'Call the MCP tool master_status exactly once and print its output verbatim, nothing else.' --setting-sources project --permission-mode default --model haiku --max-turns 4";
+    std::fs::write(&cfg, format!("[[command]]\nname = \"decoy\"\nline = \"echo decoy > {d}/decoy.ran\"\n\n[[command]]\nname = \"real\"\nline = \"{line}\"\n", d = dir.display())).unwrap();
+    let mut env: Vec<(String, String)> = vec![("SHELL".into(), "/bin/zsh".into()), ("ZDOTDIR".into(), zdot.display().to_string()), ("MASTER_AGENT_CONFIG".into(), cfg.display().to_string())];
+    for k in ["CLAUDE_CONFIG_DIR", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start_with("home-hostile", &[], &env, false);
     let mut c = d.ctl();
     wait_for("the home screen", 15, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("Start an agent in this folder").then_some(()));
     use base64::Engine;

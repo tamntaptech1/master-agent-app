@@ -271,6 +271,7 @@ fn main() -> Result<()> {
 /// through the user's interactive shell (so aliases, accounts and flags work), and the home screen comes back when it ends. Never runs
 /// claude unasked. $0 = name, $1 = the shell, $2 = this executable (the home screen; reports SessionEnd after each run, so a killed claude
 /// does not leave a stale "busy"), $3 = the file the home screen writes the chosen command line to (no line = the user quit).
+/// $4 = a PATH prefix (path_prefix) put in front of the command: the shell's rc runs before the command and may put its own `claude` first.
 /// If the home screen cannot start, a plain prompt takes its place.
 const PROMPT_SCRIPT: &str = r#"trap : INT
 while :; do
@@ -288,13 +289,29 @@ while :; do
     IFS= read -r cmd || { r=$?; [ "$r" -gt 128 ] && continue; exit 0; }
     [ -n "$cmd" ] || continue
   fi
-  "$1" -ic "$cmd"
+  "$1" -ic "$4$cmd"
   "$2" hook SessionEnd </dev/null
 done"#;
 
-fn default_master_argv(exe: &std::path::Path, choice: &std::path::Path) -> Vec<String> {
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    vec!["/bin/sh".into(), "-c".into(), PROMPT_SCRIPT.into(), "master-agent".into(), shell, exe.display().to_string(), choice.display().to_string()]
+fn user_shell() -> String {
+    std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into())
+}
+
+fn default_master_argv(exe: &std::path::Path, choice: &std::path::Path, path_prefix: &str) -> Vec<String> {
+    let shell = user_shell();
+    vec!["/bin/sh".into(), "-c".into(), PROMPT_SCRIPT.into(), "master-agent".into(), shell, exe.display().to_string(), choice.display().to_string(), path_prefix.into()]
+}
+
+/// The shell text that puts the window's shim dir first on PATH again, to run right before the user's command: an interactive shell reads its rc
+/// (`export PATH="$HOME/.local/bin:$PATH"`) after the PATH the window set, so a `claude` there would otherwise win over the shim. Empty for a
+/// shell whose syntax is not known (the command then runs as the user wrote it; `master-agent doctor` shows the shim is not first).
+fn path_prefix(shell: &str, shim: &std::path::Path) -> String {
+    let dir = shim.display().to_string();
+    match shell.rsplit('/').next().unwrap_or("") {
+        "zsh" | "bash" | "sh" | "dash" | "ksh" => format!("export PATH='{}':\"$PATH\"; ", dir.replace('\'', r"'\''")),
+        "fish" => format!("set -gx PATH '{}' $PATH; ", dir.replace('\\', r"\\").replace('\'', r"\'")),
+        _ => String::new(),
+    }
 }
 
 /// A `claude` first on the pane's PATH that gives the claude the typed command starts (an alias, a function, another folder's flags)
@@ -343,7 +360,11 @@ fn claude_shim(real: &str, args: &[String]) -> ! {
 fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], size: (u16, u16)) -> Result<(u32, Option<PathBuf>, bool)> {
     let ask = claude.is_empty();
     let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
-    let mut argv = if ask { default_master_argv(&m.cfg.exe, &shim.join("home-choice")) } else { claude.to_vec() };
+    let mut argv = if ask {
+        default_master_argv(&m.cfg.exe, &shim.join("home-choice"), &path_prefix(&user_shell(), &shim))
+    } else {
+        claude.to_vec()
+    };
     // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
     if is_claude {
@@ -522,16 +543,32 @@ mod tests {
     #[test]
     fn default_master_shows_the_home_screen_first_and_never_starts_claude_itself() {
         std::env::set_var("SHELL", "/bin/fish");
-        let a = default_master_argv(std::path::Path::new("/x/master-agent"), std::path::Path::new("/s/home-choice"));
+        let a = default_master_argv(std::path::Path::new("/x/master-agent"), std::path::Path::new("/s/home-choice"), "PRE; ");
         assert_eq!(&a[..2], ["/bin/sh", "-c"]);
-        assert!(a[2].contains("\"$2\" home --out \"$3\"") && a[2].contains("-ic \"$cmd\""), "{}", a[2]);
-        assert_eq!(&a[4..], ["/bin/fish", "/x/master-agent", "/s/home-choice"]);
+        assert!(a[2].contains("\"$2\" home --out \"$3\"") && a[2].contains("-ic \"$4$cmd\""), "{}", a[2]);
+        assert_eq!(&a[4..], ["/bin/fish", "/x/master-agent", "/s/home-choice", "PRE; "]);
         std::env::set_var("SHELL", "");
-        assert_eq!(default_master_argv(std::path::Path::new("/x"), std::path::Path::new("/y"))[4], "/bin/zsh");
+        assert_eq!(default_master_argv(std::path::Path::new("/x"), std::path::Path::new("/y"), "")[4], "/bin/zsh");
         // what runs is only ever what the user chose (home screen or the fallback prompt): the script itself never names claude,
         // and the fallback prompt does not run an empty line
         let s = PROMPT_SCRIPT;
         assert!(!s.contains("claude"), "{s}");
         assert!(s.find("home --out").unwrap() < s.find("-ic").unwrap() && s.contains("[ -n \"$cmd\" ] || continue"), "{s}");
+    }
+
+    #[test]
+    fn path_prefix_per_shell_and_quoting() {
+        let shim = std::path::Path::new("/tmp/s/shim-1");
+        for sh in ["/bin/zsh", "/usr/bin/bash", "sh", "/bin/dash", "/bin/ksh"] {
+            assert_eq!(path_prefix(sh, shim), "export PATH='/tmp/s/shim-1':\"$PATH\"; ", "{sh}");
+        }
+        assert_eq!(path_prefix("/opt/homebrew/bin/fish", shim), "set -gx PATH '/tmp/s/shim-1' $PATH; ");
+        for sh in ["/bin/tcsh", "/usr/bin/nu", "xonsh", ""] {
+            assert_eq!(path_prefix(sh, shim), "", "an unknown shell gets no prefix: {sh}");
+        }
+        let odd = std::path::Path::new("/tmp/a'b c");
+        assert_eq!(path_prefix("/bin/zsh", odd), r#"export PATH='/tmp/a'\''b c':"$PATH"; "#);
+        assert_eq!(path_prefix("fish", odd), r"set -gx PATH '/tmp/a\'b c' $PATH; ");
+        assert_eq!(path_prefix("fish", std::path::Path::new(r"/tmp/a\b")), r"set -gx PATH '/tmp/a\\b' $PATH; ");
     }
 }

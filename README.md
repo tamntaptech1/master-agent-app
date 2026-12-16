@@ -21,7 +21,7 @@ master-agent attach           # come back to the same window later
 
 Start your own `claude` (any alias or flags) in the master pane. The window's `claude` shim adds the `master` MCP server, so the master sees the tools in [docs/p6/tools.md](docs/p6/tools.md) and the instructions in [instructions.md](instructions.md). A master started outside the window has no tools.
 
-If the tools do not show up (status bar `MCP ✗`), run `master-agent doctor`: it says why (for example an alias that calls claude by absolute path and bypasses the shim).
+If the tools do not show up (status bar `MCP ✗`), run `master-agent doctor`: it says why (for example an alias that calls claude by absolute path and bypasses the shim). The window puts its shim first on PATH again right before your command runs, so a shell rc that prepends its own `claude` directory (zsh, bash, sh, dash, ksh, fish) does not bypass it; an alias, function or script that names claude by absolute path still does.
 
 ## Docs
 

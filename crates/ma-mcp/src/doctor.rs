@@ -132,7 +132,7 @@ pub fn checks(exe: &Path) -> Vec<Line> {
     // shim: does a plain `claude` in this pane get the MCP flags?
     match which("claude", &path, false) {
         Some(p) if p.parent().map_or(false, is_shim_dir) => v.push(line(Level::Ok, "shim", format!("claude resolves to the window's shim {}: it adds --mcp-config and the allow rule", p.display()))),
-        Some(p) => v.push(line(Level::Warn, "shim", format!("claude resolves to {}, not the window's shim: an alias with an absolute path (or a PATH reset in your shell rc) skips it, so that claude has no master tools (status bar: MCP ✗)", p.display()))),
+        Some(p) => v.push(line(Level::Warn, "shim", format!("claude resolves to {}, not the window's shim: an alias, function or script that calls claude by absolute path skips it, so that claude has no master tools (status bar: MCP ✗)", p.display()))),
         None => {}
     }
 

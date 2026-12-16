@@ -1,6 +1,7 @@
 #!/bin/sh
 # 6.6 ship check: the RELEASE master-agent in a FRESH HOME, with a PATH that holds only the release binary, claude and a few system tools
-# (no tmux, no python3, no skill folder, no iTerm), runs the 6.5 e2e: a real interactive claude master (haiku) + fake workers.
+# (no tmux, no python3, no skill folder, no iTerm), runs the 6.5 e2e: a real interactive claude master (haiku) + fake workers, and the
+# hostile-rc test: a master chosen from the home screen under a zsh rc that puts the real claude's folder first still gets the MCP tools.
 #
 #   scripts/ship-check.sh            build (release + the test binary), then run
 #   scripts/ship-check.sh --no-build reuse what is built
@@ -64,12 +65,12 @@ say "release binary: $RELEASE ($(ls -l "$RELEASE" | awk '{print $5}') bytes)"
 PY=/usr/bin/python3
 [ -x "$PY" ] || die "no $PY for the fake workers"
 
-say "running the 6.5 e2e (real claude haiku master, fake workers) ..."
+say "running the 6.5 e2e (real claude haiku master, fake workers) and the hostile-rc master ..."
 OUT="$SHIP/e2e.out"
 set +e
 env -i PATH="$BIN" HOME="$FRESH_HOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" LANG="${LANG:-en_US.UTF-8}" \
   MA_SHIP_BIN="$BIN/master-agent" MA_FAKE_PYTHON="$PY" \
-  "$TESTBIN" --ignored --nocapture --test-threads=1 real_interactive >"$OUT" 2>&1
+  "$TESTBIN" --ignored --nocapture --test-threads=1 real_interactive under_a_hostile_rc >"$OUT" 2>&1
 RC=$?
 set -e
 grep -E '^(test |master-agent binary|master ui|calls that quoted|EVIDENCE)' "$OUT" | sed 's/^/  /'
