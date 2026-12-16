@@ -150,13 +150,21 @@ impl Inner {
         if let Some(e) = &self.cfg.base_env {
             return e.clone();
         }
+        let mut env: BTreeMap<String, String> = std::env::vars().collect();
         if let Ok(p) = self.m.pane(ctx.pane) {
             let e = p.st.lock().unwrap().spec.env.clone();
             if !e.is_empty() {
-                return e;
+                env = e;
             }
         }
-        std::env::vars().collect()
+        // the account the master's claude really runs under wins over the window's own environment
+        if let Some(a) = self.m.master_account.lock().unwrap().clone() {
+            env.remove("CLAUDE_CONFIG_DIR");
+            if !a.is_empty() {
+                env.insert("CLAUDE_CONFIG_DIR".into(), a);
+            }
+        }
+        env
     }
 
     /// The master's Claude account: its CLAUDE_CONFIG_DIR ('' = the default, ~/.claude). A worker always runs under it.

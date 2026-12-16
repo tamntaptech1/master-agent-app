@@ -223,6 +223,12 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             if let Ok(p) = m.pane(c.pane) {
                 p.mcp.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            if c.role == Role::Master {
+                // the account lives in the environment of claude itself (an alias sets it for claude only, not for this window)
+                if let Some(v) = peer.and_then(|pid| crate::procenv::proc_env_var(pid, "CLAUDE_CONFIG_DIR")) {
+                    *m.master_account.lock().unwrap() = Some(v.unwrap_or_default());
+                }
+            }
             let out = tools.call(&c, &name, &args);
             return ok(id, json!({"text": out.text, "is_error": out.is_error}));
         }

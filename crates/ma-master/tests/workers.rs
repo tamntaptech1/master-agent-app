@@ -71,6 +71,23 @@ fn the_masters_identity_and_the_windows_token_never_reach_the_worker() {
 }
 
 #[test]
+fn a_worker_runs_under_the_account_of_the_masters_claude_even_when_the_window_itself_has_none() {
+    // "claude-sub" is an alias that sets CLAUDE_CONFIG_DIR for claude only: the window's own environment never has it
+    let mut h = H::new();
+    h.set_env(&[("CLAUDE_CONFIG_DIR", "/wrong/window-env")]);
+    let acct = h.root().join(".claude-acct").display().to_string();
+    *h.m.master_account.lock().unwrap() = Some(acct.clone());
+    h.start("api", "b");
+    assert_eq!(h.env_dump()["env"]["CLAUDE_CONFIG_DIR"], acct.as_str());
+    assert_eq!(h.meta("api")["account"], acct.as_str());
+    // the default account ('' ) removes the variable instead of inheriting the window's
+    *h.m.master_account.lock().unwrap() = Some(String::new());
+    h.start("web", "b");
+    assert!(h.env_dump()["env"].get("CLAUDE_CONFIG_DIR").is_none());
+    assert_eq!(h.meta("web")["account"], "");
+}
+
+#[test]
 fn a_running_name_is_refused_and_a_stopped_one_may_be_reused() {
     let h = H::new();
     h.start("api", "the brief");

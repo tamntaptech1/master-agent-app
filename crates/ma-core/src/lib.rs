@@ -3,6 +3,7 @@ pub mod detect;
 pub mod manager;
 pub mod palette;
 pub mod pane;
+pub mod procenv;
 pub mod pty;
 pub mod responder;
 pub mod screen;

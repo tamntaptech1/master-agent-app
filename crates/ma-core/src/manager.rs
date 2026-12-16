@@ -42,6 +42,8 @@ pub struct Manager {
     pub master: AtomicU32,
     /// daemon: the master pane starts at the "type the claude command" prompt (the UI labels it "no claude" until claude shows)
     pub ask_master: AtomicBool,
+    /// daemon: the CLAUDE_CONFIG_DIR of the master's claude ('' = default), read from the process of its last tool call: a worker runs under it
+    pub master_account: Mutex<Option<String>>,
     /// daemon: a client asked to end the daemon
     pub shutdown: AtomicBool,
     /// daemon: the shutdown is a restart (the manifest is written before the panes end)
@@ -75,6 +77,7 @@ impl Manager {
             next_rid: AtomicU64::new(1),
             master: AtomicU32::new(0),
             ask_master: AtomicBool::new(false),
+            master_account: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             remote,
