@@ -1,4 +1,14 @@
 target/
-spike/target/
 *.log
 .DS_Store
+.claude/
+.local/
+*.cast
+qa-evidence/
+evidence/
+*.snap.new
+.pivo-run/
+*.pending-snap
+*.profraw
+.idea/
+.vscode/

@@ -60,17 +60,6 @@ over the full width; the largest k that fits takes the panes, the rest are 2-row
 | daemon arrange_works_through_attach | ctl / worker_view through the daemon, the user's key writes ui.toml, the next attach reads it |
 | mcp worker_view_grid_and_rail; ma-master view_goes_to_the_windows_layout_and_prints_the_viewer_lines; ma-proto tool_list_golden; ma-docs | tool enum, golden schema, docs/p6/tools.md, instructions.md |
 
-Red on main, green here: .local/qa-evidence/tui-worker-grid/red-on-main.txt (9 of 9 new ui tests fail on main's code; layout tests do not compile), mutation-regression.txt
-(card placement removed -> no_paging fails; chip never shown -> the switch test fails).
-
-Results (rebased on main 696652a): `cargo test --workspace` 310 passed, 0 failed, 17 ignored; `scripts/ship-check.sh` PASS; release binary in a private tmux server (`.local/qa-evidence/tui-worker-grid/release-tmux-*.txt`): C(5) and B(5) at 200x50, `Ctrl-] l`, back to C = same text.
-
-## Pictures (cell grids from the harness's vt100 screen, rendered by tools/render_grid.py iterm2-dark)
-
-200x50: [1 worker](grid-1-workers-200x50.png), [2](grid-2-workers-200x50.png), [3](grid-3-workers-200x50.png), [5](grid-5-workers-200x50.png); [rail with 5](rail-5-workers-200x50.png);
-160x40: [12 workers: 2 panes + 10 cards](grid-12-workers-160x40-cards.png). Regenerate: `cargo test -p master-agent --test ui -- --ignored ui_grid_dump_grids`
-(writes .local/qa-evidence/tui-worker-grid/*.json + .txt; before / during / after of the switch are switch-1/2/3 there, and `after == before` is asserted).
-
 ## Measured: what a worker pane needs (real claude 2.1.350, private tmux socket, fresh folder, trust dialog)
 
 | pty rows x cols | visible of the trust dialog |

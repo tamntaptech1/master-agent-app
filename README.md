@@ -22,7 +22,7 @@ Workers are ordinary Claude Code sessions: you can click into any pane and type.
 - macOS (Linux and Windows: see the [roadmap](docs/ROADMAP.md))
 - the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI (`claude`), logged in; developed against 2.1.x
 - a [Rust toolchain](https://rustup.rs) to build
-- any terminal (tested: iTerm2, Terminal.app, Ghostty). No tmux, no Python.
+- any terminal; no tmux, no Python. Developed and used daily in iTerm2; other terminals are verified headless only.
 
 ## Install
 

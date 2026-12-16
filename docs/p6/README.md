@@ -4,7 +4,7 @@
 
 Plan: `PLAN-master-agent-mcp.md`. Tool names and schemas: [`tools.md`](tools.md) (generated from `ma_proto::tool::defs()`, golden in `crates/ma-proto/tests/tools.golden.json`). Instructions the master receives: [`instructions.md`](../../instructions.md) (<= 3072 bytes).
 
-Each lane fills its own rows: claim, test name (`file::test`), result (`pass` / `fail` + date), and the evidence file if any. An empty Test cell means not done.
+Each lane fills its own rows: claim, test name (`file::test`), result (`pass` / `fail` + date). An empty Test cell means not done.
 
 | Phase | Lane | Claim | Test | Result |
 | --- | --- | --- | --- | --- |

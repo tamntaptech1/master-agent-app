@@ -3,13 +3,6 @@
 Pass condition: started without `-- <cmd>`, the master pane shows a logo, the name and version and a menu of saved start commands; a choice runs
 through `$SHELL -ic <line>` in the folder master-agent was started from, and the home screen is back when it ends. Nothing starts until a choice.
 
-![home 100x30](home-100x30.png)
-
-`home-100x30.png` is the real 100x30 outer screen (pane header and status bar included, iTerm2 profile colours) rendered offscreen by
-`tools/render_grid.py` from `home-100x30.json` (written by `cargo test -p master-agent --test ui -- --ignored ui_home_dump_grid`). The renderer
-draws braille cells as dots (no font on the Mac has them all). Reference: Grok Build's home (dot-matrix mark left, bold name + dim version,
-dim tagline, menu with right-aligned key hints, rounded box).
-
 | | |
 | --- | --- |
 | up / down, j / k | move (wraps) |

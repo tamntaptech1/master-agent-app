@@ -434,38 +434,10 @@ fn claude_env() -> Vec<(&'static str, String)> {
          ("DISABLE_AUTOUPDATER", "1".into()), ("DISABLE_TELEMETRY", "1".into())]
 }
 
-/// The user's real iTerm2 default profile (tools/iterm_colors.py reads the prefs file, read-only).
-fn iterm_theme() -> Option<Theme> {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/iterm_colors.py");
-    let out = std::process::Command::new("python3").arg("-I").arg(script).output().ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let rgb = |x: &serde_json::Value| (x[0].as_u64().unwrap() as u8, x[1].as_u64().unwrap() as u8, x[2].as_u64().unwrap() as u8);
-    let mut ansi = [(0, 0, 0); 16];
-    for i in 0..16 {
-        ansi[i] = rgb(&v["idx"][i]);
-    }
-    Some(Theme { fg: rgb(&v["fg"]), bg: rgb(&v["bg"]), ansi: Some(ansi) })
-}
-
-fn col(c: vt100::Color) -> String {
-    match c {
-        vt100::Color::Default => "d".into(),
-        vt100::Color::Idx(i) => format!("i{i}"),
-        vt100::Color::Rgb(r, g, b) => format!("r{r},{g},{b}"),
-    }
-}
-
 fn grid(o: &Outer, origin: (u16, u16), rows: u16, cols: u16) -> Vec<Vec<Cell>> {
     let t = o.term.lock().unwrap();
     let s = t.screen();
     (0..rows).map(|y| (0..cols).map(|x| cell(s.cell(origin.0 + y, origin.1 + x).unwrap())).collect()).collect()
-}
-
-fn dump(name: &str, theme: &str, rows: &[Vec<Cell>]) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/colors");
-    std::fs::create_dir_all(&dir).unwrap();
-    let cells: Vec<Vec<serde_json::Value>> = rows.iter().map(|r| r.iter().map(|c| serde_json::json!([c.ch, col(c.fg), col(c.bg), c.flags.iter().map(|f| if *f { '1' } else { '0' }).collect::<String>()])).collect()).collect();
-    std::fs::write(dir.join(format!("{name}.json")), serde_json::json!({"theme": theme, "cells": cells}).to_string()).unwrap();
 }
 
 /// (cells whose text differs, cells with the same text whose colours or attributes differ)
@@ -537,8 +509,6 @@ fn side_by_side(label: &str, theme: Theme, want_theme: &str) {
         o.send(b"\r");
         o.settle_in(Duration::from_secs(2), Duration::from_secs(2), &look);
         let b = grid(&o, org, rows, cols);
-        dump(&format!("{label}-{mode}-startup"), label, &a);
-        dump(&format!("{label}-{mode}-theme-picker"), label, &b);
         themes.push(detected(&log));
         grids.push((a, b));
     }
@@ -554,13 +524,6 @@ fn side_by_side(label: &str, theme: Theme, want_theme: &str) {
     }
     assert!(themes[0].contains(&format!("detected={want_theme}")), "{label}: direct: {}", themes[0]);
     assert!(themes[1].contains(&format!("detected={want_theme}")), "{label}: through master-agent: {}", themes[1]);
-}
-
-#[test]
-#[ignore]
-fn real_claude_in_the_users_iterm2_colours_looks_the_same_through_master_agent() {
-    let Some(theme) = iterm_theme() else { panic!("no iTerm2 prefs: cannot read the user's profile") };
-    side_by_side("iterm2-dark", theme, "dark");
 }
 
 #[test]

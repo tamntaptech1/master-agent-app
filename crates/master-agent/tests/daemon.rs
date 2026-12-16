@@ -24,8 +24,6 @@ fn nz(n: u16) -> NonZeroU16 {
 struct World {
     dir: PathBuf,
     wrapper: PathBuf,
-    cast: Arc<Mutex<Vec<(f64, Vec<u8>)>>>,
-    t0: Instant,
 }
 
 impl World {
@@ -45,7 +43,7 @@ impl World {
         let shell = dir.join("myshell"); // $SHELL of the home screen's commands: records them instead of running anything
         std::fs::write(&shell, format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n", dir.display())).unwrap();
         std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        World { dir, wrapper, cast: Arc::new(Mutex::new(vec![])), t0: Instant::now() }
+        World { dir, wrapper }
     }
 
     fn base_env(&self) -> Vec<(String, String)> {
@@ -94,14 +92,12 @@ impl World {
         let mut reader = pty.master.try_clone_reader().unwrap();
         let term = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)));
         let t2 = term.clone();
-        let (cast, t0) = (self.cast.clone(), self.t0);
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                cast.lock().unwrap().push((t0.elapsed().as_secs_f64(), buf[..n].to_vec()));
                 t2.lock().unwrap().process(&buf[..n]);
             }
         });
@@ -140,19 +136,6 @@ impl World {
         unsafe { libc::kill(self.daemon_pid(), 0) == 0 }
     }
 
-    /// asciicast v2: a recording of what the outer terminal received during the whole test (written only with MASTER_AGENT_RECORD=1,
-    /// so a test run does not dirty the committed docs/p5/attach-detach-reattach.cast)
-    fn save_cast(&self, path: &Path, cols: u16, rows: u16, title: &str) {
-        if std::env::var("MASTER_AGENT_RECORD").as_deref() != Ok("1") {
-            return;
-        }
-        let mut out = format!("{}\n", json!({"version": 2, "width": cols, "height": rows, "title": title, "env": {"TERM": "xterm-256color"}}));
-        for (t, b) in self.cast.lock().unwrap().iter() {
-            out.push_str(&format!("{}\n", json!([(t * 1000.0).round() / 1000.0, "o", String::from_utf8_lossy(b)])));
-        }
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, out).unwrap();
-    }
 }
 
 impl Drop for World {
@@ -395,7 +378,6 @@ fn reattach_shows_the_same_screens_incl_scrollback() {
     win2.wait("older log lines", |t| !t.contains("299") && t.contains("2"));
     let t = win2.text();
     assert!(!t.contains("300"), "scrolled back into the replayed scrollback:\n{t}");
-    w.save_cast(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/p5/attach-detach-reattach.cast").as_path(), 160, 40, "master-agent P5: attach, detach, re-attach shows the same screens");
 }
 
 #[test]

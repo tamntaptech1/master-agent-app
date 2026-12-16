@@ -20,10 +20,11 @@ Some tests compare against the original Python implementation and skip themselve
 ## Before you open a PR
 
 - `cargo build --workspace` and `cargo test --workspace` pass.
-- A bug fix comes with a test that fails without the fix. A UI change comes with a screen dump or snapshot (`crates/master-agent/tests/snapshots/`, `docs/`).
+- A bug fix comes with a test that fails without the fix. A UI change comes with a snapshot test (`crates/master-agent/tests/snapshots/`).
 - Keep the change small and in the style of the code around it. No drive-by refactors.
 - `instructions.md` is the text the master receives and has a size limit (3 KB); `docs/p6/tools.md` is generated from the code, `ma-docs` tests check both.
 - No personal data in commits, tests, fixtures or docs: no local paths (`/Users/<you>`), usernames, emails, tokens. Secret-shaped strings in tests must be made up.
+- Commit source only: no recordings, screenshots, logs or generated reports; do not commit QA or build output.
 - Commit messages: a short line saying what changed and why.
 
 ## Layout
