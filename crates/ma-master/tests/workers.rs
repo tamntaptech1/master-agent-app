@@ -321,8 +321,10 @@ fn view_goes_to_the_windows_layout_and_prints_the_viewer_lines() {
     h.ok("worker_view", json!({"action": "zoom", "name": "api"}));
     h.ok("worker_view", json!({"action": "focus", "name": "api"}));
     h.ok("worker_view", json!({"action": "rebalance"}));
+    h.ok("worker_view", json!({"action": "grid"}));
+    h.ok("worker_view", json!({"action": "rail"}));
     let pane = Some(h.pane("api"));
-    assert_eq!(*seen.lock().unwrap(), [("column_hide".to_string(), None), ("column_show".to_string(), None), ("zoom".to_string(), pane), ("focus".to_string(), pane), ("rebalance".to_string(), None)]);
+    assert_eq!(*seen.lock().unwrap(), [("column_hide".to_string(), None), ("column_show".to_string(), None), ("zoom".to_string(), pane), ("focus".to_string(), pane), ("rebalance".to_string(), None), ("arrange_grid".to_string(), None), ("arrange_rail".to_string(), None)]);
     assert!(h.refused("worker_view", json!({"action": "zoom"})).contains("zoom needs name"));
 }
 

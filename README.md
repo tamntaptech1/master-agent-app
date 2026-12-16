@@ -19,6 +19,8 @@ master-agent                  # opens the window, starts the daemon if needed; d
 master-agent attach           # come back to the same window later
 ```
 
+Workers show as a grid of live panes (more than fit: the rest are cards under the grid, click one to bring it up). `Ctrl-] l` or the `[ grid ]` chip at the bottom right switches to one large pane with the others as cards; the choice is kept in `~/.config/master-agent/ui.toml`. See [docs/grid/README.md](docs/grid/README.md).
+
 In the window (prefix `Ctrl-]`, then):
 
 - `q` then `y`: quit. Ends the master and every worker; worker sessions stay on disk (`worker_start` with `resume` continues them).

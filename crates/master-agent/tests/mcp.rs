@@ -1005,3 +1005,22 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
     .unwrap();
     eprintln!("EVIDENCE: master transcript {}", transcript.display());
 }
+
+
+/// worker_view gains grid and rail: the schema offers them, and the call reaches the window (no window here: it says so, it does not say "unknown action")
+#[test]
+fn worker_view_grid_and_rail() {
+    let d = Daemon::start("viewgrid", &["sh", "-c", "sleep 300"], &[]);
+    let mut c = d.ctl();
+    for action in ["grid", "rail"] {
+        let r = c.req("tool", json!({"name": "worker_view", "args": {"action": action}}));
+        let text = r.to_string();
+        assert!(!text.contains("unknown action"), "{action}: {r}");
+        assert!(text.contains("no UI attached"), "{action} reaches the window layer: {r}");
+    }
+    let r = c.req("tool", json!({"name": "worker_view", "args": {"action": "diagonal"}}));
+    assert!(r.to_string().contains("unknown action"), "{r}");
+    let tools = ma_proto::tool::mcp_tools(ma_proto::tool::Role::Master);
+    let view = tools.iter().find(|t| t["name"] == "worker_view").unwrap();
+    assert!(view["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "rail"), "{view}");
+}

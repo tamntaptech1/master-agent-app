@@ -103,13 +103,13 @@ Callable by: master.
 
 ## worker_view
 
-Window layout: show or hide the worker column, zoom or focus a worker, rebalance.
+Window layout: show or hide the worker column, zoom or focus a worker, rebalance, or arrange the workers as a grid of panes or one large pane with cards (rail).
 
 Callable by: master.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `action` | one of `show`, `hide`, `zoom`, `focus`, `rebalance` | yes | layout action |
+| `action` | one of `show`, `hide`, `zoom`, `focus`, `rebalance`, `grid`, `rail` | yes | layout action |
 | `name` | string | no | worker for zoom / focus |
 
 ## memory

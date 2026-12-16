@@ -9,11 +9,11 @@ expression: snap(&o)
                                                                                         │ <dir>
                                                                                         │
                                                                                         │ Quick safety check: Is this a project you created or one you trust?
-                                                                                        │
-                              master-agent keys                                                                                     execute files here.
-                              prefix (default Ctrl-]) then:
+                              master-agent keys
+                              prefix (default Ctrl-]) then:                                                                         execute files here.
                                 Tab / o     next pane          1-9   pane by number (1 = master)
                                 z           fullscreen the focused pane (again: back)
+                                l           layout: grid of panes / one large pane + cards (or click the chip)
                                 c           show / hide the worker column
                                 [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q
                                 t           transcript of the focused session (clean history)
@@ -41,4 +41,4 @@ expression: snap(&o)
   v2.1.348  ◇ Concise                                                                   │
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                          │
                                                                                         │
-[○master] !ana(trust)                                                                                                 prefix: Ctrl-]  q quit  R restart  ? help
+[○master] !ana(trust)                                                                                         prefix: Ctrl-]  q quit  R restart  ? help [ grid ]

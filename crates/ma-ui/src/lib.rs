@@ -1,10 +1,12 @@
 pub mod app;
+pub mod cards;
 pub mod caps;
 pub mod clipboard;
 pub mod copymode;
 pub mod keys;
 pub mod layout;
 pub mod overlay;
+pub mod prefs;
 pub mod render;
 pub mod termprobe;
 

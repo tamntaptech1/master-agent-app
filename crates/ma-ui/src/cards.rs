@@ -1,0 +1,62 @@
+//! Worker cards: what the second row of a card says. A card has no live pane, so its last line of output is read from
+//! the pane's screen and claude's own chrome (input box, footer hints, spinner line) is skipped.
+
+const HINTS: [&str; 7] = ["esc to interrupt", "? for shortcuts", "shift+tab", "bypass permissions", "accept edits", "plan mode", "ctrl+c to"];
+
+fn is_rule(l: &str) -> bool {
+    let n = l.chars().count();
+    n >= 3 && l.chars().filter(|c| matches!(c, '─' | '━' | '═' | '-' | '╌' | '┄')).count() * 10 >= n * 8
+}
+
+fn is_chrome(l: &str) -> bool {
+    let t = l.trim();
+    t.is_empty() || is_rule(t) || HINTS.iter().any(|h| t.contains(h)) || t.chars().all(|c| "│┃║╭╮╰╯┌┐└┘ ".contains(c))
+}
+
+/// The last meaningful output line of a pane screen (`rows`, top to bottom; scanned upward from the input box, so a
+/// screen with blank rows between the output and the box still gives its output), or `title` when there is none.
+pub fn last_line(rows: &[String], title: &str) -> String {
+    // claude's input box sits between two rules: everything from its top rule down is chrome
+    let mut end = rows.len();
+    let boxed = rows.iter().rposition(|l| is_rule(l.trim()));
+    if let Some(bottom) = boxed {
+        end = rows[..bottom].iter().rposition(|l| is_rule(l.trim())).unwrap_or(bottom);
+    }
+    let line = rows[..end].iter().rev().map(|l| l.trim()).find(|l| !is_chrome(l) && !l.starts_with('➜') && (boxed.is_some() || !l.starts_with('❯')));
+    line.map(|l| l.trim_start_matches(['│', '┃', ' ']).trim_end_matches(['│', '┃', ' ']).to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| title.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(s: &[&str]) -> Vec<String> {
+        s.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn last_line_skips_chrome() {
+        let screen = rows(&[
+            "⏺ Edited src/main.rs",
+            "  ⎿  2 lines changed",
+            "",
+            "✶ Working… (3s · esc to interrupt)",
+            "────────────────────────────────",
+            "❯ half typed draft",
+            "────────────────────────────────",
+            "  ➜  proj  ⎇ main",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+            "",
+        ]);
+        assert_eq!(last_line(&screen, "title"), "⎿  2 lines changed");
+        // box borders around the box content, a footer hint, nothing else: the title
+        let empty = rows(&["╭────────╮", "│ ❯      │", "╰────────╯", "  ? for shortcuts"]);
+        assert_eq!(last_line(&empty, "refactor the parser"), "refactor the parser");
+        // no input box on screen: the prompt line is chrome too
+        let plain = rows(&["building...", "done: 3 files", "❯ ", ""]);
+        assert_eq!(last_line(&plain, ""), "done: 3 files");
+        assert_eq!(last_line(&[], "t\u{7}itle"), "title");
+    }
+}

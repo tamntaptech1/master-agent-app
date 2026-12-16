@@ -746,3 +746,33 @@ fn quit_from_ctl_and_from_the_window_end_the_same_things() {
     assert!(pids.iter().all(|p| unsafe { libc::kill(*p as i32, 0) } != 0), "and its panes");
     assert!(!w.dir.join("daemon.json").exists() && !w.dir.join("daemon.sock").exists(), "no files left");
 }
+
+#[test]
+fn arrange_works_through_attach() {
+    let (w, mut win) = busy_world("arrange");
+    let mut c = w.ctl();
+    let ui = w.dir.join("ui.toml");
+    win.wait("grid chip", |t| t.contains("[ grid ]"));
+    // the control socket and a master's worker_view change the attached window, never the saved choice
+    let r = c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("rail chip", |t| t.contains("[ rail ]"));
+    let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("grid chip", |t| t.contains("[ grid ]"));
+    assert!(!ui.exists(), "only the user's key or click writes ui.toml");
+    // the user's key in the attached window writes it; the next attach reads it
+    win.prefixed(b"l");
+    win.wait("rail chip", |t| t.contains("[ rail ]"));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !ui.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"rail\"\n");
+    win.prefixed(b"d");
+    assert_eq!(win.exited(10), Some(0));
+    let win2 = w.attach(160, 40, false);
+    win2.wait("rail chip after attach", |t| t.contains("[ rail ]"));
+    let info = c.call(json!({"op": "layout", "action": "info"}));
+    assert_eq!((info["arrange"].clone(), info["cards"].as_array().map(|a| a.len())), (json!("rail"), Some(1)), "{info}");
+}

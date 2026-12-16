@@ -194,7 +194,7 @@
       "name": "worker_stop"
     },
     {
-      "description": "Window layout: show or hide the worker column, zoom or focus a worker, rebalance.",
+      "description": "Window layout: show or hide the worker column, zoom or focus a worker, rebalance, or arrange the workers as a grid of panes or one large pane with cards (rail).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -205,7 +205,9 @@
               "hide",
               "zoom",
               "focus",
-              "rebalance"
+              "rebalance",
+              "grid",
+              "rail"
             ],
             "type": "string"
           },

@@ -195,6 +195,11 @@ fn hook(event: String) -> i32 {
     .unwrap_or(0)
 }
 
+/// ui.toml next to commands.toml: the window's one saved choice (grid / rail).
+fn ui_prefs_file() -> PathBuf {
+    commands::config_path(&|k| std::env::var(k).ok()).with_file_name("ui.toml")
+}
+
 /// The home screen's Quit: end the window (and every pane) through the control socket the pane was started with.
 fn home_cmd(out: PathBuf) -> Result<()> {
     let store = commands::Store::load(commands::config_path(&|k| std::env::var(k).ok()));
@@ -428,7 +433,7 @@ fn ui(cli: Cli) -> Result<()> {
     if let Some(mf) = restarted {
         restart::after_boot(m.clone(), mf);
     }
-    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)) });
+    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()) });
     // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
     let manifest = if matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
     let _ = std::fs::remove_file(&sock);
@@ -577,7 +582,7 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()
     let (sock, token) = ensure_daemon(&claude, truecolor, &colors)?;
     let daemon_pid = std::fs::read_to_string(daemon_files().1).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_u64()).unwrap_or(0) as u32;
     let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, colors: shared_colors(colors), ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)) };
+    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()) };
     if ma_ui::run(a.manager, opts)? == ma_ui::Exit::Restart {
         // the daemon ends the panes and writes the manifest (named by its pid); when its files are gone, the same binary starts again here
         let end = std::time::Instant::now() + Duration::from_secs(15);

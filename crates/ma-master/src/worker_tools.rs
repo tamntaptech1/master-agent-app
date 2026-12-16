@@ -924,6 +924,11 @@ impl Inner {
                 self.layout(action, Some(pane))?;
                 o.out(&["LAYOUT", action, name]);
             }
+            // changes the window now; the user's own saved choice (key or click) is never written from here
+            "grid" | "rail" => {
+                self.layout(if action == "grid" { "arrange_grid" } else { "arrange_rail" }, None)?;
+                o.out(&["LAYOUT", action, "-"]);
+            }
             "rebalance" => {
                 self.layout("rebalance", None)?;
                 o.out(&["LAYOUT", "rebalance", "-"]);

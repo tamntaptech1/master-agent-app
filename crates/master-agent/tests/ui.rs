@@ -887,6 +887,8 @@ fn ui_resize_fuzz_never_panics() {
     o.wait_for("○ master");
     let mut c = o.ctl();
     c.worker("ana", "idle", &[]);
+    c.worker("bob", "idle", &[]);
+    c.worker("cy", "idle", &[]);
     let r = c.call(json!({"op": "spawn", "name": "log", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "seq 1 300; sleep 60"]}));
     assert_eq!(r["ok"], true);
     o.wait_for("300");
@@ -900,6 +902,11 @@ fn ui_resize_fuzz_never_panics() {
     for i in 0..400 {
         let (cols, rows) = (1 + next(250) as u16, 1 + next(80) as u16);
         o.resize(cols, rows);
+        if i % 11 == 5 {
+            // both arrangements get fuzzed: the grid and the rail, with cards, at every size
+            o.send(PREFIX);
+            o.send(b"l");
+        }
         match i % 7 {
             0 => o.send(&mouse(64, next(cols as u64) as u16, next(rows as u64) as u16, true)),
             1 => {
@@ -2250,4 +2257,444 @@ fn real_claude_master_remembers_across_a_restart() {
     println!("EVIDENCE session {sid1} transcript {transcript}");
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_file(&cfg);
+}
+
+// ---- worker grid (C) and rail + focus (B): every worker is a live pane or a card, no paging ---------------------------------------
+
+fn info(c: &mut Ctl) -> Value {
+    let r = c.call(json!({"op": "layout", "action": "info"}));
+    assert_eq!(r["ok"], true, "{r}");
+    r
+}
+
+fn ids(v: &Value, key: &str) -> Vec<u64> {
+    v.as_array().unwrap().iter().map(|p| p[key].as_u64().unwrap()).collect()
+}
+
+fn pane_size(c: &mut Ctl, id: u64) -> (u64, u64) {
+    let r = c.call(json!({"op": "state", "pane": id}));
+    (r["size"][0].as_u64().unwrap_or(0), r["size"][1].as_u64().unwrap_or(0))
+}
+
+/// every pane in the layout has a pty of exactly its content rectangle (the resize is debounced: poll)
+fn sizes_match(c: &mut Ctl) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let i = info(c);
+        let mut bad = vec![];
+        for p in i["panes"].as_array().unwrap() {
+            let (id, want) = (p["pane"].as_u64().unwrap(), (p["content"]["h"].as_u64().unwrap(), p["content"]["w"].as_u64().unwrap()));
+            let got = pane_size(c, id);
+            if got != want {
+                bad.push(format!("pane {id}: pty {got:?}, content {want:?}"));
+            }
+        }
+        if bad.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < end, "pty sizes differ from the layout: {bad:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn click(o: &mut Outer, x: u64, y: u64) {
+    o.send(&mouse(0, x as u16, y as u16, true));
+    o.send(&mouse(0, x as u16, y as u16, false));
+}
+
+/// wait until the control socket's layout info satisfies pred
+fn wait_info(c: &mut Ctl, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let i = info(c);
+        if pred(&i) {
+            return i;
+        }
+        assert!(Instant::now() < end, "timeout waiting for {what}: {i}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_workers(c: &mut Ctl, names: &[String]) -> Vec<u64> {
+    names.iter().map(|n| c.worker(n, "idle", &[])).collect()
+}
+
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("{prefix}{i:02}")).collect()
+}
+
+fn wait_idle(o: &Outer, names: &[String]) -> String {
+    o.wait("workers idle", |t| names.iter().all(|n| t.contains(&format!("○ {n}"))) && !t.contains('◌'));
+    o.settle()
+}
+
+#[test]
+fn ui_grid_default_1_2_3_5_workers_200x50() {
+    let o = Outer::launch("grid", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 5);
+    let mut n = 0;
+    for (want_n, want_grid) in [(1usize, [1, 1]), (2, [1, 2]), (3, [2, 2]), (5, [2, 3])] {
+        while n < want_n {
+            c.worker(&all[n], "idle", &[]);
+            n += 1;
+        }
+        o.wait(&format!("{want_n} worker panes idle"), |t| all[..want_n].iter().all(|w| t.contains(&format!("○ {w}"))));
+        let t = o.settle();
+        let i = wait_info(&mut c, "grid shape", |i| i["grid"] == json!(want_grid));
+        assert_eq!((i["arrange"].clone(), i["cards"].as_array().unwrap().len(), i["more"].clone()), (json!("grid"), 0, json!(0)), "{i}");
+        assert_eq!(i["panes"].as_array().unwrap().len(), 1 + want_n);
+        assert!(!t.contains("page"), "no page indicator: {t}");
+        assert!(t.lines().last().unwrap().trim_end().ends_with("[ grid ]"), "the chip is at the right end of the status bar: {t}");
+        sizes_match(&mut c);
+        insta::assert_snapshot!(format!("grid_{want_n}"), snap(&o));
+    }
+}
+
+#[test]
+fn ui_overflow_becomes_cards_not_pages() {
+    let mut o = Outer::launch("overflow", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("ov", 12);
+    spawn_workers(&mut c, &all);
+    let t = wait_idle(&o, &all);
+    let i = wait_info(&mut c, "12 workers placed", |i| i["panes"].as_array().unwrap().len() + i["cards"].as_array().unwrap().len() == 13);
+    assert_eq!(i["grid"], json!([1, 2]), "{i}");
+    assert_eq!(i["cards"].as_array().unwrap().len(), 10, "{i}");
+    assert!(!t.to_lowercase().contains("page"), "no page indicator: {t}");
+    for n in &all {
+        assert!(t.contains(n.as_str()), "{n} is on screen: {t}");
+    }
+    sizes_match(&mut c);
+    // a click on a card makes that worker a pane (the grid keeps its shape), the one it replaces becomes a card
+    let (first, rect) = (i["cards"][0]["pane"].as_u64().unwrap(), i["cards"][0]["rect"].clone());
+    let before = ids(&i["panes"], "pane");
+    click(&mut o, rect["x"].as_u64().unwrap() + 4, rect["y"].as_u64().unwrap());
+    let j = wait_info(&mut c, "the clicked card is a pane", |j| j["focus"] == json!(first));
+    let after = ids(&j["panes"], "pane");
+    assert!(after.contains(&first) && j["grid"] == json!([1, 2]) && j["cards"].as_array().unwrap().len() == 10, "{j}");
+    assert_eq!(after.iter().filter(|p| !before.contains(p)).count(), 1, "one worker took a pane: {before:?} -> {after:?}");
+    sizes_match(&mut c);
+}
+
+#[test]
+fn ui_switch_to_rail_by_key_chip_and_ctl() {
+    let mut o = Outer::launch("rail", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("r", 5);
+    spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    let grid = snap(&o);
+    assert!(grid.lines().last().unwrap().trim_end().ends_with("[ grid ]"), "{grid}");
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
+    o.settle();
+    let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+    assert_eq!((i["panes"].as_array().unwrap().len(), i["cards"].as_array().unwrap().len()), (2, 4), "{i}");
+    sizes_match(&mut c);
+    let rail = snap(&o);
+    insta::assert_snapshot!("rail_5", rail);
+    // the chip is clickable: back to the same grid
+    let chip = i["chip"].clone();
+    click(&mut o, chip["x"].as_u64().unwrap() + 2, chip["y"].as_u64().unwrap());
+    o.wait("grid chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ grid ]"));
+    o.settle();
+    sizes_match(&mut c);
+    assert_eq!(snap(&o), grid, "switching back restores the same grid");
+    // the control socket (what worker_view grid / rail sends) gives the same screens
+    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
+    o.settle();
+    assert_eq!(snap(&o), rail);
+    c.call(json!({"op": "layout", "action": "arrange_toggle"}));
+    o.wait("grid chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ grid ]"));
+    o.settle();
+    assert_eq!(snap(&o), grid);
+}
+
+#[test]
+fn ui_rail_card_click_and_tab_swap_focus() {
+    let mut o = Outer::launch("railfocus", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all: Vec<String> = ["ana", "bob", "cy"].iter().map(|s| s.to_string()).collect();
+    let pane = spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail") && i["cards"].as_array().unwrap().len() == 2);
+    assert_eq!(ids(&i["panes"], "pane")[1], pane[0], "the first worker is large at the start: {i}");
+    let large = |i: &Value| ids(&i["panes"], "pane")[1];
+    let cards = |i: &Value| ids(&i["cards"], "pane");
+    // click the card of bob
+    let r = i["cards"].as_array().unwrap().iter().find(|c| c["pane"] == json!(pane[1])).unwrap()["rect"].clone();
+    click(&mut o, r["x"].as_u64().unwrap() + 4, r["y"].as_u64().unwrap());
+    let i = wait_info(&mut c, "bob large", |i| i["focus"] == json!(pane[1]));
+    assert_eq!((large(&i), cards(&i)), (pane[1], vec![pane[0], pane[2]]), "{i}");
+    sizes_match(&mut c);
+    // prefix 4 = cy
+    o.send(PREFIX);
+    o.send(b"4");
+    let i = wait_info(&mut c, "cy large", |i| i["focus"] == json!(pane[2]));
+    assert_eq!(large(&i), pane[2]);
+    // the master takes the focus: the last worker stays large
+    o.send(PREFIX);
+    o.send(b"1");
+    let i = wait_info(&mut c, "master focused", |i| i["focus"] == json!(1));
+    assert_eq!((large(&i), cards(&i)), (pane[2], vec![pane[0], pane[1]]), "{i}");
+    // Tab walks master -> ana: ana is large
+    o.send(PREFIX);
+    o.send(b"\t");
+    let i = wait_info(&mut c, "ana focused", |i| i["focus"] == json!(pane[0]));
+    assert_eq!(large(&i), pane[0], "{i}");
+    o.wait_for("[○ana]");
+}
+
+#[test]
+fn ui_card_states() {
+    let mut o = Outer::launch("cardstates", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("busy", "idle", &[("FAKE_WORK_S", "600")]);
+    c.worker("dlg", "trust", &[]);
+    c.worker("fin", "idle", &[]);
+    c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    c.worker("calm", "idle", &[]);
+    o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ calm") && t.contains("○ fin") && t.contains("○ bad"));
+    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    // numbers: 1 master, 2 busy, 3 dlg, 4 fin, 5 bad, 6 calm
+    for (n, text) in [("2", "hello\r"), ("4", "/exit\r"), ("5", "/exit\r")] {
+        o.send(PREFIX);
+        o.send(n.as_bytes());
+        o.wait("focus moved", |t| t.contains("[") && t.contains("]"));
+        std::thread::sleep(Duration::from_millis(400));
+        o.send(text.as_bytes());
+    }
+    o.send(PREFIX);
+    o.send(b"6");
+    let t = o.wait("every card state", |t| t.contains("● busy") && t.contains("! dlg") && t.contains("✓ fin") && t.contains("✗ bad") && t.contains("ended (status 1)") && t.contains("ended (status 0)"));
+    assert!(t.contains("asks you: trust folder"), "{t}");
+    assert!(t.contains("hello"), "the busy card shows the last output line of the worker: {t}");
+    let i = info(&mut c);
+    assert_eq!(i["cards"].as_array().unwrap().len(), 4, "{i}");
+}
+
+#[test]
+fn ui_chip_hidden_when_tabbed_zoomed_or_alone() {
+    let mut o = Outer::launch("chiphide", 160, 40, &[]);
+    o.wait_for("○ master");
+    let has_chip = |o: &Outer| o.text().lines().last().unwrap_or("").contains("[ grid ]") || o.text().lines().last().unwrap_or("").contains("[ rail ]");
+    assert!(!has_chip(&o), "master alone: no chip");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("[ grid ]");
+    o.send(PREFIX);
+    o.send(b"2");
+    o.send(PREFIX);
+    o.send(b"z");
+    o.wait("zoomed", |t| !t.contains('│'));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!has_chip(&o), "zoomed: no chip");
+    o.send(PREFIX);
+    o.send(b"z");
+    o.wait_for("[ grid ]");
+    o.resize(90, 30);
+    o.wait("narrow tabs", |t| !t.contains('│') && !t.contains("[ grid ]"));
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait_for("applies in windows >= 100 columns");
+    o.resize(160, 40);
+    o.wait_for("[ rail ]");
+}
+
+#[test]
+fn ui_arrange_persists_only_from_the_user() {
+    let cfg = PathBuf::from(format!("/tmp/ma-ui-{}-prefs", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg);
+    std::fs::create_dir_all(&cfg).unwrap();
+    let (commands, ui) = (cfg.join("commands.toml"), cfg.join("ui.toml"));
+    let env = [("MASTER_AGENT_CONFIG", commands.to_str().unwrap())];
+    {
+        let mut o = Outer::launch("prefs1", 160, 40, &env);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        c.worker("ana", "idle", &[]);
+        o.wait_for("[ grid ]");
+        assert!(!ui.exists(), "nothing is written until the user chooses");
+        // a master's worker_view and the control socket change the window, never the saved choice
+        let r = c.call(json!({"op": "layout", "action": "arrange_rail"}));
+        assert_eq!(r["ok"], true, "{r}");
+        o.wait_for("[ rail ]");
+        let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
+        assert_eq!(r["ok"], true, "{r}");
+        o.wait_for("[ grid ]");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ui.exists(), "ctl / MCP never write ui.toml");
+        // the user's key writes it
+        o.send(PREFIX);
+        o.send(b"l");
+        o.wait_for("[ rail ]");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ui.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"rail\"\n");
+        // and the chip click writes it back
+        let i = info(&mut c);
+        click(&mut o, i["chip"]["x"].as_u64().unwrap() + 2, i["chip"]["y"].as_u64().unwrap());
+        o.wait_for("[ grid ]");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"grid\"\n");
+    }
+    // a new window reads it
+    std::fs::write(&ui, "arrange = \"rail\"\n").unwrap();
+    {
+        let o = Outer::launch("prefs2", 160, 40, &env);
+        o.wait_for("○ master");
+        o.ctl().worker("ana", "idle", &[]);
+        o.wait_for("[ rail ]");
+    }
+    // garbage means the grid, and no crash
+    std::fs::write(&ui, "\u{1}\u{2} arrange = ???\n[[").unwrap();
+    {
+        let mut o = Outer::launch("prefs3", 160, 40, &env);
+        o.wait_for("○ master");
+        o.ctl().worker("ana", "idle", &[]);
+        o.wait_for("[ grid ]");
+        assert!(o.exited(0).is_none());
+    }
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+fn winches(o: &Outer, name: &str) -> usize {
+    std::fs::read_to_string(o.dir.join(format!("{name}.winch"))).map(|s| s.lines().count()).unwrap_or(0)
+}
+
+#[test]
+fn ui_mode_switch_resizes_each_visible_pane_once() {
+    let mut o = Outer::launch("winch", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("x", 4);
+    for n in &all {
+        let w = o.dir.join(format!("{n}.winch")).display().to_string();
+        c.worker(n, "idle", &[("FAKE_WINCH", &w)]);
+    }
+    wait_idle(&o, &all);
+    sizes_match(&mut c);
+    std::thread::sleep(Duration::from_millis(600));
+    let base: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
+    // C -> B: the large pane (x01) is resized once, the others become cards: their ptys are left alone
+    o.send(PREFIX);
+    o.send(b"l");
+    wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+    sizes_match(&mut c);
+    std::thread::sleep(Duration::from_millis(600));
+    let now: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
+    assert_eq!(now.iter().zip(&base).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![1, 0, 0, 0], "rail: one resize for the large pane, none for cards");    // B -> C: x01 is resized once; the cards come back at the size their pty never left
+    o.send(PREFIX);
+    o.send(b"l");
+    wait_info(&mut c, "grid", |i| i["arrange"] == json!("grid"));
+    sizes_match(&mut c);
+    std::thread::sleep(Duration::from_millis(600));
+    let back: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
+    assert_eq!(back.iter().zip(&now).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![1, 0, 0, 0], "grid: the large pane is resized once, a card that comes back at its old size is not touched");
+    // moving the focus in C resizes nothing
+    for _ in 0..5 {
+        o.send(PREFIX);
+        o.send(b"\t");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(all.iter().map(|n| winches(&o, n)).collect::<Vec<_>>(), back, "focus changes never resize a pane in the grid");
+}
+
+
+#[test]
+fn ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it() {
+    let mut o = Outer::launch("tabs", 90, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("tw", 12);
+    let pane = spawn_workers(&mut c, &all);
+    o.wait("tab bar", |t| t.lines().next().unwrap_or("").contains("tw01"));
+    let first = o.text().lines().next().unwrap().to_string();
+    assert!(first.contains('›') && !first.contains('‹') && !first.contains("tw12"), "tabs are cut on the right: {first}");
+    // a click on a tab focuses its pane
+    let x = first.find("tw01").map(|b| first[..b].chars().count()).unwrap() as u64;
+    click(&mut o, x, 0);
+    wait_info(&mut c, "tw01 focused", |i| i["focus"] == json!(pane[0]));
+    // the last worker focused: the bar scrolls to keep it in view, marks the cut on the left
+    let r = c.call(json!({"op": "layout", "action": "focus", "pane": pane[11]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let t = o.wait("tab bar follows the focus", |t| t.lines().next().unwrap_or("").contains("tw12"));
+    let line = t.lines().next().unwrap();
+    assert!(line.contains('‹') && !line.contains("master"), "{line}");
+    let x = line.find("tw11").map(|b| line[..b].chars().count()).unwrap() as u64;
+    click(&mut o, x, 0);
+    wait_info(&mut c, "tw11 focused", |i| i["focus"] == json!(pane[10]));
+}
+
+
+fn dump_screen(o: &Outer, cols: u16, rows: u16, name: &str) {
+    let cells: Vec<Vec<Value>> = {
+        let t = o.term.lock().unwrap();
+        let s = t.screen();
+        (0..rows).map(|y| (0..cols).map(|x| cell_json(s.cell(y, x).unwrap())).collect()).collect()
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/qa-evidence/tui-worker-grid");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.json")), json!({"theme": "iterm2-dark", "cells": cells}).to_string()).unwrap();
+    std::fs::write(dir.join(format!("{name}.txt")), o.text()).unwrap();
+}
+
+/// Evidence, not a check: the grids of the plan as cell grids (.local/qa-evidence/tui-worker-grid/*.json + .txt), rendered to
+/// PNGs by tools/render_grid.py: C with 1, 2, 3, 5 workers at 200x50, C with 12 at 160x40 (cards), B with 5, and the
+/// before / during / after trio of the switch (C -> chip click -> B -> chip click -> C; after == before).
+/// cargo test -p master-agent --test ui -- --ignored ui_grid_dump_grids
+#[test]
+#[ignore]
+fn ui_grid_dump_grids() {
+    let mut o = Outer::launch("dumpgrid", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 5);
+    let mut n = 0;
+    for want in [1usize, 2, 3, 5] {
+        while n < want {
+            c.worker(&all[n], "idle", &[]);
+            n += 1;
+        }
+        o.wait(&format!("{want} panes idle"), |t| all[..want].iter().all(|w| t.contains(&format!("○ {w}"))));
+        o.settle();
+        sizes_match(&mut c);
+        dump_screen(&o, 200, 50, &format!("grid-{want}-workers-200x50"));
+    }
+    let before = snap(&o);
+    dump_screen(&o, 200, 50, "switch-1-before-grid");
+    let chip = info(&mut c)["chip"].clone();
+    click(&mut o, chip["x"].as_u64().unwrap() + 2, chip["y"].as_u64().unwrap());
+    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
+    o.settle();
+    sizes_match(&mut c);
+    dump_screen(&o, 200, 50, "switch-2-during-rail-5-workers");
+    click(&mut o, chip["x"].as_u64().unwrap() + 2, chip["y"].as_u64().unwrap());
+    o.wait("grid chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ grid ]"));
+    o.settle();
+    dump_screen(&o, 200, 50, "switch-3-after-grid");
+    assert_eq!(snap(&o), before, "after == before");
+    drop(c);
+    drop(o);
+    let mut o = Outer::launch("dumpgrid12", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 12);
+    spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    sizes_match(&mut c);
+    dump_screen(&o, 160, 40, "grid-12-workers-160x40-cards");
+    let _ = o.child.kill();
 }

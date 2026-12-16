@@ -278,11 +278,11 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "worker_view",
             roles: M,
-            description: "Window layout: show or hide the worker column, zoom or focus a worker, rebalance.",
+            description: "Window layout: show or hide the worker column, zoom or focus a worker, rebalance, or arrange the workers as a grid of panes or one large pane with cards (rail).",
             schema: || {
                 obj(
                     vec![
-                        ("action", e(&["show", "hide", "zoom", "focus", "rebalance"], "layout action")),
+                        ("action", e(&["show", "hide", "zoom", "focus", "rebalance", "grid", "rail"], "layout action")),
                         ("name", s("worker for zoom / focus")),
                     ],
                     &["action"],

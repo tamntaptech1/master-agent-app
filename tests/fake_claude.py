@@ -12,7 +12,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_HOOKS=1    run the hooks of the --settings JSON argument like claude does (stdin JSON payload)
      FAKE_TRANSCRIPT a file that grows on every submit (the transcript)
      FAKE_EXIT_CODE  status of /exit (default 0)
-     FAKE_ARGV       a file that gets the argument list (json, one line) of every start; --resume / --session-id X sets the session id"""
+     FAKE_ARGV       a file that gets the argument list (json, one line) of every start; --resume / --session-id X sets the session id
+     FAKE_WINCH      a file that gets one line (rows cols) per SIGWINCH"""
 import fcntl
 import json
 import os
@@ -205,7 +206,14 @@ def on_bytes(data, final=False):
     state["dirty"] = True
 
 
-signal.signal(signal.SIGWINCH, lambda *a: state.__setitem__("dirty", True))
+def on_winch(*_):
+    state["dirty"] = True
+    if os.environ.get("FAKE_WINCH"):  # one line per resize: tests count the SIGWINCHes a pane gets
+        with open(os.environ["FAKE_WINCH"], "a") as f:
+            f.write("%d %d\n" % size())
+
+
+signal.signal(signal.SIGWINCH, on_winch)
 if os.environ.get("FAKE_QUERIES"):
     sys.stdout.write("\x1b[c\x1b[>0q\x1b[?u\x1b[6n")
 sys.stdout.write("\x1b[?2004h")

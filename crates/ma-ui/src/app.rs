@@ -2,9 +2,9 @@
 use crate::caps::Caps;
 use crate::copymode::{self, Copy};
 use crate::keys;
-use crate::layout::{self, Layout, Opts};
+use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
-use crate::{clipboard, render};
+use crate::{cards, clipboard, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ma_core::screen::{MouseMode, ScreenEvent};
@@ -29,6 +29,8 @@ pub struct UiOpts {
     pub ask_master: bool,
     /// Checked before a restart ends anything: Err(why) aborts it ("the new binary does not start"). None: always allowed.
     pub can_restart: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    /// where the grid / rail choice is kept (ui.toml); None = not kept
+    pub arrange_file: Option<std::path::PathBuf>,
 }
 
 /// How `run` ended. Restart: the panes are still running (standalone) or the daemon was told to restart (attach); the caller winds
@@ -73,6 +75,7 @@ struct Info {
     ui: String,
     since_ms: u64,
     exit_status: Option<i64>,
+    stopped: bool,
 }
 
 struct App {
@@ -81,6 +84,7 @@ struct App {
     prefix: u8,
     master: u32,
     ask_master: bool,
+    arrange_file: Option<std::path::PathBuf>,
     focus: u32,
     lopts: Opts,
     layout: Layout,
@@ -120,6 +124,18 @@ fn glyph(i: &Info) -> (char, Color) {
         "trust" | "dialog" | "permission" | "held" => ('!', Color::Red),
         _ => ('◌', Color::DarkGray),
     }
+}
+
+/// Cards only: done (ended with status 0 or stopped on purpose) is a check mark, other deaths stay a cross.
+fn card_glyph(i: &Info) -> (char, Color) {
+    if i.dead && (i.stopped || i.exit_status == Some(0)) {
+        return ('✓', Color::Green);
+    }
+    glyph(i)
+}
+
+fn arrange_name(a: Arrange) -> &'static str {
+    if a == Arrange::Rail { "rail" } else { "grid" }
 }
 
 fn ago(ms: u64) -> String {
@@ -195,6 +211,7 @@ impl App {
                     ui: if plain { "no claude".to_string() } else { s["ui"].as_str().unwrap_or("").to_string() },
                     since_ms: s["since_ms"].as_u64().unwrap_or(0),
                     exit_status: s["exit_status"].as_i64(),
+                    stopped: s["stopped"].as_bool().unwrap_or(false),
                 },
             );
         }
@@ -210,11 +227,8 @@ impl App {
     fn focus_pane(&mut self, id: u32) {
         if self.all().contains(&id) {
             self.focus = id;
-            let ws = self.workers();
-            if let Some(p) = layout::page_of(&ws, id, self.layout_body_h()) {
-                if id != self.master {
-                    self.lopts.page = p;
-                }
+            if id != self.master {
+                self.lopts.rail = id;
             }
         }
     }
@@ -239,6 +253,10 @@ impl App {
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
             "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
+            "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
+            "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
+            "rules": self.layout.rules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
+            "chip": self.chip_rect().map(rect),
         });
         let now = Instant::now();
         for pr in self.layout.panes.clone() {
@@ -296,12 +314,24 @@ impl App {
                 render::put(buf, d.x, y, d.x + 1, "│", Style::default().add_modifier(Modifier::DIM));
             }
         }
+        for r in &self.layout.rules {
+            for y in r.y..r.y + r.height {
+                render::put(buf, r.x, y, r.x + 1, "│", Style::default().add_modifier(Modifier::DIM));
+            }
+        }
+        for c in &self.layout.cards {
+            self.card(buf, c.rect, c.id);
+        }
+        if self.layout.more > 0 {
+            let m = self.layout.more_row;
+            render::put(buf, m.x, m.y, m.x + m.width, &format!(" +{} more: Tab", self.layout.more), Style::default().add_modifier(Modifier::DIM));
+        }
         let body = Rect { height: self.layout.status.y.saturating_sub(area.y), ..area };
         match &self.mode {
             Mode::Transcript(o) => {
                 render::overlay_view(buf, body, o);
             }
-            Mode::Help => render::text_box(buf, body, "master-agent keys", &HELP),
+            Mode::Help => render::text_box(buf, body, "master-agent keys", HELP),
             Mode::Quit => {
                 let n = self.workers().len();
                 let mut l = vec![format!("Ends the master and {n} worker(s) now.")];
@@ -355,12 +385,18 @@ impl App {
         let base = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
         render::fill(buf, r, base);
         if !tabs.is_empty() {
-            let mut x = r.x;
-            for t in tabs {
-                let i = self.info.get(t).cloned().unwrap_or_default();
+            let (spans, left, right) = self.tab_spans(r.width);
+            for (t, x0, x1) in spans {
+                let i = self.info.get(&t).cloned().unwrap_or_default();
                 let (g, _) = glyph(&i);
-                let st = if *t == self.focus { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
-                x = render::put(buf, x, r.y, r.x + r.width, &format!(" {g} {} ", i.name), st);
+                let st = if t == self.focus { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
+                render::put(buf, r.x + x0, r.y, r.x + x1, &format!(" {g} {} ", i.name), st);
+            }
+            if left {
+                render::put(buf, r.x, r.y, r.x + 1, "‹", base);
+            }
+            if right {
+                render::put(buf, r.x + r.width - 1, r.y, r.x + r.width, "›", base);
             }
             return;
         }
@@ -389,6 +425,8 @@ impl App {
         }
         let bar = Style::default().add_modifier(Modifier::REVERSED);
         render::fill(buf, r, bar);
+        let chip = self.chip_rect();
+        let end = r.x + r.width - chip.map_or(0, |c| c.width);
         let mut x = r.x;
         let right = if self.prefix_pending {
             " PREFIX: Tab pane · 1-9 · z fullscreen · [ copy · t log · c col · q quit · R restart · ? help ".to_string()
@@ -407,7 +445,7 @@ impl App {
             }
         };
         let rw = right.chars().count() as u16;
-        let left_max = r.x + r.width.saturating_sub(rw);
+        let left_max = r.x + (end - r.x).saturating_sub(rw);
         if let Some((b, _)) = &self.banner {
             render::put(buf, x, r.y, left_max, &format!(" {b}"), bar.add_modifier(Modifier::BOLD));
         } else {
@@ -421,11 +459,83 @@ impl App {
                 x = render::put(buf, x, r.y, left_max, &format!("{}{extra}", i.name), if focused { bar.add_modifier(Modifier::BOLD) } else { bar });
                 x = render::put(buf, x, r.y, left_max, if focused { "]" } else { " " }, bar);
             }
-            if self.layout.pages.1 > 1 {
-                render::put(buf, x, r.y, left_max, &format!(" page {}/{}", self.layout.pages.0 + 1, self.layout.pages.1), bar);
+        }
+        render::put(buf, left_max, r.y, end, &right, bar);
+        if let Some(c) = chip {
+            render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", arrange_name(self.lopts.arrange)), bar.add_modifier(Modifier::BOLD));
+        }
+    }
+
+    /// A worker without a live pane: icon, name, state; second row = what it says or asks.
+    fn card(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32) {
+        if r.height == 0 || r.width < 4 {
+            return;
+        }
+        let i = self.info.get(&id).cloned().unwrap_or_default();
+        let (g, col) = card_glyph(&i);
+        let (end, dim) = (r.x + r.width, Style::default().add_modifier(Modifier::DIM));
+        let name = if id == self.focus { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        let state = if i.dead { "ended".to_string() } else { format!("{} {}", i.ui, ago(i.since_ms)) };
+        let mut x = render::put(buf, r.x, r.y, end, " ", Style::default());
+        x = render::put(buf, x, r.y, end, &g.to_string(), Style::default().fg(col).add_modifier(Modifier::BOLD));
+        x = render::put(buf, x, r.y, end, &format!(" {}", i.name), name);
+        render::put(buf, x, r.y, end, &format!("  {state}"), dim);
+        if r.height >= 2 {
+            let detail = match i.ui.as_str() {
+                _ if i.dead => format!("ended (status {})", i.exit_status.unwrap_or(-1)),
+                "trust" => "asks you: trust folder".to_string(),
+                "permission" => "asks you: permission".to_string(),
+                "dialog" | "held" => "asks you: dialog".to_string(),
+                _ => match self.m.pane(id) {
+                    Ok(p) => {
+                        let st = p.st.lock().unwrap();
+                        cards::last_line(&st.screen.rows(), &st.title)
+                    }
+                    Err(_) => String::new(),
+                },
+            };
+            render::put(buf, r.x + 3, r.y + 1, end, &detail, dim);
+        }
+    }
+
+    /// The grid / rail chip at the right end of the status bar: shown while the split view is.
+    fn chip_rect(&self) -> Option<Rect> {
+        let s = self.layout.status;
+        self.layout.divider.filter(|_| s.width >= 60).map(|_| Rect { x: s.x + s.width - 8, width: 8, ..s })
+    }
+
+    /// The tab bar of a narrow window: (pane, x0, x1) of the tabs shown, windowed around the focus, and whether tabs are cut left / right.
+    fn tab_spans(&self, width: u16) -> (Vec<(u32, u16, u16)>, bool, bool) {
+        let tabs = self.all();
+        let w: Vec<u16> = tabs.iter().map(|t| format!(" {} {} ", glyph(&self.info.get(t).cloned().unwrap_or_default()).0, self.info.get(t).map_or("", |i| i.name.as_str())).chars().count() as u16).collect();
+        let fi = tabs.iter().position(|t| *t == self.focus).unwrap_or(0);
+        let mut s = 0;
+        if w.iter().sum::<u16>() > width {
+            while s < fi && 2 + w[s..=fi].iter().sum::<u16>() > width {
+                s += 1;
             }
         }
-        render::put(buf, left_max, r.y, r.x + r.width, &right, bar);
+        let (mut x, mut right, mut out) = (if s > 0 { 1 } else { 0 }, false, vec![]);
+        for i in s..tabs.len() {
+            if i > fi && x + w[i] > width - (i + 1 < tabs.len()) as u16 {
+                right = true;
+                break;
+            }
+            out.push((tabs[i], x, (x + w[i]).min(width)));
+            x += w[i];
+        }
+        (out, s > 0, right)
+    }
+
+    /// The user's key or click: switch grid <-> rail and keep the choice. (ctl / MCP switches do not write.)
+    fn toggle_arrange(&mut self) {
+        self.lopts.arrange = if self.lopts.arrange == Arrange::Grid { Arrange::Rail } else { Arrange::Grid };
+        if let Some(f) = &self.arrange_file {
+            let _ = prefs::save(f, self.lopts.arrange);
+        }
+        if self.layout.tabbed {
+            self.banner(format!("layout: {} (applies in windows >= 100 columns)", arrange_name(self.lopts.arrange)));
+        }
     }
 
     // ---- input -----------------------------------------------------------------------------------------------
@@ -544,6 +654,7 @@ impl App {
                 }
             }
             KeyCode::Char('z') => self.toggle_zoom(None),
+            KeyCode::Char('l') => self.toggle_arrange(),
             KeyCode::Char('c') => {
                 self.lopts.column = !self.lopts.column;
                 self.column_visible.store(self.lopts.column, Ordering::SeqCst);
@@ -660,6 +771,26 @@ impl App {
                 _ => self.drag = None,
             }
             return;
+        }
+        if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+            let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+            if self.chip_rect().map_or(false, at) {
+                self.toggle_arrange();
+                return;
+            }
+            // a card: that worker takes a pane (C) or the large pane (B)
+            if let Some(id) = self.layout.cards.iter().find(|c| at(c.rect)).map(|c| c.id) {
+                self.focus_pane(id);
+                return;
+            }
+            // narrow window: a click on a tab focuses it
+            if self.layout.tabbed && at(self.layout.panes[0].header) {
+                let x = m.column - self.layout.panes[0].header.x;
+                if let Some(id) = self.tab_spans(self.layout.panes[0].header.width).0.iter().find(|(_, x0, x1)| x >= *x0 && x < *x1).map(|t| t.0) {
+                    self.focus_pane(id);
+                }
+                return;
+            }
         }
         let hit = self.pane_at(m.column, m.row);
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
@@ -864,16 +995,21 @@ impl App {
                     self.restart = true;
                     self.quit = true;
                 }
+                // from a master (worker_view): changes the window now, never the user's saved choice
+                "arrange_grid" => self.lopts.arrange = Arrange::Grid,
+                "arrange_rail" => self.lopts.arrange = Arrange::Rail,
+                "arrange_toggle" => self.lopts.arrange = if self.lopts.arrange == Arrange::Grid { Arrange::Rail } else { Arrange::Grid },
                 _ => {}
             },
         }
     }
 }
 
-const HELP: [&str; 21] = [
+const HELP: &[&str] = &[
     "prefix (default Ctrl-]) then:",
     "  Tab / o     next pane          1-9   pane by number (1 = master)",
     "  z           fullscreen the focused pane (again: back)",
+    "  l           layout: grid of panes / one large pane + cards (or click the chip)",
     "  c           show / hide the worker column",
     "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
     "  t           transcript of the focused session (clean history)",
@@ -992,8 +1128,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         prefix: opts.prefix,
         master: opts.master,
         ask_master: opts.ask_master,
+        arrange_file: opts.arrange_file.clone(),
         focus: opts.master,
-        lopts: Opts { master_pct: opts.col_pct, ..Opts::default() },
+        lopts: Opts { master_pct: opts.col_pct, arrange: prefs::load(opts.arrange_file.as_deref()), ..Opts::default() },
         layout: Layout::default(),
         mode: Mode::Normal,
         prefix_pending: false,
