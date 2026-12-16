@@ -1,0 +1,34 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: t
+---
+ ◌ master  no claude Ns
+
+
+
+
+
+
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │                                                                                                │
+ │                     master-agent  0.1.0                                                        │
+ │                                                                                                │
+ │      ⡀⠤⠐⠂⠒⠐⠄   ⣀⠂   Start an agent in this folder.                                             │
+ │    ⡰⠊        ⢠⡌                                                                                │
+ │   ⡎  ⢠⣤⡀  ⢀⣤⡄         claude                                                                1  │
+ │  ⢸   ⢸⡏⠻⣄⣠⠟⢹⡇   ⡁   ▸ claude-personal  CLAUDE_CONFIG_DIR=~/.clau…  ctrl+e edit  ctrl+d delete  │
+ │  ⢸   ⢸⡇ ⠉⠋ ⢸⡇   ⡅     claude-sub  CLAUDE_CONFIG_DIR=~/.claude-sub claude                    3  │
+ │   ⢇  ⠸⠇    ⠸⠇  ⡘      New command…                                                     ctrl+n  │
+ │    ⠳⣄        ⡠⠎       Run a one-off command…                                           ctrl+o  │
+ │      ⠑⠒⠤⠤⠤⠤⠒⠊         Quit                                                             ctrl+q  │
+ │                                                                                                │
+ │                     ↑↓ select · enter run · 1-9 quick start · click a row                      │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+[◌master]                                                                    prefix: Ctrl-]  ? help

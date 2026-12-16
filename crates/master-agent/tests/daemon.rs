@@ -42,6 +42,9 @@ impl World {
         let wrapper = dir.join("claude");
         std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
         std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let shell = dir.join("myshell"); // $SHELL of the home screen's commands: records them instead of running anything
+        std::fs::write(&shell, format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n", dir.display())).unwrap();
+        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         World { dir, wrapper, cast: Arc::new(Mutex::new(vec![])), t0: Instant::now() }
     }
 
@@ -53,6 +56,8 @@ impl World {
             ("COLORTERM".into(), "truecolor".into()),
             ("LANG".into(), "en_US.UTF-8".into()),
             ("MASTER_AGENT_DIR".into(), self.dir.display().to_string()),
+            ("MASTER_AGENT_CONFIG".into(), self.dir.join("commands.toml").display().to_string()), // never the user's own commands file
+            ("SHELL".into(), self.dir.join("myshell").display().to_string()),
             ("FAKE_LOG".into(), self.dir.join("master.log").display().to_string()),
             ("FAKE_RAW".into(), self.dir.join("master.raw").display().to_string()),
             ("FAKE_HOOKS".into(), "1".into()),
@@ -550,4 +555,32 @@ fn quitting_the_window_with_q_ends_the_daemon_and_its_panes() {
     }
     assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
     assert!(pids.iter().all(|p| unsafe { libc::kill(*p as i32, 0) } != 0), "and its panes");
+}
+
+/// The home screen works through the daemon: its choice runs in the daemon's master pane, and Quit ends the daemon and the window.
+#[test]
+fn the_home_screen_runs_through_the_daemon_and_quit_ends_everything() {
+    let w = World::new("homequit");
+    let mut win = w.attach_cmd(120, 30, None);
+    win.wait_for("Start an agent in this");
+    win.send(b"\r");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !w.dir.join("runs.txt").exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let runs = std::fs::read_to_string(w.dir.join("runs.txt")).unwrap();
+    assert!(runs.starts_with("-ic claude | "), "{runs}");
+    std::thread::sleep(Duration::from_millis(800));
+    win.wait_for("Start an agent in this"); // back at the home screen
+    let pid = w.daemon_pid();
+    win.send(b"\x11"); // ctrl+q
+    let code = win.exited(10);
+    let t = win.text();
+    assert_eq!(code, Some(0), "a deliberate Quit is not an error:\n{t}");
+    assert!(!t.contains("daemon ended or the connection dropped"), "{t}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
 }

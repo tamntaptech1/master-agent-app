@@ -359,7 +359,7 @@ fn spawn_master_with_dash_dash_claude_adds_the_flags() {
 
 #[test]
 fn the_window_shim_runs_the_flag_adder_for_a_typed_claude_command() {
-    // the prompt-mode master: a typed command goes through the shell, finds the shim first on PATH, and the real claude gets the flags
+    // the home-screen master: a chosen command goes through the shell, finds the shim first on PATH, and the real claude gets the flags
     let dir = PathBuf::from("/tmp/ma-mcp-fx-typed");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -368,12 +368,14 @@ fn the_window_shim_runs_the_flag_adder_for_a_typed_claude_command() {
     arg_dumper(&bin);
     let out = dir.join("args.txt");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    // no "-- cmd": the prompt script reads the command from the pane; type it with the Input op
-    let d = Daemon::start("typed", &[], &[("PATH", &path), ("ARGS_OUT", out.to_str().unwrap()), ("SHELL", "/bin/sh")]);
+    // no "-- cmd": the home screen lists the saved commands (a private commands file, never the user's own); Enter runs the selected one
+    let cfg = dir.join("commands.toml");
+    std::fs::write(&cfg, "[[command]]\nname = \"hi\"\nline = \"claude -p hi\"\n").unwrap();
+    let d = Daemon::start("typed", &[], &[("PATH", &path), ("ARGS_OUT", out.to_str().unwrap()), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", cfg.to_str().unwrap())]);
     let mut c = d.ctl();
-    wait_for("the prompt", 10, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("type the command that starts claude").then_some(()));
+    wait_for("the home screen", 10, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("Start an agent in this folder").then_some(()));
     use base64::Engine;
-    let typed = base64::engine::general_purpose::STANDARD.encode("claude -p hi\r");
+    let typed = base64::engine::general_purpose::STANDARD.encode("\r");
     assert_eq!(c.req("input", json!({"pane": 1, "data": typed}))["ok"], true);
     let a: Vec<String> = wait_for("claude args via the shim", 15, || std::fs::read_to_string(&out).ok().map(|t| t.lines().map(str::to_string).collect()));
     assert!(a[0].starts_with("--mcp-config={"), "{a:?}");

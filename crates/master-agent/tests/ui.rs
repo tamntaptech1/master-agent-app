@@ -64,6 +64,7 @@ impl Outer {
                        ("FAKE_HOOKS", "1".into())] {
             cmd.env(k, v);
         }
+        cmd.env("MASTER_AGENT_CONFIG", dir.join("commands.toml")); // never the user's own commands file
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -135,8 +136,9 @@ impl Outer {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+        // the outer screen first: master-agent redraws as soon as it gets SIGWINCH, and that frame must land on a screen of the new size
         self.term.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
+        self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
     }
 
     fn ctl(&self) -> Ctl {
@@ -841,80 +843,439 @@ fn stub(p: PathBuf, body: String) {
     std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
-const ASK: &str = "type the command that starts claude";
+// ---- the home screen of the master pane (no -- <cmd>) -----------------------------------------------------------------------------
 
-/// No `-- <cmd>`: the master pane asks for the claude command and nothing runs claude until it is typed
-/// (a `claude` on PATH records it if anything does).
-#[test]
-fn ui_default_master_asks_first_and_never_starts_claude_unasked() {
-    let fx = PathBuf::from("/tmp/ma-fx-ask"); // fixtures: launch_with wipes /tmp/ma-ui-<name>
-    let _ = std::fs::remove_dir_all(&fx);
-    std::fs::create_dir_all(fx.join("bin")).unwrap();
-    stub(fx.join("bin/claude"), format!("#!/bin/sh\necho ran > {}/claude.ran\nexec sleep 60\n", fx.display()));
-    let path = format!("{}/bin:{}", fx.display(), std::env::var("PATH").unwrap());
-    let mut o = Outer::launch_with("ask", 100, 30, &[("PATH", &path), ("SHELL", "/bin/sh")], false);
-    o.wait_for(ASK);
-    std::thread::sleep(Duration::from_millis(1500)); // long enough for a wrongly started claude to have run
-    let t = snap(&o);
-    assert!(!fx.join("claude.ran").exists(), "start must not run claude without the prompt");
-    assert!(t.contains("(empty line = claude;") && t.lines().any(|l| l.trim_end() == ">"), "{t}");
-    assert!(t.lines().next().unwrap().contains("no claude"), "a pane at the prompt is not a claude:\n{t}");
-    let c = o.ctl().call(json!({"op": "list"}));
-    assert_eq!(c["panes"][0]["ui"], "starting", "{c}");
-    insta::assert_snapshot!("master_prompt_100x30", t);
-    let _ = o.child.kill();
+const HOME: &str = "Start an agent in this";
+const UP: &[u8] = b"\x1b[A";
+const DOWN: &[u8] = b"\x1b[B";
+const ESC: &[u8] = b"\x1b";
+const THREE: &str = "last = \"claude-personal\"\n\n[[command]]\nname = \"claude\"\nline = \"claude\"\n\n[[command]]\nname = \"claude-personal\"\nline = \"CLAUDE_CONFIG_DIR=~/.claude-personal claude\"\n\n[[command]]\nname = \"claude-sub\"\nline = \"CLAUDE_CONFIG_DIR=~/.claude-sub claude\"\n";
+
+/// A fixture folder: a stub $SHELL that records what the home screen runs ("<args> | <cwd>"), a stub claude that records
+/// that it ran, and the commands file outside the launch folder (launch_with wipes that one), so a test can restart master-agent on it.
+struct Fx {
+    dir: PathBuf,
+    name: String,
 }
 
-/// What is typed at the prompt is the command that runs: through $SHELL -ic, in the folder master-agent started from; Enter on an
-/// empty line runs `claude`; when it ends the prompt comes back.
-#[test]
-fn ui_typed_command_is_what_runs() {
-    let fx = PathBuf::from("/tmp/ma-fx-typed");
-    let _ = std::fs::remove_dir_all(&fx);
-    std::fs::create_dir_all(&fx).unwrap();
-    stub(fx.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n", fx.display()));
-    let shell = fx.join("myshell").display().to_string();
-    let mut o = Outer::launch_with("typed", 100, 30, &[("SHELL", &shell)], false);
-    o.wait_for(ASK);
-    let runs_n = || std::fs::read_to_string(fx.join("runs.txt")).map_or(0, |s| s.lines().count());
-    let until = |n: usize| {
+impl Fx {
+    fn new(name: &str) -> Fx {
+        let dir = PathBuf::from(format!("/tmp/ma-fx-home-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        stub(dir.join("bin/claude"), format!("#!/bin/sh\necho ran >> {}/claude.ran\nexec sleep 60\n", dir.display()));
+        stub(dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n", dir.display()));
+        Fx { dir, name: name.into() }
+    }
+    fn cfg(&self) -> PathBuf {
+        self.dir.join("commands.toml")
+    }
+    fn config(&self, text: &str) -> &Fx {
+        std::fs::write(self.cfg(), text).unwrap();
+        self
+    }
+    fn cfg_text(&self) -> String {
+        std::fs::read_to_string(self.cfg()).unwrap_or_default()
+    }
+    fn launch(&self, tag: &str, cols: u16, rows: u16) -> Outer {
+        self.launch_wait(tag, cols, rows, HOME)
+    }
+    fn launch_wait(&self, tag: &str, cols: u16, rows: u16, ready: &str) -> Outer {
+        let path = format!("{}/bin:{}", self.dir.display(), std::env::var("PATH").unwrap());
+        let shell = self.dir.join("myshell").display().to_string();
+        let cfg = self.cfg().display().to_string();
+        let o = Outer::launch_with(&format!("{}-{tag}", self.name), cols, rows, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg)], false);
+        o.wait_for(ready);
+        o
+    }
+    fn runs(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("runs.txt")).map(|s| s.lines().map(String::from).collect()).unwrap_or_default()
+    }
+    /// n runs recorded, then the home screen is back
+    fn wait_runs(&self, o: &Outer, n: usize) -> Vec<String> {
         let t0 = Instant::now();
-        while runs_n() < n && t0.elapsed() < Duration::from_secs(10) {
+        while self.runs().len() < n && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(50));
         }
-    };
-    o.send(b"cc --model opus 'a b'\r");
-    until(1);
-    std::thread::sleep(Duration::from_millis(800));
-    o.wait_for(ASK); // the prompt is back after the command ended
+        std::thread::sleep(Duration::from_millis(800));
+        o.wait_for(HOME);
+        let r = self.runs();
+        assert_eq!(r.len(), n, "{r:?}");
+        r
+    }
+}
+
+/// the screen is the same for 600 ms ("no claude" has a ◌ in its header, so Outer::settle never ends)
+fn still(o: &Outer) -> String {
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut last = (o.text(), Instant::now());
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let t = o.text();
+        if t != last.0 {
+            last = (t, Instant::now());
+        } else if last.1.elapsed() >= Duration::from_millis(600) {
+            return t;
+        }
+        assert!(Instant::now() < end, "screen never settled:\n{}", last.0);
+    }
+}
+
+fn row_of(t: &str, needle: &str) -> (u16, u16) {
+    t.lines().enumerate().find_map(|(y, l)| l.find(needle).map(|b| (y as u16, l[..b].chars().count() as u16))).unwrap_or_else(|| panic!("{needle:?} not on screen:\n{t}"))
+}
+
+/// What the user sees (and every selected row is the one marked ▸): the home screen at three pane sizes.
+#[test]
+fn ui_home_screen_snapshots_100x30_60x20_40x15() {
+    let fx = Fx::new("snap");
+    fx.config(THREE);
+    for (cols, rows) in [(100u16, 30u16), (60, 20), (40, 15)] {
+        let mut o = fx.launch(&format!("{cols}x{rows}"), cols, rows);
+        still(&o);
+        let t = snap(&o);
+        assert!(t.contains("master-agent") && t.contains("claude-sub") && t.contains("▸ claude-personal"), "{t}");
+        assert!(t.contains("New command…") && t.contains("Run a one-off command…") && t.contains("Quit"), "the menu is usable at {cols}x{rows}:\n{t}");
+        assert_eq!(t.contains('⣿') || t.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), cols >= 60, "the logo shows from 60 columns:\n{t}");
+        insta::assert_snapshot!(format!("home_{cols}x{rows}"), t);
+        let _ = o.child.kill();
+    }
+    assert!(!fx.dir.join("claude.ran").exists() && fx.runs().is_empty(), "showing the home screen starts nothing");
+}
+
+/// Pass: with no -- <cmd>, claude is never started until the user picks it (stub claude on PATH records any run); the pane is a
+/// "no claude" pane at the home screen; the first run needs a choice and is what the saved entry says (default: claude).
+#[test]
+fn ui_default_master_shows_home_and_never_starts_claude_unasked() {
+    let fx = Fx::new("ask");
+    let mut o = fx.launch("a", 100, 30);
+    std::thread::sleep(Duration::from_millis(1500)); // long enough for a wrongly started claude to have run
+    let t = snap(&o);
+    assert!(!fx.dir.join("claude.ran").exists() && fx.runs().is_empty(), "start must not run anything without a choice");
+    assert!(t.contains("▸ claude") && t.contains("Quit"), "{t}");
+    assert!(t.lines().next().unwrap().contains("no claude"), "a pane at the home screen is not a claude:\n{t}");
+    let c = o.ctl().call(json!({"op": "list"}));
+    assert_eq!(c["panes"][0]["ui"], "starting", "{c}");
+    assert!(!fx.cfg().exists(), "nothing is written until the user changes something");
     o.send(b"\r");
-    until(2);
-    std::thread::sleep(Duration::from_millis(800));
-    o.wait_for(ASK);
-    let runs = std::fs::read_to_string(fx.join("runs.txt")).unwrap();
-    let lines: Vec<&str> = runs.lines().collect();
-    assert_eq!(lines.len(), 2, "{runs}");
-    assert!(lines[0].starts_with("-ic cc --model opus 'a b' | ") && lines[0].ends_with("ma-ui-typed"), "typed command, current folder: {runs}");
-    assert!(lines[1].starts_with("-ic claude | "), "empty line = claude: {runs}");
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic claude | ") && runs[0].ends_with("ma-ui-ask-a"), "the default entry, in the folder master-agent started from: {runs:?}");
+    assert!(!fx.cfg().exists(), "running the preselected default is not a change");
     let _ = o.child.kill();
 }
 
-/// The claude that the typed command starts (a child of the shell wrapper) reports to the pane like a spawned one: hooks reach it, its
-/// status follows, and at the prompt again it is no claude.
+/// Pass: Down + Enter runs the second saved command through $SHELL -ic in the launch folder, the home screen comes back with it
+/// preselected, and after a restart it is still the preselected one. k/j move too; the order is the file's.
 #[test]
-fn ui_typed_claude_gets_hooks_then_prompt_is_no_claude_again() {
-    let fx = PathBuf::from("/tmp/ma-fx-hooked");
-    let _ = std::fs::remove_dir_all(&fx);
-    std::fs::create_dir_all(&fx).unwrap();
+fn ui_home_arrow_enter_runs_the_selected_command_returns_home_and_remembers_it() {
+    let fx = Fx::new("arrows");
+    fx.config(&THREE.replace("last = \"claude-personal\"\n\n", ""));
+    let mut o = fx.launch("a", 100, 30);
+    assert!(o.text().contains("▸ claude  "), "first row preselected without a last used");
+    o.send(DOWN);
+    o.wait_for("▸ claude-personal");
+    o.send(b"jk");
+    o.send(b"\r");
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-personal claude | ") && runs[0].ends_with("ma-ui-arrows-a"), "{runs:?}");
+    assert!(o.text().contains("▸ claude-personal"), "back at the home screen with the last used command selected:\n{}", o.text());
+    assert!(fx.cfg_text().contains("last = \"claude-personal\""), "{}", fx.cfg_text());
+    let _ = o.child.kill();
+    let mut o2 = fx.launch("b", 100, 30);
+    assert!(o2.text().contains("▸ claude-personal"), "{}", o2.text());
+    let _ = o2.child.kill();
+}
+
+#[test]
+fn ui_home_number_keys_run_the_nth_command_and_up_wraps() {
+    let fx = Fx::new("numbers");
+    fx.config(THREE);
+    let mut o = fx.launch("a", 100, 30);
+    o.send(b"3");
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-sub claude | "), "{runs:?}");
+    o.send(b"9"); // no ninth command: nothing runs
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(fx.runs().len(), 1);
+    o.send(UP);
+    o.send(UP);
+    o.send(UP);
+    o.wait_for("▸ Quit"); // from the third entry: up x3 wraps around to the last row
+    let _ = o.child.kill();
+}
+
+/// A click on a row selects and runs it; the wheel moves the selection; New command… opens by click.
+#[test]
+fn ui_home_mouse_click_runs_the_row() {
+    let fx = Fx::new("mouse");
+    fx.config(THREE);
+    let mut o = fx.launch("a", 100, 30);
+    let (y, x) = row_of(&o.text(), "claude-sub");
+    o.send(&mouse(0, x + 2, y, true));
+    o.send(&mouse(0, x + 2, y, false));
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-sub claude | "), "{runs:?}");
+    o.send(&mouse(65, 10, 10, true)); // wheel down moves the selection
+    o.wait_for("▸ New command…");
+    let (y, x) = row_of(&o.text(), "New command…");
+    o.send(&mouse(0, x + 1, y, true));
+    o.send(&mouse(0, x + 1, y, false));
+    o.wait_for("enter next/save");
+    let _ = o.child.kill();
+}
+
+/// ctrl+o: a command typed once, run, not saved.
+#[test]
+fn ui_home_one_off_command_runs_and_is_not_saved() {
+    let fx = Fx::new("oneoff");
+    fx.config(THREE);
+    let before = fx.cfg_text();
+    let mut o = fx.launch("a", 100, 30);
+    o.send(b"\x0f");
+    o.wait_for("Run a one-off command");
+    o.send(b"\r"); // empty
+    o.wait_for("the command cannot be empty");
+    o.send(b"cc --model opus 'a b'\r");
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic cc --model opus 'a b' | ") && runs[0].ends_with("ma-ui-oneoff-a"), "{runs:?}");
+    assert_eq!(fx.cfg_text(), before, "a one-off command is not saved and does not change the last used one");
+    let _ = o.child.kill();
+}
+
+/// New command via the form: validation first (empty, duplicate), then saved to the file, shown after a restart, and it runs.
+#[test]
+fn ui_home_new_command_form_validates_persists_and_survives_a_restart() {
+    let fx = Fx::new("new");
+    let mut o = fx.launch("a", 100, 30);
+    o.send(b"\x0e");
+    o.wait_for("New command");
+    o.send(b"\r\r"); // empty name, empty command
+    o.wait_for("the name cannot be empty");
+    o.send(b"claude\r\r"); // a name, no command
+    o.wait_for("the command cannot be empty");
+    o.send(b"x\r"); // claude exists already
+    let t = o.wait_for("there is already a command named");
+    assert!(!fx.cfg().exists(), "nothing saved while it is invalid:\n{t}");
+    o.send(b"\x15"); // ctrl+u: clear the name before the cursor
+    o.send(b"claude-sub\t\x15CLAUDE_CONFIG_DIR=~/.claude-sub claude\r");
+    o.wait("saved", |t| t.contains("saved claude-sub") && t.contains("▸ claude-sub"));
+    let f = fx.cfg_text();
+    assert!(f.contains("name = \"claude-sub\"") && f.contains("line = \"CLAUDE_CONFIG_DIR=~/.claude-sub claude\"") && f.contains("name = \"claude\""), "{f}");
+    let _ = o.child.kill();
+    let mut o2 = fx.launch("b", 100, 30);
+    o2.send(DOWN);
+    o2.wait_for("▸ claude-sub");
+    o2.send(b"\r");
+    let runs = fx.wait_runs(&o2, 1);
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-sub claude | "), "{runs:?}");
+    let _ = o2.child.kill();
+}
+
+#[test]
+fn ui_home_edit_changes_the_entry_keeps_the_rest_and_esc_cancels() {
+    let fx = Fx::new("edit");
+    fx.config(THREE);
+    let mut o = fx.launch("a", 100, 30);
+    o.send(b"\x05"); // ctrl+e on the preselected claude-personal
+    o.wait_for("Edit command");
+    assert!(o.text().contains("claude-personal") && o.text().contains("CLAUDE_CONFIG_DIR=~/.claude-personal claude"), "the form starts with the current values:\n{}", o.text());
+    o.send(b"zzz");
+    o.send(ESC);
+    o.wait("menu again", |t| t.contains("▸ claude-personal") && !t.contains("Edit command"));
+    assert_eq!(fx.cfg_text(), THREE, "cancel changes nothing");
+    o.send(b"\x05");
+    o.wait_for("Edit command");
+    o.send(b"\x15work\t\x15CLAUDE_CONFIG_DIR=~/.claude-work claude --model opus\r");
+    o.wait("edited", |t| t.contains("saved work") && t.contains("▸ work"));
+    let f = fx.cfg_text();
+    assert!(f.contains("last = \"work\""), "the last used follows the rename: {f}");
+    assert!(f.contains("name = \"claude\"") && f.contains("name = \"claude-sub\"") && !f.contains("claude-personal"), "{f}");
+    o.send(b"\r");
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-work claude --model opus | "), "{runs:?}");
+    let _ = o.child.kill();
+}
+
+#[test]
+fn ui_home_delete_asks_to_confirm() {
+    let fx = Fx::new("delete");
+    fx.config(THREE);
+    let mut o = fx.launch("a", 100, 30);
+    o.send(b"\x04");
+    o.wait_for("Delete claude-personal?");
+    o.send(b"n"); // anything but y keeps it
+    o.wait("kept", |t| !t.contains("Delete claude-personal?") && t.contains("▸ claude-personal"));
+    assert_eq!(fx.cfg_text(), THREE);
+    o.send(b"\x04");
+    o.wait_for("Delete claude-personal?");
+    o.send(b"y");
+    let t = o.wait("deleted", |t| t.contains("deleted claude-personal") && !t.contains("claude-personal  CLAUDE"));
+    assert!(t.contains("claude-sub") && t.contains("claude  ") , "{t}");
+    let f = fx.cfg_text();
+    assert!(!f.contains("claude-personal") && f.contains("claude-sub") && !f.contains("last ="), "{f}");
+    // delete the rest: the empty list stays empty (the default claude is for a first run only) and ctrl+e / ctrl+d do nothing on New
+    o.send(b"\x04y"); // claude-sub
+    o.send(UP);
+    o.send(b"\x04y"); // claude
+    o.wait("none left", |t| !t.contains("CLAUDE_CONFIG_DIR") && t.contains("▸ New command…"));
+    o.send(b"\x04\x05");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(o.text().contains("▸ New command…") && !o.text().contains("Delete") && !o.text().contains("Edit command"), "{}", o.text());
+    let _ = o.child.kill();
+    let mut o2 = fx.launch("b", 100, 30);
+    assert!(!o2.text().contains("▸ claude"), "{}", o2.text());
+    let _ = o2.child.kill();
+}
+
+/// A file with unknown keys, a broken table, binary junk: no crash, what is valid still works, the notice says so, and the old file is
+/// kept as .bak before the first save.
+#[test]
+fn ui_home_garbage_config_shows_a_notice_and_does_not_crash() {
+    let fx = Fx::new("garbage");
+    let junk = "last = \"b\"\nweird = 3\n[[command]]\nname = \"a\"\nline = \"echo a\"\nextra = \"x\"\n[[command]]\nname = \"b\"\n\x01\x02 not toml at all\n[other]\nx = 1\n[[command]]\nname = \"c\"\nline = \"echo c\"\n";
+    fx.config(junk);
+    let mut o = fx.launch("a", 100, 30);
+    let t = o.wait_for("ignored");
+    assert!(t.contains("▸ a") && t.contains("echo c") && !t.contains("did not start"), "{t}");
+    o.send(DOWN);
+    o.send(b"\r");
+    let runs = fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic echo c | "), "{runs:?}");
+    assert_eq!(std::fs::read_to_string(fx.dir.join("commands.toml.bak")).unwrap(), junk, "the old file is kept before it is rewritten");
+    let _ = o.child.kill();
+    // an unreadable file (a directory in its place) and non-UTF8 bytes
+    let fx2 = Fx::new("garbage2");
+    std::fs::write(fx2.cfg(), [0xffu8, 0xfe, 0, 1, b'=', b'[', b'[']).unwrap();
+    let mut o = fx2.launch("a", 100, 30);
+    o.wait_for("ignored");
+    let _ = o.child.kill();
+    let fx3 = Fx::new("garbage3");
+    std::fs::create_dir(fx3.cfg()).unwrap();
+    let mut o = fx3.launch("a", 100, 30);
+    o.wait_for("cannot read");
+    assert!(o.text().contains("▸ claude"), "the default entry is still there:\n{}", o.text());
+    let _ = o.child.kill();
+}
+
+/// The folder of the commands file comes from MASTER_AGENT_CONFIG, else XDG_CONFIG_HOME, else ~/.config; nothing lands in ~/.claude.
+#[test]
+fn ui_home_commands_file_follows_xdg_config_home() {
+    let fx = Fx::new("xdg");
+    let xdg = fx.dir.join("xdg");
+    let path = format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap());
+    let shell = fx.dir.join("myshell").display().to_string();
+    let xdg_s = xdg.display().to_string();
+    // launch_with sets MASTER_AGENT_CONFIG; an empty value falls through to XDG_CONFIG_HOME
+    let mut o = Outer::launch_with("home-xdg", 100, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", ""), ("XDG_CONFIG_HOME", &xdg_s)], false);
+    o.wait_for(HOME);
+    o.send(b"\x0e");
+    o.send(b"w\tcc\r");
+    o.wait_for("saved w");
+    let f = std::fs::read_to_string(xdg.join("master-agent/commands.toml")).unwrap();
+    assert!(f.contains("name = \"w\"") && f.contains("line = \"cc\""), "{f}");
+    let _ = o.child.kill();
+}
+
+/// ctrl+q (and the Quit row) end the window; ctrl+c does not.
+#[test]
+fn ui_home_quit_ends_the_window() {
+    let fx = Fx::new("quit");
+    let mut o = fx.launch("a", 100, 30);
+    o.send(b"\x03");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(o.exited(0).is_none() && o.text().contains("Quit"), "ctrl+c does not quit the home screen");
+    o.send(b"\x11");
+    assert_eq!(o.exited(10), Some(0), "ctrl+q ends master-agent; stderr: {}", std::fs::read_to_string(o.dir.join("stderr.txt")).unwrap_or_default());
+    assert!(!fx.cfg().exists());
+    let mut o = fx.launch("b", 100, 30);
+    o.send(UP); // from the first row up wraps to Quit
+    o.wait_for("▸ Quit");
+    o.send(b"\r");
+    assert_eq!(o.exited(10), Some(0), "Enter on Quit ends master-agent");
+}
+
+/// Resizes (down to nothing) and stray keys never break the home screen; at the end it is still the home screen, not the fallback prompt.
+#[test]
+fn ui_home_resize_and_key_storm_never_breaks_it() {
+    let fx = Fx::new("storm");
+    fx.config(THREE);
+    let mut o = fx.launch("a", 100, 30);
+    for (c, r) in [(60u16, 20u16), (59, 20), (40, 15), (30, 9), (20, 6), (12, 4), (6, 3), (100, 30), (60, 8), (45, 30), (100, 30)] {
+        o.resize(c, r);
+        std::thread::sleep(Duration::from_millis(120));
+        o.send(b"jkjk\x1b[A\x1b[B");
+        o.send(&mouse(65, 2, 2, true));
+        o.send(&mouse(64, 2, 2, true));
+        assert!(o.exited(0).is_none(), "exited at {c}x{r}");
+    }
+    o.send(b"\x0e");
+    o.wait_for("New command");
+    // (each size is given a moment: the window repaints on the size it sees, so two resizes within one frame can leave stale cells of
+    // the outer window itself, not of the home screen)
+    o.resize(30, 9); // a form on a small pane
+    std::thread::sleep(Duration::from_millis(300));
+    o.send(b"a long name that does not fit in the field at all\t");
+    std::thread::sleep(Duration::from_millis(300));
+    o.resize(100, 30);
+    std::thread::sleep(Duration::from_millis(300));
+    o.send(ESC);
+    o.wait("home again", |t| t.contains(HOME));
+    let t = still(&o);
+    assert!(!t.contains("did not start"), "{t}");
+    let mut fresh = fx.launch("fresh", 100, 30);
+    assert_eq!(t.lines().skip(1).collect::<Vec<_>>(), still(&fresh).lines().skip(1).collect::<Vec<_>>(), "after the storm the screen is the one a fresh start shows (no stale cells)");
+    let _ = fresh.child.kill();
+    assert!(fx.runs().is_empty());
+    let _ = o.child.kill();
+}
+
+/// Many commands in a short pane: the selected row is always on screen and the three fixed rows can be reached.
+#[test]
+fn ui_home_long_menu_scrolls_in_a_short_pane() {
+    let fx = Fx::new("long");
+    let mut c = String::new();
+    for i in 1..=14 {
+        c += &format!("[[command]]\nname = \"agent-{i:02}\"\nline = \"echo {i}\"\n\n");
+    }
+    fx.config(&c);
+    let mut o = fx.launch_wait("a", 60, 14, "master-agent");
+    for i in 1..=16 {
+        o.send(DOWN);
+        std::thread::sleep(Duration::from_millis(120));
+        let t = o.text();
+        let want = if i <= 13 { format!("▸ agent-{:02}", i + 1) } else { ["▸ New command…", "▸ Run a one-off command…", "▸ Quit"][i - 14].to_string() };
+        assert!(t.contains(&want), "after {i} downs {want:?} is the selected row:\n{t}");
+    }
+    let _ = o.child.kill();
+}
+
+/// -- <cmd> still starts the command directly: no home screen, no commands file.
+#[test]
+fn ui_dash_dash_command_skips_the_home_screen() {
+    let mut o = Outer::launch("dashdash", 100, 30, &[]);
+    o.wait_for("Claude Code");
+    o.wait("idle", |t| t.contains("○ master"));
+    let t = o.text();
+    assert!(!t.contains(HOME) && !t.contains("Run a one-off command") && !t.contains("no claude"), "{t}");
+    assert!(!o.dir.join("commands.toml").exists());
+    let _ = o.child.kill();
+}
+
+/// The claude that a home command starts (a child of the shell) reports to the pane like a spawned one: hooks reach it through the
+/// shim, its status follows, and back at the home screen the pane is "no claude" again.
+#[test]
+fn ui_home_claude_gets_hooks_then_home_is_no_claude_again() {
+    let fx = Fx::new("hooked");
     // an interactive shell stand-in that runs the command line like a shell would (PATH lookup finds the window's claude shim first)
-    stub(fx.join("myshell"), "#!/bin/sh\nexec sh -c \"$2\"\n".into());
-    let shell = fx.join("myshell").display().to_string();
-    let path = format!("/tmp/ma-ui-hooked:{}", std::env::var("PATH").unwrap()); // launch_with puts the fake-claude `claude` wrapper there
-    let mut o = Outer::launch_with("hooked", 120, 30, &[("PATH", &path), ("SHELL", &shell)], false);
-    o.wait_for(ASK);
+    stub(fx.dir.join("myshell"), "#!/bin/sh\nexec sh -c \"$2\"\n".into());
+    let shell = fx.dir.join("myshell").display().to_string();
+    let path = format!("/tmp/ma-ui-hooked:{}", std::env::var("PATH").unwrap()); // launch_with puts the fake-claude wrapper there
+    let cfg = fx.cfg().display().to_string();
+    let mut o = Outer::launch_with("hooked", 120, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg)], false);
+    o.wait_for(HOME);
     let mut c = o.ctl();
     let state = |c: &mut Ctl| c.call(json!({"op": "list"}))["panes"][0].clone();
-    o.send(b"claude\r");
+    o.send(b"\r");
     o.wait_for("Claude Code");
     o.wait("idle once its input box shows", |t| t.contains("○ master"));
     o.send(b"hello\r");
@@ -927,9 +1288,41 @@ fn ui_typed_claude_gets_hooks_then_prompt_is_no_claude_again() {
     assert!(s["session_id"].is_string(), "{s}");
     o.wait("idle again after the turn", |t| t.contains("○ master"));
     o.send(b"/exit\r");
-    o.wait("prompt again", |t| t.contains("no claude") && t.contains(ASK));
+    o.wait("home again", |t| t.contains("no claude") && t.contains(HOME));
     let s = state(&mut c);
-    assert_eq!(s["ui"], "starting", "at the prompt the pane is no claude: {s}");
+    assert_eq!(s["ui"], "starting", "at the home screen the pane is no claude: {s}");
     assert_eq!(s["signals"]["s1_busy"], false, "{s}");
     let _ = o.child.kill();
 }
+
+fn cell_json(c: &vt100::Cell) -> Value {
+    let col = |c: vt100::Color| match c {
+        vt100::Color::Default => "d".to_string(),
+        vt100::Color::Idx(i) => format!("i{i}"),
+        vt100::Color::Rgb(r, g, b) => format!("r{r},{g},{b}"),
+    };
+    let f = |b: bool| if b { '1' } else { '0' };
+    json!([if c.contents().is_empty() { " ".to_string() } else { c.contents().to_string() }, col(c.fgcolor()), col(c.bgcolor()),
+        format!("{}{}{}{}{}", f(c.bold()), f(c.dim()), f(c.italic()), f(c.underline()), f(c.inverse()))])
+}
+
+/// Evidence, not a check: the 100x30 home screen as a cell grid (docs/home/home-100x30.json), rendered to a PNG by tools/render_grid.py.
+/// cargo test -p master-agent --test ui -- --ignored ui_home_dump_grid
+#[test]
+#[ignore]
+fn ui_home_dump_grid() {
+    let fx = Fx::new("dump");
+    fx.config(THREE);
+    let mut o = fx.launch("a", 100, 30);
+    still(&o);
+    let cells: Vec<Vec<Value>> = {
+        let t = o.term.lock().unwrap();
+        let s = t.screen();
+        (0..30u16).map(|y| (0..100u16).map(|x| cell_json(s.cell(y, x).unwrap())).collect()).collect()
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/home");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("home-100x30.json"), json!({"theme": "iterm2-dark", "cells": cells}).to_string()).unwrap();
+    let _ = o.child.kill();
+}
+
