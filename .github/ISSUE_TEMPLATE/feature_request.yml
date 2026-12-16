@@ -1,0 +1,22 @@
+name: Feature request
+description: An idea or a missing capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do
+      description: The situation first, the solution second.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today instead
+  - type: markdown
+    attributes:
+      value: Linux, Windows and other coding agents are on the [roadmap](https://github.com/trmquang93/master-agent/blob/main/docs/ROADMAP.md); no need to request them again.

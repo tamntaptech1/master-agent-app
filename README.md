@@ -1,39 +1,113 @@
-# master-agent
+# Master Agent
 
-A terminal window that hosts one master claude session and its worker sessions side by side, in any terminal. The master starts, steers and stops workers through MCP tools the window provides; the workers are ordinary claude sessions in their own panes. The app manages sessions only: how you plan, approve or verify work stays in your own `CLAUDE.md` and skills.
+**One Claude Code session that starts, steers and stops a team of other Claude Code sessions, all live in one terminal window.**
+
+![Master Agent: a master session and its workers in a grid of live panes](docs/assets/demo.gif)
+
+<p align="center"><img src="docs/assets/social-preview.png" alt="Master Agent" width="640"></p>
+
+## What it is
+
+Master Agent is a terminal app (Rust, one binary named `master-agent`). It hosts:
+
+- **one master** `claude` session: the one you talk to;
+- **worker** `claude` sessions, each in its own pane and folder, started by the master with a brief;
+- a **grid / rail TUI** that shows every worker live (a grid of panes, or one large pane with the others as cards);
+- **MCP tools** the window gives the master (`worker_start`, `worker_send`, `worker_read`, `worker_stop`, `worker_view`, `memory`, `items`, `focus`, `events`, `notify_user`, ...) and two tools it gives workers (`report`, `ask_master`). Reference: [docs/p6/tools.md](docs/p6/tools.md).
+
+Workers are ordinary Claude Code sessions: you can click into any pane and type. The app only manages sessions; how you plan, approve or verify work stays in your own `CLAUDE.md` and skills.
+
+## Requirements
+
+- macOS (Linux and Windows: see the [roadmap](docs/ROADMAP.md))
+- the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI (`claude`), logged in; developed against 2.1.x
+- a [Rust toolchain](https://rustup.rs) to build
+- any terminal (tested: iTerm2, Terminal.app, Ghostty). No tmux, no Python.
 
 ## Install
 
-One binary. No skill folder, python, tmux or iTerm needed, and nothing is written to `~/.claude`.
+From Git:
 
+```sh
+cargo install --git https://github.com/trmquang93/master-agent master-agent
 ```
+
+From source:
+
+```sh
+git clone https://github.com/trmquang93/master-agent
+cd master-agent
 cargo build --release
-install -m 755 target/release/master-agent ~/.local/bin/     # any directory on PATH; install, not cp: a cp over the running binary kills the re-exec of Restart (exit 137)
+install -m 755 target/release/master-agent ~/.local/bin/   # any directory on PATH
 ```
 
-## Use
+Use `install`, not `cp`: a `cp` over the running binary kills the re-exec of Restart.
 
-```
+Homebrew: `brew install trmquang93/tap/master-agent` (coming soon).
+
+## Quick start
+
+```sh
 cd your-project
-master-agent                  # opens the window, starts the daemon if needed; detach with Ctrl-] d
-master-agent attach           # come back to the same window later
+master-agent                  # opens the window, starts the daemon if needed
 ```
 
-Workers show as a grid of live panes (more than fit: the rest are cards under the grid, click one to bring it up). `Ctrl-] l` or the `[ grid ]` chip at the bottom right switches to one large pane with the others as cards; the choice is kept in `~/.config/master-agent/ui.toml`. See [docs/grid/README.md](docs/grid/README.md).
+1. Pick a saved start command on the home screen (for example `claude`, or `CLAUDE_CONFIG_DIR=~/.claude-work claude`), or pass one: `master-agent -- claude --model opus`.
+2. Ask the master for work: *"start two workers: one writes the parser tests in `./parser`, one reviews `./cli`"*.
+3. Watch the workers in the grid. Results come back to the master as events; you stay in one place.
 
-In the window (prefix `Ctrl-]`, then):
+Detach with `Ctrl-] d` (the panes keep running) and come back with `master-agent attach`.
 
-- `q` then `y`: quit. Ends the master and every worker; worker sessions stay on disk (`worker_start` with `resume` continues them).
-- `R` then `y`: restart. Ends every pane and runs the same binary again in the same terminal: the master resumes its session (`--resume`), the workers it took along resume theirs. Details: [docs/restart/README.md](docs/restart/README.md).
-- `d`: detach (`attach` mode): the panes keep running.
+If the master shows no tools (status bar `MCP ✗`), run `master-agent doctor`: it says why.
 
-Start your own `claude` (any alias or flags) in the master pane. The window's `claude` shim adds the `master` MCP server, so the master sees the tools in [docs/p6/tools.md](docs/p6/tools.md) and the instructions in [instructions.md](instructions.md). A master started outside the window has no tools.
+## Key bindings
 
-If the tools do not show up (status bar `MCP ✗`), run `master-agent doctor`: it says why (for example an alias that calls claude by absolute path and bypasses the shim). The window puts its shim first on PATH again right before your command runs, so a shell rc that prepends its own `claude` directory (zsh, bash, sh, dash, ksh, fish) does not bypass it; an alias, function or script that names claude by absolute path still does.
+Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 
-## Docs
+| Key | Does |
+| --- | --- |
+| `Tab` / `o` | next pane |
+| `1`-`9` | pane by number (1 = master) |
+| `z` | fullscreen the focused pane (again: back); a click on `[ full ]` in a pane header does the same |
+| `l` | switch grid / rail (or click the `[ grid ]` / `[ rail ]` chip, bottom right) |
+| `c` | show / hide the worker column |
+| `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
+| `t` | clean transcript of the focused session |
+| `d` | detach (attach mode) |
+| `R`, then `y` | restart the app: same binary again, master and workers resume their sessions |
+| `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
+| `?` | help |
 
-- [docs/restart/README.md](docs/restart/README.md): quit and restart from inside the window
-- [docs/p6/README.md](docs/p6/README.md): the MCP tools: pass condition and tests
-- [docs/p6/tools.md](docs/p6/tools.md): tool reference, generated from the code
-- [instructions.md](instructions.md): the text the master receives (<= 3 KB)
+Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. Under 100 columns the window becomes a tab bar.
+
+## How it works
+
+1. `master-agent` runs a daemon that owns the pseudo-terminals of every pane and a control socket (`/tmp/master-agent-<uid>/`).
+2. The master pane runs your own `claude` command through a shim on `PATH`; the shim adds an inline `--mcp-config` and `--settings` (hooks), so nothing is written to `~/.claude`.
+3. The MCP server (`master-agent mcp`) turns the master's tool calls into daemon requests: start a worker pane, type into it, read its screen or transcript (secrets redacted), stop it.
+4. Claude Code hooks (`master-agent hook <event>`) tell the daemon when a worker stops, asks or ends; that arrives at the master as a message starting with `[master-agent events`, which is data, never the user.
+5. Notes (focus, claims, open items, memory) are plain files under `.claude/session-bridge-notes` in the project, so a restart or a new master picks up where the last one stopped.
+
+More: [restart](docs/restart/README.md), [worker grid](docs/grid/README.md), [home screen](docs/home/README.md), [MCP tools](docs/p6/README.md), [the master's instructions](instructions.md).
+
+## FAQ
+
+**Does it change my Claude config?** No. It writes nothing to `~/.claude`. Its own files: `~/.config/master-agent/` (saved commands, layout), the socket directory, and the project notes in `<project>/.claude/session-bridge-notes`.
+
+**Which account do workers use?** The one of the master's `claude` (`CLAUDE_CONFIG_DIR`), also when it is set only by an alias.
+
+**Can the master edit my files?** By default yes: it is a normal Claude Code session. `master-agent --guard-master` (or `MASTER_AGENT_GUARD_MASTER=1`) denies the edit tools and Bash writes outside temp dirs and git writes, so it can only delegate.
+
+**Does it send data anywhere?** No. Master Agent makes no network calls; the `claude` sessions it hosts talk to Anthropic as they always do.
+
+**Does it work with Codex CLI, Gemini CLI, OpenCode, Aider?** Not yet; see the [roadmap](docs/ROADMAP.md).
+
+**Linux / Windows?** Not yet; see the [roadmap](docs/ROADMAP.md).
+
+**A pane shows a trust or permission dialog.** Answer it in the pane; the card of that worker says `asks you` while it waits.
+
+## Contributing, security, license
+
+[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · MIT, see [LICENSE](LICENSE).
+
+Master Agent is an independent project, not affiliated with or endorsed by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.

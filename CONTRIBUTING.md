@@ -1,0 +1,49 @@
+# Contributing
+
+Thanks for helping. Master Agent is a Rust workspace (`crates/*`); the binary is `crates/master-agent`.
+
+## Set up
+
+```sh
+git clone https://github.com/trmquang93/master-agent
+cd master-agent
+cargo build
+cargo test --workspace
+```
+
+Needs macOS, a Rust toolchain and, for the opt-in end-to-end tests only, a logged-in `claude` CLI. Everything else runs against the fake claude in `tests/` and `crates/*/tests/`.
+
+Two UI tests can fail under heavy CPU load (they time out on timing, not on logic); re-run them alone before reporting them.
+
+Some tests compare against the original Python implementation and skip themselves unless `MA_ORACLE_DIR` / `MA_SKILL_DIR` point at it. You do not need it.
+
+## Before you open a PR
+
+- `cargo build --workspace` and `cargo test --workspace` pass.
+- A bug fix comes with a test that fails without the fix. A UI change comes with a screen dump or snapshot (`crates/master-agent/tests/snapshots/`, `docs/`).
+- Keep the change small and in the style of the code around it. No drive-by refactors.
+- `instructions.md` is the text the master receives and has a size limit (3 KB); `docs/p6/tools.md` is generated from the code, `ma-docs` tests check both.
+- No personal data in commits, tests, fixtures or docs: no local paths (`/Users/<you>`), usernames, emails, tokens. Secret-shaped strings in tests must be made up.
+- Commit messages: a short line saying what changed and why.
+
+## Layout
+
+| Crate | Role |
+| --- | --- |
+| `ma-proto` | wire types, tool definitions |
+| `ma-core` | PTY panes, screen state, detection, control socket |
+| `ma-ui` | terminal UI (ratatui): layouts, cards, copy mode |
+| `ma-master` | the master and worker tools |
+| `ma-mcp` | stdio MCP server, claude argument injection, `doctor` |
+| `ma-notes` | focus, claims, items, memory as files |
+| `ma-guard` | redaction, `user_quote` gate, master guard |
+| `ma-docs` | instructions and tool reference checks |
+| `master-agent` | the binary: CLI, home screen, restart |
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for where help is most useful (Linux port, agent adapters).
+
+## Reporting bugs and ideas
+
+Use the issue templates. For security problems read [SECURITY.md](SECURITY.md) first.
+
+By contributing you agree that your work is released under the [MIT license](LICENSE).
