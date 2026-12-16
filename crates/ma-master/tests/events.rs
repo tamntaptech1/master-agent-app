@@ -78,7 +78,7 @@ fn a_draft_in_the_masters_input_box_holds_the_events_and_they_arrive_once_it_is_
     e.m.pane(e.master).unwrap().user_input(b"\x15"); // the user clears the draft (Ctrl-U)
     e.until("delivered after the draft is gone", || !envelopes(&e).is_empty());
     assert!(e.master_got()[0].starts_with(HEADER), "{:?}", e.master_got());
-    assert_eq!(e.events.pending_count(), 0);
+    e.until("recorded as delivered", || e.events.pending_count() == 0);
 }
 
 #[test]
@@ -215,6 +215,34 @@ fn notes_md_changes_are_memory_events_but_the_masters_own_write_is_not() {
     e.events.memory_self_write();
     std::thread::sleep(Duration::from_millis(900));
     assert_eq!(e.bus_lines().len(), 1, "{:?}", e.bus_lines());
+}
+
+#[test]
+fn the_pr_lane_reaches_the_master_as_one_envelope_with_the_tag_lines() {
+    let mut cfg = fast_cfg();
+    cfg.pr_every = Duration::from_millis(300);
+    cfg.pr.path = Some(format!("@ROOT/bin:{}", std::env::var("PATH").unwrap()));
+    let e = E::with(&[], &[], cfg);
+    let f = Fixture::at(e.root(), "github.com", None);
+    let mut p7 = pr(7, "fix login", "feat-a", "aaaa1111aaaa1111", "OPEN");
+    p7["statusCheckRollup"] = json!([{"name": "build", "conclusion": "FAILURE"}]);
+    p7["mergeable"] = json!("CONFLICTING");
+    let mut p9 = pr(9, "docs", "feat-c", "cccc", "MERGED");
+    p9["mergeCommit"] = json!({"oid": "cccc3333cccc3333"});
+    f.set_prs("gh", json!([p7, p9]));
+    e.events.start();
+    e.until("the PR lane's message", || envelopes(&e).iter().any(|t| t.contains("CI_RED\t#7 fix login")));
+    std::thread::sleep(Duration::from_secs(1));
+    let got = envelopes(&e);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let lines: Vec<&str> = got[0].lines().collect();
+    assert_eq!(lines[0], HEADER);
+    assert!(lines[1].starts_with("CONFLICT\t#7 fix login\tworker=api head aaaa1111 | "), "{}", got[0]);
+    assert!(lines[2].starts_with("CI_RED\t#7 fix login\tworker=api head aaaa1111 | ") && lines[2].ends_with("\\nbuild"), "{}", got[0]);
+    assert!(got[0].contains("MERGED\t#9 docs\tcccc3333 | no deploy expected | worker=docs"), "{}", got[0]);
+    assert!(got[0].contains("\ndo CI_RED: "));
+    assert_eq!(f.calls().len() >= 2, true, "polled again, said nothing new: {:?}", f.calls().len());
+    assert_eq!(e.master_got().iter().filter(|t| t.contains("CI_RED")).count(), 1);
 }
 
 #[test]

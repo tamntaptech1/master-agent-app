@@ -95,6 +95,10 @@ impl E {
         for (k, v) in worker_extra {
             worker_env.insert((*k).into(), (*v).into());
         }
+        let mut cfg = cfg;
+        if let Some(p) = cfg.pr.path.as_mut() {
+            *p = p.replace("@ROOT", &root.display().to_string());
+        }
         let events = EventsLayer::new(m.clone(), notes.clone());
         let slot: Arc<Mutex<Option<WorkerLayer>>> = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
@@ -217,7 +221,8 @@ pub fn sh(dir: &Path, cmd: &str) -> String {
 }
 
 pub struct Fixture {
-    pub dir: tempfile::TempDir,
+    pub root: PathBuf,
+    _dir: Option<tempfile::TempDir>,
     pub repo: PathBuf,
     pub notes: PathBuf,
     pub bin: PathBuf,
@@ -231,6 +236,11 @@ impl Fixture {
     pub fn new(host: &str) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
+        Fixture::at(root, host, Some(dir))
+    }
+
+    /// The same inside an existing folder (the E harness's root: its repo/ and notes are the ones the events layer reads).
+    pub fn at(root: PathBuf, host: &str, dir: Option<tempfile::TempDir>) -> Fixture {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, "git init -q -b main && git config user.email a@b.c && git config user.name n && echo a > f.txt && git add f.txt && git commit -q -m init");
@@ -245,13 +255,13 @@ impl Fixture {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let notes = repo.join(".claude/session-bridge-notes");
-        let f = Fixture { dir, repo, notes, bin, data };
+        let f = Fixture { root, _dir: dir, repo, notes, bin, data };
         f.write_notes();
         f
     }
 
     pub fn root(&self) -> PathBuf {
-        std::fs::canonicalize(self.dir.path()).unwrap()
+        self.root.clone()
     }
 
     fn write_notes(&self) {

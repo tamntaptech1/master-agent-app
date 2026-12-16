@@ -142,7 +142,7 @@ fn parse_remote(url: &str) -> Option<(String, String, Option<u16>, String)> {
         port = pt;
         path = p.to_string();
     } else {
-        let re = Regex::new(r"^(?:[^@/s]+@)?([^:/s]+):(.+)$").unwrap();
+        let re = Regex::new(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$").unwrap();
         let c = re.captures(url)?;
         if c[2].starts_with("//") {
             return None;
@@ -371,7 +371,7 @@ impl PrLane {
 }
 
 fn due_ok(d: &str) -> bool {
-    Regex::new(r"^d{4}-d{2}-d{2}( d{2}:d{2})?$").unwrap().is_match(d)
+    Regex::new(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$").unwrap().is_match(d)
 }
 
 impl<'a> Run<'a> {
