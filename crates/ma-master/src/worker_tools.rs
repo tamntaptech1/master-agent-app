@@ -870,8 +870,8 @@ impl Inner {
         let Ok(meta) = update_meta(&d, &[("job_done", json!(true))]) else { return };
         self.events.job_report(name, &redact(&result.0), result.1);
         if !truthy(&meta["job_keep"]) {
-            self.kill_pane(&meta);
             let _ = update_meta(&d, &[("stopped", json!(true))]);
+            self.kill_pane(&meta);
             let ctx = CallCtx { role: ma_proto::tool::Role::Master, pane: self.m.master.load(std::sync::atomic::Ordering::SeqCst) };
             self.disown(&ctx, &mut Out::new(self.cfg.words), &meta);
         }

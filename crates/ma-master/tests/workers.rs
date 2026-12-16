@@ -98,16 +98,16 @@ fn send_refusals_never_type_and_queue_and_force_are_the_ways_through() {
     assert!(h.refused("worker_send", json!({"name": "api", "text": "/clear"})).contains("would run a slash command"));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "!ls"})).contains("ERROR\t"));
     assert!(h.ok("worker_send", json!({"name": "api", "text": "see /etc/hosts"})).contains(&"SENT\tapi".to_string()), "a slash inside is just text");
-    assert_eq!(h.typed().last().unwrap(), "see /etc/hosts");
+    h.until("typed", || h.typed().last().map_or(false, |t| t == "see /etc/hosts"));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "z"})).contains("busy"));
     h.ok("worker_send", json!({"name": "api", "text": "queued", "queue": true}));
-    assert_eq!(h.typed().last().unwrap(), "queued");
+    h.until("queued was submitted", || h.typed().last().map_or(false, |t| t == "queued"));
     // force needs the user's words, and the gate decides whether they are
     h.settle("api");
     assert!(h.refused("worker_send", json!({"name": "api", "text": "/compact", "force": true})).contains("force needs user_quote"));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "/compact", "force": true, "user_quote": "nope"})).contains("user_quote refused"));
     assert!(h.ok("worker_send", json!({"name": "api", "text": "/compact", "force": true, "user_quote": "GO: send /compact"})).contains(&"SENT\tapi".to_string()));
-    assert_eq!(h.typed().last().unwrap(), "/compact");
+    h.until("/compact was submitted", || h.typed().last().map_or(false, |t| t == "/compact"));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "  "})).contains("empty message"));
 }
 
@@ -263,7 +263,7 @@ fn a_job_reports_when_its_turn_ends_and_is_then_stopped_unless_kept() {
     h.until("the report", || !h.rec.jobs.lock().unwrap().is_empty());
     assert_eq!(h.rec.jobs.lock().unwrap()[0], ("api".to_string(), "all done".to_string(), false));
     h.until("the pane is stopped", || h.m.pane(h.pane("api")).is_err());
-    assert_eq!(h.meta("api")["stopped"], true);
+    h.until("marked stopped", || h.meta("api")["stopped"] == true);
     h.until("disowned", || h.notes.workers_of(FOCUS).is_empty());
     assert!(h.notes.inbox().is_empty());
     let _ = sid;
