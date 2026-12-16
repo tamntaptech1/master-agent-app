@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Stand-in for the interactive claude TUI, built from the real 2.1.348 screens captured in P0 (fixtures/screens).
+Bracketed paste on; a "❯<NBSP>" input box (dim placeholder when empty, cursor after the draft); Enter submits;
+"esc to interrupt" in the bottom line while it works; Esc interrupts WITHOUT a Stop hook (as the real one);
+/exit quits. Everything is logged so tests can check what really arrived.
+
+Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbytes": N}
+     FAKE_RAW        every byte read from stdin, appended (proves nothing was typed into a dialog)
+     FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (asks before answering)
+     FAKE_WORK_S     seconds a turn takes (default 1)
+     FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
+     FAKE_HOOKS=1    run the hooks of the --settings JSON argument like claude does (stdin JSON payload)
+     FAKE_TRANSCRIPT a file that grows on every submit (the transcript)
+     FAKE_EXIT_CODE  status of /exit (default 0)"""
+import fcntl
+import json
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+fd = sys.stdin.fileno()
+tty.setraw(fd)
+MODE = os.environ.get("FAKE_MODE", "idle")
+WORK = float(os.environ.get("FAKE_WORK_S", "1"))
+SID = "00000000-0000-4000-8000-%012d" % os.getpid()
+NBSP = " "
+HOOKS = {}
+if os.environ.get("FAKE_HOOKS") and "--settings" in sys.argv:
+    HOOKS = json.loads(sys.argv[sys.argv.index("--settings") + 1]).get("hooks", {})
+
+
+def size():
+    r, c, _, _ = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+    return r or 24, c or 80
+
+
+def hook(event, **extra):
+    for group in HOOKS.get(event, []):
+        for h in group.get("hooks", []):
+            p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            payload = {"session_id": SID, "transcript_path": os.environ.get("FAKE_TRANSCRIPT", ""), "cwd": os.getcwd(),
+                       "hook_event_name": event, **extra}
+            try:
+                p.stdin.write(json.dumps(payload).encode())
+                p.stdin.close()
+            except OSError:
+                pass
+
+
+def log_raw(data):
+    if os.environ.get("FAKE_RAW"):
+        with open(os.environ["FAKE_RAW"], "ab") as f:
+            f.write(data)
+
+
+state = {"mode": "trust" if MODE == "trust" else "idle", "choice": 0, "busy_until": 0.0, "last": [], "note": "", "dirty": True}
+draft = b""
+
+
+def draw():
+    rows, cols = size()
+    out = ["\x1b[?2026h\x1b[2J"]
+
+    def put(r, text, sgr=""):
+        if 1 <= r <= rows:
+            out.append("\x1b[%d;1H%s%s\x1b[0m" % (r, sgr, text[: max(cols - 1, 1)]))
+
+    if state["mode"] == "trust":
+        put(1, "─" * cols)
+        put(2, " Accessing workspace:")
+        put(4, " " + os.getcwd())
+        put(6, " Quick safety check: Is this a project you created or one you trust?")
+        put(8, " Claude Code'll be able to read, edit, and execute files here.")
+        put(10, " " + ("❯ " if state["choice"] == 0 else "  ") + "No, exit")
+        put(11, " " + ("❯ " if state["choice"] == 1 else "  ") + "Yes, I trust this folder")
+        put(13, " enter to confirm · esc to cancel")
+        out.append("\x1b[?2026l")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        return
+    put(1, " ▐▛███▛█   Claude Code v2.1.348 (fake)")
+    put(2, "▝▜██████▀  Sonnet 5.5 with high effort")
+    put(3, " ▝▝   ▝▝   " + os.getcwd())
+    r = 5
+    for line in state["last"]:
+        put(r, line)
+        r += 1
+    text = draft.decode("utf-8", "replace")
+    if len(draft) > 2000:
+        shown = ["[Pasted text +%d lines]" % (text.count("\r") + text.count("\n") + 1)]
+    else:
+        shown = text.replace("\r", "\n").split("\n")
+    n = len(shown)
+    top = rows - (n + 5)
+    busy = time.time() < state["busy_until"]
+    if busy:
+        put(top - 1, "✶ Working… (3s · esc to interrupt)")
+    elif state["note"]:
+        put(top - 1, state["note"], "\x1b[2m")
+    put(top, "─" * cols)
+    for i, l in enumerate(shown):
+        if i == 0 and not draft:
+            put(top + 1, "❯" + NBSP, "")
+            out.append('\x1b[2mTry "edit <filepath> to…"\x1b[0m')
+        else:
+            put(top + 1 + i, ("❯" + NBSP if i == 0 else "  ") + l)
+    put(top + n + 1, "─" * cols)
+    put(top + n + 2, "  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high")
+    put(top + n + 3, "  v2.1.348  ◇ Concise")
+    put(top + n + 4, "  ⏵⏵ bypass permissions on (shift+tab to cycle)" + (" · esc to interrupt" if busy else "") + " · ← for agents")
+    if draft:
+        out.append("\x1b[%d;%dH" % (top + n, 3 + len(shown[-1])))
+    else:
+        out.append("\x1b[%d;3H" % (top + 1))
+    out.append("\x1b[?2026l")
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def submit():
+    global draft
+    raw = draft
+    draft = b""
+    text = raw.decode("utf-8", "replace").replace("\r", "\n")
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"text": text, "nbytes": len(raw)}, ensure_ascii=False) + "\n")
+    if os.environ.get("FAKE_TRANSCRIPT"):
+        with open(os.environ["FAKE_TRANSCRIPT"], "a") as f:
+            f.write(json.dumps({"type": "user", "len": len(raw)}) + "\n")
+    if text.strip() == "/exit":
+        hook("SessionEnd")
+        sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))
+    hook("UserPromptSubmit", prompt=text[:50])
+    state["last"] = ["❯ " + text.split("\n")[0][:80]]
+    state["busy_until"] = time.time() + WORK
+    state["pending_answer"] = len(text.split("\n"))
+    state["note"] = ""
+
+
+def finish_turn():
+    state["busy_until"] = 0.0
+    state["last"].append("⏺ answered %d lines" % state.pop("pending_answer", 1))
+    hook("Stop")
+
+
+def on_bytes(data, final=False):
+    global draft
+    if data:
+        log_raw(data)
+    pending = state.setdefault("pending_in", b"") + data
+    state["pending_in"] = b""
+    while pending:
+        if pending.startswith(b"\x1b[200~"):
+            state["pasting"], pending = True, pending[6:]
+        elif pending.startswith(b"\x1b[201~"):
+            state["pasting"], pending = False, pending[6:]
+        elif not final and any(m.startswith(pending) for m in (b"\x1b[200~", b"\x1b[201~", b"\x1b[B", b"\x1b[A")) and len(pending) < 6:
+            state["pending_in"] = pending
+            break
+        elif pending.startswith(b"\x1b[B") or pending.startswith(b"\x1b[A"):
+            if state["mode"] == "trust":
+                state["choice"] = 1 if pending[2:3] == b"B" else 0
+            pending = pending[3:]
+        else:
+            ch, pending = pending[:1], pending[1:]
+            pasting = state.get("pasting")
+            if state["mode"] == "trust":
+                if ch == b"\r" and not pasting:
+                    if state["choice"] == 0:
+                        sys.exit(1)
+                    state["mode"] = "idle"
+                    hook("SessionStart", source="startup")
+                continue
+            busy = time.time() < state["busy_until"]
+            if ch == b"\x1b" and not pasting:
+                if busy:  # the real claude sends no Stop when interrupted (P0)
+                    state["busy_until"] = 0.0
+                    state["last"].append("⎿  Interrupted · What should Claude do instead?")
+                continue
+            if ch in (b"\r", b"\n") and not pasting:
+                if draft.strip():
+                    submit()
+            elif ch == b"\x15" and not pasting:
+                draft = b""
+            elif pasting and ch == b"\r":
+                draft += b"\r"
+            else:
+                draft += ch
+    state["dirty"] = True
+
+
+signal.signal(signal.SIGWINCH, lambda *a: state.__setitem__("dirty", True))
+if os.environ.get("FAKE_QUERIES"):
+    sys.stdout.write("\x1b[c\x1b[>0q\x1b[?u\x1b[6n")
+sys.stdout.write("\x1b[?2004h")
+if MODE != "trust":
+    hook("SessionStart", source="startup")
+draw()
+while True:
+    timeout = 0.05
+    try:
+        ready, _, _ = select.select([fd], [], [], timeout)
+    except InterruptedError:
+        ready = []
+    if ready:
+        data = os.read(fd, 65536)
+        if not data:
+            break
+        on_bytes(data)
+    elif state.get("pending_in"):  # a lone ESC: no more bytes came
+        on_bytes(b"", final=True)
+    if state["busy_until"] and time.time() >= state["busy_until"]:
+        finish_turn()
+        state["dirty"] = True
+    if state["dirty"]:
+        state["dirty"] = False
+        draw()

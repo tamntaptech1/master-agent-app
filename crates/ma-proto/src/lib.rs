@@ -1,0 +1,134 @@
+//! Wire types of the master-agent control socket: JSON lines, one request per line, one reply per request.
+//! Request: {"id":N,"op":"...",...}  Reply: {"id":N,"ok":true,...} | {"id":N,"ok":false,"error":"text","code":"..."}
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub const PROTO: u32 = 1;
+
+/// Error codes (the "code" field of a failed reply). Python maps them to its ERROR texts.
+pub mod code {
+    pub const BAD_REQUEST: &str = "bad_request";
+    pub const UNAUTHORIZED: &str = "unauthorized";
+    pub const PROTO_MISMATCH: &str = "proto_mismatch";
+    pub const NO_PANE: &str = "no_pane";
+    pub const DEAD: &str = "dead";
+    pub const DIALOG: &str = "dialog";
+    pub const BUSY: &str = "busy";
+    pub const DRAFT: &str = "draft";
+    pub const NOT_SUBMITTED: &str = "not_submitted";
+    pub const NO_HOLD: &str = "no_hold";
+    pub const SPAWN_FAILED: &str = "spawn_failed";
+    pub const INTERNAL: &str = "internal";
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Envelope {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(flatten)]
+    pub req: Request,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SpawnReq {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub cwd: String,
+    /// The complete environment of the child (Python scrubs it); the server only adds TERM and its own variables.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub rows: Option<u16>,
+    pub cols: Option<u16>,
+    /// Run when the child exits; "{status}" in an argument is replaced by the exit status.
+    pub on_exit: Option<Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Hello { proto: u32, token: Option<String> },
+    Spawn(SpawnReq),
+    Respawn { pane: u32, argv: Vec<String>, env: Option<BTreeMap<String, String>>, cwd: Option<String> },
+    State { pane: u32 },
+    List {},
+    Send {
+        pane: u32,
+        msg_id: Option<String>,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        queue: bool,
+        #[serde(default)]
+        force: bool,
+        /// Type the text held by `hold` instead of `text`.
+        #[serde(default)]
+        buffered: bool,
+    },
+    Hold { pane: u32, text: String },
+    Screen {
+        pane: u32,
+        #[serde(default = "default_lines")]
+        lines: usize,
+        #[serde(default)]
+        scrollback: bool,
+    },
+    Kill {
+        pane: u32,
+        #[serde(default = "yes")]
+        remove: bool,
+        #[serde(default)]
+        drop_hold: bool,
+    },
+    /// UI: show/hide the worker column, focus, zoom (answered by the UI process; the headless server says unsupported).
+    Layout { action: String, pane: Option<u32> },
+    Notify { pane: Option<u32>, text: String, #[serde(default)] level: String },
+    /// From `master-agent hook <event>` (run by claude): no token needed, the pane id says which pane.
+    Hook { pane: u32, event: String, #[serde(default)] payload: Value },
+}
+
+fn default_lines() -> usize {
+    60
+}
+fn yes() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Proc {
+    Alive,
+    Dead,
+    Gone,
+}
+
+/// What the pane's UI shows (see the detector for the precedence).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ui {
+    /// no input box yet (starting up, or the screen is not recognised)
+    Starting,
+    Idle,
+    Busy,
+    /// the folder-trust question: the tool never answers it
+    Trust,
+    /// any other dialog the tool never answers (bypass notice, ...)
+    Dialog,
+    /// a tool-permission question
+    Permission,
+    /// "Another Claude session sent a message" style hold
+    Held,
+}
+
+pub fn ok(id: &Value, mut fields: Value) -> Value {
+    if let Value::Object(m) = &mut fields {
+        m.insert("id".into(), id.clone());
+        m.insert("ok".into(), Value::Bool(true));
+        return fields;
+    }
+    json!({"id": id, "ok": true})
+}
+
+pub fn err(id: &Value, code: &str, msg: impl std::fmt::Display) -> Value {
+    json!({"id": id, "ok": false, "error": msg.to_string(), "code": code})
+}
