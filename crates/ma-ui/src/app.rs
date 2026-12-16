@@ -873,7 +873,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
     let mut last_draw = Instant::now() - frame_gap;
     let mut dirty = true;
     let mut last_tick = Instant::now();
-    while !app.quit && !STOP.load(Ordering::SeqCst) {
+    while !app.quit && !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
         let wait = if dirty { frame_gap.saturating_sub(last_draw.elapsed()) } else if app.pending.is_empty() { Duration::from_millis(100) } else { Duration::from_millis(25) };
         select! {
             recv(in_rx) -> ev => { if let Ok(ev) = ev { app.on_event(ev); dirty = true; } else { break; } }

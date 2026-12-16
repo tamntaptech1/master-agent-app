@@ -172,6 +172,11 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
                     };
                     remote.layout_reply(rid, r);
                 }
+                "quit" => {
+                    // the daemon was told to end (the home screen's Quit): the window ends with it, it is not a lost connection
+                    m2.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
                 "bye" => {
                     why = v["reason"].as_str().unwrap_or("detached by the daemon").to_string();
                     break;
