@@ -1,11 +1,11 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: "norm(&t).replace(&format!(\"/private{}\", o.dir.display()), \"<dir>\")"
+expression: "dir_placeholder(&o, norm(&t))"
 ---
  ○ master  idle Ns                                                                                            │ ○ ana  idle Ns
  ▐▛███▛█   Claude Code v2.1.348 (fake)                                                                        │ ▐▛███▛█   Claude Code v2.1.348 (fake)
 ▝▜██████▀  Sonnet 5.5 with high effort                                                                        │▝▜██████▀  Sonnet 5.5 with high effort
- ▝▝   ▝▝   <dir>                                                                          │ ▝▝   ▝▝   <dir>
+ ▝▝   ▝▝   <dir>                                                                                              │ ▝▝   ▝▝   <dir>
                                                                                                               │
                                                                                                               │
                                                                                                               │

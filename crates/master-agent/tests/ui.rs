@@ -46,7 +46,8 @@ impl Outer {
 
     /// master_cmd: false = no `-- <cmd>` at all (the default master pane)
     fn launch_with(name: &str, cols: u16, rows: u16, env: &[(&str, &str)], master_cmd: bool) -> Outer {
-        let dir = PathBuf::from(format!("/tmp/ma-ui-{name}"));
+        // per process: copies of the suite can run side by side (a shared dir made them delete each other's state)
+        let dir = PathBuf::from(format!("/tmp/ma-ui-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // a "claude" wrapper so the window injects its hooks like it does for the real one
@@ -231,7 +232,15 @@ fn norm(t: &str) -> String {
 }
 
 fn snap(o: &Outer) -> String {
-    norm(&o.text()).replace(&format!("/private{}", o.dir.display()), "<dir>").replace(&o.dir.display().to_string(), "<dir>")
+    dir_placeholder(o, norm(&o.text()))
+}
+
+/// The work dir name differs per process: the placeholder keeps the width of the path it replaces, so no column moves.
+fn dir_placeholder(o: &Outer, text: String) -> String {
+    let (private, plain) = (format!("/private{}", o.dir.display()), o.dir.display().to_string());
+    let pad = |p: &str| format!("<dir>{}", " ".repeat(p.chars().count().saturating_sub(5)));
+    let t = text.replace(&private, &pad(&private)).replace(&plain, &pad(&plain));
+    t.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
 }
 
 const PREFIX: &[u8] = b"\x1d";
@@ -401,7 +410,7 @@ fn ui_resize_and_narrow_tabs() {
     o.resize(200, 50);
     let t = o.wait("wide: two columns again", |t| !t.contains('◌') && t.contains('│') && t.lines().any(|l| l.chars().filter(|c| *c == '─').count() >= 80 && l.contains('│')));
     let t = o.settle();
-    insta::assert_snapshot!("wide_200x50", norm(&t).replace(&format!("/private{}", o.dir.display()), "<dir>"));
+    insta::assert_snapshot!("wide_200x50", dir_placeholder(&o, norm(&t)));
 }
 
 fn assert_restored(o: &Outer) {
@@ -477,7 +486,7 @@ fn ui_vietnamese_keys_paste_and_ime_cursor() {
 
 #[test]
 fn ui_transcript_overlay() {
-    let dir = PathBuf::from("/tmp/ma-ui-transcript-data");
+    let dir = PathBuf::from(format!("/tmp/ma-ui-{}-transcript-data", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let tr = dir.join("t.jsonl");
@@ -501,7 +510,7 @@ fn ui_transcript_overlay() {
     let t = o.text();
     assert!(t.contains("▌ Chạy ls giúp tôi") && t.contains("Được rồi, đang chạy.") && t.contains("⚙ Bash: ls -la") && t.contains("Xong."), "{t}");
     let t = o.settle();
-    insta::assert_snapshot!("transcript_overlay", norm(&t).replace(&format!("/private{}", o.dir.display()), "<dir>"));
+    insta::assert_snapshot!("transcript_overlay", dir_placeholder(&o, norm(&t)));
     o.send(b"q");
     o.wait("overlay closed", |t| !t.contains("transcript: master"));
 }
@@ -589,7 +598,7 @@ fn ui_capability_profiles_same_screen_and_colour_reduction() {
         };
         assert_eq!(mouse_on, profile != "no-mouse", "{profile}");
         assert_eq!(paste_on, profile != "no-paste", "{profile}");
-        texts.push((profile, norm(&o.text()).replace(&o.dir.display().to_string(), "<dir>")));
+        texts.push((profile, dir_placeholder(&o, norm(&o.text()))));
         // quit cleanly
         o.send(PREFIX);
         o.send(b"q");
@@ -718,7 +727,7 @@ fn ui_inside_tmux() {
         eprintln!("tmux not installed: skipped");
         return;
     };
-    let dir = PathBuf::from("/tmp/ma-ui-tmux");
+    let dir = PathBuf::from(format!("/tmp/ma-ui-{}-tmux", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let wrapper = dir.join("claude");
@@ -860,7 +869,7 @@ struct Fx {
 
 impl Fx {
     fn new(name: &str) -> Fx {
-        let dir = PathBuf::from(format!("/tmp/ma-fx-home-{name}"));
+        let dir = PathBuf::from(format!("/tmp/ma-fx-{}-home-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         stub(dir.join("bin/claude"), format!("#!/bin/sh\necho ran >> {}/claude.ran\nexec sleep 60\n", dir.display()));
@@ -959,7 +968,7 @@ fn ui_default_master_shows_home_and_never_starts_claude_unasked() {
     assert!(!fx.cfg().exists(), "nothing is written until the user changes something");
     o.send(b"\r");
     let runs = fx.wait_runs(&o, 1);
-    assert!(runs[0].starts_with("-ic claude | ") && runs[0].ends_with("ma-ui-ask-a"), "the default entry, in the folder master-agent started from: {runs:?}");
+    assert!(runs[0].starts_with("-ic claude | ") && runs[0].ends_with(&format!("ma-ui-{}-ask-a", std::process::id())), "the default entry, in the folder master-agent started from: {runs:?}");
     assert!(!fx.cfg().exists(), "running the preselected default is not a change");
     let _ = o.child.kill();
 }
@@ -977,7 +986,7 @@ fn ui_home_arrow_enter_runs_the_selected_command_returns_home_and_remembers_it()
     o.send(b"jk");
     o.send(b"\r");
     let runs = fx.wait_runs(&o, 1);
-    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-personal claude | ") && runs[0].ends_with("ma-ui-arrows-a"), "{runs:?}");
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-personal claude | ") && runs[0].ends_with(&format!("ma-ui-{}-arrows-a", std::process::id())), "{runs:?}");
     assert!(o.text().contains("▸ claude-personal"), "back at the home screen with the last used command selected:\n{}", o.text());
     assert!(fx.cfg_text().contains("last = \"claude-personal\""), "{}", fx.cfg_text());
     let _ = o.child.kill();
@@ -1037,7 +1046,7 @@ fn ui_home_one_off_command_runs_and_is_not_saved() {
     o.wait_for("the command cannot be empty");
     o.send(b"cc --model opus 'a b'\r");
     let runs = fx.wait_runs(&o, 1);
-    assert!(runs[0].starts_with("-ic cc --model opus 'a b' | ") && runs[0].ends_with("ma-ui-oneoff-a"), "{runs:?}");
+    assert!(runs[0].starts_with("-ic cc --model opus 'a b' | ") && runs[0].ends_with(&format!("ma-ui-{}-oneoff-a", std::process::id())), "{runs:?}");
     assert_eq!(fx.cfg_text(), before, "a one-off command is not saved and does not change the last used one");
     let _ = o.child.kill();
 }
@@ -1269,7 +1278,7 @@ fn ui_home_claude_gets_hooks_then_home_is_no_claude_again() {
     // an interactive shell stand-in that runs the command line like a shell would (PATH lookup finds the window's claude shim first)
     stub(fx.dir.join("myshell"), "#!/bin/sh\nexec sh -c \"$2\"\n".into());
     let shell = fx.dir.join("myshell").display().to_string();
-    let path = format!("/tmp/ma-ui-hooked:{}", std::env::var("PATH").unwrap()); // launch_with puts the fake-claude wrapper there
+    let path = format!("/tmp/ma-ui-{}-hooked:{}", std::process::id(), std::env::var("PATH").unwrap()); // launch_with puts the fake-claude wrapper there
     let cfg = fx.cfg().display().to_string();
     let mut o = Outer::launch_with("hooked", 120, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg)], false);
     o.wait_for(HOME);
