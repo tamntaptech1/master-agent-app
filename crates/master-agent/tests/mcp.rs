@@ -1,0 +1,513 @@
+//! 6.0 seams, end to end on the real binary: role by process ancestry, the `tool` op, `master-agent mcp` over stdio, the claude shim,
+//! hook replies, `doctor`. A daemon runs with a private socket dir; the processes under test are children of its panes.
+use serde_json::{json, Value};
+use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
+
+fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < end, "timeout: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Conn {
+    r: BufReader<UnixStream>,
+    w: UnixStream,
+    n: u64,
+}
+
+impl Conn {
+    fn open(sock: &str) -> Conn {
+        let s = UnixStream::connect(sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        Conn { r: BufReader::new(s.try_clone().unwrap()), w: s, n: 0 }
+    }
+    fn req(&mut self, op: &str, mut f: Value) -> Value {
+        self.n += 1;
+        f["id"] = json!(self.n);
+        f["op"] = json!(op);
+        writeln!(self.w, "{f}").unwrap();
+        let mut l = String::new();
+        self.r.read_line(&mut l).unwrap();
+        serde_json::from_str(&l).unwrap_or_else(|e| panic!("bad reply {l:?}: {e}"))
+    }
+}
+
+/// A daemon (`master-agent serve -- <master argv>`) in a private dir; killed on drop.
+struct Daemon {
+    dir: PathBuf,
+    child: Child,
+    sock: String,
+    token: String,
+}
+
+impl Daemon {
+    fn start(name: &str, master: &[&str], extra_env: &[(&str, &str)]) -> Daemon {
+        Daemon::start_with(name, master, extra_env, false)
+    }
+
+    /// §inherit§: the daemon (and so the master pane) gets this test's whole environment (real claude needs its config dir and login)
+    fn start_with(name: &str, master: &[&str], extra_env: &[(&str, &str)], inherit: bool) -> Daemon {
+        let dir = PathBuf::from(format!("/tmp/ma-mcp-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = Command::new(BIN);
+        c.arg("serve").arg("--").args(master).current_dir(&dir);
+        if !inherit {
+            c.env_clear();
+        }
+        c.env("PATH", std::env::var("PATH").unwrap()).env("HOME", std::env::var("HOME").unwrap()).env("MASTER_AGENT_DIR", &dir);
+        for (k, v) in extra_env {
+            c.env(k, v);
+        }
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(dir.join("daemon.err")).unwrap());
+        let child = c.spawn().unwrap();
+        let (sock, token) = wait_for("daemon.json", 15, || {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("daemon.json")).ok()?).ok()?;
+            let sock = v["sock"].as_str()?.to_string();
+            UnixStream::connect(&sock).ok()?;
+            Some((sock, v["token"].as_str()?.to_string()))
+        });
+        Daemon { dir, child, sock, token }
+    }
+
+    /// a connection that proved the token (the UI / ctl path)
+    fn ctl(&self) -> Conn {
+        let mut c = Conn::open(&self.sock);
+        let r = c.req("hello", json!({"proto": ma_proto::PROTO, "token": self.token}));
+        assert_eq!(r["ok"], true, "{r}");
+        c
+    }
+
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.ctl_shutdown();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn ctl_shutdown(&self) -> std::io::Result<()> {
+        let mut s = UnixStream::connect(&self.sock)?;
+        writeln!(s, "{}", json!({"id":1,"op":"hello","proto":ma_proto::PROTO,"token":self.token}))?;
+        writeln!(s, "{}", json!({"id":2,"op":"shutdown"}))
+    }
+}
+
+fn mkfifo(p: &Path) {
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+}
+
+/// `sh -c 'exe mcp < fifo > out'`: a stdio MCP client that the test drives through the fifo, as a child of a pane.
+struct McpClient {
+    to: std::fs::File,
+    out: PathBuf,
+    seen: usize,
+}
+
+impl McpClient {
+    fn script(dir: &Path, tag: &str) -> (String, PathBuf, PathBuf) {
+        let (i, o) = (dir.join(format!("{tag}.in")), dir.join(format!("{tag}.out")));
+        mkfifo(&i);
+        (format!("exec '{BIN}' mcp < '{}' > '{}'", i.display(), o.display()), i, o)
+    }
+    fn open(i: PathBuf, o: PathBuf) -> McpClient {
+        // opening the write end waits for the reader: the pane's sh
+        let to = std::fs::OpenOptions::new().write(true).open(i).unwrap();
+        McpClient { to, out: o, seen: 0 }
+    }
+    fn rpc(&mut self, v: Value) -> Value {
+        writeln!(self.to, "{v}").unwrap();
+        let want = self.seen + 1;
+        let out = self.out.clone();
+        let lines = wait_for("an MCP reply", 15, || {
+            let t = std::fs::read_to_string(&out).unwrap_or_default();
+            let l: Vec<String> = t.lines().map(str::to_string).collect();
+            (l.len() >= want).then_some(l)
+        });
+        self.seen = want;
+        serde_json::from_str(&lines[want - 1]).unwrap()
+    }
+    fn init(&mut self) -> Value {
+        self.rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}))
+    }
+    fn tools(&mut self) -> Vec<String> {
+        let r = self.rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        self.rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":args}}))
+    }
+}
+
+fn spawn_worker(d: &Daemon, name: &str, script: &str) -> u32 {
+    let r = d.ctl().req("spawn", json!({"name": name, "argv": ["sh", "-c", script], "cwd": d.dir.display().to_string(), "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap()}}));
+    assert_eq!(r["ok"], true, "{r}");
+    r["pane"].as_u64().unwrap() as u32
+}
+
+#[test]
+fn master_pane_process_is_master_and_gets_the_12_master_tools() {
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-master-tools");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (script, i, o) = McpClient::script(&dir, "m");
+    let d = Daemon::start("master-tools", &["sh", "-c", &script], &[]);
+    let mut c = McpClient::open(i, o);
+    let init = c.init();
+    assert_eq!(init["result"]["serverInfo"]["name"], "master-agent");
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("master-agent"));
+    let names = c.tools();
+    assert_eq!(names.len(), 12, "{names:?}");
+    assert!(names.contains(&"master_status".to_string()) && !names.contains(&"report".to_string()));
+    let r = c.call("master_status", json!({}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("STATUS\tstub\tpanes=1\tcaller=master\tpane=1"), "{text}");
+    assert!(text.contains("PANE\t1\tmaster\tmaster\talive"), "{text}");
+    // the window knows the master's claude has MCP (what the status bar's MCP ✗ is based on)
+    let s = d.ctl().req("state", json!({"pane": 1}));
+    assert_eq!(s["mcp"], true, "{s}");
+    drop(d);
+}
+
+#[test]
+fn worker_cannot_call_master_tool() {
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-worker-denied");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = Daemon::start("worker-denied", &["sh", "-c", "sleep 300"], &[]);
+    let (script, i, o) = McpClient::script(&dir, "w");
+    let pane = spawn_worker(&d, "w1", &script);
+    assert_eq!(pane, 2);
+    let mut c = McpClient::open(i, o);
+    c.init();
+    assert_eq!(c.tools(), ["ask_master", "report"], "a worker sees two tools");
+    // a worker that calls a master tool anyway (a hand-written tools/call) is refused by the window, not by the schema list
+    for tool in ["master_status", "worker_start", "worker_send"] {
+        let r = c.call(tool, json!({}));
+        assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(t.contains("forbidden") && t.contains(&format!("{tool} is not a tool of a worker")), "{t}");
+    }
+    // its own tools reach the layer (the stub answers "not implemented yet": the call was authorised)
+    let r = c.call("report", json!({"text": "x"}));
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("report: not implemented yet"), "{r}");
+    // and the worker pane is marked as having MCP, the master's is not (nothing there called)
+    assert_eq!(d.ctl().req("state", json!({"pane": 2}))["mcp"], true);
+    assert_eq!(d.ctl().req("state", json!({"pane": 1}))["mcp"], false);
+}
+
+#[test]
+fn outside_a_pane_the_tool_op_needs_the_token_and_then_acts_as_master() {
+    let d = Daemon::start("outside", &["sh", "-c", "sleep 300"], &[]);
+    let mut anon = Conn::open(&d.sock);
+    let r = anon.req("whoami", json!({}));
+    assert_eq!((r["ok"].clone(), r["code"].clone()), (json!(false), json!("unauthorized")), "{r}");
+    let r = anon.req("tool", json!({"name": "master_status", "args": {}}));
+    assert_eq!(r["code"], "unauthorized", "{r}");
+    // the token holder (the UI, ctl) is the master
+    let mut c = d.ctl();
+    let r = c.req("whoami", json!({}));
+    assert_eq!((r["role"].clone(), r["pane"].clone()), (json!("master"), json!(1)), "{r}");
+    let r = c.req("tool", json!({"name": "master_status"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["text"].as_str().unwrap().starts_with("STATUS\tstub"));
+    let r = c.req("tool", json!({"name": "report", "args": {}}));
+    assert_eq!(r["code"], "forbidden", "{r}");
+    let r = c.req("tool", json!({"name": "nope"}));
+    assert_eq!(r["code"], "unknown_tool", "{r}");
+    let r = c.req("tool", json!({"name": "master_status", "args": [1]}));
+    assert_eq!(r["code"], "bad_request", "{r}");
+}
+
+#[test]
+fn a_worker_cannot_forge_a_hook_of_the_master_pane() {
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-forged-hook");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = Daemon::start("forged-hook", &["sh", "-c", "sleep 300"], &[]);
+    // the worker's own hook (right pane id, set by the window) and a forged one that names the master's pane
+    let script = format!("echo '{{}}' | '{BIN}' hook Stop; echo '{{}}' | MASTER_AGENT_PANE=1 '{BIN}' hook Stop; sleep 300");
+    let w = spawn_worker(&d, "w1", &script);
+    let mut c = d.ctl();
+    wait_for("the worker's own hook", 10, || (c.req("state", json!({"pane": w}))["signals"]["stops"] == 1).then_some(()));
+    std::thread::sleep(Duration::from_millis(500)); // the forged one has had its chance
+    assert_eq!(c.req("state", json!({"pane": 1}))["signals"]["stops"], 0, "the master's pane never saw the forged Stop");
+    assert_eq!(c.req("state", json!({"pane": w}))["signals"]["stops"], 1);
+}
+
+#[test]
+fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-doctor");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("doctor.txt");
+    // a claude that is not the window's shim first on PATH: the shim check must warn
+    let fake = dir.join("bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("claude"), "#!/bin/sh\necho '2.1.348 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(fake.join("claude"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script = format!("'{BIN}' doctor > '{}'; echo \"exit=$?\" >> '{}'; sleep 300", out.display(), out.display());
+    let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
+    let d = Daemon::start("doctor", &["sh", "-c", &script], &[("PATH", &path)]);
+    let t = wait_for("doctor output", 20, || std::fs::read_to_string(&out).ok().filter(|t| t.contains("exit=")));
+    assert!(t.contains("OK   claude: 2.1.348 at "), "{t}");
+    assert!(t.contains("OK   window: pane 1, role master, socket "), "{t}");
+    assert!(t.contains("WARN shim: claude resolves to ") && t.contains("not the window's shim"), "{t}");
+    assert!(t.contains("OK   mcp: master-agent answered, 12 tools"), "{t}");
+    assert!(t.ends_with("exit=0\n"), "{t}");
+    drop(d);
+}
+
+#[test]
+fn doctor_outside_a_window_says_so_and_does_not_fail() {
+    let o = Command::new(BIN).arg("doctor").env_remove("MASTER_AGENT_SOCK").output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(t.contains("INFO window: MASTER_AGENT_SOCK is not set"), "{t}");
+    assert!(o.status.success(), "{t}");
+}
+
+/// A fake `claude` that writes its arguments one per line.
+fn arg_dumper(dir: &Path) -> PathBuf {
+    let f = dir.join("claude");
+    std::fs::write(&f, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$ARGS_OUT\"\n").unwrap();
+    std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    f
+}
+
+#[test]
+fn the_claude_shim_adds_the_flags_once_and_keeps_the_users_own() {
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-shim");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = arg_dumper(&dir);
+    let hooks = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/x' hook Stop"}]}]}}"#;
+    let out = dir.join("args.txt");
+    let run = |args: &[&str]| -> Vec<String> {
+        let st = Command::new(BIN)
+            .arg("claude-shim")
+            .arg(&real)
+            .args(args)
+            .env("MASTER_AGENT_SETTINGS", hooks)
+            .env("ARGS_OUT", &out)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::read_to_string(&out).unwrap().lines().map(str::to_string).collect()
+    };
+    let a = run(&["--mcp-config", "mine.json", "--settings", r#"{"model":"opus"}"#, "-p", "hello world"]);
+    assert_eq!(a.iter().filter(|x| x.starts_with("--mcp-config=")).count(), 1, "{a:?}");
+    assert!(a[0].starts_with("--mcp-config={\"mcpServers\":{\"master\":{\"args\":[\"mcp\"],\"command\":\""), "{a:?}");
+    let i = a.iter().position(|x| x == "--mcp-config").unwrap();
+    assert_eq!(a[i + 1], "mine.json");
+    assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1, "{a:?}");
+    let s: Value = serde_json::from_str(&a[a.iter().position(|x| x == "--settings").unwrap() + 1]).unwrap();
+    assert_eq!((s["model"].clone(), s["permissions"]["allow"].clone()), (json!("opus"), json!(["mcp__master__*"])), "{s}");
+    assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "'/x' hook Stop");
+    assert_eq!(&a[a.len() - 2..], ["-p", "hello world"], "the prompt stays one argument, last");
+    // a claude started by a claude that already got the flags gets them once more only if they are missing
+    let again = run(&a.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(again, a, "adding twice changes nothing");
+    // subcommands and --version pass through untouched
+    assert_eq!(run(&["--version"]), ["--version"]);
+    assert_eq!(run(&["mcp", "list"]), ["mcp", "list"]);
+}
+
+#[test]
+fn spawn_master_with_dash_dash_claude_adds_the_flags() {
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-spawn-master");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    arg_dumper(&dir);
+    let out = dir.join("args.txt");
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let d = Daemon::start("spawn-master", &["claude", "--model", "haiku"], &[("PATH", &path), ("ARGS_OUT", out.to_str().unwrap())]);
+    let a: Vec<String> = wait_for("claude args", 10, || std::fs::read_to_string(&out).ok().map(|t| t.lines().map(str::to_string).collect()));
+    assert!(a[0].starts_with("--mcp-config={"), "{a:?}");
+    assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1, "{a:?}");
+    assert_eq!(&a[a.len() - 2..], ["--model", "haiku"]);
+    assert!(a.iter().any(|x| x.contains("mcp__master__*") && x.contains("hook Stop")), "{a:?}");
+    drop(d);
+}
+
+#[test]
+fn the_window_shim_runs_the_flag_adder_for_a_typed_claude_command() {
+    // the prompt-mode master: a typed command goes through the shell, finds the shim first on PATH, and the real claude gets the flags
+    let dir = PathBuf::from("/tmp/ma-mcp-fx-typed");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    arg_dumper(&bin);
+    let out = dir.join("args.txt");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // no "-- cmd": the prompt script reads the command from the pane; type it with the Input op
+    let d = Daemon::start("typed", &[], &[("PATH", &path), ("ARGS_OUT", out.to_str().unwrap()), ("SHELL", "/bin/sh")]);
+    let mut c = d.ctl();
+    wait_for("the prompt", 10, || c.req("screen", json!({"pane": 1}))["rows"].to_string().contains("type the command that starts claude").then_some(()));
+    use base64::Engine;
+    let typed = base64::engine::general_purpose::STANDARD.encode("claude -p hi\r");
+    assert_eq!(c.req("input", json!({"pane": 1, "data": typed}))["ok"], true);
+    let a: Vec<String> = wait_for("claude args via the shim", 15, || std::fs::read_to_string(&out).ok().map(|t| t.lines().map(str::to_string).collect()));
+    assert!(a[0].starts_with("--mcp-config={"), "{a:?}");
+    assert_eq!(&a[a.len() - 2..], ["-p", "hi"], "{a:?}");
+    assert!(a.iter().any(|x| x.contains("mcp__master__*") && x.contains("hook Stop")), "{a:?}");
+    drop(d);
+}
+
+/// A tool layer that records who called and answers hooks: a deny for PreToolUse, a note for UserPromptSubmit, nothing else.
+struct Recorder(std::sync::Mutex<Vec<(Role, u32, String)>>);
+impl ToolLayer for Recorder {
+    fn call(&self, ctx: &CallCtx, name: &str, _: &Value) -> ToolOut {
+        self.0.lock().unwrap().push((ctx.role, ctx.pane, name.to_string()));
+        ToolOut::ok("seen")
+    }
+    fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) -> Option<HookReply> {
+        self.0.lock().unwrap().push((ctx.role, ctx.pane, format!("hook:{event}:{}", payload["tool_name"].as_str().unwrap_or(""))));
+        match event {
+            "PreToolUse" => Some(HookReply { stderr: Some("blocked by the window".into()), exit: 2, ..Default::default() }),
+            "UserPromptSubmit" => Some(HookReply { stdout: Some(r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"note"}}"#.into()), ..Default::default() }),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn hook_reply_is_printed_and_its_exit_code_is_the_hooks() {
+    use ma_core::{server, Config, Manager};
+    let dir = PathBuf::from(format!("/tmp/ma-mcp-fx-hook-reply-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("s.sock");
+    let m = Manager::new(Config { exe: PathBuf::from(BIN), sock: Some(sock.clone()), token: None, ..Config::default() });
+    let rec = std::sync::Arc::new(Recorder(Default::default()));
+    server::serve_with(m.clone(), server::bind(&sock).unwrap(), rec.clone());
+    let pane = m.spawn(ma_proto::SpawnReq { name: "master".into(), argv: vec!["sleep".into(), "60".into()], cwd: "/tmp".into(), env: [("PATH".to_string(), std::env::var("PATH").unwrap())].into(), ..Default::default() }).unwrap().id;
+    m.master.store(pane, std::sync::atomic::Ordering::SeqCst);
+    let hook = |event: &str, payload: &str| {
+        let mut c = Command::new(BIN).args(["hook", event]).env("MASTER_AGENT_SOCK", &sock).env("MASTER_AGENT_PANE", pane.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let o = hook("PreToolUse", r#"{"tool_name":"Edit"}"#);
+    assert_eq!(o.status.code(), Some(2), "a blocking reply is the hook's exit code");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "blocked by the window");
+    let o = hook("UserPromptSubmit", r#"{"prompt":"hi"}"#);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("additionalContext"), "{o:?}");
+    // no reply: silent, exit 0 (what every hook did before)
+    let o = hook("Stop", "{}");
+    assert!(o.status.success() && o.stdout.is_empty() && o.stderr.is_empty(), "{o:?}");
+    // the layer saw each hook with the caller's role and pane
+    let seen = rec.0.lock().unwrap().clone();
+    assert_eq!(seen, [(Role::Master, pane, "hook:PreToolUse:Edit".to_string()), (Role::Master, pane, "hook:UserPromptSubmit:".to_string()), (Role::Master, pane, "hook:Stop:".to_string())]);
+    // the pane's own state tracking still ran (the Stop above)
+    assert_eq!(m.pane(pane).unwrap().state()["signals"]["stops"], 1);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+// ---- real claude (opt-in: cargo test -p master-agent --test mcp -- --ignored) ----------------------------------------------------
+
+fn env_pairs() -> Vec<(String, String)> {
+    std::env::vars().collect()
+}
+
+const ASK: &str = "Call the MCP tool master_status exactly once, then reply with the single word DONE.";
+
+/// Lines of a claude stream-json file: (tool_use names, tool_result texts, result event).
+fn parse_stream(path: &Path) -> (Vec<String>, Vec<String>, Value) {
+    let (mut uses, mut results, mut last) = (vec![], vec![], Value::Null);
+    for l in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            if c["type"] == "tool_use" {
+                uses.push(c["name"].as_str().unwrap_or("").to_string());
+            }
+            if c["type"] == "tool_result" {
+                results.push(c["content"].to_string());
+            }
+        }
+        if v["type"] == "result" {
+            last = v;
+        }
+    }
+    (uses, results, last)
+}
+
+/// Run `sh -c script` as the master pane of a daemon and wait until the stream file has its result event.
+fn real_run(name: &str, script_for: impl Fn(&Path) -> String) -> (Daemon, Vec<String>, Vec<String>, Value) {
+    let io = PathBuf::from(format!("/tmp/ma-mcp-fx-{name}"));
+    let _ = std::fs::remove_dir_all(&io);
+    std::fs::create_dir_all(&io).unwrap();
+    let out = io.join("stream.jsonl");
+    let script = script_for(&out);
+    let env = env_pairs();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start_with(name, &["sh", "-c", &script], &env, true);
+    let (uses, results, last) = wait_for("claude's result event", 150, || {
+        let r = parse_stream(&out);
+        (!r.2.is_null()).then_some(r)
+    });
+    (d, uses, results, last)
+}
+
+/// The master pane runs the shim helper with a real claude: the shim adds the MCP flags, claude starts `master-agent mcp`, which asks the
+/// real socket who it is, and the tool call comes back with the window's answer.
+#[test]
+#[ignore]
+fn real_claude_calls_master_status_over_the_real_socket_through_the_shim() {
+    let args = format!("-p '{ASK}' --model haiku --output-format stream-json --verbose --max-turns 4");
+    let (d, uses, results, last) = real_run("real-shim", |out| format!("exec '{BIN}' claude-shim claude {args} > '{}'", out.display()));
+    assert!(uses.contains(&"mcp__master__master_status".to_string()), "tool_use: {uses:?}\n{last}");
+    let r = results.join("\n");
+    assert!(r.contains("STATUS") && r.contains("stub") && r.contains("caller=master"), "tool_result: {r}");
+    assert_eq!(last["permission_denials"].as_array().map_or(0, |a| a.len()), 0, "the allow rule let it through without a prompt: {last}");
+    assert_eq!(last["is_error"], false, "{last}");
+    assert_eq!(d.ctl().req("state", json!({"pane": 1}))["mcp"], true);
+}
+
+/// Control: the same claude with only the MCP config (no allow rule) is denied the tool in -p mode: the rule is what the shim adds.
+#[test]
+#[ignore]
+fn real_claude_without_the_allow_rule_is_denied_the_tool() {
+    let cfg = ma_mcp::inject::mcp_config_json(Path::new(BIN));
+    let (_d, _uses, results, last) = real_run("real-noallow", |out| {
+        format!("exec claude --mcp-config='{cfg}' -p '{ASK}' --model haiku --output-format stream-json --verbose --max-turns 4 > '{}'", out.display())
+    });
+    let denied = last["permission_denials"].as_array().map_or(0, |a| a.len());
+    assert!(denied > 0 || !results.join("").contains("STATUS"), "expected a denial: {last}");
+}
+
+/// The master pane IS claude (-- claude ...): spawn_master adds the flags; the pane's screen shows the answer.
+#[test]
+#[ignore]
+fn real_claude_as_the_master_pane_command_gets_the_tools() {
+    let env = env_pairs();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start_with("real-direct", &["claude", "-p", "Call the MCP tool master_status exactly once and print its output verbatim, nothing else.", "--model", "haiku", "--max-turns", "4"], &env, true);
+    let mut c = d.ctl();
+    let text = wait_for("claude's answer on the pane's screen", 150, || {
+        let rows = c.req("screen", json!({"pane": 1, "lines": 60}))["rows"].to_string();
+        (rows.contains("STATUS") && rows.contains("caller=master")).then_some(rows)
+    });
+    assert!(text.contains("panes=1"), "{text}");
+}

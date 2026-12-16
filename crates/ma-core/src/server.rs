@@ -3,6 +3,7 @@ use crate::manager::Manager;
 use crate::tap::{Frame, Tap};
 use base64::Engine;
 use crate::pane::ApiErr;
+use ma_proto::tool::{self, CallCtx, NoTools, Role, ToolLayer};
 use ma_proto::{code, err, ok, Envelope, Request, PROTO};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -51,22 +52,89 @@ fn peer_is_me(s: &UnixStream) -> bool {
     }
 }
 
-/// Accept connections on a thread; returns at once.
+/// The pid of the process on the other end (the one that connected).
+pub fn peer_pid(s: &UnixStream) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        (libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut _ as *mut _, &mut len) == 0 && pid > 0).then_some(pid as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        (libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut _, &mut len) == 0 && cred.pid > 0).then_some(cred.pid as u32)
+    }
+}
+
+/// The parent of a process (None: gone, or the top).
+pub fn parent_of(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let n = libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut _, size);
+        (n == size && info.pbi_ppid > 0).then_some(info.pbi_ppid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // /proc/<pid>/stat: "pid (comm) S ppid ..." and comm may hold spaces and parentheses: cut after the last ')'
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(1)?.parse::<u32>().ok().filter(|p| *p > 0)
+    }
+}
+
+/// The pane whose child process is this process or one of its ancestors (the nearest one).
+pub fn pane_of_pid(m: &Manager, pid: u32) -> Option<u32> {
+    let pids: Vec<(u32, u32)> = m.panes().iter().filter_map(|p| {
+        let st = p.st.lock().unwrap();
+        (st.pid != 0 && st.proc == ma_proto::Proc::Alive).then_some((st.pid, p.id))
+    }).collect();
+    let mut cur = pid;
+    for _ in 0..64 {
+        if let Some((_, id)) = pids.iter().find(|(p, _)| *p == cur) {
+            return Some(*id);
+        }
+        cur = parent_of(cur).filter(|p| *p > 1)?;
+    }
+    None
+}
+
+/// Who a tool call comes from: the pane its process descends from (master if that is the master pane, else a worker). A caller that
+/// descends from no pane is the master only when it proved the token (or the server has none): the debugging / test path.
+pub fn caller(m: &Manager, peer: Option<u32>, token_proved: bool) -> Option<CallCtx> {
+    if let Some(pane) = peer.and_then(|pid| pane_of_pid(m, pid)) {
+        let master = m.master.load(std::sync::atomic::Ordering::SeqCst);
+        return Some(CallCtx { role: if master != 0 && pane == master { Role::Master } else { Role::Worker }, pane });
+    }
+    token_proved.then(|| CallCtx { role: Role::Master, pane: m.master.load(std::sync::atomic::Ordering::SeqCst) })
+}
+
+/// Accept connections on a thread; returns at once. No tools: every tool call is answered "not implemented".
 pub fn serve(m: Arc<Manager>, listener: UnixListener) {
+    serve_with(m, listener, Arc::new(NoTools))
+}
+
+/// [serve] with the tool layer that answers the `tool` op and the hook replies.
+pub fn serve_with(m: Arc<Manager>, listener: UnixListener, tools: Arc<dyn ToolLayer>) {
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(conn) = conn else { continue };
             if !peer_is_me(&conn) {
                 continue;
             }
-            let m = m.clone();
-            std::thread::spawn(move || client(m, conn));
+            let (m, tools) = (m.clone(), tools.clone());
+            std::thread::spawn(move || client(m, tools, conn));
         }
     });
 }
 
-fn client(m: Arc<Manager>, conn: UnixStream) {
-    let mut authed = m.cfg.token.is_none();
+fn client(m: Arc<Manager>, tools: Arc<dyn ToolLayer>, conn: UnixStream) {
+    let token_free = m.cfg.token.is_none();
+    let mut authed = token_free;
+    let peer = peer_pid(&conn);
     let Ok(mut out) = conn.try_clone() else { return };
     for line in BufReader::new(conn).lines() {
         let Ok(line) = line else { break };
@@ -84,7 +152,7 @@ fn client(m: Arc<Manager>, conn: UnixStream) {
                     attach_session(&m, &env.id, &mut out);
                     return;
                 }
-                handle(&m, &env.id, env.req, &mut authed)
+                handle(&m, &*tools, peer, &env.id, env.req, &mut authed)
             }
         };
         if writeln!(out, "{reply}").is_err() {
@@ -93,7 +161,7 @@ fn client(m: Arc<Manager>, conn: UnixStream) {
     }
 }
 
-fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Value {
+fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value, req: Request, authed: &mut bool) -> Value {
     match req {
         Request::Hello { proto, token } => {
             if proto != PROTO {
@@ -108,13 +176,55 @@ fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Valu
             return ok(id, json!({"proto": PROTO, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "hook_settings": m.hook_settings()}));
         }
         Request::Hook { pane, event, payload } => {
+            // the hook process descends from its pane: one that descends from another pane is a forgery (a worker posing as the master)
+            if let Some(real) = peer.and_then(|pid| pane_of_pid(m, pid)) {
+                if real != pane {
+                    return err(id, code::UNAUTHORIZED, format!("hook of pane {pane} from a process of pane {real}"));
+                }
+            }
             return match m.pane(pane) {
                 Ok(p) => {
                     p.on_hook(&event, &payload);
-                    ok(id, json!({}))
+                    let master = m.master.load(std::sync::atomic::Ordering::SeqCst);
+                    let ctx = CallCtx { role: if master != 0 && pane == master { Role::Master } else { Role::Worker }, pane };
+                    match tools.on_hook(&ctx, &event, &payload) {
+                        Some(r) => ok(id, json!({"reply": r})),
+                        None => ok(id, json!({})),
+                    }
                 }
                 Err(e) => fail(id, e),
             };
+        }
+        // ancestry is the credential of these two: no hello, no token
+        Request::Whoami {} => {
+            return match caller(m, peer, *authed) {
+                Some(c) => {
+                    if let Ok(p) = m.pane(c.pane) {
+                        p.mcp.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    ok(id, json!({"role": c.role, "pane": c.pane}))
+                }
+                None => err(id, code::UNAUTHORIZED, "this process does not descend from a pane of this window"),
+            };
+        }
+        Request::Tool { name, args } => {
+            let Some(c) = caller(m, peer, *authed) else {
+                return err(id, code::UNAUTHORIZED, "this process does not descend from a pane of this window");
+            };
+            let Some(def) = tool::def(&name) else {
+                return err(id, code::UNKNOWN_TOOL, format!("no tool {name}"));
+            };
+            if !def.allows(c.role) {
+                return err(id, code::FORBIDDEN, format!("{name} is not a tool of a {}", c.role.as_str()));
+            }
+            if !(args.is_object() || args.is_null()) {
+                return err(id, code::BAD_REQUEST, "args must be a JSON object");
+            }
+            if let Ok(p) = m.pane(c.pane) {
+                p.mcp.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let out = tools.call(&c, &name, &args);
+            return ok(id, json!({"text": out.text, "is_error": out.is_error}));
         }
         _ => {}
     }
@@ -180,7 +290,7 @@ fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Valu
             m.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({}))
         }
-        Request::Whoami {} | Request::Tool { .. } => Err(ApiErr::new(code::INTERNAL, "tool op: not wired yet")),
+        Request::Whoami {} | Request::Tool { .. } => unreachable!(),
         Request::Hello { .. } | Request::Hook { .. } | Request::Attach {} => unreachable!(),
     })();
     match r {

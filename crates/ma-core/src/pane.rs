@@ -62,6 +62,8 @@ pub struct Pane {
     /// UI side: this pane lives in a daemon; keys and resizes go there, the screen is fed from its stream
     remote: Option<Arc<dyn Remote>>,
     cached: Mutex<Value>,
+    /// the pane's claude has an MCP connection to this window (set by the first whoami / tool call from a process of this pane)
+    pub mcp: AtomicBool,
 }
 
 /// What an attach needs of one pane.
@@ -132,6 +134,7 @@ impl Pane {
             tap: Mutex::new(tap),
             remote,
             cached: Mutex::new(json!({})),
+            mcp: AtomicBool::new(false),
         })
     }
 
@@ -431,6 +434,7 @@ impl Pane {
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
+            "mcp": self.mcp.load(Ordering::SeqCst),
             "signals": {"s1_busy": st.s1.busy, "s3_busy": v.s3_busy, "prompt": v.prompt, "healed": v.healed,
                         "quiet_ms": st.last_output.elapsed().as_millis() as u64,
                         "submits": st.s1.submits, "stops": st.s1.stops, "attention": st.s1.attention},

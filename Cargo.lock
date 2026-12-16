@@ -792,6 +792,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-mcp"
+version = "0.1.0"
+dependencies = [
+ "ma-core",
+ "ma-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "ma-proto"
 version = "0.1.0"
 dependencies = [
@@ -830,10 +839,12 @@ name = "master-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "insta",
  "libc",
  "ma-core",
+ "ma-mcp",
  "ma-proto",
  "ma-ui",
  "portable-pty",

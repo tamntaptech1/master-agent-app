@@ -56,6 +56,10 @@ enum Cmd {
     },
     /// Run by claude's hooks: forward the event (stdin JSON) to the pane's master-agent; never fails
     Hook { event: String },
+    /// The MCP server (stdio) a claude of this window is configured with: the master or worker tools, by the pane it runs in
+    Mcp,
+    /// Why the master tools are (not) there: claude, window, shim and MCP checks, one line each
+    Doctor,
     /// Print what this terminal was detected to support (from the environment only) and exit
     Caps,
     /// Send one raw JSON request to the control socket and print the reply (debugging)
@@ -82,12 +86,18 @@ fn boot(sock: Option<PathBuf>, state_file: &Option<PathBuf>, truecolor: bool) ->
     boot_with(sock, state_file, Config { truecolor, ..Config::default() })
 }
 
+/// The tools the control socket answers. Lanes C-E route their tools here (one `.route(&[..], layer)` / `.hook(layer)` each);
+/// what nobody routed is answered by the stub (`master_status` from the panes, the rest "not implemented yet").
+fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool::ToolLayer> {
+    std::sync::Arc::new(ma_proto::tool::Router::new().fallback(std::sync::Arc::new(ma_mcp::stub::StubTools::new(m.clone()))))
+}
+
 fn boot_with(sock: Option<PathBuf>, state_file: &Option<PathBuf>, base: Config) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {
     let sock = sock.unwrap_or_else(|| server::socket_dir().join(format!("{}.sock", std::process::id())));
     let token = random_token()?;
     let m = Manager::new(Config { sock: Some(sock.clone()), token: Some(token.clone()), ..base });
     let listener = server::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
-    server::serve(m.clone(), listener);
+    server::serve_with(m.clone(), listener, tool_layer(&m));
     if let Some(f) = state_file {
         let tmp = f.with_extension("tmp");
         std::fs::write(&tmp, json!({"sock": sock, "token": token, "pid": std::process::id()}).to_string())?;
@@ -127,22 +137,37 @@ fn serve(sock: Option<PathBuf>, state_file: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Never fails and never prints: a hook must not get in claude's way.
-fn hook(event: String) {
-    let _ = (|| -> Result<()> {
+/// Forwards the event to the pane's window. Never fails and prints nothing, unless the window's tool layer answers with a reply
+/// (ma_proto::tool::HookReply): then its stdout / stderr are printed and its exit code is ours (2 = claude blocks the action).
+fn hook(event: String) -> i32 {
+    (|| -> Result<i32> {
         let sock = std::env::var("MASTER_AGENT_SOCK")?;
         let pane: u32 = std::env::var("MASTER_AGENT_PANE")?.parse()?;
         let mut raw = String::new();
         std::io::stdin().read_to_string(&mut raw).ok();
         let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         let mut s = UnixStream::connect(sock)?;
-        s.set_read_timeout(Some(Duration::from_millis(500)))?;
+        s.set_read_timeout(Some(Duration::from_secs(2)))?;
         s.set_write_timeout(Some(Duration::from_millis(500)))?;
         writeln!(s, "{}", json!({"id": 0, "op": "hook", "pane": pane, "event": event, "payload": payload}))?;
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).ok();
-        Ok(())
-    })();
+        let reply = serde_json::from_str::<Value>(&line).ok().and_then(|v| serde_json::from_value::<ma_proto::tool::HookReply>(v["reply"].clone()).ok());
+        Ok(match reply {
+            Some(r) => {
+                if let Some(o) = r.stdout {
+                    print!("{o}");
+                    std::io::stdout().flush().ok();
+                }
+                if let Some(e) = r.stderr {
+                    eprint!("{e}");
+                }
+                r.exit
+            }
+            None => 0,
+        })
+    })()
+    .unwrap_or(0)
 }
 
 fn ctl(raw: String, sock: Option<PathBuf>) -> Result<()> {
@@ -163,6 +188,11 @@ fn ctl(raw: String, sock: Option<PathBuf>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // the claude shim's helper takes claude's own arguments verbatim (flags included): no clap
+    let raw: Vec<String> = std::env::args().collect();
+    if raw.get(1).map(String::as_str) == Some("claude-shim") && raw.len() > 2 {
+        claude_shim(&raw[2], &raw[3..]);
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Some(Cmd::Serve { headless, sock, state_file, claude }) => {
@@ -173,11 +203,10 @@ fn main() -> Result<()> {
             }
         }
         Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude),
-        Some(Cmd::Hook { event }) => {
-            hook(event);
-            Ok(())
-        }
+        Some(Cmd::Hook { event }) => std::process::exit(hook(event)),
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
+        Some(Cmd::Mcp) => std::process::exit(ma_mcp::stdio::run()),
+        Some(Cmd::Doctor) => std::process::exit(ma_mcp::doctor::run(&std::env::current_exe()?)),
         Some(Cmd::Caps) => match ma_ui::caps::from_env() {
             Ok(c) => {
                 println!("CAPS depth={:?} mouse={} paste={} osc52={} ssh={} tmux={} profile={}", c.depth, c.mouse, c.paste, c.osc52, c.ssh, c.tmux, c.profile);
@@ -214,32 +243,46 @@ fn default_master_argv(exe: &std::path::Path) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), PROMPT_SCRIPT.into(), "master-agent".into(), shell, exe.display().to_string()]
 }
 
-/// A `claude` first on the pane's PATH that adds the window's hooks (`--settings`) unless the command line has its own, so the
-/// claude that the typed command starts (an alias, a function, another folder's flags) reports to this pane like a spawned one.
-fn make_shim(dir: &std::path::Path) -> Result<()> {
+/// A `claude` first on the pane's PATH that gives the claude the typed command starts (an alias, a function, another folder's flags)
+/// what a spawned one has: the window's hooks, the `master` MCP server and its allow rule (`claude-shim` below merges them into the
+/// user's own `--settings` and keeps their own `--mcp-config`). Without this executable it is a plain pass-through.
+fn make_shim(dir: &std::path::Path, exe: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let f = dir.join("claude");
+    let q = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
     std::fs::write(
         &f,
-        r#"#!/bin/sh
-self=${0%/*}
+        format!(
+            r#"#!/bin/sh
+self=${{0%/*}}
 real=
 oldifs=$IFS; IFS=:
 for d in $PATH; do
   [ "$d" = "$self" ] && continue
-  [ -x "$d/claude" ] && [ ! -d "$d/claude" ] && { real="$d/claude"; break; }
+  [ -x "$d/claude" ] && [ ! -d "$d/claude" ] && {{ real="$d/claude"; break; }}
 done
 IFS=$oldifs
-[ -n "$real" ] || { echo "claude: command not found" >&2; exit 127; }
-for a in "$@"; do
-  case "$a" in --settings|--settings=*) exec "$real" "$@";; esac
-done
-[ -n "$MASTER_AGENT_SETTINGS" ] && exec "$real" --settings "$MASTER_AGENT_SETTINGS" "$@"
+[ -n "$real" ] || {{ echo "claude: command not found" >&2; exit 127; }}
+[ -x {q} ] && exec {q} claude-shim "$real" "$@"
 exec "$real" "$@"
-"#,
+"#
+        ),
     )?;
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
+}
+
+/// `master-agent claude-shim <real claude> <claude's arguments>`: exec the real claude with the window's flags added
+/// (ma_mcp::inject). Never fails to start claude: on any error it runs it with the arguments as given.
+fn claude_shim(real: &str, args: &[String]) -> ! {
+    let hooks = std::env::var("MASTER_AGENT_SETTINGS").ok().filter(|s| !s.is_empty());
+    let args = match std::env::current_exe() {
+        Ok(exe) => ma_mcp::inject::inject_args(args, hooks.as_deref(), &exe),
+        Err(_) => args.to_vec(),
+    };
+    let e = std::os::unix::process::CommandExt::exec(std::process::Command::new(real).args(&args));
+    eprintln!("claude: cannot start {real}: {e}");
+    std::process::exit(127)
 }
 
 /// Spawn the master pane: `-- <cmd>` as given, or the prompt that asks for the claude command. Returns the pane id and the shim dir (to remove at the end).
@@ -248,15 +291,17 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     let mut argv = if ask { default_master_argv(&m.cfg.exe) } else { claude.to_vec() };
     // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
-    if is_claude && !argv.iter().any(|a| a == "--settings") {
-        argv.insert(1, m.hook_settings());
-        argv.insert(1, "--settings".into());
+    if is_claude {
+        // the window's hooks, the master MCP server and its allow rule, merged into the user's own --settings / --mcp-config
+        let rest = ma_mcp::inject::inject_args(&argv[1..], Some(&m.hook_settings()), &m.cfg.exe);
+        argv.truncate(1);
+        argv.extend(rest);
     }
     let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     env.insert("MASTER_AGENT_TOKEN".into(), token.to_string());
     let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
     if ask {
-        make_shim(&shim)?;
+        make_shim(&shim, &m.cfg.exe)?;
         env.insert("PATH".into(), format!("{}:{}", shim.display(), env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into())));
         env.insert("MASTER_AGENT_SETTINGS".into(), m.hook_settings());
     }
@@ -294,6 +339,7 @@ fn ui(cli: Cli) -> Result<()> {
     let (m, sock, token) = boot_with(None, &cli.state_file, Config { colors: shared_colors(ma_ui::termprobe::probe()), ..base })?;
     let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
     let (master, shim, ask) = spawn_master(&m, &token, &cli.claude, size)?;
+    m.master.store(master, Ordering::SeqCst);
     let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask });
     let _ = std::fs::remove_file(&sock);
     if let Some(s) = shim {
