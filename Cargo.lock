@@ -802,6 +802,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-docs"
+version = "0.1.0"
+dependencies = [
+ "ma-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "ma-guard"
 version = "0.1.0"
 dependencies = [

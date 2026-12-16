@@ -177,7 +177,11 @@ fn master_pane_process_is_master_and_gets_the_12_master_tools() {
     let mut c = McpClient::open(i, o);
     let init = c.init();
     assert_eq!(init["result"]["serverInfo"]["name"], "master-agent");
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("master-agent"));
+    // the real initialize response carries instructions.md verbatim (embedded at build time), within the 3 KiB budget
+    let want = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../instructions.md")).unwrap();
+    let got = init["result"]["instructions"].as_str().unwrap();
+    assert_eq!(got, want, "MCP instructions differ from instructions.md");
+    assert!(got.len() <= 3072 && got.contains("[master-agent events"), "{} bytes", got.len());
     let names = c.tools();
     assert_eq!(names.len(), 12, "{names:?}");
     assert!(names.contains(&"master_status".to_string()) && !names.contains(&"report".to_string()));
