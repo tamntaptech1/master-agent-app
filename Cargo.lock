@@ -802,6 +802,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-master"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "libc",
+ "ma-core",
+ "ma-proto",
+ "regex",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "ma-mcp"
 version = "0.1.0"
 dependencies = [

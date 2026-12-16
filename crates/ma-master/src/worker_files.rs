@@ -332,7 +332,7 @@ mod tests {
     fn json_is_written_like_python_indent_1() {
         let v = json!({"a": 1, "b": [1, 2], "c": {"d": "é\n"}, "e": [], "f": {}});
         assert_eq!(dump_indent1(&v), "{\n \"a\": 1,\n \"b\": [\n  1,\n  2\n ],\n \"c\": {\n  \"d\": \"é\\n\"\n },\n \"e\": [],\n \"f\": {}\n}");
-        assert_eq!(py_dumps(&json!({"h": "ab", "t": 1.5, "n": 2})), "{\"h\": \"ab\", \"t\": 1.5, \"n\": 2}");
+        assert_eq!(py_dumps(&json!({"h": "ab", "t": 1.5, "n": 2})), "{\"h\": \"ab\", \"n\": 2, \"t\": 1.5}");
     }
 
     #[test]

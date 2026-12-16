@@ -1,0 +1,340 @@
+//! The worker tools against a real Manager, real PTYs and a fake claude TUI (tests/fake_claude_tui.py, drawn from the real 2.1.348 screens).
+mod common;
+use common::*;
+use ma_master::worker_text::echo_hash;
+use serde_json::json;
+use std::time::Duration;
+
+fn sid_of(lines: &[String]) -> String {
+    fields(lines, "STARTED")[0][2].clone()
+}
+
+#[test]
+fn start_runs_claude_in_a_pane_in_the_folder_and_types_the_brief_once() {
+    let h = H::new();
+    let lines = h.ok("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "line one\nline two", "model": "haiku"}));
+    let sid = sid_of(&lines);
+    assert_eq!(lines[0], format!("OWNED\tcli_{sid}\t{FOCUS}"), "the skill's focus.py prints OWNED before the collected lines");
+    let meta = h.meta("api");
+    assert_eq!((meta["backend"].as_str(), meta["session_id"].as_str(), meta["cwd"].as_str()), (Some("tui"), Some(sid.as_str()), Some(h.repo.to_str().unwrap())));
+    assert_eq!(meta["session"], format!("bridge-{FOCUS}"));
+    assert_eq!(meta["focus"], FOCUS);
+    assert_eq!(h.typed(), ["line one\nline two"], "the whole multi-line message, one submit");
+    let seen = h.env_dump();
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let after = |f: &str| argv[argv.iter().position(|a| *a == f).unwrap() + 1];
+    assert_eq!((after("--session-id"), after("--permission-mode"), after("--model")), (sid.as_str(), "bypassPermissions", "haiku"));
+    assert!(serde_json::from_str::<serde_json::Value>(after("--settings")).unwrap()["hooks"].is_object(), "the window hears the turns");
+    assert_eq!(std::fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap(), std::fs::canonicalize(&h.repo).unwrap());
+    let ledger = std::fs::read_to_string(h.notes_dir().join("workers/api/sent.jsonl")).unwrap();
+    assert_eq!(ledger.lines().count(), 1);
+    assert!(ledger.contains(&echo_hash("line one\nline two")));
+    assert_eq!(h.notes.workers_of(FOCUS), [format!("cli_{sid}")]);
+}
+
+#[test]
+fn a_brief_that_starts_with_a_slash_gets_a_harmless_first_line_and_stays_out_of_every_file() {
+    let h = H::new();
+    let brief = "/leading slash; -rf $HOME\nsecret-ish\n!bang ü";
+    h.start("api", brief);
+    assert_eq!(h.typed(), [format!("Brief:\n{brief}")]);
+    let ledger = std::fs::read_to_string(h.notes_dir().join("workers/api/sent.jsonl")).unwrap();
+    assert!(ledger.contains(&echo_hash(&format!("Brief:\n{brief}"))));
+    for e in walk(&h.notes_dir().join("workers")) {
+        assert!(!std::fs::read_to_string(&e).unwrap().contains("secret-ish"), "{}", e.display());
+    }
+}
+
+fn walk(p: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v = vec![];
+    for e in std::fs::read_dir(p).unwrap().flatten() {
+        if e.path().is_dir() { v.extend(walk(&e.path())) } else { v.push(e.path()) }
+    }
+    v
+}
+
+#[test]
+fn the_masters_identity_and_the_windows_token_never_reach_the_worker() {
+    let mut h = H::new();
+    let acct = h.root().join(".claude-acct").display().to_string();
+    h.set_env(&[("CLAUDE_CONFIG_DIR", &acct)]);
+    h.start("api", "b");
+    let env = &h.env_dump()["env"];
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], acct.as_str());
+    assert_eq!(env["CLAUDE_CODE_OAUTH_TOKEN"], "keep-me");
+    for k in ["CLAUDE_CODE_SESSION_ID", "BRIDGE_SOMETHING", "MASTER_AGENT_TOKEN_COPY", "TMUX", "BRIDGE_CLAUDE"] {
+        assert!(env.get(k).is_none(), "{k} reached the worker");
+    }
+    assert!(env["MASTER_AGENT_SOCK"].is_string() && env["MASTER_AGENT_PANE"].is_string(), "the hook the window gave claude needs these");
+    assert_eq!(env["TERM"], "xterm-256color");
+    assert_eq!(h.meta("api")["account"], acct.as_str());
+}
+
+#[test]
+fn a_running_name_is_refused_and_a_stopped_one_may_be_reused() {
+    let h = H::new();
+    h.start("api", "the brief");
+    let t = h.refused("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "b"}));
+    assert!(t.contains("is running"), "{t}");
+    h.ok("worker_stop", json!({"name": "api"}));
+    assert_eq!(fields(&h.start("api", "again"), "STARTED")[0][1], "api");
+    assert_eq!(h.typed(), ["the brief", "again"]);
+    assert!(h.refused("worker_start", json!({"name": "x", "cwd": "relative", "brief": "b"})).contains("--cwd must be an absolute path"));
+    assert!(h.refused("worker_start", json!({"name": "Bad Name", "cwd": h.repo, "brief": "b"})).contains("not a worker name"));
+    assert!(h.refused("worker_start", json!({"name": "x", "cwd": h.repo, "brief": "  "})).contains("empty brief"));
+    assert!(!h.notes_dir().join("workers/x").exists(), "a refused start leaves nothing behind");
+}
+
+#[test]
+fn send_refusals_never_type_and_queue_and_force_are_the_ways_through() {
+    let h = H::new();
+    h.start("api", "the brief");
+    h.settle("api");
+    assert!(h.ok("worker_send", json!({"name": "api", "text": "first"})).contains(&"SENT\tapi".to_string()));
+    let busy = h.refused("worker_send", json!({"name": "api", "text": "second"}));
+    assert!(busy.contains("ERROR\tbusy") && busy.contains("--queue"), "{busy}");
+    assert_eq!(h.typed(), ["the brief", "first"]);
+    h.settle("api");
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "/clear"})).contains("would run a slash command"));
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "!ls"})).contains("ERROR\t"));
+    assert!(h.ok("worker_send", json!({"name": "api", "text": "see /etc/hosts"})).contains(&"SENT\tapi".to_string()), "a slash inside is just text");
+    assert_eq!(h.typed().last().unwrap(), "see /etc/hosts");
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "z"})).contains("busy"));
+    h.ok("worker_send", json!({"name": "api", "text": "queued", "queue": true}));
+    assert_eq!(h.typed().last().unwrap(), "queued");
+    // force needs the user's words, and the gate decides whether they are
+    h.settle("api");
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "/compact", "force": true})).contains("force needs user_quote"));
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "/compact", "force": true, "user_quote": "nope"})).contains("user_quote refused"));
+    assert!(h.ok("worker_send", json!({"name": "api", "text": "/compact", "force": true, "user_quote": "GO: send /compact"})).contains(&"SENT\tapi".to_string()));
+    assert_eq!(h.typed().last().unwrap(), "/compact");
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "  "})).contains("empty message"));
+}
+
+#[test]
+fn a_draft_in_the_input_box_is_not_mixed_with_the_message_unless_forced() {
+    let mut h = H::new();
+    let draft = h.root().join("draft").display().to_string();
+    h.set_env(&[("FAKE_DRAFT_FILE", &draft)]);
+    h.start("api", "the brief");
+    h.settle("api");
+    std::fs::write(&draft, "half a thought").unwrap();
+    h.until("the draft shows", || h.state("api")["draft"] == json!(true));
+    let t = h.refused("worker_send", json!({"name": "api", "text": "the message"}));
+    assert!(t.contains("ERROR\tdraft"), "{t}");
+    assert_eq!(h.typed(), ["the brief"], "nothing was typed");
+    assert_eq!(std::fs::read_to_string(h.notes_dir().join("workers/api/sent.jsonl")).unwrap().lines().count(), 1, "and nothing recorded");
+    h.ok("worker_send", json!({"name": "api", "text": "the message", "force": true, "user_quote": "GO"}));
+    assert_eq!(h.typed().last().unwrap(), "half a thoughtthe message");
+}
+
+#[test]
+fn a_trust_dialog_is_never_answered_the_brief_waits_and_buffered_types_it_after_the_user_answered() {
+    let mut h = H::new();
+    h.set_env(&[("FAKE_MODE", "trust")]);
+    let lines = h.start("api", "the brief");
+    let nu = fields(&lines, "NEEDS_USER");
+    assert_eq!((nu[0][1].as_str(), nu[0][2].as_str()), ("api", "trust"));
+    assert_eq!(h.meta("api")["buffered"], true);
+    assert_eq!(h.state("api")["held"], true);
+    assert!(h.typed().is_empty(), "nothing typed into the dialog");
+    let t = h.refused("worker_send", json!({"name": "api", "text": "x"}));
+    assert!(t.contains("NEEDS_USER\tapi\ttrust"), "{t}");
+    assert!(h.layer.status_lines(None).iter().any(|l| l.starts_with("NEEDS_USER\tapi\ttrust")));
+    // the user picks "Yes" in the pane (Down, Enter): through the pane's own typing path
+    let pane = h.pane("api");
+    let _ = h.m.send(pane, None, "\x1b[B".into(), false, true, false); // Down, Enter: no turn starts, so the send reports not_submitted
+    h.until("the dialog is gone", || h.state("api")["ui"] == "idle");
+    assert!(h.ok("worker_send", json!({"name": "api", "text": "", "buffered": true})).contains(&"SENT\tapi".to_string()));
+    h.until("typed", || h.typed().last().map_or(false, |t| t == "the brief"));
+    assert_eq!(h.meta("api")["buffered"], false);
+    assert_eq!(h.state("api")["held"], false);
+}
+
+#[test]
+fn read_shows_the_screen_redacted_the_history_once_and_the_last_turn() {
+    let mut h = H::new();
+    h.set_env(&[("FAKE_ANSWER", "all done\nline two")]);
+    h.start("api", "the brief");
+    h.settle("api");
+    let pane = h.pane("api");
+    h.m.send(pane, None, "password=hunter2hunter2".into(), false, true, false).unwrap();
+    h.settle("api");
+    let out = h.ok("worker_read", json!({"name": "api", "mode": "screen"}));
+    let text = out.join("\n");
+    assert!(!text.contains("hunter2") && text.contains("[redacted]"), "{text}");
+    assert_eq!(&fields(&out, "READ")[0][..3], ["READ", "api", "alive"]);
+    assert!(fields(&out, "SCREEN").iter().any(|l| l[2].contains("Claude Code")));
+    let first = h.ok("worker_read", json!({"name": "api", "mode": "history"}));
+    assert_eq!(&fields(&first, "TEXT")[0][1..], ["api", "all done\\nline two"]);
+    assert!(fields(&h.ok("worker_read", json!({"name": "api", "mode": "history"})), "TEXT").is_empty(), "read once");
+    assert_eq!(fields(&h.ok("worker_read", json!({"name": "api", "mode": "history", "lines": 1})), "TEXT").len(), 1);
+    let turn = h.ok("worker_read", json!({"name": "api", "mode": "turn"}));
+    assert_eq!(&turn[..3], ["RESULT\tapi\tdone", "REPORT\tapi\tall done", "REPORT\tapi\tline two"]);
+    assert!(fields(&turn, "READ")[0][2] == "alive" && turn.iter().any(|l| l.starts_with("do RESULT: ")));
+}
+
+#[test]
+fn status_names_the_states_and_a_pane_number_another_worker_took_is_not_this_worker() {
+    let h = H::new();
+    let sid = sid_of(&h.start("api", "b"));
+    h.settle("api");
+    let row = fields(&h.layer.status_lines(None), "CLI_WORKER").remove(0);
+    assert_eq!(row[..8], ["CLI_WORKER".to_string(), "api".into(), "alive".into(), "tui".into(), h.pane("api").to_string(), h.repo.display().to_string(), sid.clone(), "busy=no".into()]);
+    assert_eq!(row[9], "acct=default");
+    h.ok("worker_send", json!({"name": "api", "text": "again"}));
+    assert_eq!(fields(&h.layer.status_lines(None), "CLI_WORKER")[0][7], "busy=yes");
+    h.settle("api");
+    h.start("bob", "b");
+    let bob = h.pane("bob");
+    ma_master::worker_files::update_meta(&h.notes_dir().join("workers/api"), &[("pane", json!(bob))]).unwrap();
+    assert_eq!(fields(&h.layer.status_lines(Some("api")), "CLI_WORKER")[0][2], "gone");
+}
+
+#[test]
+fn a_process_that_ends_reaches_the_owner_as_a_stop_and_resume_respawns_it_in_place() {
+    let h = H::new();
+    let sid = sid_of(&h.start("api", "b"));
+    h.settle("api");
+    let pane = h.pane("api");
+    h.ok("worker_send", json!({"name": "api", "text": "/exit", "force": true, "user_quote": "GO"}));
+    h.until("the pane is dead", || h.state("api")["proc"] == "dead");
+    h.until("the stop reached the inbox", || !h.notes.inbox().is_empty());
+    let (focus, rec) = h.notes.inbox().remove(0);
+    assert_eq!((focus.as_str(), rec["text"].as_str(), rec["host"].as_str(), rec["session"].as_str()), (FOCUS, Some("[pane ended, exit status 0]"), Some(format!("cli_{sid}").as_str()), Some(sid.as_str())));
+    h.until("the event", || !h.rec.ended.lock().unwrap().is_empty());
+    assert_eq!(h.rec.ended.lock().unwrap()[0], ("api".to_string(), sid.clone(), Some(0)));
+    assert!(h.layer.status_lines(None).contains(&"PANE_GONE\tapi\tdead".to_string()));
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "x"})).contains("worker api is dead"));
+    let started = fields(&h.ok("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "welcome back", "resume": true})), "STARTED").remove(0);
+    assert_eq!((started[2].as_str(), started[4].as_str()), (sid.as_str(), pane.to_string().as_str()), "the same pane, restarted in place");
+    h.until("typed", || h.typed().last().map_or(false, |t| t == "welcome back"));
+    let argv = h.env_dump()["argv"].clone();
+    let argv: Vec<&str> = argv.as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    assert_eq!(argv[argv.iter().position(|a| *a == "--resume").unwrap() + 1], sid);
+    assert!(!argv.contains(&"--session-id"));
+    assert!(h.refused("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "x", "resume": true})).contains("is running"));
+}
+
+#[test]
+fn a_send_right_after_a_resume_waits_for_the_input_box_instead_of_typing_into_a_loading_claude() {
+    let mut h = H::new();
+    h.start("api", "b");
+    h.settle("api");
+    h.ok("worker_send", json!({"name": "api", "text": "/exit", "force": true, "user_quote": "GO"}));
+    h.until("dead", || h.state("api")["proc"] == "dead");
+    h.set_env(&[("FAKE_START_S", "3")]);
+    h.ok("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "", "resume": true}));
+    assert_eq!(h.state("api")["ui"], "starting");
+    assert!(h.ok("worker_send", json!({"name": "api", "text": "after the resume"})).contains(&"SENT\tapi".to_string()));
+    h.until("submitted", || h.typed().last().map_or(false, |t| t == "after the resume"));
+}
+
+#[test]
+fn stop_removes_the_pane_keeps_the_session_says_nothing_to_the_owner_and_resume_takes_the_worker_back() {
+    let h = H::new();
+    let sid = sid_of(&h.start("api", "b"));
+    h.settle("api");
+    let pane = h.pane("api");
+    let out = h.ok("worker_stop", json!({"name": "api"}));
+    assert_eq!(out, [format!("REMOVED\tcli_{sid}\t{FOCUS}"), format!("WORKER_STOPPED\tapi\t{sid}")]);
+    assert!(h.m.pane(pane).is_err());
+    assert!(h.notes.workers_of(FOCUS).is_empty());
+    assert_eq!(fields(&h.layer.status_lines(None), "CLI_WORKER")[0][2], "stopped");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(h.notes.inbox().is_empty(), "a stop on purpose is no news");
+    assert!(h.rec.ended.lock().unwrap().is_empty());
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "x"})).contains("worker api is stopped"));
+    let started = fields(&h.ok("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "back", "resume": true})), "STARTED").remove(0);
+    assert_eq!(started[2], sid);
+    assert_eq!(h.notes.workers_of(FOCUS), [format!("cli_{sid}")]);
+    assert_eq!(h.meta("api")["stopped"], false);
+    h.until("typed", || h.typed().last().map_or(false, |t| t == "back"));
+    // keep: only the ownership goes; the pane runs on
+    let out = h.ok("worker_stop", json!({"name": "api", "keep": true}));
+    assert!(out[0].starts_with("REMOVED\t") && out[1].starts_with("NOTICE\t"), "{out:?}");
+    assert_eq!(h.state("api")["proc"], "alive");
+}
+
+#[test]
+fn a_job_reports_when_its_turn_ends_and_is_then_stopped_unless_kept() {
+    let h = H::new();
+    let sid = sid_of(&h.ok("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "do it", "job": true})));
+    h.until("the report", || !h.rec.jobs.lock().unwrap().is_empty());
+    assert_eq!(h.rec.jobs.lock().unwrap()[0], ("api".to_string(), "all done".to_string(), false));
+    h.until("the pane is stopped", || h.m.pane(h.pane("api")).is_err());
+    assert_eq!(h.meta("api")["stopped"], true);
+    h.until("disowned", || h.notes.workers_of(FOCUS).is_empty());
+    assert!(h.notes.inbox().is_empty());
+    let _ = sid;
+    h.ok("worker_start", json!({"name": "kept", "cwd": h.repo, "brief": "do it", "job": true, "keep": true}));
+    h.until("the second report", || h.rec.jobs.lock().unwrap().len() == 2);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(h.state("kept")["proc"], "alive", "keep leaves the pane");
+    assert_eq!(h.notes.workers_of(FOCUS).len(), 1);
+}
+
+#[test]
+fn claims_overlap_other_focuses_and_the_user_s_words() {
+    let h = H::new();
+    h.ok("worker_start", json!({"name": "a", "cwd": h.repo, "brief": "b", "claim": ["src/api"]}));
+    assert_eq!(h.notes.claims_of(FOCUS), [("a".to_string(), vec!["src/api".to_string()])]);
+    let t = h.refused("worker_start", json!({"name": "b", "cwd": h.repo, "brief": "b", "claim": ["src/api/x"]}));
+    assert!(t.contains("claim overlap: worker a (focus web-aaaa) holds src/api, which overlaps src/api/x"), "{t}");
+    assert!(!h.notes_dir().join("workers/b").exists());
+    assert_eq!(h.notes.claims_of(FOCUS).len(), 1, "the refused start's claim is released");
+    // the focus tool warns instead of refusing
+    let l = h.ok("focus", json!({"action": "claim", "name": "c", "claim": ["src/api"]}));
+    assert!(l.iter().any(|x| x.starts_with("OVERLAP\t")) && l.iter().any(|x| x.starts_with("USE_WORKTREE")), "{l:?}");
+    assert_eq!(h.ok("focus", json!({"action": "release", "name": "c"})), [format!("RELEASED\tc\t{FOCUS}")]);
+    // another focus's worker
+    let ghost = h.notes_dir().join("workers/ghost");
+    std::fs::create_dir_all(&ghost).unwrap();
+    ma_master::worker_files::write_meta(&ghost, &json!({"name": "ghost", "backend": "tui", "session_id": "s1", "focus": "other", "pane": 999, "cwd": "/x"})).unwrap();
+    h.notes.plant("other", "cli_s1");
+    for tool in ["worker_send", "worker_stop", "worker_read"] {
+        let t = h.refused(tool, json!({"name": "ghost", "text": "x", "mode": "screen"}));
+        assert!(t.contains("belongs to focus other, not to yours (web-aaaa)"), "{tool}: {t}");
+    }
+    assert!(h.refused("worker_send", json!({"name": "ghost", "text": "x", "any_focus": true})).contains("any_focus needs user_quote"));
+    let t = h.refused("worker_send", json!({"name": "ghost", "text": "x", "any_focus": true, "user_quote": "GO"}));
+    assert!(t.contains("worker ghost is gone"), "past the owner check: {t}");
+    assert!(h.refused("focus", json!({"action": "move", "name": "ghost", "to": FOCUS})).contains("moving another focus's worker needs user_quote"));
+    assert_eq!(h.ok("focus", json!({"action": "move", "name": "ghost", "to": FOCUS, "user_quote": "GO"})), [format!("MOVED\tcli_s1\tother\t{FOCUS}")]);
+    assert!(h.notes.workers_of(FOCUS).contains(&"cli_s1".to_string()));
+    assert_eq!(h.ok("focus", json!({"action": "join"})), [format!("MINE\t{FOCUS}")]);
+    assert!(h.ok("focus", json!({"action": "prune"})).is_empty());
+}
+
+#[test]
+fn view_goes_to_the_windows_layout_and_prints_the_viewer_lines() {
+    let h = H::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let s2 = seen.clone();
+    *h.m.layout.lock().unwrap() = Some(Box::new(move |a, p| {
+        s2.lock().unwrap().push((a.to_string(), p));
+        Ok(json!({"was_visible": a != "column_show"}))
+    }));
+    h.start("api", "b");
+    assert_eq!(h.ok("worker_view", json!({"action": "hide"})), ["VIEWER_DETACHED\tmaster-agent window"]);
+    assert_eq!(h.ok("worker_view", json!({"action": "show"}))[0], "VIEWER_OPENED\tmaster-agent window");
+    h.ok("worker_view", json!({"action": "zoom", "name": "api"}));
+    h.ok("worker_view", json!({"action": "focus", "name": "api"}));
+    h.ok("worker_view", json!({"action": "rebalance"}));
+    let pane = Some(h.pane("api"));
+    assert_eq!(*seen.lock().unwrap(), [("column_hide".to_string(), None), ("column_show".to_string(), None), ("zoom".to_string(), pane), ("focus".to_string(), pane), ("rebalance".to_string(), None)]);
+    assert!(h.refused("worker_view", json!({"action": "zoom"})).contains("zoom needs name"));
+}
+
+#[test]
+fn tool_wording_names_tools_not_the_skill_s_commands() {
+    let h = H::with(|c| c.words = ma_master::worker_hints::Words::Tool);
+    h.start("api", "b");
+    h.settle("api");
+    h.m.kill(h.pane("api"), false, false).unwrap();
+    h.until("dead", || h.state("api")["proc"] == "dead");
+    let t = h.refused("worker_send", json!({"name": "api", "text": "x"}));
+    assert!(t.contains("`worker_start` (name=api, resume=true)") && !t.contains("worker.py"), "{t}");
+    let t = h.refused("worker_send", json!({"name": "api", "text": "/x"}));
+    assert!(!t.contains("--raw") && !t.contains("worker.py"), "{t}");
+}

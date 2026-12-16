@@ -144,6 +144,11 @@ impl WorkerLayer {
         self.0.status_lines(only)
     }
 
+    /// The same lines with their `do <TAG>:` hints, as the skill's `status` prints them.
+    pub fn status_text(&self, only: Option<&str>) -> String {
+        self.0.status_text(only)
+    }
+
     /// The turn that ended since the last call (the skill's `wait` without waiting): (text, interrupted); moves the read mark.
     pub fn take_result(&self, name: &str) -> Result<Option<(String, bool)>, String> {
         self.0.take_result(name).map_err(|e| e.0)

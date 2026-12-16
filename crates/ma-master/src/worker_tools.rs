@@ -780,6 +780,12 @@ impl Inner {
 
     // -- status, results (for master_status and the events lane) -----------------------------------------------------------
     /// `CLI_WORKER` lines (and `PANE_GONE` / `NEEDS_USER` after one that needs it) of every window worker of the notes folder.
+    pub fn status_text(&self, only: Option<&str>) -> String {
+        let mut o = Out::new(self.cfg.words);
+        o.lines = self.status_lines(only);
+        o.finish(None).text
+    }
+
     pub fn status_lines(&self, only: Option<&str>) -> Vec<String> {
         let root = self.root().join("workers");
         let mut names: Vec<String> = match only {
