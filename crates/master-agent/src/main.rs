@@ -1,3 +1,6 @@
+mod commands;
+mod home;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use ma_core::{server, Config, Manager};
@@ -26,7 +29,7 @@ struct Cli {
     /// opt-in master guard: the master may not edit files (Edit/Write/NotebookEdit denied, Bash writes outside /tmp and git writes blocked)
     #[arg(long, global = true, env = "MASTER_AGENT_GUARD_MASTER")]
     guard_master: bool,
-    /// the master pane's command (default: your login shell, where you start claude yourself); everything after --
+    /// the master pane's command (default: the home screen, where you pick a saved start command); everything after --
     #[arg(last = true)]
     claude: Vec<String>,
 }
@@ -43,7 +46,7 @@ enum Cmd {
         /// write {"sock","token","pid"} here (mode 0600)
         #[arg(long)]
         state_file: Option<PathBuf>,
-        /// the master pane's command (default: the claude prompt); everything after --
+        /// the master pane's command (default: the home screen); everything after --
         #[arg(last = true)]
         claude: Vec<String>,
     },
@@ -59,6 +62,12 @@ enum Cmd {
     },
     /// PreToolUse hook of --guard-master: reads the tool call on stdin, exit 2 denies a Bash command that writes files or git
     GuardBash,
+    /// The home screen the master pane starts with (saved start commands); writes the command line to run to --out, nothing when the user quits
+    #[command(hide = true)]
+    Home {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Run by claude's hooks: forward the event (stdin JSON) to the pane's master-agent; never fails
     Hook { event: String },
     /// The MCP server (stdio) a claude of this window is configured with: the master or worker tools, by the pane it runs in
@@ -182,7 +191,27 @@ fn hook(event: String) -> i32 {
     .unwrap_or(0)
 }
 
+/// The home screen's Quit: end the window (and every pane) through the control socket the pane was started with.
+fn home_cmd(out: PathBuf) -> Result<()> {
+    let store = commands::Store::load(commands::config_path(&|k| std::env::var(k).ok()));
+    match home::run(store)? {
+        Some(line) => home::write_choice(&out, &line)?,
+        None => {
+            let _ = std::fs::remove_file(&out);
+            if std::env::var_os("MASTER_AGENT_SOCK").is_some() {
+                let _ = ctl_call(r#"{"op":"shutdown"}"#, None);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ctl(raw: String, sock: Option<PathBuf>) -> Result<()> {
+    println!("{}", ctl_call(&raw, sock)?);
+    Ok(())
+}
+
+fn ctl_call(raw: &str, sock: Option<PathBuf>) -> Result<String> {
     let sock = sock.map(|p| p.display().to_string()).or_else(|| std::env::var("MASTER_AGENT_SOCK").ok()).context("no --sock and no MASTER_AGENT_SOCK")?;
     let mut s = UnixStream::connect(&sock)?;
     let mut r = BufReader::new(s.try_clone()?);
@@ -195,8 +224,7 @@ fn ctl(raw: String, sock: Option<PathBuf>) -> Result<()> {
     writeln!(s, "{raw}")?;
     line.clear();
     r.read_line(&mut line)?;
-    println!("{}", line.trim());
-    Ok(())
+    Ok(line.trim().to_string())
 }
 
 fn main() -> Result<()> {
@@ -220,6 +248,7 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude),
         Some(Cmd::Hook { event }) => std::process::exit(hook(event)),
+        Some(Cmd::Home { out }) => home_cmd(out),
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
         Some(Cmd::Mcp) => std::process::exit(ma_mcp::stdio::run()),
         Some(Cmd::GuardBash) => std::process::exit(ma_guard::master_guard::hook_main()),
@@ -238,9 +267,11 @@ fn main() -> Result<()> {
     }
 }
 
-/// The master pane without `-- <cmd>`: ask for the command that starts claude (Enter = claude), run it in this folder through
-/// the user's interactive shell (so aliases and flags work), and come back to the question when it ends. Never runs claude unasked.
-/// $0 = name, $1 = the shell, $2 = this executable (reports SessionEnd after each run, so a killed claude does not leave a stale "busy").
+/// The master pane without `-- <cmd>`: the home screen (`master-agent home`, see home.rs) asks what to start, the choice runs in this folder
+/// through the user's interactive shell (so aliases, accounts and flags work), and the home screen comes back when it ends. Never runs
+/// claude unasked. $0 = name, $1 = the shell, $2 = this executable (the home screen; reports SessionEnd after each run, so a killed claude
+/// does not leave a stale "busy"), $3 = the file the home screen writes the chosen command line to (no line = the user quit).
+/// If the home screen cannot start, a plain prompt takes its place.
 const PROMPT_SCRIPT: &str = r#"trap : INT
 while :; do
   # a killed program may leave the tty raw and its terminal modes on
@@ -248,16 +279,22 @@ while :; do
   # push what the last command left into the scrollback: an old screen must not look like a live one
   n=$(stty size 2>/dev/null | cut -d' ' -f1); i=0; n=$(( ${n:-50} * 2 ))
   while [ "$i" -lt "$n" ]; do printf '\n'; i=$((i+1)); done; printf '\033[H'
-  printf '\n  master-agent: type the command that starts claude, then Enter\n  (empty line = claude;  e.g.  cc   or   claude --model opus)\n\n> '
-  IFS= read -r cmd || { r=$?; [ "$r" -gt 128 ] && continue; exit 0; }
-  [ -n "$cmd" ] || cmd=claude
+  rm -f "$3"
+  if "$2" home --out "$3"; then
+    [ -s "$3" ] || exit 0
+    cmd=$(cat "$3")
+  else
+    printf '\n  master-agent: the home screen did not start. Type the command to run, then Enter\n\n> '
+    IFS= read -r cmd || { r=$?; [ "$r" -gt 128 ] && continue; exit 0; }
+    [ -n "$cmd" ] || continue
+  fi
   "$1" -ic "$cmd"
   "$2" hook SessionEnd </dev/null
 done"#;
 
-fn default_master_argv(exe: &std::path::Path) -> Vec<String> {
+fn default_master_argv(exe: &std::path::Path, choice: &std::path::Path) -> Vec<String> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    vec!["/bin/sh".into(), "-c".into(), PROMPT_SCRIPT.into(), "master-agent".into(), shell, exe.display().to_string()]
+    vec!["/bin/sh".into(), "-c".into(), PROMPT_SCRIPT.into(), "master-agent".into(), shell, exe.display().to_string(), choice.display().to_string()]
 }
 
 /// A `claude` first on the pane's PATH that gives the claude the typed command starts (an alias, a function, another folder's flags)
@@ -305,7 +342,8 @@ fn claude_shim(real: &str, args: &[String]) -> ! {
 /// Spawn the master pane: `-- <cmd>` as given, or the prompt that asks for the claude command. Returns the pane id and the shim dir (to remove at the end).
 fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], size: (u16, u16)) -> Result<(u32, Option<PathBuf>, bool)> {
     let ask = claude.is_empty();
-    let mut argv = if ask { default_master_argv(&m.cfg.exe) } else { claude.to_vec() };
+    let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
+    let mut argv = if ask { default_master_argv(&m.cfg.exe, &shim.join("home-choice")) } else { claude.to_vec() };
     // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
     if is_claude {
@@ -316,7 +354,6 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     }
     let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     env.insert("MASTER_AGENT_TOKEN".into(), token.to_string());
-    let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
     if ask {
         make_shim(&shim, &m.cfg.exe)?;
         env.insert("PATH".into(), format!("{}:{}", shim.display(), env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into())));
@@ -483,17 +520,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_master_asks_first_and_never_starts_claude_itself() {
+    fn default_master_shows_the_home_screen_first_and_never_starts_claude_itself() {
         std::env::set_var("SHELL", "/bin/fish");
-        let a = default_master_argv(std::path::Path::new("/x/master-agent"));
+        let a = default_master_argv(std::path::Path::new("/x/master-agent"), std::path::Path::new("/s/home-choice"));
         assert_eq!(&a[..2], ["/bin/sh", "-c"]);
-        assert!(a[2].contains("read -r cmd") && a[2].contains("-ic \"$cmd\""), "{}", a[2]);
-        assert_eq!(&a[4..], ["/bin/fish", "/x/master-agent"]);
+        assert!(a[2].contains("\"$2\" home --out \"$3\"") && a[2].contains("-ic \"$cmd\""), "{}", a[2]);
+        assert_eq!(&a[4..], ["/bin/fish", "/x/master-agent", "/s/home-choice"]);
         std::env::set_var("SHELL", "");
-        assert_eq!(default_master_argv(std::path::Path::new("/x"))[4], "/bin/zsh");
-        // the only place claude appears is the default for an empty line, behind the read
+        assert_eq!(default_master_argv(std::path::Path::new("/x"), std::path::Path::new("/y"))[4], "/bin/zsh");
+        // what runs is only ever what the user chose (home screen or the fallback prompt): the script itself never names claude,
+        // and the fallback prompt does not run an empty line
         let s = PROMPT_SCRIPT;
-        assert!(s.find("read -r").unwrap() < s.find("cmd=claude").unwrap());
-        assert_eq!(s.matches("claude").count(), 4, "only text and the empty-line default mention claude: {s}");
+        assert!(!s.contains("claude"), "{s}");
+        assert!(s.find("home --out").unwrap() < s.find("-ic").unwrap() && s.contains("[ -n \"$cmd\" ] || continue"), "{s}");
     }
 }
