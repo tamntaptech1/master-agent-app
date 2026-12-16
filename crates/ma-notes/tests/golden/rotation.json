@@ -1,0 +1,243 @@
+{
+  "steps": [
+    {
+      "who": "A",
+      "at": 0,
+      "argv": [
+        "focus",
+        "join",
+        "--title",
+        "rotation"
+      ],
+      "code": 0,
+      "lines": [
+        "CREATED\trotation-aaaa\trotation"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 10,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 0"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:22 [rotation-aaaa] fact: new entry 0",
+        "ROTATED\t112 older Log entries -> <NOTES>/archive/notes-log-<month>.md"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 70,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 1"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:23 [rotation-aaaa] fact: new entry 1"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 130,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 2"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:24 [rotation-aaaa] fact: new entry 2"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 190,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 3"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:25 [rotation-aaaa] fact: new entry 3"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 250,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 4"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:26 [rotation-aaaa] fact: new entry 4"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 310,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 5"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:27 [rotation-aaaa] fact: new entry 5"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 370,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 6"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:28 [rotation-aaaa] fact: new entry 6"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 430,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 7"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:29 [rotation-aaaa] fact: new entry 7"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 490,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 8"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:30 [rotation-aaaa] fact: new entry 8"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 550,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 9"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:31 [rotation-aaaa] fact: new entry 9"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 610,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 10"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:32 [rotation-aaaa] fact: new entry 10"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 670,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 11"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:33 [rotation-aaaa] fact: new entry 11"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 730,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 12"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:34 [rotation-aaaa] fact: new entry 12"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 790,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "new entry 13"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:35 [rotation-aaaa] fact: new entry 13"
+      ]
+    }
+  ],
+  "tree": {
+    "archive/notes-log-2026-10.md": "# notes.md Log, 2026-10 (moved by memory.py)\n\n- 2026-10-01 10:00 [old-0000] fact: entry 0\n  continuation line\n- 2026-10-02 10:01 [old-0000] fact: entry 1\n- 2026-10-03 10:02 [old-0000] fact: entry 2\n- 2026-10-04 10:03 [old-0000] fact: entry 3\n- 2026-10-05 10:04 [old-0000] fact: entry 4\n- 2026-10-06 10:05 [old-0000] fact: entry 5\n- 2026-10-07 10:06 [old-0000] fact: entry 6\n- 2026-10-08 10:07 [old-0000] fact: entry 7\n  continuation line\n- 2026-10-09 10:08 [old-0000] fact: entry 8\n- 2026-10-10 10:09 [old-0000] fact: entry 9\n- 2026-10-11 10:10 [old-0000] fact: entry 10\n- 2026-10-12 10:11 [old-0000] fact: entry 11\n- 2026-10-13 10:12 [old-0000] fact: entry 12\n- 2026-10-14 10:13 [old-0000] fact: entry 13\n- 2026-10-15 10:14 [old-0000] fact: entry 14\n  continuation line\n- 2026-10-16 10:15 [old-0000] fact: entry 15\n- 2026-10-17 10:16 [old-0000] fact: entry 16\n- 2026-10-18 10:17 [old-0000] fact: entry 17\n- 2026-10-19 10:18 [old-0000] fact: entry 18\n- 2026-10-20 10:19 [old-0000] fact: entry 19\n- 2026-10-21 10:20 [old-0000] fact: entry 20\n- 2026-10-22 10:21 [old-0000] fact: entry 21\n  continuation line\n- 2026-10-23 10:22 [old-0000] fact: entry 22\n- 2026-10-24 10:23 [old-0000] fact: entry 23\n- 2026-10-25 10:24 [old-0000] fact: entry 24\n- 2026-10-26 10:25 [old-0000] fact: entry 25\n- 2026-10-27 10:26 [old-0000] fact: entry 26\n- 2026-10-28 10:27 [old-0000] fact: entry 27\n- 2026-10-01 10:28 [old-0000] fact: entry 28\n  continuation line\n- 2026-10-02 10:29 [old-0000] fact: entry 29\n- 2026-10-03 10:30 [old-0000] fact: entry 30\n- 2026-10-04 10:31 [old-0000] fact: entry 31\n- 2026-10-05 10:32 [old-0000] fact: entry 32\n- 2026-10-06 10:33 [old-0000] fact: entry 33\n- 2026-10-07 10:34 [old-0000] fact: entry 34\n- 2026-10-08 10:35 [old-0000] fact: entry 35\n  continuation line\n- 2026-10-09 10:36 [old-0000] fact: entry 36\n- 2026-10-10 10:37 [old-0000] fact: entry 37\n- 2026-10-11 10:38 [old-0000] fact: entry 38\n- 2026-10-12 10:39 [old-0000] fact: entry 39\n- 2026-10-13 10:40 [old-0000] fact: entry 40\n- 2026-10-14 10:41 [old-0000] fact: entry 41\n- 2026-10-15 10:42 [old-0000] fact: entry 42\n  continuation line\n- 2026-10-16 10:43 [old-0000] fact: entry 43\n- 2026-10-17 10:44 [old-0000] fact: entry 44\n- 2026-10-18 10:45 [old-0000] fact: entry 45\n- 2026-10-19 10:46 [old-0000] fact: entry 46\n- 2026-10-20 10:47 [old-0000] fact: entry 47\n- 2026-10-21 10:48 [old-0000] fact: entry 48\n- 2026-10-22 10:49 [old-0000] fact: entry 49\n  continuation line\n",
+    "archive/notes-log-2026-11.md": "# notes.md Log, 2026-11 (moved by memory.py)\n\n- 2026-11-23 10:50 [old-0000] fact: entry 50\n- 2026-11-24 10:51 [old-0000] fact: entry 51\n- 2026-11-25 10:52 [old-0000] fact: entry 52\n- 2026-11-26 10:53 [old-0000] fact: entry 53\n- 2026-11-27 10:54 [old-0000] fact: entry 54\n- 2026-11-28 10:55 [old-0000] fact: entry 55\n- 2026-11-01 10:56 [old-0000] fact: entry 56\n  continuation line\n- 2026-11-02 10:57 [old-0000] fact: entry 57\n- 2026-11-03 10:58 [old-0000] fact: entry 58\n- 2026-11-04 10:59 [old-0000] fact: entry 59\n- 2026-11-05 10:00 [old-0000] fact: entry 60\n- 2026-11-06 10:01 [old-0000] fact: entry 61\n- 2026-11-07 10:02 [old-0000] fact: entry 62\n- 2026-11-08 10:03 [old-0000] fact: entry 63\n  continuation line\n- 2026-11-09 10:04 [old-0000] fact: entry 64\n- 2026-11-10 10:05 [old-0000] fact: entry 65\n- 2026-11-11 10:06 [old-0000] fact: entry 66\n- 2026-11-12 10:07 [old-0000] fact: entry 67\n- 2026-11-13 10:08 [old-0000] fact: entry 68\n- 2026-11-14 10:09 [old-0000] fact: entry 69\n- 2026-11-15 10:10 [old-0000] fact: entry 70\n  continuation line\n- 2026-11-16 10:11 [old-0000] fact: entry 71\n- 2026-11-17 10:12 [old-0000] fact: entry 72\n- 2026-11-18 10:13 [old-0000] fact: entry 73\n- 2026-11-19 10:14 [old-0000] fact: entry 74\n- 2026-11-20 10:15 [old-0000] fact: entry 75\n- 2026-11-21 10:16 [old-0000] fact: entry 76\n- 2026-11-22 10:17 [old-0000] fact: entry 77\n  continuation line\n- 2026-11-23 10:18 [old-0000] fact: entry 78\n- 2026-11-24 10:19 [old-0000] fact: entry 79\n- 2026-11-25 10:20 [old-0000] fact: entry 80\n- 2026-11-26 10:21 [old-0000] fact: entry 81\n- 2026-11-27 10:22 [old-0000] fact: entry 82\n- 2026-11-28 10:23 [old-0000] fact: entry 83\n- 2026-11-01 10:24 [old-0000] fact: entry 84\n  continuation line\n- 2026-11-02 10:25 [old-0000] fact: entry 85\n- 2026-11-03 10:26 [old-0000] fact: entry 86\n- 2026-11-04 10:27 [old-0000] fact: entry 87\n- 2026-11-05 10:28 [old-0000] fact: entry 88\n- 2026-11-06 10:29 [old-0000] fact: entry 89\n- 2026-11-07 10:30 [old-0000] fact: entry 90\n- 2026-11-08 10:31 [old-0000] fact: entry 91\n  continuation line\n- 2026-11-09 10:32 [old-0000] fact: entry 92\n- 2026-11-10 10:33 [old-0000] fact: entry 93\n- 2026-11-11 10:34 [old-0000] fact: entry 94\n- 2026-11-12 10:35 [old-0000] fact: entry 95\n- 2026-11-13 10:36 [old-0000] fact: entry 96\n- 2026-11-14 10:37 [old-0000] fact: entry 97\n- 2026-11-15 10:38 [old-0000] fact: entry 98\n  continuation line\n- 2026-11-16 10:39 [old-0000] fact: entry 99\n",
+    "archive/notes-log-2026-12.md": "# notes.md Log, 2026-12 (moved by memory.py)\n\n- 2026-12-17 10:40 [old-0000] fact: entry 100\n- 2026-12-18 10:41 [old-0000] fact: entry 101\n- 2026-12-19 10:42 [old-0000] fact: entry 102\n- 2026-12-20 10:43 [old-0000] fact: entry 103\n- 2026-12-21 10:44 [old-0000] fact: entry 104\n- 2026-12-22 10:45 [old-0000] fact: entry 105\n  continuation line\n- 2026-12-23 10:46 [old-0000] fact: entry 106\n- 2026-12-24 10:47 [old-0000] fact: entry 107\n- 2026-12-25 10:48 [old-0000] fact: entry 108\n- 2026-12-26 10:49 [old-0000] fact: entry 109\n- 2026-12-27 10:50 [old-0000] fact: entry 110\n",
+    "archive/notes-log-undated.md": "# notes.md Log, undated (moved by memory.py)\n\n- undated entry\n",
+    "config.json": "{\n \"repo\": \"/work/project\"\n}",
+    "focus/rotation-aaaa/focus.json": "{\n \"id\": \"rotation-aaaa\",\n \"title\": \"rotation\",\n \"session\": {\n  \"host\": \"cli_aaaa1111-0000-4000-8000-0000000000aa\",\n  \"cli\": \"aaaa1111-0000-4000-8000-0000000000aa\",\n  \"app\": \"unknown\",\n  \"attached\": \"2026-12-15T10:22:38+00:00\",\n  \"heartbeat\": \"2026-12-15T10:22:38+00:00\"\n },\n \"past_sessions\": [],\n \"workers\": [],\n \"claims\": []\n}",
+    "focus/rotation-aaaa/open-items.md": "# Open items: rotation\n",
+    "notes.md": "# Rules\n\n| rule | why |\n| --- | --- |\n| a | b |\n\n## Log\n- 2026-12-28 10:51 [old-0000] fact: entry 111\n- 2026-12-01 10:52 [old-0000] fact: entry 112\n  continuation line\n- 2026-12-02 10:53 [old-0000] fact: entry 113\n- 2026-12-03 10:54 [old-0000] fact: entry 114\n- 2026-12-04 10:55 [old-0000] fact: entry 115\n- 2026-12-05 10:56 [old-0000] fact: entry 116\n- 2026-12-06 10:57 [old-0000] fact: entry 117\n- 2026-12-07 10:58 [old-0000] fact: entry 118\n- 2026-12-08 10:59 [old-0000] fact: entry 119\n  continuation line\n- 2026-12-09 10:00 [old-0000] fact: entry 120\n- 2026-12-10 10:01 [old-0000] fact: entry 121\n- 2026-12-11 10:02 [old-0000] fact: entry 122\n- 2026-12-12 10:03 [old-0000] fact: entry 123\n- 2026-12-13 10:04 [old-0000] fact: entry 124\n- 2026-12-14 10:05 [old-0000] fact: entry 125\n- 2026-12-15 10:06 [old-0000] fact: entry 126\n  continuation line\n- 2026-12-16 10:07 [old-0000] fact: entry 127\n- 2026-12-17 10:08 [old-0000] fact: entry 128\n- 2026-12-18 10:09 [old-0000] fact: entry 129\n- 2026-12-19 10:10 [old-0000] fact: entry 130\n- 2026-12-20 10:11 [old-0000] fact: entry 131\n- 2026-12-21 10:12 [old-0000] fact: entry 132\n- 2026-12-22 10:13 [old-0000] fact: entry 133\n  continuation line\n- 2026-12-23 10:14 [old-0000] fact: entry 134\n- 2026-12-24 10:15 [old-0000] fact: entry 135\n- 2026-12-25 10:16 [old-0000] fact: entry 136\n- 2026-12-26 10:17 [old-0000] fact: entry 137\n- 2026-12-27 10:18 [old-0000] fact: entry 138\n- 2026-12-28 10:19 [old-0000] fact: entry 139\n- 2026-12-15 17:22 [rotation-aaaa] fact: new entry 0\n- 2026-12-15 17:23 [rotation-aaaa] fact: new entry 1\n- 2026-12-15 17:24 [rotation-aaaa] fact: new entry 2\n- 2026-12-15 17:25 [rotation-aaaa] fact: new entry 3\n- 2026-12-15 17:26 [rotation-aaaa] fact: new entry 4\n- 2026-12-15 17:27 [rotation-aaaa] fact: new entry 5\n- 2026-12-15 17:28 [rotation-aaaa] fact: new entry 6\n- 2026-12-15 17:29 [rotation-aaaa] fact: new entry 7\n- 2026-12-15 17:30 [rotation-aaaa] fact: new entry 8\n- 2026-12-15 17:31 [rotation-aaaa] fact: new entry 9\n- 2026-12-15 17:32 [rotation-aaaa] fact: new entry 10\n- 2026-12-15 17:33 [rotation-aaaa] fact: new entry 11\n- 2026-12-15 17:34 [rotation-aaaa] fact: new entry 12\n- 2026-12-15 17:35 [rotation-aaaa] fact: new entry 13\n\n## Other\n\nbytes é after the log\n",
+    "state/focus.lock": "",
+    "state/memory.lock": "",
+    "state/sessions.json": "{\n \"at\": \"2026-12-15T10:22:38+00:00\",\n \"sessions\": [\n  {\n   \"sessionId\": \"aaaa1111-0000-4000-8000-000000000001\",\n   \"name\": \"w1\",\n   \"title\": \"w1\",\n   \"cwd\": \"/tmp/w1\",\n   \"isArchived\": false,\n   \"isRunning\": true,\n   \"lastActivityAt\": \"2026-12-15T10:22:38.123000+00:00\"\n  },\n  {\n   \"sessionId\": \"cli_aaaa1111-0000-4000-8000-000000000001\",\n   \"name\": \"w1\",\n   \"title\": \"w1\",\n   \"cwd\": \"/tmp/w1\",\n   \"isArchived\": false,\n   \"isRunning\": true,\n   \"lastActivityAt\": \"2026-12-15T10:22:38.123000+00:00\"\n  },\n  {\n   \"sessionId\": \"aaaa1111-0000-4000-8000-000000000002\",\n   \"name\": \"w2\",\n   \"title\": \"w2\",\n   \"cwd\": \"/tmp/w2\",\n   \"isArchived\": false,\n   \"isRunning\": false,\n   \"lastActivityAt\": \"2026-12-15T10:20:00+00:00\"\n  },\n  {\n   \"sessionId\": \"cli_aaaa1111-0000-4000-8000-000000000002\",\n   \"name\": \"w2\",\n   \"title\": \"w2\",\n   \"cwd\": \"/tmp/w2\",\n   \"isArchived\": false,\n   \"isRunning\": false,\n   \"lastActivityAt\": \"2026-12-15T10:20:00+00:00\"\n  }\n ]\n}",
+    "state/sessions.json.lock": ""
+  }
+}

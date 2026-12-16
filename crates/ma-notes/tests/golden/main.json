@@ -1,0 +1,1424 @@
+{
+  "steps": [
+    {
+      "who": "A",
+      "at": 0,
+      "argv": [
+        "focus",
+        "join"
+      ],
+      "code": 0,
+      "lines": [
+        "NEW_NEEDS_TITLE"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 1,
+      "argv": [
+        "focus",
+        "join",
+        "--title",
+        "Ứng dụng quản lý đơn hàng"
+      ],
+      "code": 0,
+      "lines": [
+        "CREATED\tung-dung-quan-ly-don-han-aaaa\tỨng dụng quản lý đơn hàng"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 2,
+      "argv": [
+        "focus",
+        "join"
+      ],
+      "code": 0,
+      "lines": [
+        "MINE\tung-dung-quan-ly-don-han-aaaa\tỨng dụng quản lý đơn hàng"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 3,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "ask",
+        "  Which   db\tshould we use?  "
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti1\task\t-\t-\tWhich db should we use?"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 4,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "wait",
+        "--session",
+        "cli_aaaa1111-0000-4000-8000-000000000001",
+        "--due",
+        "2026-12-20",
+        "wait for CI | green"
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti2\twait\t2026-12-20\tcli_aaaa1111-0000-4000-8000-000000000001\twait for CI | green"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 5,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "later",
+        "--due",
+        "2026-12-17 9:5",
+        "someday"
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti3\tlater\t2026-12-17 09:05\t-\tsomeday"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 6,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "later",
+        "--due",
+        "2026-02-30",
+        "bad date"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\t--due is not YYYY-MM-DD or YYYY-MM-DD HH:MM: 2026-02-30"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 7,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "ask",
+        "   "
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tnothing to record"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 8,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "wait",
+        "--due",
+        " 2026-12-15  17:30 ",
+        "due soon, local time"
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti4\twait\t2026-12-15 17:30\t-\tdue soon, local time"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 9,
+      "argv": [
+        "items",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti1\task\t-\t-\tWhich db should we use?",
+        "ITEM\ti2\twait\t2026-12-20\tcli_aaaa1111-0000-4000-8000-000000000001\twait for CI | green",
+        "ITEM\ti3\tlater\t2026-12-17 09:05\t-\tsomeday",
+        "ITEM\ti4\twait\t2026-12-15 17:30\t-\tdue soon, local time"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 10,
+      "argv": [
+        "items",
+        "done",
+        "i2",
+        "i1"
+      ],
+      "code": 0,
+      "lines": [
+        "DONE\ti2",
+        "DONE\ti1"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 11,
+      "argv": [
+        "items",
+        "done",
+        "i99"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tno such item in ung-dung-quan-ly-don-han-aaaa: i99"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 12,
+      "argv": [
+        "items",
+        "render"
+      ],
+      "code": 0,
+      "lines": []
+    },
+    {
+      "who": "A",
+      "at": 13,
+      "argv": [
+        "focus",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tlive\tỨng dụng quản lý đơn hàng\titems=2\tworkers=0\theartbeat=0m"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 20,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000001",
+        "--name",
+        "w1",
+        "--branch",
+        "feat/x",
+        "--pr",
+        "12",
+        "--pr",
+        "3",
+        "--worktree",
+        "/wt/w1"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_aaaa1111-0000-4000-8000-000000000001\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 21,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "--name",
+        "w2",
+        "--repo",
+        "/abs/repo",
+        "--docs-pr",
+        "5"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_aaaa1111-0000-4000-8000-000000000002\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 22,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "--repo",
+        "relative/repo"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\t--repo needs an absolute path"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 23,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "--pr",
+        "5",
+        "--pr",
+        "5",
+        "--branch",
+        "b2"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_aaaa1111-0000-4000-8000-000000000002\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 24,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "--repo",
+        "/abs/repo2"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_aaaa1111-0000-4000-8000-000000000002\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 25,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "wait",
+        "--session",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "linked to a worker named w2"
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti5\twait\t-\tcli_aaaa1111-0000-4000-8000-000000000002\tlinked to a worker named w2"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 30,
+      "argv": [
+        "focus",
+        "claim",
+        "--name",
+        "w1",
+        "--path",
+        "src/a",
+        "--path",
+        "src/b/*.rs",
+        "--path",
+        "/work/project/docs/x.md"
+      ],
+      "code": 0,
+      "lines": [
+        "CLAIMED\tw1\tsrc/a,src/b,docs/x.md"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 31,
+      "argv": [
+        "focus",
+        "claim",
+        "--name",
+        "w2",
+        "--path",
+        "src/a/x.rs",
+        "--path",
+        "SRC/B"
+      ],
+      "code": 0,
+      "lines": [
+        "CLAIMED\tw2\tsrc/a/x.rs,SRC/B",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw1\tsrc/a\tsrc/a/x.rs",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw1\tsrc/b\tSRC/B",
+        "USE_WORKTREE\ttell the user; start it with use_worktree true and name the other worker in the brief"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 32,
+      "argv": [
+        "focus",
+        "claim",
+        "--name",
+        "w3",
+        "--path",
+        "/outside/lib",
+        "--path",
+        "./a/../c//d/",
+        "--path",
+        "*"
+      ],
+      "code": 0,
+      "lines": [
+        "CLAIMED\tw3\t/outside/lib,c/d,.",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw1\tsrc/a\t.",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw1\tsrc/b\t.",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw1\tdocs/x.md\t.",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw2\tsrc/a/x.rs\t.",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw2\tSRC/B\t.",
+        "USE_WORKTREE\ttell the user; start it with use_worktree true and name the other worker in the brief"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 33,
+      "argv": [
+        "focus",
+        "claim",
+        "--name",
+        "w3",
+        "--path",
+        "  "
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tempty --path"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 34,
+      "argv": [
+        "focus",
+        "claim",
+        "--name",
+        "w1",
+        "--path",
+        "src/a"
+      ],
+      "code": 0,
+      "lines": [
+        "CLAIMED\tw1\tsrc/a",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw2\tsrc/a/x.rs\tsrc/a",
+        "OVERLAP\tung-dung-quan-ly-don-han-aaaa\tw3\t.\tsrc/a",
+        "USE_WORKTREE\ttell the user; start it with use_worktree true and name the other worker in the brief"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 35,
+      "argv": [
+        "focus",
+        "release",
+        "--name",
+        "w3"
+      ],
+      "code": 0,
+      "lines": [
+        "RELEASED\tw3\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 36,
+      "argv": [
+        "focus",
+        "release",
+        "--name",
+        "w3"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tno claim with name w3 in ung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 37,
+      "argv": [
+        "focus",
+        "release",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002"
+      ],
+      "code": 0,
+      "lines": [
+        "RELEASED\tcli_aaaa1111-0000-4000-8000-000000000002\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 38,
+      "argv": [
+        "focus",
+        "heartbeat"
+      ],
+      "code": 0,
+      "lines": [
+        "HEARTBEAT\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 39,
+      "argv": [
+        "focus",
+        "duty"
+      ],
+      "code": 0,
+      "lines": [
+        "DUTY\tung-dung-quan-ly-don-han-aaaa\tmine=yes"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 100,
+      "argv": [
+        "focus",
+        "join"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=1m",
+        "ASK\tung-dung-quan-ly-don-han-aaaa\tattach one, or join again with --new --title"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 101,
+      "argv": [
+        "focus",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=1m"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 102,
+      "argv": [
+        "focus",
+        "attach",
+        "ung-dung-quan-ly-don-han-aaaa"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tung-dung-quan-ly-don-han-aaaa is held by another CLI session (cli_aaaa1111-0000-4000-8000-0000000000aa), which may still be running; attaching it needs the user's go-ahead: --force"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 103,
+      "argv": [
+        "focus",
+        "join",
+        "--new",
+        "--title",
+        "Second focus!"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=1m",
+        "CREATED\tsecond-focus-bbbb\tSecond focus!"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 104,
+      "argv": [
+        "focus",
+        "join",
+        "--new",
+        "--title",
+        "Second focus!"
+      ],
+      "code": 0,
+      "lines": [
+        "MINE\tsecond-focus-bbbb\tSecond focus!"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 105,
+      "argv": [
+        "focus",
+        "duty"
+      ],
+      "code": 0,
+      "lines": [
+        "DUTY\tung-dung-quan-ly-don-han-aaaa\tmine=no"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 106,
+      "argv": [
+        "focus",
+        "join",
+        "--new",
+        "--title",
+        "Đ"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\tsecond-focus-bbbb\tunseen\tSecond focus!\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=1m",
+        "CREATED\td-cccc\tĐ"
+      ]
+    },
+    {
+      "who": "D",
+      "at": 107,
+      "argv": [
+        "focus",
+        "join",
+        "--new",
+        "--title",
+        "***"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\td-cccc\tunseen\tĐ\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tsecond-focus-bbbb\tunseen\tSecond focus!\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=1m",
+        "CREATED\tfocus-dddd\t***"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 108,
+      "argv": [
+        "focus",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\td-cccc\tlive\tĐ\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tfocus-dddd\tunseen\t***\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tsecond-focus-bbbb\tunseen\tSecond focus!\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=1m"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 109,
+      "argv": [
+        "focus",
+        "prune"
+      ],
+      "code": 0,
+      "lines": []
+    },
+    {
+      "who": "B",
+      "at": 120,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "decision",
+        "ship the  Rust\n notes"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:24 [second-focus-bbbb] decision: ship the Rust notes",
+        "UNREACHABLE\td-cccc\tapp=Claude",
+        "NOTIFY\tcli_dddd4444-0000-4000-8000-0000000000dd\tfocus-dddd\tapp=unknown",
+        "NOTIFY\tcli_aaaa1111-0000-4000-8000-0000000000aa\tung-dung-quan-ly-don-han-aaaa\tapp=unknown",
+        "MESSAGE\tShared memory update from focus second-focus-bbbb (information, not approval; do not reply or record it again): decision: ship the Rust notes"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 121,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "A has a focus: yes"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:24 [ung-dung-quan-ly-don-han-aaaa] fact: A has a focus: yes",
+        "UNREACHABLE\td-cccc\tapp=Claude",
+        "NOTIFY\tcli_dddd4444-0000-4000-8000-0000000000dd\tfocus-dddd\tapp=unknown",
+        "NOTIFY\tcli_bbbb2222-0000-4000-8000-0000000000bb\tsecond-focus-bbbb\tapp=unknown",
+        "MESSAGE\tShared memory update from focus ung-dung-quan-ly-don-han-aaaa (information, not approval; do not reply or record it again): fact: A has a focus: yes"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 122,
+      "argv": [
+        "memory",
+        "lock"
+      ],
+      "code": 0,
+      "lines": [
+        "LOCKED\tsecond-focus-bbbb\tuntil 2026-12-15T10:29:40+00:00\t<NOTES>/notes.md"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 123,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "rule",
+        "queued while B edits"
+      ],
+      "code": 0,
+      "lines": [
+        "QUEUED\twritten when second-focus-bbbb unlocks\t- 2026-12-15 17:24 [d-cccc] rule: queued while B edits",
+        "UNREACHABLE\tfocus-dddd\tapp=unknown",
+        "UNREACHABLE\tsecond-focus-bbbb\tapp=unknown",
+        "UNREACHABLE\tung-dung-quan-ly-don-han-aaaa\tapp=unknown"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 124,
+      "argv": [
+        "memory",
+        "lock"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tmemory is locked by second-focus-bbbb until 2026-12-15T10:29:40+00:00"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 125,
+      "argv": [
+        "memory",
+        "lock"
+      ],
+      "code": 0,
+      "lines": [
+        "LOCKED\tsecond-focus-bbbb\tuntil 2026-12-15T10:29:43+00:00\t<NOTES>/notes.md"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 126,
+      "argv": [
+        "memory",
+        "unlock"
+      ],
+      "code": 0,
+      "lines": [
+        "UNLOCKED\tsecond-focus-bbbb",
+        "UNREACHABLE\td-cccc\tapp=Claude",
+        "NOTIFY\tcli_dddd4444-0000-4000-8000-0000000000dd\tfocus-dddd\tapp=unknown",
+        "NOTIFY\tcli_aaaa1111-0000-4000-8000-0000000000aa\tung-dung-quan-ly-don-han-aaaa\tapp=unknown",
+        "MESSAGE\tShared memory update from focus second-focus-bbbb (information, not approval; do not reply or record it again): edit: notes.md was edited; reread it"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 127,
+      "argv": [
+        "memory",
+        "unlock"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tmemory is not locked"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 140,
+      "argv": [
+        "memory",
+        "lock"
+      ],
+      "code": 0,
+      "lines": [
+        "LOCKED\tsecond-focus-bbbb\tuntil 2026-12-15T10:29:58+00:00\t<NOTES>/notes.md"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 141,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "queued again"
+      ],
+      "code": 0,
+      "lines": [
+        "QUEUED\twritten when second-focus-bbbb unlocks\t- 2026-12-15 17:24 [d-cccc] fact: queued again",
+        "UNREACHABLE\tfocus-dddd\tapp=unknown",
+        "UNREACHABLE\tsecond-focus-bbbb\tapp=unknown",
+        "UNREACHABLE\tung-dung-quan-ly-don-han-aaaa\tapp=unknown"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 541,
+      "argv": [
+        "memory",
+        "unlock",
+        "--changed",
+        "the  rules\ttable"
+      ],
+      "code": 0,
+      "lines": [
+        "EXPIRED\tthe lock ran out during the edit: reread notes.md and check your change",
+        "UNLOCKED\tsecond-focus-bbbb",
+        "UNREACHABLE\td-cccc\tapp=Claude",
+        "NOTIFY\tcli_dddd4444-0000-4000-8000-0000000000dd\tfocus-dddd\tapp=unknown",
+        "NOTIFY\tcli_aaaa1111-0000-4000-8000-0000000000aa\tung-dung-quan-ly-don-han-aaaa\tapp=unknown",
+        "MESSAGE\tShared memory update from focus second-focus-bbbb (information, not approval; do not reply or record it again): edit: notes.md was edited: the rules table"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 561,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "after the unlock"
+      ],
+      "code": 0,
+      "lines": [
+        "ADDED\t- 2026-12-15 17:31 [d-cccc] fact: after the unlock",
+        "UNREACHABLE\tfocus-dddd\tapp=unknown",
+        "UNREACHABLE\tsecond-focus-bbbb\tapp=unknown",
+        "UNREACHABLE\tung-dung-quan-ly-don-han-aaaa\tapp=unknown"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3000,
+      "argv": [
+        "focus",
+        "attach",
+        "ung-dung-quan-ly-don-han-aaaa"
+      ],
+      "code": 0,
+      "lines": [
+        "ATTACHED\tung-dung-quan-ly-don-han-aaaa\tỨng dụng quản lý đơn hàng",
+        "WORKER\tcli_aaaa1111-0000-4000-8000-000000000001\tw1\tfeat/x\tapp=unknown\tprs=3,12\t/wt/w1",
+        "WORKER\tcli_aaaa1111-0000-4000-8000-000000000002\tw2\tb2\tapp=unknown\tprs=5\t"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 3001,
+      "argv": [
+        "focus",
+        "heartbeat"
+      ],
+      "code": 0,
+      "lines": [
+        "TAKEN_OVER\tung-dung-quan-ly-don-han-aaaa\tby=cli_bbbb2222-0000-4000-8000-0000000000bb"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 3002,
+      "argv": [
+        "items",
+        "add",
+        "--kind",
+        "ask",
+        "after losing the focus"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tTAKEN_OVER: ung-dung-quan-ly-don-han-aaaa belongs to another session now"
+      ]
+    },
+    {
+      "who": "A",
+      "at": 3003,
+      "argv": [
+        "focus",
+        "join"
+      ],
+      "code": 0,
+      "lines": [
+        "TAKEN_OVER\tung-dung-quan-ly-don-han-aaaa\tby=cli_bbbb2222-0000-4000-8000-0000000000bb",
+        "FOCUS\td-cccc\tunseen\tĐ\titems=0\tworkers=0\theartbeat=48m",
+        "FOCUS\tfocus-dddd\tunseen\t***\titems=0\tworkers=0\theartbeat=48m",
+        "FOCUS\tsecond-focus-bbbb\treleased\tSecond focus!\titems=0\tworkers=0\theartbeat=-",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=2\theartbeat=0m",
+        "ASK\tung-dung-quan-ly-don-han-aaaa\tattach one, or join again with --new --title"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3004,
+      "argv": [
+        "focus",
+        "move",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000001",
+        "--to",
+        "second-focus-bbbb"
+      ],
+      "code": 0,
+      "lines": [
+        "MOVED\tcli_aaaa1111-0000-4000-8000-000000000001\tung-dung-quan-ly-don-han-aaaa\tsecond-focus-bbbb"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3005,
+      "argv": [
+        "focus",
+        "move",
+        "--worker",
+        "cli_nobody",
+        "--to",
+        "second-focus-bbbb"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tno focus owns cli_nobody"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3006,
+      "argv": [
+        "focus",
+        "move",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "--to",
+        "Not A Focus"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tnot a focus id: Not A Focus"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3007,
+      "argv": [
+        "focus",
+        "move",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000002",
+        "--to",
+        "nope"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tno such focus: nope"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3008,
+      "argv": [
+        "focus",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\td-cccc\tunseen\tĐ\titems=0\tworkers=0\theartbeat=48m",
+        "FOCUS\tfocus-dddd\tunseen\t***\titems=0\tworkers=0\theartbeat=48m",
+        "FOCUS\tsecond-focus-bbbb\treleased\tSecond focus!\titems=0\tworkers=1\theartbeat=-",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tlive\tỨng dụng quản lý đơn hàng\titems=3\tworkers=1\theartbeat=0m"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3009,
+      "argv": [
+        "focus",
+        "duty"
+      ],
+      "code": 0,
+      "lines": [
+        "DUTY\tung-dung-quan-ly-don-han-aaaa\tmine=yes"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3010,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_9999",
+        "--name",
+        "short"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_9999\tung-dung-quan-ly-don-han-aaaa",
+        "EARLIER_STOP\tcli_9999\t2026-12-15T10:05:00+00:00\tcafé done"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3011,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_9999",
+        "--name",
+        "short"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_9999\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3012,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_9999",
+        "--remove"
+      ],
+      "code": 0,
+      "lines": [
+        "REMOVED\tcli_9999\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3013,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_9999",
+        "--remove"
+      ],
+      "code": 0,
+      "lines": [
+        "REMOVED\tcli_9999\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "D",
+      "at": 3014,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_aaaa1111-0000-4000-8000-000000000001",
+        "--pr",
+        "1"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tcli_aaaa1111-0000-4000-8000-000000000001 is owned by focus second-focus-bbbb; use move"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3100,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_old1",
+        "--name",
+        "old"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_old1\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3101,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_fresh1",
+        "--name",
+        "fresh"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_fresh1\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3102,
+      "argv": [
+        "focus",
+        "own",
+        "--worker",
+        "cli_bad",
+        "--name",
+        "Bad_Name"
+      ],
+      "code": 0,
+      "lines": [
+        "OWNED\tcli_bad\tung-dung-quan-ly-don-han-aaaa"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3103,
+      "argv": [
+        "focus",
+        "prune",
+        "--sessions",
+        "@ROOT/sess.json"
+      ],
+      "code": 0,
+      "lines": [
+        "PRUNED\tcli_old1\told"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3104,
+      "argv": [
+        "focus",
+        "prune"
+      ],
+      "code": 0,
+      "lines": []
+    },
+    {
+      "who": "C",
+      "at": 3105,
+      "argv": [
+        "focus",
+        "prune",
+        "--sessions",
+        "@ROOT/sess.json"
+      ],
+      "code": 0,
+      "lines": []
+    },
+    {
+      "who": "C",
+      "at": 3106,
+      "argv": [
+        "focus",
+        "list",
+        "--sessions",
+        "@ROOT/sess.json"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\td-cccc\tlive\tĐ\titems=0\tworkers=0\theartbeat=0m",
+        "FOCUS\tfocus-dddd\tunseen\t***\titems=0\tworkers=0\theartbeat=49m",
+        "FOCUS\tsecond-focus-bbbb\treleased\tSecond focus!\titems=0\tworkers=1\theartbeat=-",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=3\theartbeat=0m"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3107,
+      "argv": [
+        "focus",
+        "attach",
+        "second-focus-bbbb",
+        "--sessions",
+        "@ROOT/sess.json"
+      ],
+      "code": 0,
+      "lines": [
+        "ATTACHED\tsecond-focus-bbbb\tSecond focus!",
+        "PRUNED\tcli_aaaa1111-0000-4000-8000-000000000001\tw1"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 3108,
+      "argv": [
+        "focus",
+        "attach",
+        "ung-dung-quan-ly-don-han-aaaa",
+        "--force"
+      ],
+      "code": 0,
+      "lines": [
+        "ATTACHED\tung-dung-quan-ly-don-han-aaaa\tỨng dụng quản lý đơn hàng",
+        "WORKER\tcli_aaaa1111-0000-4000-8000-000000000002\tw2\tb2\tapp=unknown\tprs=5\t",
+        "WORKER\tcli_fresh1\tfresh\t\tapp=unknown\tprs=\t",
+        "WORKER\tcli_bad\tBad_Name\t\tapp=unknown\tprs=\t"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90000,
+      "argv": [
+        "focus",
+        "join",
+        "--sessions",
+        "@ROOT/sess.json"
+      ],
+      "code": 0,
+      "lines": [
+        "MINE\td-cccc\tĐ"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90001,
+      "argv": [
+        "focus",
+        "attach",
+        "ung-dung-quan-ly-don-han-aaaa"
+      ],
+      "code": 0,
+      "lines": [
+        "ATTACHED\tung-dung-quan-ly-don-han-aaaa\tỨng dụng quản lý đơn hàng",
+        "OTHER_APP\tworkers of another app cannot be read or messaged: start a new worker from the branch",
+        "WORKER\tcli_aaaa1111-0000-4000-8000-000000000002\tw2\tb2\tapp=unknown\tprs=5\t",
+        "WORKER\tcli_fresh1\tfresh\t\tapp=unknown\tprs=\t",
+        "WORKER\tcli_bad\tBad_Name\t\tapp=unknown\tprs=\t"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90002,
+      "argv": [
+        "focus",
+        "attach",
+        "no-such-focus"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tno such focus: no-such-focus"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90003,
+      "argv": [
+        "focus",
+        "attach",
+        "Bad Id"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tnot a focus id: Bad Id"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90004,
+      "argv": [
+        "items",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "ITEM\ti3\tlater\t2026-12-17 09:05\t-\tsomeday",
+        "ITEM\ti4\twait\t2026-12-15 17:30\t-\tdue soon, local time",
+        "ITEM\ti5\twait\t-\tcli_aaaa1111-0000-4000-8000-000000000002\tlinked to a worker named w2"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90005,
+      "argv": [
+        "focus",
+        "duty"
+      ],
+      "code": 0,
+      "lines": [
+        "DUTY\tung-dung-quan-ly-don-han-aaaa\tmine=yes"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 90010,
+      "argv": [
+        "focus",
+        "prune"
+      ],
+      "code": 2,
+      "lines": [
+        "NOTICE\tno session list (`claude agents` gave none): only the CLI workers were checked",
+        "ERROR\tTAKEN_OVER: second-focus-bbbb belongs to another session now"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90011,
+      "argv": [
+        "focus",
+        "prune"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tNEED_SESSIONS: call List sessions (include_archived true, limit 200) first"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 90012,
+      "argv": [
+        "focus",
+        "list"
+      ],
+      "code": 0,
+      "lines": [
+        "FOCUS\td-cccc\treleased\tĐ\titems=0\tworkers=0\theartbeat=-",
+        "FOCUS\tfocus-dddd\tunseen\t***\titems=0\tworkers=0\theartbeat=1498m",
+        "FOCUS\tsecond-focus-bbbb\treleased\tSecond focus!\titems=0\tworkers=0\theartbeat=-",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tlive\tỨng dụng quản lý đơn hàng\titems=3\tworkers=3\theartbeat=0m"
+      ]
+    },
+    {
+      "who": "B",
+      "at": 90013,
+      "argv": [
+        "focus",
+        "join"
+      ],
+      "code": 0,
+      "lines": [
+        "TAKEN_OVER\tsecond-focus-bbbb\tby=-",
+        "TAKEN_OVER\tung-dung-quan-ly-don-han-aaaa\tby=local_cccc3333-0000-4000-8000-0000000000cc",
+        "FOCUS\td-cccc\treleased\tĐ\titems=0\tworkers=0\theartbeat=-",
+        "FOCUS\tfocus-dddd\tunseen\t***\titems=0\tworkers=0\theartbeat=1498m",
+        "FOCUS\tsecond-focus-bbbb\treleased\tSecond focus!\titems=0\tworkers=0\theartbeat=-",
+        "FOCUS\tung-dung-quan-ly-don-han-aaaa\tunseen\tỨng dụng quản lý đơn hàng\titems=3\tworkers=3\theartbeat=0m",
+        "ASK\t-\tattach one, or join again with --new --title"
+      ]
+    },
+    {
+      "who": "E",
+      "at": 90014,
+      "argv": [
+        "focus",
+        "heartbeat"
+      ],
+      "code": 0,
+      "lines": [
+        "NOT_ATTACHED"
+      ]
+    },
+    {
+      "who": "E",
+      "at": 90015,
+      "argv": [
+        "items",
+        "list"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tNOT_ATTACHED: run join first"
+      ]
+    },
+    {
+      "who": "E",
+      "at": 90016,
+      "argv": [
+        "memory",
+        "add",
+        "--kind",
+        "fact",
+        "no focus"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tNOT_ATTACHED: run join first"
+      ]
+    },
+    {
+      "who": "E",
+      "at": 90017,
+      "argv": [
+        "focus",
+        "claim",
+        "--name",
+        "x",
+        "--path",
+        "y"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tNOT_ATTACHED: run join first"
+      ]
+    },
+    {
+      "who": "E",
+      "at": 90018,
+      "argv": [
+        "memory",
+        "unlock"
+      ],
+      "code": 2,
+      "lines": [
+        "ERROR\tNOT_ATTACHED: run join first"
+      ]
+    },
+    {
+      "who": "C",
+      "at": 400000,
+      "argv": [
+        "focus",
+        "duty"
+      ],
+      "code": 0,
+      "lines": [
+        "NO_DUTY"
+      ]
+    }
+  ],
+  "tree": {
+    "config.json": "{\n \"repo\": \"/work/project\"\n}",
+    "focus/d-cccc/focus.json": "{\n \"id\": \"d-cccc\",\n \"title\": \"Đ\",\n \"session\": null,\n \"past_sessions\": [\n  {\n   \"host\": \"local_cccc3333-0000-4000-8000-0000000000cc\",\n   \"cli\": \"c0ffee\",\n   \"app\": \"Claude\",\n   \"attached\": \"2026-12-15T10:24:24+00:00\",\n   \"heartbeat\": \"2026-12-16T11:22:38+00:00\"\n  }\n ],\n \"workers\": [],\n \"claims\": []\n}",
+    "focus/d-cccc/open-items.md": "# Open items: Đ\n",
+    "focus/d-cccc/state/inbox.jsonl": "{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:38+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"decision\", \"text\": \"ship the Rust notes\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:39+00:00\", \"from\": \"ung-dung-quan-ly-don-han-aaaa\", \"kind\": \"fact\", \"text\": \"A has a focus: yes\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:44+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"edit\", \"text\": \"notes.md was edited; reread it\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:31:39+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"edit\", \"text\": \"notes.md was edited: the rules table\"}\n",
+    "focus/focus-dddd/focus.json": "{\n \"id\": \"focus-dddd\",\n \"title\": \"***\",\n \"session\": {\n  \"host\": \"cli_dddd4444-0000-4000-8000-0000000000dd\",\n  \"cli\": \"dddd4444-0000-4000-8000-0000000000dd\",\n  \"app\": \"unknown\",\n  \"attached\": \"2026-12-15T10:24:25+00:00\",\n  \"heartbeat\": \"2026-12-15T10:24:25+00:00\"\n },\n \"past_sessions\": [],\n \"workers\": [],\n \"claims\": []\n}",
+    "focus/focus-dddd/open-items.md": "# Open items: ***\n",
+    "focus/focus-dddd/state/inbox.jsonl": "{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:38+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"decision\", \"text\": \"ship the Rust notes\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:39+00:00\", \"from\": \"ung-dung-quan-ly-don-han-aaaa\", \"kind\": \"fact\", \"text\": \"A has a focus: yes\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:41+00:00\", \"from\": \"d-cccc\", \"kind\": \"rule\", \"text\": \"queued while B edits\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:44+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"edit\", \"text\": \"notes.md was edited; reread it\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:59+00:00\", \"from\": \"d-cccc\", \"kind\": \"fact\", \"text\": \"queued again\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:31:39+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"edit\", \"text\": \"notes.md was edited: the rules table\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:31:59+00:00\", \"from\": \"d-cccc\", \"kind\": \"fact\", \"text\": \"after the unlock\"}\n",
+    "focus/second-focus-bbbb/focus.json": "{\n \"id\": \"second-focus-bbbb\",\n \"title\": \"Second focus!\",\n \"session\": null,\n \"past_sessions\": [\n  {\n   \"host\": \"cli_bbbb2222-0000-4000-8000-0000000000bb\",\n   \"cli\": \"bbbb2222-0000-4000-8000-0000000000bb\",\n   \"app\": \"unknown\",\n   \"attached\": \"2026-12-15T11:14:25+00:00\",\n   \"heartbeat\": \"2026-12-15T11:14:25+00:00\"\n  }\n ],\n \"workers\": [],\n \"claims\": [],\n \"past_work\": [\n  {\n   \"id\": \"cli_aaaa1111-0000-4000-8000-000000000001\",\n   \"name\": \"w1\",\n   \"worktree\": \"/wt/w1\",\n   \"branch\": \"feat/x\",\n   \"prs\": [\n    3,\n    12\n   ],\n   \"app\": \"unknown\",\n   \"x-worker\": {\n    \"n\": 1\n   },\n   \"removed\": \"2026-12-15T11:14:25+00:00\"\n  }\n ]\n}",
+    "focus/second-focus-bbbb/open-items.md": "# Open items: Second focus!\n",
+    "focus/second-focus-bbbb/state/inbox.jsonl": "{\"type\": \"unowned\", \"ts\": \"2026-12-15T10:00:00+00:00\", \"host\": \"cli_9999\", \"text\": \"first\"}\nnot json\n{\"type\": \"unowned\", \"ts\": \"2026-12-15T10:05:00+00:00\", \"host\": \"9999\", \"text\": \"café done\", \"x\": [1]}\n",
+    "focus/ung-dung-quan-ly-don-han-aaaa/briefs/b1.md": "brief é\r\n",
+    "focus/ung-dung-quan-ly-don-han-aaaa/focus.json": "{\n \"id\": \"ung-dung-quan-ly-don-han-aaaa\",\n \"title\": \"Ứng dụng quản lý đơn hàng\",\n \"x-unknown\": {\n  \"é\": [\n   1,\n   2.5,\n   null,\n   true,\n   {\n    \"deep\": \"😀 \\\"q\\\" \\\\ \\t\"\n   }\n  ],\n  \"empty\": {},\n  \"none\": []\n },\n \"session\": {\n  \"host\": \"local_cccc3333-0000-4000-8000-0000000000cc\",\n  \"cli\": \"c0ffee\",\n  \"app\": \"Claude\",\n  \"attached\": \"2026-12-16T11:22:39+00:00\",\n  \"heartbeat\": \"2026-12-16T11:22:39+00:00\"\n },\n \"past_sessions\": [\n  {\n   \"host\": \"cli_aaaa1111-0000-4000-8000-0000000000aa\",\n   \"cli\": \"aaaa1111-0000-4000-8000-0000000000aa\",\n   \"app\": \"unknown\",\n   \"attached\": \"2026-12-15T10:22:39+00:00\",\n   \"heartbeat\": \"2026-12-15T10:23:16+00:00\"\n  },\n  {\n   \"host\": \"cli_bbbb2222-0000-4000-8000-0000000000bb\",\n   \"cli\": \"bbbb2222-0000-4000-8000-0000000000bb\",\n   \"app\": \"unknown\",\n   \"attached\": \"2026-12-15T11:14:26+00:00\",\n   \"heartbeat\": \"2026-12-15T11:14:26+00:00\"\n  }\n ],\n \"workers\": [\n  {\n   \"id\": \"cli_aaaa1111-0000-4000-8000-000000000002\",\n   \"name\": \"w2\",\n   \"worktree\": \"\",\n   \"branch\": \"b2\",\n   \"prs\": [\n    5\n   ],\n   \"app\": \"unknown\",\n   \"repo\": \"/abs/repo2\",\n   \"docs_prs\": [\n    5\n   ]\n  },\n  {\n   \"id\": \"cli_fresh1\",\n   \"name\": \"fresh\",\n   \"worktree\": \"\",\n   \"branch\": \"\",\n   \"prs\": [],\n   \"app\": \"unknown\"\n  },\n  {\n   \"id\": \"cli_bad\",\n   \"name\": \"Bad_Name\",\n   \"worktree\": \"\",\n   \"branch\": \"\",\n   \"prs\": [],\n   \"app\": \"unknown\"\n  }\n ],\n \"claims\": [],\n \"past_work\": [\n  {\n   \"id\": \"cli_9999\",\n   \"name\": \"short\",\n   \"worktree\": \"\",\n   \"branch\": \"\",\n   \"prs\": [],\n   \"app\": \"unknown\",\n   \"removed\": \"2026-12-15T11:12:50+00:00\"\n  },\n  {\n   \"id\": \"cli_old1\",\n   \"name\": \"old\",\n   \"worktree\": \"\",\n   \"branch\": \"\",\n   \"prs\": [],\n   \"app\": \"unknown\",\n   \"removed\": \"2026-12-15T11:14:21+00:00\"\n  }\n ]\n}",
+    "focus/ung-dung-quan-ly-don-han-aaaa/items.json": "{\n \"next\": 6,\n \"items\": [\n  {\n   \"id\": \"i3\",\n   \"kind\": \"later\",\n   \"text\": \"someday\",\n   \"session\": \"\",\n   \"since\": \"2026-12-15T10:22:43+00:00\",\n   \"due\": \"2026-12-17 09:05\"\n  },\n  {\n   \"id\": \"i4\",\n   \"kind\": \"wait\",\n   \"text\": \"due soon, local time\",\n   \"session\": \"\",\n   \"since\": \"2026-12-15T10:22:46+00:00\",\n   \"due\": \"2026-12-15 17:30\"\n  },\n  {\n   \"id\": \"i5\",\n   \"kind\": \"wait\",\n   \"text\": \"linked to a worker named w2\",\n   \"session\": \"cli_aaaa1111-0000-4000-8000-000000000002\",\n   \"since\": \"2026-12-15T10:23:03+00:00\",\n   \"due\": \"\"\n  }\n ],\n \"x-top\": {\n  \"k\": \"v\"\n }\n}",
+    "focus/ung-dung-quan-ly-don-han-aaaa/open-items.md": "# Open items: Ứng dụng quản lý đơn hàng\n<!-- generated by items.py from items.json: change it with items.py add/done, not by hand -->\n\n## Waiting on something else\n\n| # | Item | Session | Since | Due |\n| --- | --- | --- | --- | --- |\n| i4 | due soon, local time | - | 2026-12-15 | 2026-12-15 17:30 |\n| i5 | linked to a worker named w2 | [w2](#cli_aaaa1111-0000-4000-8000-000000000002) | 2026-12-15 | - |\n\n## Later\n\n| # | Item | Session | Since | Due |\n| --- | --- | --- | --- | --- |\n| i3 | someday | - | 2026-12-15 | 2026-12-17 09:05 |\n\n## Workers (from focus.json)\n\n| Worker | Branch | PRs |\n| --- | --- | --- |\n| [w2](#cli_aaaa1111-0000-4000-8000-000000000002) | b2 | #5 |\n| [fresh](#cli_fresh1) | - | - |\n| [Bad_Name](#cli_bad) | - | - |\n",
+    "focus/ung-dung-quan-ly-don-han-aaaa/plans.json": "{\n \"plans\": {}\n}",
+    "focus/ung-dung-quan-ly-don-han-aaaa/state/inbox.jsonl": "{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:38+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"decision\", \"text\": \"ship the Rust notes\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:41+00:00\", \"from\": \"d-cccc\", \"kind\": \"rule\", \"text\": \"queued while B edits\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:44+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"edit\", \"text\": \"notes.md was edited; reread it\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:24:59+00:00\", \"from\": \"d-cccc\", \"kind\": \"fact\", \"text\": \"queued again\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:31:39+00:00\", \"from\": \"second-focus-bbbb\", \"kind\": \"edit\", \"text\": \"notes.md was edited: the rules table\"}\n{\"type\": \"memory\", \"ts\": \"2026-12-15T10:31:59+00:00\", \"from\": \"d-cccc\", \"kind\": \"fact\", \"text\": \"after the unlock\"}\n{\"type\": \"stop\", \"ts\": \"2026-12-15T10:05:00+00:00\", \"host\": \"9999\", \"text\": \"café done\", \"x\": [1]}\n",
+    "notes.md": "# Rules\n\n| a | b |\n\n## Log\n- 2026-12-15 17:24 [second-focus-bbbb] decision: ship the Rust notes\n- 2026-12-15 17:24 [ung-dung-quan-ly-don-han-aaaa] fact: A has a focus: yes\n- 2026-12-15 17:24 [d-cccc] rule: queued while B edits\n- 2026-12-15 17:24 [d-cccc] fact: queued again\n- 2026-12-15 17:31 [d-cccc] fact: after the unlock\n\n## Other\n\nkept bytes é\n",
+    "state/duty-sweep-state.json": "{\"x\":1}",
+    "state/focus.lock": "",
+    "state/memory.lock": "",
+    "state/sessions.json.lock": "",
+    "workers/fresh/meta.json": "{\"name\": \"fresh\", \"stopped\": true}",
+    "workers/old/meta.json": "{\"name\": \"old\", \"session_id\": \"zzz\", \"stopped\": true}"
+  }
+}
