@@ -30,6 +30,8 @@ pub struct UiOpts {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The kitty keyboard flag was pushed on the outer terminal and still has to be popped (restore_modes also runs from the panic hook).
+static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
@@ -807,7 +809,7 @@ impl App {
     }
 }
 
-const HELP: [&str; 18] = [
+const HELP: [&str; 19] = [
     "prefix (default Ctrl-]) then:",
     "  Tab / o     next pane          1-9   pane by number (1 = master)",
     "  z           fullscreen the focused pane (again: back)",
@@ -823,6 +825,7 @@ const HELP: [&str; 18] = [
     "       click [ full ] in a pane header = fullscreen ([ back ] = restore)",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
     "other keys go to the focused pane unchanged.",
+    "Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.",
     "Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.",
     "OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.",
     "",
@@ -833,6 +836,9 @@ fn prefix_name(p: u8) -> String {
 }
 
 fn restore_modes(out: &mut impl Write) {
+    if KEYS_PUSHED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, event::PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         out,
         event::DisableMouseCapture,
@@ -856,6 +862,13 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<()> {
         prev(info);
     }));
     let mut out = std::io::stdout();
+    // Without this the terminal sends Shift+Enter as a plain CR. Only a terminal that answers the kitty query gets the flag:
+    // the answer comes with DA1, so a real terminal is instant and a silent one costs crossterm's 2 s once.
+    let tty = unsafe { libc::isatty(0) != 0 && libc::isatty(1) != 0 };
+    if tty && std::env::var_os("MASTER_AGENT_NO_PROBE").is_none() && cterm::supports_keyboard_enhancement().unwrap_or(false) {
+        execute!(out, event::PushKeyboardEnhancementFlags(event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        KEYS_PUSHED.store(true, Ordering::SeqCst);
+    }
     if opts.caps.paste {
         execute!(out, event::EnableBracketedPaste)?;
     }

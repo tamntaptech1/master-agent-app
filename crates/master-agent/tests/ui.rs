@@ -23,11 +23,22 @@ impl vt100::Callbacks for Cb {
 
 struct Outer {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     term: Arc<Mutex<vt100::Parser<Cb>>>,
     raw: Arc<Mutex<Vec<u8>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     dir: PathBuf,
+}
+
+/// What the simulated outer terminal answers when the window asks (the real terminal's job).
+#[derive(Clone, Copy, PartialEq)]
+enum Term {
+    /// answers nothing
+    Silent,
+    /// answers DA1 only: no kitty keyboard protocol (Terminal.app, plain xterm)
+    Legacy,
+    /// answers DA1 and `CSI ? u` (kitty, Ghostty, iTerm2 >= 3.5, WezTerm, ...)
+    Kitty,
 }
 
 fn nz(n: u16) -> NonZeroU16 {
@@ -46,13 +57,20 @@ impl Outer {
 
     /// master_cmd: false = no `-- <cmd>` at all (the default master pane)
     fn launch_with(name: &str, cols: u16, rows: u16, env: &[(&str, &str)], master_cmd: bool) -> Outer {
+        Outer::launch_term(name, cols, rows, env, master_cmd, Term::Legacy)
+    }
+
+    fn launch_term(name: &str, cols: u16, rows: u16, env: &[(&str, &str)], master_cmd: bool, kind: Term) -> Outer {
         // per process: copies of the suite can run side by side (a shared dir made them delete each other's state)
         let dir = PathBuf::from(format!("/tmp/ma-ui-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // a "claude" wrapper so the window injects its hooks like it does for the real one
         let wrapper = dir.join("claude");
-        std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
+        // MA_TEST_REAL_CLAUDE=<path>: the real claude behind the wrapper (opt-in tests only)
+        let real = env.iter().find(|(k, _)| *k == "MA_TEST_REAL_CLAUDE").map(|(_, v)| format!("{v} --model haiku --permission-mode default --setting-sources project"));
+        let body = real.unwrap_or_else(|| format!("python3 -I {}", fake_path().display()));
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec {body} \"$@\"\n")).unwrap();
         std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new("/bin/sh");
@@ -74,18 +92,32 @@ impl Outer {
         let mut reader = pty.master.try_clone_reader().unwrap();
         let term = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, Cb::default())));
         let raw = Arc::new(Mutex::new(Vec::new()));
-        let (t2, r2) = (term.clone(), raw.clone());
+        let writer = Arc::new(Mutex::new(pty.master.take_writer().unwrap()));
+        let (t2, r2, w2) = (term.clone(), raw.clone(), writer.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut done = 0; // end of the last query answered
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                r2.lock().unwrap().extend_from_slice(&buf[..n]);
+                let mut r = r2.lock().unwrap();
+                r.extend_from_slice(&buf[..n]);
                 t2.lock().unwrap().process(&buf[..n]);
+                while kind != Term::Silent {
+                    let rest = &r[done..];
+                    let (da1, kitty) = (find(rest, b"\x1b[c"), find(rest, b"\x1b[?u"));
+                    let (at, len, answer): (usize, usize, &[u8]) = match (da1, kitty) {
+                        (Some(a), Some(k)) if k < a => (k, 4, if kind == Term::Kitty { b"\x1b[?0u" } else { b"" }),
+                        (Some(a), _) => (a, 3, b"\x1b[?62;22c"),
+                        (None, Some(k)) => (k, 4, if kind == Term::Kitty { b"\x1b[?0u" } else { b"" }),
+                        (None, None) => break,
+                    };
+                    done += at + len;
+                    let _ = w2.lock().unwrap().write_all(answer);
+                }
             }
         });
-        let writer = pty.master.take_writer().unwrap();
         Outer { master: pty.master, writer, term, raw, child, dir }
     }
 
@@ -120,7 +152,8 @@ impl Outer {
         loop {
             std::thread::sleep(Duration::from_millis(50));
             let t = self.text();
-            if t != last.0 {
+            if norm(&t) != norm(&last.0) {
+                // (second counters tick all the time: two of them out of phase would never leave a quiet 600 ms)
                 last = (t, Instant::now());
             } else if last.1.elapsed() >= Duration::from_millis(600) && !t.contains('◌') {
                 return t;
@@ -130,7 +163,9 @@ impl Outer {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        if self.writer.write_all(bytes).is_err() || self.writer.flush().is_err() {
+        let mut w = self.writer.lock().unwrap();
+        if w.write_all(bytes).is_err() || w.flush().is_err() {
+            drop(w);
             let code = self.exited(3);
             panic!("the pty is gone: master-agent exited with {code:?}; stderr:\n{}", std::fs::read_to_string(self.dir.join("stderr.txt")).unwrap_or_default());
         }
@@ -269,8 +304,12 @@ fn raw_of(o: &Outer, name: &str) -> Vec<u8> {
     std::fs::read(o.dir.join(format!("{name}.raw"))).unwrap_or_default()
 }
 
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+    find(hay, needle).is_some()
 }
 
 #[test]
@@ -778,6 +817,49 @@ fn ui_inside_tmux() {
     std::thread::sleep(Duration::from_millis(500));
     let buf = t.run(&["show-buffer"]);
     assert!(!buf.trim().is_empty() && !buf.contains("no buffers"), "OSC 52 copy reached tmux's paste buffer: {buf:?}");
+}
+
+/// Shift+Enter inside tmux (decision 1: documented, no own key parser): tmux's default `extended-keys on` sends nothing new to an app that
+/// did not ask for modifyOtherKeys, so Shift+Enter is a plain CR there; `extended-keys always` + `extended-keys-format csi-u` makes it CSI 13;2u.
+#[test]
+fn ui_inside_tmux_shift_enter_needs_the_documented_tmux_settings() {
+    let Some(bin) = tmux_bin() else {
+        eprintln!("tmux not installed: skipped");
+        return;
+    };
+    for (tag, conf, newline) in [
+        ("default", "set -g extended-keys on\n", false),
+        ("documented", "set -g extended-keys always\nset -g extended-keys-format csi-u\n", true),
+    ] {
+        let dir = PathBuf::from(format!("/tmp/ma-ui-{}-tmux-se-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("claude");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
+        std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let t = Tmux { bin: bin.clone(), sock: format!("ma-test-se-{}-{tag}", std::process::id()), dir: dir.clone() };
+        let conf_path = dir.join("tmux.conf");
+        std::fs::write(&conf_path, format!("set -g default-terminal tmux-256color\n{conf}")).unwrap();
+        let cmd = format!(
+            "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+            d = dir.display(), bin = BIN, w = wrapper.display()
+        );
+        let o = std::process::Command::new(&t.bin)
+            .args(["-L", &t.sock, "-f", conf_path.to_str().unwrap(), "new-session", "-d", "-s", "ma", "-x", "120", "-y", "30", &cmd])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        t.wait("master drawn", |s| s.contains("○ master") && s.contains("Claude Code"));
+        t.run(&["send-keys", "-t", "ma", "-l", "a"]);
+        t.wait("typed a", |s| s.contains("❯ a"));
+        t.run(&["send-keys", "-t", "ma", "S-Enter"]);
+        t.run(&["send-keys", "-t", "ma", "-l", "b"]);
+        std::thread::sleep(Duration::from_millis(600));
+        let raw = std::fs::read(dir.join("master.raw")).unwrap_or_default();
+        let want: &[u8] = if newline { b"a\x1b\rb" } else { b"a\rb" };
+        assert_eq!(String::from_utf8_lossy(&raw), String::from_utf8_lossy(want), "tmux {tag}: the child's bytes after a, Shift+Enter, b");
+        assert_eq!(dir.join("master.log").exists(), !newline, "tmux {tag}: submitted only when Shift+Enter was a plain CR");
+    }
 }
 
 /// The wheel scrolls the pane under the pointer, focused or not (focus stays where it was).
@@ -1302,6 +1384,186 @@ fn ui_home_claude_gets_hooks_then_home_is_no_claude_again() {
     assert_eq!(s["ui"], "starting", "at the home screen the pane is no claude: {s}");
     assert_eq!(s["signals"]["s1_busy"], false, "{s}");
     let _ = o.child.kill();
+}
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+impl Outer {
+    /// kitty keyboard flags the window pushed on this (outer) terminal and has not popped
+    fn kitty_depth(&self) -> i64 {
+        let r = self.raw.lock().unwrap();
+        count(&r, b"\x1b[>1u") as i64 - count(&r, b"\x1b[<1u") as i64
+    }
+
+    /// the bytes the terminal sends for Shift+Enter: CSI 13;2u once flags were pushed, a plain CR before
+    fn shift_enter(&mut self) {
+        let b: &[u8] = if self.kitty_depth() > 0 { b"\x1b[13;2u" } else { b"\r" };
+        self.send(b);
+    }
+
+    fn wait_child_raw(&self, name: &str, want: &[u8]) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while raw_of(self, name) != want && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(String::from_utf8_lossy(&raw_of(self, name)), String::from_utf8_lossy(want));
+    }
+}
+
+/// Pass: on a terminal that has the kitty keyboard protocol, Shift+Enter (and Alt+Enter) in claude's pane is a newline, not a submit.
+#[test]
+fn shift_enter_reaches_the_child_as_a_newline() {
+    let mut o = Outer::launch_term("se-kitty", 120, 30, &[], true, Term::Kitty);
+    o.wait_for("○ master");
+    assert_eq!(o.kitty_depth(), 1, "the window pushed the kitty flag once the terminal said it speaks it");
+    o.send(b"a");
+    o.wait_for("❯ a");
+    o.shift_enter();
+    o.send(b"b");
+    o.wait_child_raw("master", b"a\x1b\rb");
+    let t = o.wait("two draft lines", |t| t.lines().any(|l| l.trim_end() == "  b" || l.contains("│") && l.contains("  b")));
+    assert!(t.contains("❯ a"), "{t}");
+    assert!(!o.dir.join("master.log").exists(), "nothing was submitted");
+    o.send(b"\x1b[13;3u"); // Alt+Enter
+    o.send(b"c");
+    o.wait_child_raw("master", b"a\x1b\rb\x1b\rc");
+    assert!(!o.dir.join("master.log").exists(), "still nothing submitted");
+}
+
+/// A terminal without the protocol: the window writes no kitty sequence, Shift+Enter is the same byte as Enter (documented limit), startup is not delayed.
+#[test]
+fn legacy_outer_gets_no_kitty_push_and_starts_fast() {
+    let t0 = Instant::now();
+    let mut o = Outer::launch_term("se-legacy", 120, 30, &[], true, Term::Legacy);
+    o.wait_for("○ master");
+    let first_frame = t0.elapsed();
+    assert!(first_frame < Duration::from_millis(2200), "first frame after {first_frame:?}: a terminal that answers DA1 must not wait out the probe");
+    o.send(b"a");
+    o.wait_for("❯ a");
+    o.shift_enter();
+    o.wait("submitted", |t| t.contains("answered") || t.contains("Working"));
+    o.send(PREFIX);
+    o.send(b"q");
+    o.wait_for("quit?");
+    o.send(b"y");
+    assert_eq!(o.exited(10), Some(0));
+    let r = o.raw.lock().unwrap().clone();
+    assert!(!contains(&r, b"\x1b[>") && !contains(&r, b"\x1b[<1u"), "no keyboard-protocol sequence reached a terminal that did not answer the query");
+}
+
+/// Teardown: every push has its pop (quit, SIGTERM, SIGHUP, panic); the other restores stay as before.
+#[test]
+fn kitty_flag_is_popped_on_quit_sigterm_hup_and_panic() {
+    let mut o = Outer::launch_term("kp-quit", 120, 30, &[], true, Term::Kitty);
+    o.wait_for("○ master");
+    assert_eq!(o.kitty_depth(), 1);
+    o.send(PREFIX);
+    o.send(b"q");
+    o.wait_for("quit?");
+    o.send(b"y");
+    assert_eq!(o.exited(10), Some(0));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(o.kitty_depth(), 0, "quit pops what it pushed");
+    assert_restored(&o);
+    for (tag, sig) in [("kp-term", libc::SIGTERM), ("kp-hup", libc::SIGHUP)] {
+        let mut o = Outer::launch_term(tag, 120, 30, &[], true, Term::Kitty);
+        o.wait_for("○ master");
+        assert_eq!(o.kitty_depth(), 1);
+        unsafe { libc::kill(o.child.process_id().unwrap() as i32, sig) };
+        assert_eq!(o.exited(10), Some(0));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(o.kitty_depth(), 0, "{tag} pops what it pushed");
+    }
+    let mut o = Outer::launch_term("kp-panic", 120, 30, &[("MASTER_AGENT_TEST_PANIC", "1")], true, Term::Kitty);
+    o.wait_for("○ master");
+    let code = o.exited(15);
+    assert!(matches!(code, Some(c) if c != 0), "panic exits non-zero: {code:?}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(o.kitty_depth(), 0, "the panic hook pops what was pushed");
+    assert_restored(&o);
+}
+
+/// With the flag pushed, modified keys come as CSI u: the child must still get the bytes it got before (keys sent the legacy way).
+#[test]
+fn kitty_mode_keys_reach_the_child_as_before() {
+    // (what a legacy terminal sends, what a kitty-flag-1 terminal sends, what the child must receive)
+    let table: &[(&[u8], &[u8], &[u8])] = &[
+        (b"\x03", b"\x1b[99;5u", b"\x03"),               // Ctrl-C
+        (b"\x1bb", b"\x1b[98;3u", b"\x1bb"),             // Alt-b
+        (b"\x1b", b"\x1b[27u", b"\x1b"),                 // Esc
+        (b"\n", b"\x1b[106;5u", b"\n"),                  // Ctrl-J
+        (b"\x00", b"\x1b[32;5u", b"\x00"),               // Ctrl-Space
+        (b"\x1b[A", b"\x1b[A", b"\x1b[A"),               // Up
+        (b"\t", b"\t", b"\t"),                           // Tab
+        (b"\x1b[Z", b"\x1b[9;2u", b"\x1b[Z"),            // Shift+Tab
+        (b"\x7f", b"\x7f", b"\x7f"),                     // Backspace
+        (b"\x1f", b"\x1b[45;5u", b"\x1f"),               // Ctrl-- (undo in claude)
+        ("ế".as_bytes(), "ế".as_bytes(), "ế".as_bytes()), // composed Vietnamese
+    ];
+    let want: Vec<u8> = table.iter().flat_map(|r| r.2.iter().copied()).collect();
+    for (tag, kind, col) in [("kt-legacy", Term::Legacy, 0), ("kt-kitty", Term::Kitty, 1)] {
+        let mut o = Outer::launch_term(tag, 120, 30, &[], true, kind);
+        o.wait_for("○ master");
+        assert_eq!(o.kitty_depth(), col as i64);
+        for row in table {
+            o.send(if col == 0 { row.0 } else { row.1 });
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        o.wait_child_raw("master", &want);
+    }
+    // the prefix key arrives as CSI 93;5u and is still the prefix
+    let mut o = Outer::launch_term("kt-prefix", 120, 30, &[], true, Term::Kitty);
+    o.wait_for("○ master");
+    o.send(b"\x1b[93;5u");
+    o.send(b"?");
+    o.wait_for("master-agent keys");
+    assert!(raw_of(&o, "master").is_empty(), "the prefix and its key were not forwarded");
+}
+
+/// Opt-in (starts the real claude, never submits a prompt): cargo test -p master-agent --test ui -- --ignored real_shift_enter
+/// Pass: in the real claude's input box, a Shift+Enter from a kitty terminal makes a second line and submits nothing.
+#[test]
+#[ignore]
+fn real_shift_enter_makes_a_newline_in_the_real_claude_box() {
+    let claude = std::process::Command::new("sh").args(["-c", "command -v claude"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    assert!(!claude.is_empty(), "no claude on PATH");
+    let mut env: Vec<(String, String)> = vec![("MA_TEST_REAL_CLAUDE".into(), claude)];
+    for k in ["CLAUDE_CONFIG_DIR"] {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut o = Outer::launch_term("real-se", 140, 40, &env, true, Term::Kitty);
+    let end = Instant::now() + Duration::from_secs(90);
+    loop {
+        let t = o.text();
+        if t.contains("Yes, I trust") && !t.contains("❯ Yes, I trust") {
+            o.send(b"\x1b[B");
+        } else if t.contains("❯ Yes, I trust") {
+            o.send(b"\r");
+        } else if t.contains("? for shortcuts") || t.contains("bypass permissions") || t.contains("accept edits") || t.contains("auto mode") {
+            break;
+        }
+        assert!(Instant::now() < end, "the real claude's input box never showed; outer screen:\n{t}");
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(o.kitty_depth(), 1);
+    o.send(b"a");
+    o.wait_for("❯ a");
+    o.shift_enter();
+    o.send(b"b");
+    let t = o.wait("a and b on two lines of the box", |t| t.lines().any(|l| l.contains("❯ a")) && t.lines().any(|l| l.trim() == "b" || l.contains("│") && l.contains("  b")));
+    std::thread::sleep(Duration::from_secs(3));
+    let t2 = o.text();
+    eprintln!("outer screen:\n{t2}");
+    assert!(!t2.contains("esc to interrupt") && !t2.contains("Thinking"), "something was submitted:\n{t2}");
+    assert!(t.lines().any(|l| l.contains("❯ a")));
+    std::fs::create_dir_all("/tmp/ma-real-se").ok();
+    std::fs::write("/tmp/ma-real-se/screen.txt", &t2).ok();
 }
 
 fn cell_json(c: &vt100::Cell) -> Value {

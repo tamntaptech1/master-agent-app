@@ -27,11 +27,11 @@ expression: snap(&o)
                                      click [ full ] in a pane header = fullscreen ([ back ] = restore)
                                      drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection
                               other keys go to the focused pane unchanged.
+                              Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.
                               Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.
                               OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.
 
 
-                                                                                        │
                                                                                         │
                                                                                         │
 ─────────────────────────────────────────────────────────────────────────────────────── │

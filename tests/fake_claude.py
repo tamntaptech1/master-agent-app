@@ -163,6 +163,9 @@ def on_bytes(data, final=False):
         elif not final and any(m.startswith(pending) for m in (b"\x1b[200~", b"\x1b[201~", b"\x1b[B", b"\x1b[A")) and len(pending) < 6:
             state["pending_in"] = pending
             break
+        elif pending.startswith(b"\x1b\r") and not state.get("pasting") and state["mode"] != "trust":  # Shift/Alt+Enter: a newline in the draft
+            draft += b"\r"
+            pending = pending[2:]
         elif pending.startswith(b"\x1b[B") or pending.startswith(b"\x1b[A"):
             if state["mode"] == "trust":
                 state["choice"] = 1 if pending[2:3] == b"B" else 0

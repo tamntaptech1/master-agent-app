@@ -1,4 +1,5 @@
-//! crossterm events -> the bytes a child terminal expects (legacy xterm encoding only: no kitty keyboard protocol).
+//! crossterm events -> the bytes a child terminal expects (legacy xterm encoding; the child never gets the kitty keyboard protocol).
+//! The window itself asks the outer terminal for kitty "disambiguate" (app.rs), so Shift+Enter arrives here as Enter+SHIFT.
 use ma_core::screen::{Modes, MouseMode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -62,7 +63,7 @@ pub fn encode_key(k: &KeyEvent, modes: &Modes) -> Vec<u8> {
                     '\\' | '4' => Some(0x1c),
                     ']' | '5' => Some(0x1d),
                     '^' | '6' => Some(0x1e),
-                    '_' | '7' | '/' => Some(0x1f),
+                    '_' | '7' | '/' | '-' => Some(0x1f),
                     '8' | '?' => Some(0x7f),
                     _ => None,
                 };
@@ -72,7 +73,8 @@ pub fn encode_key(k: &KeyEvent, modes: &Modes) -> Vec<u8> {
             }
             with_alt(c.encode_utf8(&mut buf).as_bytes().to_vec())
         }
-        // Shift/Alt+Enter: the ESC CR claude already accepts as a newline (Shift+Enter is not distinguishable in legacy terminals)
+        // Shift/Alt+Enter: the ESC CR claude accepts as a newline. Shift only reaches us on a terminal that sends CSI 13;2u (kitty flag pushed in app.rs);
+        // on a legacy terminal Shift+Enter is the same byte as Enter and cannot be told apart (Option+Enter and Ctrl-J still work)
         KeyCode::Enter => if shift || alt { vec![0x1b, b'\r'] } else { vec![b'\r'] },
         KeyCode::Tab => with_alt(vec![b'\t']),
         KeyCode::BackTab => vec![0x1b, b'[', b'Z'],
@@ -161,6 +163,14 @@ mod tests {
         assert_eq!(enc(KeyCode::F(1), N, false), b"\x1bOP");
         assert_eq!(enc(KeyCode::F(5), N, false), b"\x1b[15~");
         assert_eq!(enc(KeyCode::F(12), N, false), b"\x1b[24~");
+    }
+
+    #[test]
+    fn shift_enter_and_ctrl_dash() {
+        assert_eq!(enc(KeyCode::Enter, KeyModifiers::SHIFT, false), b"\x1b\r", "Shift+Enter (CSI 13;2u on a kitty terminal) is the ESC CR claude takes as a newline");
+        assert_eq!(enc(KeyCode::Enter, KeyModifiers::ALT, false), b"\x1b\r");
+        assert_eq!(enc(KeyCode::Enter, N, false), b"\r", "plain Enter still submits");
+        assert_eq!(enc(KeyCode::Char('-'), KeyModifiers::CONTROL, false), [0x1f], "Ctrl+- arrives as CSI 45;5u once flags are pushed");
     }
 
     #[test]

@@ -43,6 +43,19 @@ Gaps, stated plainly:
 - `security` is on the PATH because claude calls it to read the keychain.
 - The fake claude workers are python scripts (test scaffolding, not product): their interpreter is `/usr/bin/python3` by absolute path, outside the PATH.
 
+## Shift+Enter in the claude pane
+
+Cause: the window never asked the outer terminal for modified Enter, so Shift+Enter arrived as a plain CR (= submit). Now `run()` asks the kitty keyboard query (`CSI ? u` + DA1, crossterm); only a terminal that answers gets `CSI > 1 u` (disambiguate, flag 1), popped (`CSI < 1 u`) on quit, SIGTERM/SIGHUP and panic. Shift/Alt+Enter then arrives as `CSI 13;2u` / `CSI 13;3u` and is forwarded to the child as ESC CR, which claude takes as a newline.
+
+| Where the window runs | Shift+Enter | What to do |
+| --- | --- | --- |
+| kitty-protocol terminal: kitty, Ghostty, WezTerm, foot, Alacritty >= 0.13, iTerm2 >= 3.5 | newline | nothing |
+| terminal without it (Terminal.app, plain xterm) | same byte as Enter: submits (no program can tell) | Option+Enter (Terminal.app: "Use Option as Meta key"; iTerm2: Esc+), Ctrl-J, or `\` then Enter |
+| inside tmux (3.8a does not speak the kitty protocol) | submits | `set -g extended-keys always` and `set -g extended-keys-format csi-u` in tmux.conf (checked below) |
+| terminal that answers nothing at all | works as on a legacy terminal; one 2 s wait at start (crossterm's cap) | - |
+
+Tests (`crates/master-agent/tests/ui.rs` unless noted): `shift_enter_reaches_the_child_as_a_newline` (child gets `a ESC CR b`, nothing submitted; Alt+Enter too), `legacy_outer_gets_no_kitty_push_and_starts_fast`, `kitty_flag_is_popped_on_quit_sigterm_hup_and_panic`, `kitty_mode_keys_reach_the_child_as_before` (Ctrl-C, Alt-b, Esc, Ctrl-J, Ctrl-Space, Up, Tab, Shift+Tab, Backspace, Ctrl--, a Vietnamese char, and the prefix as `CSI 93;5u`), `ui_inside_tmux_shift_enter_needs_the_documented_tmux_settings`, `ma-ui keys::tests::shift_enter_and_ctrl_dash`; opt-in with the real claude: `real_shift_enter_makes_a_newline_in_the_real_claude_box`.
+
 ## Regenerate / check
 
 ```
