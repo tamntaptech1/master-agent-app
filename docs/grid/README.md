@@ -52,7 +52,7 @@ over the full width; the largest k that fits takes the panes, the rest are 2-row
 | ui_switch_to_rail_by_key_chip_and_ctl | key, chip click and ctl give the same rail (snapshot rail_5); back = text equal to the grid |
 | ui_rail_card_click_and_tab_swap_focus | click a card, prefix 4, master focus keeps the last worker large, Tab |
 | ui_card_states | ● busy, ! asks you: trust folder, ✓ ended (status 0), ✗ ended (status 1), last output line on the card |
-| ui_chip_hidden_when_tabbed_zoomed_or_alone | no chip at 90 columns, zoomed, or with the master alone; `prefix l` still works and banners "applies in windows >= 100 columns" |
+| ui_chip_hidden_when_tabbed_zoomed_or_alone | no chip at 90 columns, zoomed, or with the master alone; `prefix l` still works and banners "applies at 100+ columns" |
 | ui_arrange_persists_only_from_the_user | key and chip write ui.toml; ctl / worker_view do not; a new window reads it; garbage = grid |
 | ui_mode_switch_resizes_each_visible_pane_once | C -> B: the large pane gets one SIGWINCH, cards none; B -> C one; focus changes in C none |
 | ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it | decision 9 |
@@ -63,7 +63,7 @@ over the full width; the largest k that fits takes the panes, the rest are 2-row
 Red on main, green here: .local/qa-evidence/tui-worker-grid/red-on-main.txt (9 of 9 new ui tests fail on main's code; layout tests do not compile), mutation-regression.txt
 (card placement removed -> no_paging fails; chip never shown -> the switch test fails).
 
-Results (rebased on main 0316e4d): `cargo test --workspace` 298 passed, 0 failed, 16 ignored; `scripts/ship-check.sh` PASS; release binary in a private tmux server (`.local/qa-evidence/tui-worker-grid/release-tmux-*.txt`): C(5) and B(5) at 200x50, `Ctrl-] l`, back to C = same text.
+Results (rebased on main 696652a): `cargo test --workspace` 310 passed, 0 failed, 17 ignored; `scripts/ship-check.sh` PASS; release binary in a private tmux server (`.local/qa-evidence/tui-worker-grid/release-tmux-*.txt`): C(5) and B(5) at 200x50, `Ctrl-] l`, back to C = same text.
 
 ## Pictures (cell grids from the harness's vt100 screen, rendered by tools/render_grid.py iterm2-dark)
 

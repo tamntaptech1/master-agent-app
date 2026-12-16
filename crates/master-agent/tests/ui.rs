@@ -2505,7 +2505,7 @@ fn ui_chip_hidden_when_tabbed_zoomed_or_alone() {
     o.wait("narrow tabs", |t| !t.contains('│') && !t.contains("[ grid ]"));
     o.send(PREFIX);
     o.send(b"l");
-    o.wait_for("applies in windows >= 100 columns");
+    o.wait_for("applies at 100+ columns");
     o.resize(160, 40);
     o.wait_for("[ rail ]");
 }

@@ -534,7 +534,7 @@ impl App {
             let _ = prefs::save(f, self.lopts.arrange);
         }
         if self.layout.tabbed {
-            self.banner(format!("layout: {} (applies in windows >= 100 columns)", arrange_name(self.lopts.arrange)));
+            self.banner(format!("layout: {} (applies at 100+ columns)", arrange_name(self.lopts.arrange)));
         }
     }
 
