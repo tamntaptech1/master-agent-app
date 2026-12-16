@@ -1,0 +1,10 @@
+[package]
+name = "ma-docs"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The MCP instructions text and the tool reference, both checked against ma_proto::tool::defs()"
+
+[dependencies]
+ma-proto = { version = "0.1.0", path = "../ma-proto" }
+serde_json = "1.0.157"
