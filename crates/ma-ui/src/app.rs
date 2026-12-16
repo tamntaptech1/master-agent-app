@@ -254,8 +254,9 @@ impl App {
             "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
-            "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
+            "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect), "selected": c.selected})).collect::<Vec<_>>(),
             "rules": self.layout.rules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
+            "hrules": self.layout.hrules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "chip": self.chip_rect().map(rect),
         });
         let now = Instant::now();
@@ -309,18 +310,12 @@ impl App {
                 }
             }
         }
-        if let Some(d) = self.layout.divider {
-            for y in d.y..d.y + d.height {
-                render::put(buf, d.x, y, d.x + 1, "│", Style::default().add_modifier(Modifier::DIM));
-            }
-        }
-        for r in &self.layout.rules {
-            for y in r.y..r.y + r.height {
-                render::put(buf, r.x, y, r.x + 1, "│", Style::default().add_modifier(Modifier::DIM));
-            }
+        // the master divider and the rules between grid panes: one dim line, joined where they meet
+        for (x, y, g) in layout::rule_glyphs(&self.layout) {
+            render::put(buf, x, y, x + 1, g.encode_utf8(&mut [0; 4]), Style::default().add_modifier(Modifier::DIM));
         }
         for c in &self.layout.cards {
-            self.card(buf, c.rect, c.id);
+            self.card(buf, c.rect, c.id, c.selected);
         }
         if self.layout.more > 0 {
             let m = self.layout.more_row;
@@ -467,17 +462,23 @@ impl App {
     }
 
     /// A worker without a live pane: icon, name, state; second row = what it says or asks.
-    fn card(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32) {
+    /// `selected`: the card of the worker in the large pane (rail): the whole card in reverse video, marker and text kept.
+    fn card(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, selected: bool) {
         if r.height == 0 || r.width < 4 {
             return;
         }
         let i = self.info.get(&id).cloned().unwrap_or_default();
         let (g, col) = card_glyph(&i);
-        let (end, dim) = (r.x + r.width, Style::default().add_modifier(Modifier::DIM));
-        let name = if id == self.focus { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        let rv = if selected { Modifier::REVERSED } else { Modifier::empty() };
+        let base = Style::default().add_modifier(rv);
+        if selected {
+            render::fill(buf, r, base);
+        }
+        let (end, dim) = (r.x + r.width, base.add_modifier(Modifier::DIM));
+        let name = if id == self.focus || selected { base.add_modifier(Modifier::BOLD) } else { base };
         let state = if i.dead { "ended".to_string() } else { format!("{} {}", i.ui, ago(i.since_ms)) };
-        let mut x = render::put(buf, r.x, r.y, end, " ", Style::default());
-        x = render::put(buf, x, r.y, end, &g.to_string(), Style::default().fg(col).add_modifier(Modifier::BOLD));
+        let mut x = render::put(buf, r.x, r.y, end, " ", base);
+        x = render::put(buf, x, r.y, end, &g.to_string(), base.fg(col).add_modifier(Modifier::BOLD));
         x = render::put(buf, x, r.y, end, &format!(" {}", i.name), name);
         render::put(buf, x, r.y, end, &format!("  {state}"), dim);
         if r.height >= 2 {

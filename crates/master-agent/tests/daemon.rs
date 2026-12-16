@@ -774,5 +774,5 @@ fn arrange_works_through_attach() {
     let win2 = w.attach(160, 40, false);
     win2.wait("rail chip after attach", |t| t.contains("[ rail ]"));
     let info = c.call(json!({"op": "layout", "action": "info"}));
-    assert_eq!((info["arrange"].clone(), info["cards"].as_array().map(|a| a.len())), (json!("rail"), Some(1)), "{info}");
+    assert_eq!((info["arrange"].clone(), info["cards"].as_array().map(|a| a.len())), (json!("rail"), Some(2)), "{info}");
 }

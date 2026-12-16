@@ -10,7 +10,7 @@ Plan: PLAN-tui-worker-grid.md (revision 2, paging deleted). Decisions 1-10: the 
 
 | | C: grid (default) | B: rail |
 | --- | --- | --- |
-| right side | master left (divider as before), workers in a grid of live panes, `│` rules between them; the workers that do not fit are cards in a strip under the grid | one large live pane (the focused worker; the last focused one while the master has the focus) and every other worker as a card under it |
+| right side | master left (divider as before), workers in a grid of live panes, a dim rule between every two panes (`│` between side-by-side, `─` between stacked rows, `├ ┤ ┬ ┴ ┼` where they meet; costs 1 column / 1 row each, see docs/pane-dividers/); the workers that do not fit are cards in a strip under the grid | one large live pane (the focused worker; the last focused one while the master has the focus) and a stable list of cards under it: every worker, in worker order, the card of the one in the large pane highlighted (reverse video); a lone worker has no list; when the list is capped ("+N more") it scrolls so the highlighted card stays on screen |
 | switch | `prefix l`, a click on the chip `[ grid ]` / `[ rail ]` at the right end of the status bar, ctl `layout arrange_grid / arrange_rail / arrange_toggle`, MCP `worker_view grid / rail` | same |
 | saved | `ui.toml` next to commands.toml (`arrange = "rail"`), written only by the user's key or click; ctl / MCP change the window, never the file; missing / garbage = grid | |
 | card | row 1: icon (○ idle, ● working, ! asks you, ✓ done, ✗ dead, ◌ starting), name, state + age; row 2: the last output line of the pane, `asks you: trust folder / permission / dialog`, or `ended (status N)` | |
@@ -20,7 +20,7 @@ Plan: PLAN-tui-worker-grid.md (revision 2, paging deleted). Decisions 1-10: the 
 
 Grid rule (layout.rs `shape`/`grid`): at most (width + 1) / 37 panes per row, at most height / 11 rows, tall-biased (1, 1x2, 2x2, 2x3 ...); the last row stretches
 over the full width; the largest k that fits takes the panes, the rest are 2-row cards (1-row, then "+N more: Tab", only when not even one pane + 2-row cards fits).
-`MIN_ROWS = 11` (the trust dialog's "Yes" option is visible: measured below), `MIN_COLS = 36`.
+`MIN_ROWS = 11` (a pane row also needs the 1-row rule above it, so `rows <= (height + 1) / 12`) (the trust dialog's "Yes" option is visible: measured below), `MIN_COLS = 36`.
 
 | workers | 160x40 | 200x50 | 240x60 |
 | --- | --- | --- | --- |
@@ -29,9 +29,9 @@ over the full width; the largest k that fits takes the panes, the rest are 2-row
 | 3 | 1x3 | 2x2 | 2x2 |
 | 4 | 1x3 +1 | 2x2 | 2x2 |
 | 5 | 1x3 +2 | 2x3 | 2x3 |
-| 8 | 1x3 +5 | 2x4 | 2x4 |
-| 9 | 1x3 +6 | 2x4 +1 | 2x5 |
-| 12 | 1x2 +10 | 2x4 +4 | 2x5 +2 |
+| 8 | 1x2 +6 | 2x4 | 2x4 |
+| 9 | 1x2 +7 | 2x4 +1 | 2x5 |
+| 12 | 1x2 +10 | 2x3 +6 | 2x4 +4 |
 
 (cols x rows, +m = m workers shown as cards; asserted for 1..12 by `grid_shapes_1_to_12_at_160_200_240`.)
 

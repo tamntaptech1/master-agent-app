@@ -11,7 +11,6 @@ expression: snap(&o)
                                                                                                               │                                            │
                                                                                                               │                                            │
                                                                                                               │                                            │
-                                                                                                              │                                            │
                                                                                                               │─────────────────────────────────────────── │───────────────────────────────────────────
                                                                                                               │❯ Try "edit <filepath> to…"                 │❯ Try "edit <filepath> to…"
                                                                                                               │─────────────────────────────────────────── │───────────────────────────────────────────
@@ -19,6 +18,7 @@ expression: snap(&o)
                                                                                                               │  v2.1.348  ◇ Concise                       │  v2.1.348  ◇ Concise
                                                                                                               │  ⏵⏵ bypass permissions on (shift+tab to cy │  ⏵⏵ bypass permissions on (shift+tab to cy
                                                                                                               │                                            │
+                                                                                                              ├────────────────────────────────────────────┼────────────────────────────────────────────
                                                                                                               │ ○ w03  idle Ns                     [ full ]│ ○ w04  idle Ns                     [ full ]
                                                                                                               │ ▐▛███▛█   Claude Code v2.1.348 (fake)      │ ▐▛███▛█   Claude Code v2.1.348 (fake)
                                                                                                               │▝▜██████▀  Sonnet 5.5 with high effort      │▝▜██████▀  Sonnet 5.5 with high effort
@@ -35,11 +35,11 @@ expression: snap(&o)
                                                                                                               │  v2.1.348  ◇ Concise                       │  v2.1.348  ◇ Concise
                                                                                                               │  ⏵⏵ bypass permissions on (shift+tab to cy │  ⏵⏵ bypass permissions on (shift+tab to cy
                                                                                                               │                                            │
+                                                                                                              ├────────────────────────────────────────────┴────────────────────────────────────────────
                                                                                                               │ ○ w05  idle Ns                                                                  [ full ]
                                                                                                               │ ▐▛███▛█   Claude Code v2.1.348 (fake)
                                                                                                               │▝▜██████▀  Sonnet 5.5 with high effort
                                                                                                               │ ▝▝   ▝▝   <dir>
-                                                                                                              │
                                                                                                               │
                                                                                                               │
                                                                                                               │

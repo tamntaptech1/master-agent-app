@@ -2394,7 +2394,7 @@ fn ui_switch_to_rail_by_key_chip_and_ctl() {
     o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
     o.settle();
     let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
-    assert_eq!((i["panes"].as_array().unwrap().len(), i["cards"].as_array().unwrap().len()), (2, 4), "{i}");
+    assert_eq!((i["panes"].as_array().unwrap().len(), i["cards"].as_array().unwrap().len()), (2, 5), "5 workers: the large pane + a card for every one of them: {i}");
     sizes_match(&mut c);
     let rail = snap(&o);
     insta::assert_snapshot!("rail_5", rail);
@@ -2425,26 +2425,29 @@ fn ui_rail_card_click_and_tab_swap_focus() {
     let pane = spawn_workers(&mut c, &all);
     wait_idle(&o, &all);
     c.call(json!({"op": "layout", "action": "arrange_rail"}));
-    let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail") && i["cards"].as_array().unwrap().len() == 2);
+    let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail") && i["cards"].as_array().unwrap().len() == 3);
     assert_eq!(ids(&i["panes"], "pane")[1], pane[0], "the first worker is large at the start: {i}");
     let large = |i: &Value| ids(&i["panes"], "pane")[1];
     let cards = |i: &Value| ids(&i["cards"], "pane");
+    // the list is every worker in order, whoever is large; the large one's card is the one flagged
+    let selected = |i: &Value| ids(&Value::Array(i["cards"].as_array().unwrap().iter().filter(|c| c["selected"] == json!(true)).cloned().collect()), "pane");
+    assert_eq!((cards(&i), selected(&i)), (pane.clone(), vec![pane[0]]), "{i}");
     // click the card of bob
     let r = i["cards"].as_array().unwrap().iter().find(|c| c["pane"] == json!(pane[1])).unwrap()["rect"].clone();
     click(&mut o, r["x"].as_u64().unwrap() + 4, r["y"].as_u64().unwrap());
     let i = wait_info(&mut c, "bob large", |i| i["focus"] == json!(pane[1]));
-    assert_eq!((large(&i), cards(&i)), (pane[1], vec![pane[0], pane[2]]), "{i}");
+    assert_eq!((large(&i), cards(&i), selected(&i)), (pane[1], pane.clone(), vec![pane[1]]), "{i}");
     sizes_match(&mut c);
     // prefix 4 = cy
     o.send(PREFIX);
     o.send(b"4");
     let i = wait_info(&mut c, "cy large", |i| i["focus"] == json!(pane[2]));
-    assert_eq!(large(&i), pane[2]);
+    assert_eq!((large(&i), cards(&i), selected(&i)), (pane[2], pane.clone(), vec![pane[2]]), "{i}");
     // the master takes the focus: the last worker stays large
     o.send(PREFIX);
     o.send(b"1");
     let i = wait_info(&mut c, "master focused", |i| i["focus"] == json!(1));
-    assert_eq!((large(&i), cards(&i)), (pane[2], vec![pane[0], pane[1]]), "{i}");
+    assert_eq!((large(&i), cards(&i), selected(&i)), (pane[2], pane.clone(), vec![pane[2]]), "{i}");
     // Tab walks master -> ana: ana is large
     o.send(PREFIX);
     o.send(b"\t");
@@ -2479,7 +2482,7 @@ fn ui_card_states() {
     assert!(t.contains("asks you: trust folder"), "{t}");
     assert!(t.contains("hello"), "the busy card shows the last output line of the worker: {t}");
     let i = info(&mut c);
-    assert_eq!(i["cards"].as_array().unwrap().len(), 4, "{i}");
+    assert_eq!(i["cards"].as_array().unwrap().len(), 5, "{i}");
 }
 
 #[test]
@@ -2696,5 +2699,70 @@ fn ui_grid_dump_grids() {
     wait_idle(&o, &all);
     sizes_match(&mut c);
     dump_screen(&o, 160, 40, "grid-12-workers-160x40-cards");
+    let _ = o.child.kill();
+}
+
+/// Evidence, not a check: the dividers between panes (C: 3 stacked at 160x40, 2x2 with a crossing at 200x50) and the rail list with the
+/// highlight on the selected card (6 workers, two selections; 30 workers at 160x40 with the last one selected: the list scrolls).
+/// cargo test -p master-agent --test ui -- --ignored ui_dividers_and_rail_highlight_dump   (cell grids in .local/qa-evidence/tui-worker-grid/)
+#[test]
+#[ignore]
+fn ui_dividers_and_rail_highlight_dump() {
+    let mut o = Outer::launch("dumpdiv3", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 3);
+    spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    sizes_match(&mut c);
+    dump_screen(&o, 160, 40, "div-grid-3-stacked-160x40");
+    drop(c);
+    let _ = o.child.kill();
+    drop(o);
+    let mut o = Outer::launch("dumpdiv4", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 4);
+    spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    sizes_match(&mut c);
+    dump_screen(&o, 200, 50, "div-grid-4-workers-200x50");
+    drop(c);
+    let _ = o.child.kill();
+    drop(o);
+    let mut o = Outer::launch("dumprail6", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 6);
+    spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
+    for (key, name) in [(b"3", "rail-6-workers-w02-selected-200x50"), (b"6", "rail-6-workers-w05-selected-200x50")] {
+        o.send(PREFIX);
+        o.send(key);
+        o.settle();
+        sizes_match(&mut c);
+        dump_screen(&o, 200, 50, name);
+    }
+    drop(c);
+    let _ = o.child.kill();
+    drop(o);
+    let mut o = Outer::launch("dumprail30", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("w", 30);
+    spawn_workers(&mut c, &all);
+    wait_idle(&o, &all);
+    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
+    o.settle();
+    let i = info(&mut c);
+    let last = i["cards"].as_array().unwrap().last().unwrap()["rect"].clone();
+    click(&mut o, last["x"].as_u64().unwrap() + 4, last["y"].as_u64().unwrap());
+    wait_info(&mut c, "a card clicked", |i| i["cards"].as_array().unwrap().iter().any(|c| c["selected"] == json!(true) && c["pane"] != i["panes"][0]["pane"]) && i["focus"] != json!(1) && i["focus"] != json!(2));
+    o.settle();
+    sizes_match(&mut c);
+    dump_screen(&o, 160, 40, "rail-30-workers-last-selected-160x40");
     let _ = o.child.kill();
 }
