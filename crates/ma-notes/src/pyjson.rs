@@ -1,9 +1,9 @@
 //! JSON files exactly as Python's `json.dump(data, f, ensure_ascii=False, indent=1)` writes them
 //! (and `json.dumps(data, ensure_ascii=False)` for the JSON lines), so a round trip is byte stable.
 
+use crate::json::Value;
 use crate::{err, io_err, NotesError, Result};
 use serde_json::ser::{Formatter, Serializer};
-use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
 

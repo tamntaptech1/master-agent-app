@@ -2,7 +2,8 @@
 #![allow(dead_code)]
 
 use crate::common::*;
-use serde_json::{json, Value};
+use ma_notes::json;
+use ma_notes::json::{Map, Value};
 
 pub const W1: &str = "cli_aaaa1111-0000-4000-8000-000000000001";
 pub const W2: &str = "cli_aaaa1111-0000-4000-8000-000000000002";
@@ -39,11 +40,11 @@ pub fn main_scenario() -> Vec<Step> {
                 let f = only_focus(s);
                 edit_json(&f.join("focus.json"), |v| {
                     let o = v.as_object_mut().unwrap();
-                    let mut out = serde_json::Map::new();
+                    let mut out = Map::new();
                     for (k, val) in std::mem::take(o) {
                         out.insert(k.clone(), val);
                         if k == "title" {
-                            out.insert("x-unknown".into(), json!({"é": [1, 2.5, null, true, {"deep": "\u{1F600} \"q\" \\ \t"}], "empty": {}, "none": []}));
+                            out.insert("x-unknown".into(), json!({"é": json!([1, 2.5, Value::Null, true, json!({"deep": "\u{1F600} \"q\" \\ \t"})]), "empty": json!({}), "none": json!([])}));
                         }
                     }
                     *o = out;
@@ -126,7 +127,7 @@ pub fn main_scenario() -> Vec<Step> {
                 let f = only_focus(s);
                 edit_json(&f.join("items.json"), |v| {
                     v["x-top"] = json!({"k": "v"});
-                    v["items"][0]["x-item"] = json!([1, {"a": null}]);
+                    v["items"][0]["x-item"] = json!([1, json!({"a": Value::Null})]);
                 });
             }),
         ),

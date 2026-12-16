@@ -2,9 +2,10 @@
 //! Overlaps warn (OVERLAP, USE_WORKTREE), they never block.
 
 use crate::focus::arr;
+use crate::json;
+use crate::json::Value;
 use crate::pyutil::{casefold, gs, is_abs, normpath, realpath, relpath, strip, truthy};
 use crate::{err, tl, Lines, Me, Notes, Result};
-use serde_json::{json, Value};
 
 /// A repo-relative folder or file; a wildcard cuts the path at the folder before it.
 pub fn claim_path(raw: &str, repo: &str) -> Result<String> {
@@ -113,7 +114,8 @@ impl Notes {
                     .and_then(|ws| ws.iter().find(|w| gs(w, "name") == name))
                     .map(|w| gs(w, "id").to_string())
                     .unwrap_or_default();
-                arr(mine, "claims").push(json!({"name": name, "worker": worker, "paths": []}));
+                arr(mine, "claims")
+                    .push(json!({"name": name, "worker": worker, "paths": json!([])}));
                 arr(mine, "claims").len() - 1
             }
         };

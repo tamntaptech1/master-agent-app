@@ -249,8 +249,8 @@ fn compute(cases: &Value) -> Value {
         "splitlines": arr("splitlines").iter().map(|c| pyutil::splitlines(&s(c)).into_iter().map(String::from).collect::<Vec<_>>()).collect::<Vec<_>>(),
         "squash": arr("squash").iter().map(|c| pyutil::squash(&s(c))).collect::<Vec<_>>(),
         "strip": arr("strip").iter().map(|c| pyutil::strip(&s(c)).to_string()).collect::<Vec<_>>(),
-        "dumps": arr("json").iter().map(|c| pyjson::dumps(&serde_json::from_str::<Value>(&s(c)).unwrap())).collect::<Vec<_>>(),
-        "indent1": arr("json").iter().map(|c| pyjson::dump_indent1(&serde_json::from_str::<Value>(&s(c)).unwrap())).collect::<Vec<_>>(),
+        "dumps": arr("json").iter().map(|c| pyjson::dumps(&ma_notes::json::from_str(&s(c)).unwrap())).collect::<Vec<_>>(),
+        "indent1": arr("json").iter().map(|c| pyjson::dump_indent1(&ma_notes::json::from_str(&s(c)).unwrap())).collect::<Vec<_>>(),
         "parse_iso": arr("parse_iso").iter().map(|c| ma_notes::clock::parse_iso(&s(c)).map(|f| json!(f)).unwrap_or(Value::Null)).collect::<Vec<_>>(),
         "shlex": arr("shlex").iter().map(|c| pyutil::shlex_split(&s(c))).collect::<Vec<_>>(),
     })

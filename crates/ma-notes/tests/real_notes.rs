@@ -99,10 +99,7 @@ fn oracle_real_notes_commands_match_python() {
     let mut latest = 0i64;
     for f in &focus_files {
         let v = pyjson::load_json(f).unwrap().unwrap();
-        for s in [
-            v.get("session").cloned().unwrap_or_default(),
-            serde_json::json!(null),
-        ] {
+        for s in [v.get("session").cloned().unwrap_or_default()] {
             if let Some(h) = s.get("host").and_then(|h| h.as_str()) {
                 let beat = ma_notes::clock::parse_iso(s["heartbeat"].as_str().unwrap_or(""))
                     .unwrap_or(0.0) as i64;

@@ -4,11 +4,12 @@
 
 use crate::clock::{days_in_month, unix_from_civil, Civil};
 use crate::focus::arr;
+use crate::json;
+use crate::json::Value;
 use crate::pyjson::{load_or, write_atomic, write_json};
 use crate::pyutil::{gs, read_text, splitlines, squash, strip, truthy};
 use crate::{err, io_err, tl, Lines, Me, Notes, Result};
 use regex::Regex;
-use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub const KINDS: [(&str, &str); 3] = [
@@ -82,7 +83,7 @@ impl Notes {
     fn items_load(&self, fid: &str) -> Result<Value> {
         load_or(
             &self.items_folder(fid).join("items.json"),
-            json!({"next": 1, "items": []}),
+            json!({"next": 1, "items": json!([])}),
         )
     }
 

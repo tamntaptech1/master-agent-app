@@ -1,10 +1,11 @@
 //! The session list cache (`state/sessions.json`) and the plain CLI's `claude agents` source.
 
+use crate::json;
+use crate::json::{Map, Value};
 use crate::lock::locked;
 use crate::pyjson::{load_json, write_json};
 use crate::pyutil::realpath;
 use crate::{Notes, Result};
-use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -55,7 +56,7 @@ impl Notes {
         lock.push(".lock");
         let _g = locked(Path::new(&lock), None)?;
         let cache = load_json(&path)?.unwrap_or_else(|| json!({}));
-        let mut known: Map<String, Value> = Map::new();
+        let mut known: Map = Map::new();
         for s in cache
             .get("sessions")
             .and_then(Value::as_array)

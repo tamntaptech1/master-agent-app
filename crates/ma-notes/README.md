@@ -12,6 +12,8 @@ Unknown keys (kept in place) and unknown files are preserved. Every command retu
 | `memory.py add/lock/unlock` | `memory_add memory_lock memory_unlock` |
 | `bridge.py start` (notes folder, exclude) | `start` |
 
+Records are `ma_notes::json::Value` (an order-preserving value; `serde_json`'s `preserve_order` feature is workspace-wide and would reorder other crates' JSON).
+
 Not ported (workflow or legacy, not the harness): plan.py's gate on `own --remove`, the legacy single-bridge
 `migrate`, `masters.json` / `set_master` (the TUI never writes `~/.claude/session-bridge`), the `do <TAG>:` hints
 (tool layer), the skill's watcher, hooks check and NEXT lines. Ints above 2^64 and `-0` in JSON are not byte stable.

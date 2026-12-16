@@ -2,15 +2,16 @@
 //! Layout: `<notes>/focus/<id>/{focus.json, open-items.md, briefs/, state/}`. A port of focus.py: records are
 //! kept as JSON values so keys this crate does not know survive every write.
 
+use crate::json;
+use crate::json::{Map, Value};
 use crate::pyjson::{load_json, load_or, write_json};
 use crate::pyutil::{gs, pystr, realpath, truthy};
 use crate::{err, io_err, tl, Lines, Me, Notes, Result, HEARTBEAT_STALE_S};
-use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// Focus records by id, in the order of their paths (as the skill's `load_all`).
-pub type Records = Map<String, Value>;
+pub type Records = Map;
 /// `{sessionId: archived}` from the session list; None when there is no list.
 pub type Listed = Option<HashMap<String, bool>>;
 
@@ -605,7 +606,7 @@ impl Notes {
             f.write_all(format!("# Open items: {title}\n").as_bytes())
                 .map_err(|e| io_err("cannot write", &md, e))?;
         }
-        let rec = json!({"id": fid, "title": title, "session": self.new_session(me), "past_sessions": [], "workers": [], "claims": []});
+        let rec = json!({"id": fid, "title": title, "session": self.new_session(me), "past_sessions": json!([]), "workers": json!([]), "claims": json!([])});
         self.save_record(&rec)?;
         Ok(tl!("CREATED", fid, title))
     }
@@ -764,7 +765,7 @@ impl Notes {
             arr(mine, "claims").retain(|c| gs(c, "worker") != a.worker);
         } else {
             if existing.is_none() {
-                arr(mine, "workers").push(json!({"id": a.worker, "name": "", "worktree": "", "branch": "", "prs": [], "app": me.app}));
+                arr(mine, "workers").push(json!({"id": a.worker, "name": "", "worktree": "", "branch": "", "prs": json!([]), "app": me.app}));
             }
             if a.repo.as_deref().is_some_and(|r| !crate::pyutil::is_abs(r)) {
                 return err("--repo needs an absolute path");

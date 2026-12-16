@@ -1,6 +1,6 @@
 //! Python's string and path helpers, where the skill's output depends on their exact behaviour.
 
-use serde_json::Value;
+use crate::json::Value;
 use std::path::{Component, Path, PathBuf};
 
 /// Python truthiness of a JSON value.

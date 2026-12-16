@@ -82,7 +82,7 @@ pub fn notes_dir(arg: Option<&str>, cwd: &Path, create: bool) -> Result<PathBuf>
 
 impl Notes {
     /// `<notes>/config.json`; created with the repo the notes folder sits in (`<repo>/.claude/<notes>`).
-    pub fn ensure_config(&self) -> Result<serde_json::Value> {
+    pub fn ensure_config(&self) -> Result<crate::json::Value> {
         let path = self.path("config.json");
         if let Some(c) = crate::pyjson::load_json(&path)? {
             return Ok(c);
@@ -93,13 +93,13 @@ impl Notes {
             .and_then(Path::parent)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let config = serde_json::json!({ "repo": repo });
+        let config = crate::json!({ "repo": repo });
         crate::pyjson::write_json(&path, &config)?;
         Ok(config)
     }
 
     fn notes_repo(&self) -> Result<String> {
-        let config = crate::pyjson::load_or(&self.path("config.json"), serde_json::json!({}))?;
+        let config = crate::pyjson::load_or(&self.path("config.json"), crate::json!({}))?;
         Ok(
             match config
                 .get("repo")

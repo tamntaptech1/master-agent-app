@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use ma_notes::focus::{OwnArgs, SessionsArg};
+use ma_notes::json::Value as Nv;
 use ma_notes::{Clock, Me, Notes};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -129,7 +130,7 @@ impl Sandbox {
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::write(
             notes.join("config.json"),
-            ma_notes::pyjson::dump_indent1(&json!({ "repo": CONFIG_REPO })),
+            ma_notes::pyjson::dump_indent1(&ma_notes::json!({ "repo": CONFIG_REPO })),
         )
         .unwrap();
         Side {
@@ -378,8 +379,8 @@ fn subst(side: &Side, argv: &[&str]) -> Vec<String> {
 }
 
 /// Edit a JSON file of a side in place, through this crate's own writer.
-pub fn edit_json(path: &Path, f: impl FnOnce(&mut Value)) {
-    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+pub fn edit_json(path: &Path, f: impl FnOnce(&mut Nv)) {
+    let mut v = ma_notes::json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     f(&mut v);
     std::fs::write(path, ma_notes::pyjson::dump_indent1(&v)).unwrap();
 }

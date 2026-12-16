@@ -1,11 +1,12 @@
 //! Shared memory: `<notes>/notes.md`, read by every focus and written only through here (a port of memory.py).
 //! Entries are dated lines in the `## Log` section; every other byte of notes.md stays as it was.
 
+use crate::json;
+use crate::json::Value;
 use crate::pyjson::{append_line, load_json, write_atomic, write_json};
 use crate::pyutil::{gs, read_text, squash, strip};
 use crate::{err, io_err, tl, Lines, Me, Notes, Result, LEASE_S, WATCH_STALE_S};
 use regex::Regex;
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 

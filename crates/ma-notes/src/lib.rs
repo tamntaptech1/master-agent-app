@@ -9,6 +9,7 @@ pub mod claims;
 pub mod clock;
 pub mod focus;
 pub mod items;
+pub mod json;
 pub mod lock;
 pub mod memory;
 pub mod pyjson;
@@ -135,14 +136,14 @@ impl Me {
 /// Decides when a CLI worker (a pane the notes folder cannot see into) is surely gone.
 pub trait WorkerProbe: Send + Sync {
     /// `meta` is the worker's workers/<name>/meta.json. A probe that cannot tell answers false.
-    fn ended(&self, meta: &serde_json::Value) -> bool;
+    fn ended(&self, meta: &crate::json::Value) -> bool;
 }
 
 /// Only `meta.stopped` proves a worker is gone; the tool layer plugs in a probe that asks the panes.
 pub struct StoppedOnly;
 impl WorkerProbe for StoppedOnly {
-    fn ended(&self, meta: &serde_json::Value) -> bool {
-        pyutil::truthy(meta.get("stopped").unwrap_or(&serde_json::Value::Null))
+    fn ended(&self, meta: &crate::json::Value) -> bool {
+        pyutil::truthy(meta.get("stopped").unwrap_or(&crate::json::Value::Null))
     }
 }
 

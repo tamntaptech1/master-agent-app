@@ -3,6 +3,7 @@ mod common;
 mod scenarios;
 
 use common::*;
+use ma_notes::json::Value as Nv;
 use ma_notes::{lock, pyjson, Notes};
 use serde_json::Value;
 
@@ -28,7 +29,7 @@ fn recorded_notes_round_trip_byte_stable_and_keep_unknown_keys() {
             .iter()
             .any(|n| path.ends_with(n))
         {
-            let v: Value = serde_json::from_str(text).unwrap();
+            let v: Nv = ma_notes::json::from_str(text).unwrap();
             assert_eq!(
                 &pyjson::dump_indent1(&v),
                 text,
@@ -115,7 +116,7 @@ fn corrupt_json_is_refused_and_left_alone() {
         if file == "focus.json" {
             // restore a readable record for the next round
             let _ = std::fs::remove_file(&path);
-            std::fs::write(&path, pyjson::dump_indent1(&serde_json::json!({"id": focus.file_name().unwrap().to_str().unwrap(), "title": "x", "session": {"host": me.me().host, "cli": me.me().cli, "app": "unknown", "attached": "2026-12-15T10:22:38+00:00", "heartbeat": "2026-12-15T10:22:38+00:00"}, "past_sessions": [], "workers": [], "claims": []}))).unwrap();
+            std::fs::write(&path, pyjson::dump_indent1(&ma_notes::json!({"id": focus.file_name().unwrap().to_str().unwrap(), "title": "x", "session": ma_notes::json!({"host": me.me().host, "cli": me.me().cli, "app": "unknown", "attached": "2026-12-15T10:22:38+00:00", "heartbeat": "2026-12-15T10:22:38+00:00"}), "past_sessions": ma_notes::json!([]), "workers": ma_notes::json!([]), "claims": ma_notes::json!([])}))).unwrap();
         }
     }
 }
