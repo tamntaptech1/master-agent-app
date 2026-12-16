@@ -1,0 +1,120 @@
+//! Lane G: the daemon's tool layer. One place that builds the [`Router`] from the layers that exist, with marked slots for the ones
+//! still to come (lane D: events, notify_user, the worker-event sink; lane E: the user_quote gate, more hooks).
+//!
+//! | tools | layer | lane |
+//! | master_start, master_status, memory, items | [`MasterLayer`] on ma-notes | G (here) |
+//! | worker_start/send/read/stop/view, focus | [`WorkerLayer`] | C |
+//! | ask_master, report | [`AgentTools`] | G (here) |
+//! | events, notify_user | `Slots::extra` (lane D); until then the `fallback` the caller gives (the stub: "not implemented yet") | D |
+use crate::master_agents::{AgentTools, NoCalls, WorkerCalls};
+use crate::master_notes::NotesAdapter;
+use crate::master_tools::{MasterLayer, PendingEvents};
+use crate::worker::{QuoteGate, WorkerCfg, WorkerEvents, WorkerLayer};
+use ma_core::Manager;
+use ma_proto::tool::{CallCtx, Router, ToolLayer};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The user_quote gate until lane E's ma-guard lands: nothing is accepted, so take-over, force and any_focus are refused with a reason.
+pub struct DenyQuotes;
+
+impl QuoteGate for DenyQuotes {
+    fn accept(&self, _: &CallCtx, _: &str) -> Result<(), String> {
+        Err("no user_quote gate is installed in this window yet, so no quote is accepted".into())
+    }
+}
+
+pub struct MasterOpts {
+    /// the folder whose repository holds the notes: where the daemon runs, like the master pane
+    pub project: PathBuf,
+    /// the master-agent binary: workers get the `master` MCP server (ask_master, report) through it
+    pub exe: Option<PathBuf>,
+    /// the notes folder when it is not the project's (MASTER_AGENT_NOTES)
+    pub notes_arg: Option<String>,
+    /// `claude agents --json --all` command (default BRIDGE_CLAUDE, else claude)
+    pub claude_cmd: Option<Vec<String>>,
+    /// worker settings (default: WorkerCfg::default with mcp_exe = exe)
+    pub worker_cfg: Option<WorkerCfg>,
+}
+
+impl MasterOpts {
+    pub fn new(project: impl Into<PathBuf>, exe: Option<PathBuf>) -> MasterOpts {
+        MasterOpts { project: project.into(), exe, notes_arg: None, claude_cmd: None, worker_cfg: None }
+    }
+}
+
+/// What later lanes plug in. Every field is optional: an empty `Slots::default()` is a working window.
+#[derive(Default)]
+pub struct Slots {
+    /// LANE E SLOT: the user_quote gate (default: [`DenyQuotes`])
+    pub gate: Option<Arc<dyn QuoteGate>>,
+    /// LANE D SLOT: hears a pane that ended and a job's report
+    pub worker_events: Option<Arc<dyn WorkerEvents>>,
+    /// LANE D SLOT: hears ask_master and report at once (the files are written first)
+    pub worker_calls: Option<Arc<dyn WorkerCalls>>,
+    /// LANE D SLOT: how many events wait for the master (master_status prints EVENTS)
+    pub pending_events: Option<Arc<dyn PendingEvents>>,
+    /// LANE D SLOT: the `events` and `notify_user` tools: (tool names, layer)
+    pub extra: Vec<(Vec<&'static str>, Arc<dyn ToolLayer>)>,
+    /// LANE D / E SLOT: layers that see every hook (the Stop / UserPromptSubmit of the panes, a PreToolUse guard)
+    pub hooks: Vec<Arc<dyn ToolLayer>>,
+}
+
+pub struct Assembled {
+    pub router: Router,
+    pub notes: Arc<NotesAdapter>,
+    pub workers: WorkerLayer,
+    pub master: Arc<MasterLayer>,
+}
+
+/// Build the daemon's tool layer. `fallback` answers the tools nobody routed (events, notify_user until lane D).
+pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<dyn ToolLayer>) -> Assembled {
+    let mut ad = NotesAdapter::new(m.clone(), opts.project);
+    if let Some(a) = opts.notes_arg {
+        ad = ad.with_notes_arg(a);
+    }
+    if let Some(c) = opts.claude_cmd {
+        ad = ad.with_claude_cmd(c);
+    }
+    let notes = Arc::new(ad);
+
+    let gate_state = if slots.gate.is_some() { "ok" } else { "deny-all" };
+    let gate: Arc<dyn QuoteGate> = slots.gate.unwrap_or_else(|| Arc::new(DenyQuotes));
+    let mut cfg = opts.worker_cfg.unwrap_or_default();
+    if cfg.mcp_exe.is_none() {
+        cfg.mcp_exe = opts.exe;
+    }
+    let mut workers = WorkerLayer::new(m.clone(), notes.clone()).with_cfg(cfg).with_gate(gate.clone());
+    if let Some(e) = slots.worker_events {
+        workers = workers.with_events(e);
+    }
+
+    let events_state = if slots.extra.iter().any(|(t, _)| t.contains(&"events")) { "ok" } else { "missing" };
+    let layers = vec![
+        ("notes".to_string(), "ok".to_string()),
+        ("workers".to_string(), "ok".to_string()),
+        ("events".to_string(), events_state.to_string()),
+        ("gates".to_string(), gate_state.to_string()),
+    ];
+    let mut master = MasterLayer::new(notes.clone(), workers.clone(), gate).with_layers(layers);
+    if let Some(p) = slots.pending_events {
+        master = master.with_events(p);
+    }
+    let master = Arc::new(master);
+    let agents = Arc::new(AgentTools::new(notes.clone(), m, slots.worker_calls.unwrap_or_else(|| Arc::new(NoCalls))));
+
+    let mut router = Router::new()
+        .route(MasterLayer::TOOLS, master.clone())
+        .route(WorkerLayer::TOOLS, Arc::new(workers.clone()))
+        .route(AgentTools::TOOLS, agents)
+        .hook(Arc::new(workers.clone()))
+        .hook(master.clone());
+    for (names, layer) in slots.extra {
+        // the Router wants 'static names: the lane passes its own constants
+        router = router.route(&names, layer);
+    }
+    for h in slots.hooks {
+        router = router.hook(h);
+    }
+    Assembled { router: router.fallback(fallback), notes, workers, master }
+}

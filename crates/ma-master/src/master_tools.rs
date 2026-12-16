@@ -1,0 +1,291 @@
+//! Lane G: the master's own tools (master_start, master_status, memory, items) on `ma-notes`. Lines are the skill's `TAG\t…` lines
+//! (bridge.py start, focus.py, memory.py, items.py print them without `do <TAG>:` hints, and so do these), with one addition per tool that the
+//! skill leaves to other scripts: `master_status` composes the window's view (focus, workers, claims, items, events, layers).
+//!
+//! The `user_quote` check (taking over another master's focus) goes through [`QuoteGate`]; the daemon installs [`crate::DenyQuotes`] until
+//! lane E's gate lands.
+use crate::master_notes::NotesAdapter;
+use crate::worker::{QuoteGate, WorkerLayer};
+use ma_notes::pyutil::{gs, squash};
+use ma_notes::{Notes, SessionsArg};
+use ma_proto::tool::{CallCtx, Role, ToolLayer, ToolOut};
+use serde_json::Value;
+use std::sync::Arc;
+
+pub const TOOLS: &[&str] = &["master_start", "master_status", "memory", "items"];
+
+/// What master_status says about the events lane (lane D plugs in here: how many events wait for the master).
+pub trait PendingEvents: Send + Sync {
+    fn pending(&self) -> usize;
+}
+
+pub struct MasterLayer {
+    ad: Arc<NotesAdapter>,
+    workers: WorkerLayer,
+    gate: Arc<dyn QuoteGate>,
+    /// LANE D SLOT: None until the events lane is installed (master_status then prints no EVENTS line)
+    events: Option<Arc<dyn PendingEvents>>,
+    /// (layer, state) in the order master_status and doctor print them
+    layers: Vec<(String, String)>,
+}
+
+fn sarg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn barg(a: &Value, k: &str) -> bool {
+    a.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn fail(msg: impl std::fmt::Display) -> ToolOut {
+    ToolOut::err(format!("ERROR\t{}", msg.to_string().replace('\n', " ")))
+}
+
+fn done(r: ma_notes::Result<Vec<String>>) -> ToolOut {
+    match r {
+        Ok(l) => ToolOut::ok(l.join("\n")),
+        Err(e) => ToolOut::err(e.lines().join("\n")),
+    }
+}
+
+/// `decision: text` -> (`decision`, `text`) when the text opens with one of the kinds, else (default, text).
+fn kind_prefix<'a>(text: &'a str, kinds: &[&str], default: &'static str) -> (String, &'a str) {
+    let t = text.trim_start();
+    for k in kinds {
+        if let Some(rest) = t.strip_prefix(k).and_then(|r| r.strip_prefix(':')) {
+            return (k.to_string(), rest.trim_start());
+        }
+    }
+    (default.to_string(), text)
+}
+
+impl MasterLayer {
+    pub const TOOLS: &'static [&'static str] = TOOLS;
+
+    pub fn new(ad: Arc<NotesAdapter>, workers: WorkerLayer, gate: Arc<dyn QuoteGate>) -> MasterLayer {
+        MasterLayer { ad, workers, gate, events: None, layers: vec![] }
+    }
+
+    pub fn with_events(mut self, e: Arc<dyn PendingEvents>) -> MasterLayer {
+        self.events = Some(e);
+        self
+    }
+
+    /// The `LAYERS` line of master_status: which parts of the tool surface are installed.
+    pub fn with_layers(mut self, layers: Vec<(String, String)>) -> MasterLayer {
+        self.layers = layers;
+        self
+    }
+
+    fn quote_ok(&self, ctx: &CallCtx, a: &Value, what: &str) -> Result<(), ToolOut> {
+        let Some(q) = sarg(a, "user_quote") else {
+            return Err(fail(format!("{what} needs user_quote: the user's own words, copied from a prompt they typed to you, that allow it")));
+        };
+        self.gate.accept(ctx, q).map_err(|e| fail(format!("{what}: user_quote refused: {e}")))
+    }
+
+    /// bridge.py start: join (or attach `attach`), render the items, keep the notes out of git.
+    fn start(&self, ctx: &CallCtx, a: &Value) -> ToolOut {
+        let (notes, me) = match self.ad.with_me(ctx) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        };
+        let attach = sarg(a, "attach");
+        let force = barg(a, "force");
+        if force {
+            if attach.is_none() {
+                return fail("force only applies to attach: name the focus to take over");
+            }
+            if let Err(e) = self.quote_ok(ctx, a, "force") {
+                return e;
+            }
+        }
+        let lines = match notes.start(&me, sarg(a, "title"), barg(a, "new"), attach.map(|id| (id, force)), &SessionsArg::Auto) {
+            Ok(l) => l,
+            Err(e) => return ToolOut::err(e.lines().join("\n")),
+        };
+        let mut lines = lines;
+        let held = lines.iter().find_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (matches!(f[0], "MINE" | "CREATED" | "ATTACHED") && f.len() > 1).then(|| f[1].to_string())
+        });
+        if let Some(id) = held {
+            let root = notes.root.display();
+            lines.push(format!("NEXT\tread {root}/notes.md (top) and {root}/focus/{id}/open-items.md"));
+        }
+        ToolOut::ok(lines.join("\n"))
+    }
+
+    fn status(&self, ctx: &CallCtx) -> ToolOut {
+        let mut out: Vec<String> = vec![];
+        match self.ad.with_me(ctx) {
+            Err(e) => out.push(format!("NOT_ATTACHED\t{e}\trun master_start")),
+            Ok((notes, me)) => match notes.my_record(&me) {
+                Err(e) => {
+                    let (tag, rest) = e.message.split_once(':').unwrap_or((e.message.as_str(), ""));
+                    out.push(format!("{}\t{}\trun master_start", tag.trim(), rest.trim()));
+                }
+                Ok(rec) => {
+                    out.extend(self.focus_lines(&notes, &rec));
+                    out.extend(self.claim_lines(&rec));
+                    if let Ok(items) = notes.items_list(&me) {
+                        out.extend(items);
+                    }
+                }
+            },
+        }
+        let w = self.workers.status_text(None);
+        if !w.is_empty() {
+            out.push(w);
+        } else {
+            out.push("NO_CLI_WORKERS".into());
+        }
+        if let Some(e) = &self.events {
+            out.push(format!("EVENTS\t{}", e.pending()));
+        }
+        out.push(self.layers_line());
+        ToolOut::ok(out.join("\n"))
+    }
+
+    fn focus_lines(&self, notes: &Notes, rec: &ma_notes::json::Value) -> Vec<String> {
+        let ago = rec
+            .get("session")
+            .and_then(|s| s.get("heartbeat"))
+            .and_then(|b| b.as_str())
+            .filter(|b| !b.is_empty())
+            .map(|b| notes.clock.age_seconds(Some(b)))
+            .filter(|a| a.is_finite())
+            .map_or("-".to_string(), |a| format!("{}m", (a / 60.0).floor() as i64));
+        let n = |k: &str| rec.get(k).and_then(|v| v.as_array()).map_or(0, |a| a.len());
+        let id = gs(rec, "id");
+        vec![format!(
+            "FOCUS\t{id}\tlive\t{}\titems={}\tworkers={}\theartbeat={ago}",
+            gs(rec, "title"),
+            notes.open_items(id).unwrap_or(0),
+            n("workers")
+        )]
+    }
+
+    fn claim_lines(&self, rec: &ma_notes::json::Value) -> Vec<String> {
+        rec.get("claims")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let paths: Vec<&str> = c.get("paths").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| p.as_str()).collect();
+                let who = |k: &str| Some(gs(c, k)).filter(|s| !s.is_empty()).unwrap_or("-").to_string();
+                format!("CLAIM\t{}\t{}\t{}", who("name"), who("worker"), paths.join(","))
+            })
+            .collect()
+    }
+
+    fn layers_line(&self) -> String {
+        let mut f = vec!["LAYERS".to_string()];
+        f.extend(self.layers.iter().map(|(k, v)| format!("{k}={v}")));
+        f.join("\t")
+    }
+
+    fn memory(&self, ctx: &CallCtx, a: &Value) -> ToolOut {
+        let action = sarg(a, "action").unwrap_or("");
+        let (notes, me) = match self.ad.with_me(ctx) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        };
+        let path = notes.root.join("notes.md");
+        match action {
+            "add" => {
+                let Some(text) = sarg(a, "text") else { return fail("memory add needs text: the note to record (start it with decision:, fact: or rule:; default fact)") };
+                let (kind, text) = kind_prefix(text, &ma_notes::memory::KINDS, "fact");
+                done(notes.memory_add(&me, &kind, text))
+            }
+            "read" => match std::fs::read_to_string(&path) {
+                Ok(t) => ToolOut::ok(format!("NOTES\t{}\t{} lines\n{}", path.display(), t.lines().count(), t.trim_end_matches('\n'))),
+                Err(_) => ToolOut::ok(format!("NOTES\t{}\tmissing", path.display())),
+            },
+            "edit" => {
+                let (Some(old), Some(new)) = (a.get("old").and_then(Value::as_str).filter(|s| !s.is_empty()), a.get("new").and_then(Value::as_str)) else {
+                    return fail("memory edit needs old (the text to replace) and new (its replacement)");
+                };
+                self.edit(&notes, &me, &path, old, new)
+            }
+            other => fail(format!("memory action must be add, read or edit: {other:?}")),
+        }
+    }
+
+    /// memory.py lock, change notes.md, memory.py unlock --changed: other masters' adds queue meanwhile and are written at the unlock.
+    fn edit(&self, notes: &Notes, me: &ma_notes::Me, path: &std::path::Path, old: &str, new: &str) -> ToolOut {
+        let mut lines = match notes.memory_lock(me) {
+            Ok(l) => l,
+            Err(e) => return ToolOut::err(e.lines().join("\n")),
+        };
+        let result = (|| -> Result<(), String> {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            match text.matches(old).count() {
+                0 => return Err("old is not in notes.md: read it again".into()),
+                1 => {}
+                n => return Err(format!("old occurs {n} times in notes.md: make it longer so it names one place")),
+            }
+            let tmp = format!("{}.{}.tmp", path.display(), std::process::id());
+            std::fs::write(&tmp, text.replacen(old, new, 1)).map_err(|e| format!("cannot write {tmp}: {e}"))?;
+            std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
+        })();
+        let changed = squash(new).chars().take(120).collect::<String>();
+        let unlock = notes.memory_unlock(me, result.is_ok().then_some(changed.as_str()));
+        if let Err(msg) = result {
+            return fail(msg);
+        }
+        lines.clear();
+        lines.push(format!("EDITED\t{}", path.display()));
+        match unlock {
+            Ok(l) => lines.extend(l),
+            Err(e) => return ToolOut::err(e.lines().join("\n")),
+        }
+        ToolOut::ok(lines.join("\n"))
+    }
+
+    fn items(&self, ctx: &CallCtx, a: &Value) -> ToolOut {
+        let (notes, me) = match self.ad.with_me(ctx) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        };
+        match sarg(a, "action").unwrap_or("") {
+            "add" => {
+                let Some(text) = sarg(a, "text") else { return fail("items add needs text: the item (start it with ask:, wait: or later:; default wait)") };
+                let kinds: Vec<&str> = ma_notes::items::KINDS.iter().map(|(k, _)| *k).collect();
+                let (kind, text) = kind_prefix(text, &kinds, "wait");
+                done(notes.items_add(&me, &kind, None, sarg(a, "due"), text))
+            }
+            "done" => {
+                let ids: Vec<String> = sarg(a, "id").unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(String::from).collect();
+                if ids.is_empty() {
+                    return fail("items done needs id: the item id(s) from items list");
+                }
+                done(notes.items_done(&me, &ids))
+            }
+            "list" => done(notes.items_list(&me)),
+            other => fail(format!("items action must be add, done or list: {other:?}")),
+        }
+    }
+}
+
+impl ToolLayer for MasterLayer {
+    fn call(&self, ctx: &CallCtx, name: &str, args: &Value) -> ToolOut {
+        match name {
+            "master_start" => self.start(ctx, args),
+            "master_status" => self.status(ctx),
+            "memory" => self.memory(ctx, args),
+            "items" => self.items(ctx, args),
+            other => fail(format!("{other}: not a master tool of this layer")),
+        }
+    }
+
+    /// The master's turns keep its focus alive (focus.py heartbeat): a skill master sees it attached, and TAKEN_OVER when another has it.
+    fn on_hook(&self, ctx: &CallCtx, event: &str, _payload: &Value) -> Option<ma_proto::tool::HookReply> {
+        if ctx.role == Role::Master && matches!(event, "UserPromptSubmit" | "Stop") {
+            if let Ok((n, me)) = self.ad.with_me(ctx) {
+                let _ = n.heartbeat(&me);
+            }
+        }
+        None
+    }
+}

@@ -818,6 +818,7 @@ dependencies = [
  "fancy-regex",
  "libc",
  "ma-core",
+ "ma-notes",
  "ma-proto",
  "regex",
  "serde_json",
