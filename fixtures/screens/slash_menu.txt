@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Sonnet 5.5 with high effort · Claude Pro
+ ▝▝   ▝▝   /private/tmp/ma-p0/proj-F1
+
+⚠ Code Mode (experimental) is on
+
+▎ Debug mode enabled · logging to /tmp/ma-p0/F1.debug.log
+
+❯ What is 2+2? Reply with just the number.
+
+⏺ 4
+
+✻ Cogitated for 1s · done 11:51 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ❯ /master-agent                        Master agent (bridge) mode for a coding agent (desktop app or plain CLI) that
+                                         can run sessions. Use when the user asks you to act as the master agent or b…
+    /accounts                            Tells which account, login URL, email, organization and browser to use for
+                                         the user's websites, consoles and services, from a local note file, and keep…
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ➜  proj-F1  ⎇ main  ◆ Sonnet 5.5  ⚡high
+            32.0k/400.0k 8%
+  v2.1.348  ◇ Concise  @ Sample  5h 21% ↻0h18m  7d 46% ↻Mon 3:00PM
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Sonnet 5.5 with high effort · Claude Pro
+ ▝▝   ▝▝   /private/tmp/ma-p0/proj-F3
+
+⚠ Code Mode (experimental) is on
+
+▎ Debug mode enabled · logging to /tmp/ma-p0/F3.debug.log
+
+❯ Run the shell command: sleep 10; echo finished (use the Bash tool) and reply with just: done
+
+  Running sleep 10; echo finished
+  ⎿  $ sleep 10; echo finished
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+· Nesting… (Run sleep and echo · 3s · ↓ 102 tokens)
+                                                                                                      ● high · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ➜  proj-F3  ⎇ main  ◆ Sonnet 5.5  ⚡high
+            32.0k/400.0k 8%
+  v2.1.348  ◇ Concise  @ Sample  5h 20% ↻0h18m  7d 46% ↻Mon 3:00PM
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← for agents

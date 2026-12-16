@@ -1,0 +1,10 @@
+[?25l[m[H[J
+[38;2;215;119;87m ▐[48;2;0;0;0m▛███▛█[3C[39;49;1mClaude Code[C[38;2;168;168;168;22mv2.1.348
+[38;2;215;119;87m▝▜[48;2;0;0;0m█████[49m█▀[2C[38;2;168;168;168mSonnet 5.5 with high effort · Claude Pro
+[38;2;215;119;87m ▝▝   ▝▝ [2C[38;2;168;168;168m/private/tmp/ma-p0/proj-F2[6;1H[38;2;255;193;7m⚠[CCode Mode (experimental) is on[8;1H[39;2m▎[C[38;2;168;168;168;22mDebug mode enabled · logging to /tmp/ma-p0/F2.debug.log[10;1H[48;2;50;50;50m❯ [38;2;255;255;255mRun the shell command: echo hello > out.txt   (use the Bash tool, then reply with just: ok)[39m                           [12;1H[38;2;168;168;168;49m [C[mWriting hello[Cto[Cout.txt
+[38;2;168;168;168m  ⎿  $ echo hello > out.txt[26;1H[38;2;177;185;249m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[27;2H[1mBash command[28;2H[38;2;168;168;168;22mWrite hello to out.txt[30;1H[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[31;2H[mecho[Chello[C>[Cout.txt
+[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌[34;1H[m Do you want to proceed?
+ [38;2;177;185;249m❯[C[38;2;168;168;168m1. [38;2;177;185;249mYes
+[m   [38;2;168;168;168m2. [mYes, and always allow access to [1m/private/tmp/ma-p0/proj-F2[m from this project
+   [38;2;168;168;168m3. [mYes, and switch to auto mode[38;2;168;168;168m · auto mode handles these prompts for you
+[m   [38;2;168;168;168m4. [mNo[40;2H[38;2;168;168;168mtab to amend · ctrl+x r to report unwanted prompt · esc to cancel[35;2H[m>[?1l[?2004h[?1003h[?1006h

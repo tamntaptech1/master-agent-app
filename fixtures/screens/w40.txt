@@ -1,0 +1,20 @@
+
+⚠ Code Mode (experimental) is on
+
+▎ Debug mode enabled · logging to
+▎ /tmp/ma-p0/F1.debug.log
+
+❯ What is 2+2? Reply with just the
+  number.
+
+⏺ 4
+
+✻ Cogitated for 1s · done 11:51 AM
+          ctrl+y to paste deleted text
+────────────────────────────────────────
+❯ /
+────────────────────────────────────────
+  ➜  proj-F1  ⎇ main  ◆ Sonnet 5.5  …
+            32.0k/400.0k 8%
+  v2.1.348  ◇ Concise  @ Sample  5h 2…
+  ⏵⏵ bypass permissions on

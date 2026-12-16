@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Sonnet 5.5 with high effort · Claude Pro
+ ▝▝   ▝▝   /private/tmp/ma-p0/proj-F2
+
+⚠ Code Mode (experimental) is on
+
+▎ Debug mode enabled · logging to /tmp/ma-p0/F2.debug.log
+
+❯ Run the shell command: echo hello > out.txt   (use the Bash tool, then reply with just: ok)
+
+  Did not run 1 call
+  ⎿  $ echo hello > out.txt
+  ⎿  Interrupted · What should Claude do instead?
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ➜  proj-F2  ⎇ main  ◆ Sonnet 5.5  ⚡high
+            30.7k/400.0k 8%
+  v2.1.348  ◇ Concise  @ Sample  5h 20% ↻0h18m  7d 46% ↻Mon 3:00PM
+  ⏸ manual mode on · ← for agents

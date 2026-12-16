@@ -1,0 +1,4 @@
+target/
+spike/target/
+*.log
+.DS_Store

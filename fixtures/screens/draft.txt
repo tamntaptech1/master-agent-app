@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.348
+▝▜██████▀  Sonnet 5.5 with high effort · Claude Pro
+ ▝▝   ▝▝   /private/tmp/ma-p0/proj-F1
+
+⚠ Code Mode (experimental) is on
+
+▎ Debug mode enabled · logging to /tmp/ma-p0/F1.debug.log
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                      ● high · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ abc
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ➜  proj-F1  ⎇ main  ◆ Sonnet 5.5  ⚡high
+              0/400.0k 0%
+  v2.1.348  ◇ Concise  @ Sample
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

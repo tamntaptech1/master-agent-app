@@ -1,0 +1,107 @@
+{
+ "busy": {
+  "busy_shown": true,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "busy_tool": {
+  "busy_shown": true,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "cancelled": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "done": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "draft": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "idle": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "interrupted": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "multiline_draft": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": false,
+  "trust_shown": false
+ },
+ "permission": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "slash_menu": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "trust": {
+  "busy_shown": false,
+  "dialog_shown": true,
+  "dialog_title": "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source",
+  "prompt_shown": false,
+  "trust_shown": true
+ },
+ "vn_draft": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "w200": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "w40": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ },
+ "w80": {
+  "busy_shown": false,
+  "dialog_shown": false,
+  "dialog_title": "",
+  "prompt_shown": true,
+  "trust_shown": false
+ }
+}
