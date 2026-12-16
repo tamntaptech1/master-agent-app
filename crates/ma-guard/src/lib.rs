@@ -11,6 +11,6 @@ pub mod master_guard;
 pub mod quote;
 pub mod redact;
 
-pub use master_guard::{apply_master_guard, bash_hook, enabled, finish, guard_fragment, hook_command_for};
+pub use master_guard::{apply_master_guard, bash_hook, enabled, finish, finish_args, guard_fragment, hook_command_for};
 pub use quote::{MemLedger, PromptLedger, QuoteError, QuoteGate};
 pub use redact::{excerpt, one_line, redact, Redacting};

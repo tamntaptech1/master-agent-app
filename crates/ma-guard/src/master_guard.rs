@@ -84,6 +84,36 @@ pub fn finish_with(mut settings: Value, on: bool, exe: Option<&Path>) -> Value {
     settings
 }
 
+/// The call site for a master's argument list (what `ma_mcp::inject::inject_args` returned): with the guard on, the last `--settings`
+/// (inline JSON) gets the fragment. Master only: call it where the shim and `spawn_master` build the master's command, never where
+/// a worker is started. Off: the arguments unchanged. A `--settings` that is not inline JSON cannot be merged: the arguments stay
+/// as they are and the reason goes to stderr (the guard is then not active, and says so).
+pub fn finish_args(args: Vec<String>) -> Vec<String> {
+    finish_args_with(args, enabled(), std::env::current_exe().ok().as_deref())
+}
+
+pub fn finish_args_with(mut args: Vec<String>, on: bool, exe: Option<&Path>) -> Vec<String> {
+    let (true, Some(exe)) = (on, exe) else { return args };
+    let at = args.iter().rposition(|a| a == "--settings" || a.starts_with("--settings="));
+    let parsed = at.and_then(|i| {
+        let (raw, equals) = if args[i] == "--settings" { (args.get(i + 1)?.clone(), false) } else { (args[i]["--settings=".len()..].to_string(), true) };
+        let v: Value = serde_json::from_str(raw.trim()).ok().filter(Value::is_object)?;
+        Some((i, equals, v))
+    });
+    match parsed {
+        Some((i, equals, mut v)) => {
+            apply_master_guard(&mut v, &hook_command_for(exe));
+            if equals {
+                args[i] = format!("--settings={v}");
+            } else {
+                args[i + 1] = v.to_string();
+            }
+        }
+        None => eprintln!("master-agent: --guard-master is on but the master's --settings is not inline JSON: the guard is NOT active"),
+    }
+    args
+}
+
 /// What the `guard-bash` hook does: `stdin` is the PreToolUse input (JSON). Returns (exit code, text for stderr): 0 allows,
 /// 2 denies with the reason. Anything it cannot read is allowed (a guard that breaks the master's shell is worse than none).
 pub fn bash_hook(stdin: &str) -> (i32, String) {
