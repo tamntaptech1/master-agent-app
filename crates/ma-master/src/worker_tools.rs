@@ -1,0 +1,962 @@
+//! The commands behind the tools: worker.py start / send / read / stop / viewer / resume and focus.py own / move / claim, on the
+//! Manager (the window's panes) instead of worker.py's socket client. Names of functions follow worker_tui.py.
+use crate::worker::{Inner, Out};
+use crate::worker_files::*;
+use crate::worker_redact::redact;
+use crate::worker_text::{clean_text, guard_text, one_line, py_strip};
+use crate::worker_transcript::{last_finished_turn, new_records, render, report_lines, turn_end};
+use ma_core::pane::ApiErr;
+use ma_proto::tool::CallCtx;
+use ma_proto::{code, SpawnReq};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What the window shows that only the user answers.
+const DIALOG_UI: [&str; 4] = ["trust", "dialog", "permission", "held"];
+
+/// bridge_common.SCRUB_ENV / KEEP_ENV: a worker must not look like the master that started it.
+const SCRUB_ENV: [&str; 12] = [
+    "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_PID",
+    "AI_AGENT", "CLAUDE_CODE_CHILD_NOTES_DIR",
+];
+const KEEP_ENV: [&str; 9] = [
+    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "BRIDGE_REGISTRY", "BRIDGE_SETTINGS",
+];
+
+/// True when the variable must not reach a worker: a prefix scrub, not a list of names.
+pub fn scrubbed(name: &str) -> bool {
+    if SCRUB_ENV.contains(&name) {
+        return true;
+    }
+    ["CLAUDE", "BRIDGE_", "MASTER_AGENT_"].iter().any(|p| name.starts_with(p)) && !KEEP_ENV.contains(&name)
+}
+
+/// The master's environment minus its identity, the account set explicitly, and no tmux of the master's.
+pub fn worker_env(base: &BTreeMap<String, String>, account: &str) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> =
+        base.iter().filter(|(k, _)| !scrubbed(k) && !matches!(k.as_str(), "TMUX" | "TMUX_PANE")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    env.remove("CLAUDE_CONFIG_DIR");
+    if !account.is_empty() {
+        env.insert("CLAUDE_CONFIG_DIR".into(), account.into());
+    }
+    env
+}
+
+/// POSIX-ish shlex.split (BRIDGE_CLAUDE is split like a shell command).
+pub fn shlex_split(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut have) = (vec![], String::new(), false);
+    let mut cs = s.chars().peekable();
+    while let Some(c) = cs.next() {
+        match c {
+            '\'' => {
+                have = true;
+                for d in cs.by_ref() {
+                    if d == '\'' {
+                        break;
+                    }
+                    cur.push(d);
+                }
+            }
+            '"' => {
+                have = true;
+                while let Some(d) = cs.next() {
+                    match d {
+                        '"' => break,
+                        '\\' if matches!(cs.peek(), Some('"') | Some('\\')) => cur.push(cs.next().unwrap()),
+                        _ => cur.push(d),
+                    }
+                }
+            }
+            '\\' => {
+                have = true;
+                if let Some(d) = cs.next() {
+                    cur.push(d);
+                }
+            }
+            c if c.is_whitespace() => {
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            c => {
+                have = true;
+                cur.push(c);
+            }
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    out
+}
+
+fn which(prog: &str, path: &str) -> Option<String> {
+    path.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join(prog)).find(|p| p.is_file()).map(|p| p.display().to_string())
+}
+
+// -- arguments -----------------------------------------------------------------------------------------------------
+fn sarg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(|v| v.as_str())
+}
+fn req<'a>(a: &'a Value, k: &str) -> R<&'a str> {
+    sarg(a, k).filter(|s| !s.is_empty()).ok_or_else(|| BErr(format!("{k} is required")))
+}
+fn flag(a: &Value, k: &str) -> bool {
+    a.get(k).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+fn list(a: &Value, k: &str) -> Vec<String> {
+    a.get(k).and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+impl Inner {
+    fn root(&self) -> PathBuf {
+        self.notes.root()
+    }
+
+    fn dir(&self, name: &str) -> R<PathBuf> {
+        folder(&self.root(), name)
+    }
+
+    /// One start, send, stop or resume of a worker at a time (two masters, two calls): they wait for each other.
+    fn worker_lock(&self, name: &str) -> R<FileLock> {
+        self.dir(name)?;
+        FileLock::acquire(&self.root().join("state").join(format!("worker-{name}.lock")))
+    }
+
+    fn my_focus(&self, ctx: &CallCtx) -> R<String> {
+        self.notes.my_focus(ctx).map_err(BErr)
+    }
+
+    fn master_env(&self, ctx: &CallCtx) -> BTreeMap<String, String> {
+        if let Some(e) = &self.cfg.base_env {
+            return e.clone();
+        }
+        if let Ok(p) = self.m.pane(ctx.pane) {
+            let e = p.st.lock().unwrap().spec.env.clone();
+            if !e.is_empty() {
+                return e;
+            }
+        }
+        std::env::vars().collect()
+    }
+
+    /// The master's Claude account: its CLAUDE_CONFIG_DIR ('' = the default, ~/.claude). A worker always runs under it.
+    fn account(&self, ctx: &CallCtx) -> String {
+        self.master_env(ctx).get("CLAUDE_CONFIG_DIR").cloned().unwrap_or_default()
+    }
+
+    fn home(&self) -> PathBuf {
+        self.cfg
+            .home
+            .clone()
+            .or_else(|| self.cfg.base_env.as_ref().and_then(|e| e.get("HOME")).map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn transcript(&self, meta: &Value) -> Option<PathBuf> {
+        let acct = meta["account"].as_str().filter(|s| !s.is_empty()).map(String::from).or_else(|| {
+            self.cfg.base_env.as_ref().map_or_else(|| std::env::var("CLAUDE_CONFIG_DIR").ok(), |e| e.get("CLAUDE_CONFIG_DIR").cloned())
+        });
+        find_transcript(&self.home(), acct.as_deref().unwrap_or(""), meta["session_id"].as_str().unwrap_or(""))
+    }
+
+    /// The CLAUDE_CONFIG_DIR a resumed session must run under: the account recorded at start, else the dir whose projects/ holds
+    /// the transcript, else the master's.
+    fn resume_account(&self, ctx: &CallCtx, meta: &Value) -> String {
+        if let Some(a) = meta.get("account") {
+            return a.as_str().unwrap_or("").to_string();
+        }
+        let master = self.account(ctx);
+        let Some(path) = find_transcript(&self.home(), &master, meta["session_id"].as_str().unwrap_or("")) else { return master };
+        let root = path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|p| std::fs::canonicalize(p).unwrap_or(p.into()));
+        let default = std::fs::canonicalize(self.home().join(".claude")).unwrap_or_else(|_| self.home().join(".claude"));
+        let mine = std::fs::canonicalize(if master.is_empty() { default.clone() } else { PathBuf::from(&master) }).unwrap_or_default();
+        match root {
+            Some(r) if r == mine => master,
+            Some(r) if r == default => String::new(),
+            Some(r) => r.display().to_string(),
+            None => master,
+        }
+    }
+
+    // -- gates ---------------------------------------------------------------------------------------------------------
+    /// `what` (force, any_focus, a move of another focus's worker) needs the user's own words.
+    fn need_quote(&self, ctx: &CallCtx, a: &Value, what: &str) -> R<()> {
+        let q = sarg(a, "user_quote").map(py_strip).unwrap_or("");
+        if q.is_empty() {
+            return Err(BErr(format!("{what} needs user_quote: the user's own words, copied from a prompt they typed to you, that allow it")));
+        }
+        self.gate.accept(ctx, q).map_err(|e| BErr(format!("{what}: user_quote refused: {e}")))
+    }
+
+    /// The worker belongs to one focus (the one that owns `cli_<session id>`, else the one meta.json recorded): another master may
+    /// not send to it, stop it, resume it or take it, unless `any_focus` (the user's word).
+    fn check_owner(&self, ctx: &CallCtx, a: &Value, name: &str, meta: &Value) -> R<()> {
+        if flag(a, "any_focus") {
+            return self.need_quote(ctx, a, "any_focus");
+        }
+        let sid = meta["session_id"].as_str().unwrap_or("");
+        let owner = if sid.is_empty() { None } else { self.notes.owner_of(&format!("cli_{sid}")).or_else(|| self.notes.owner_of(sid)) };
+        let owner_id = owner.or_else(|| meta["focus"].as_str().filter(|s| !s.is_empty()).map(String::from));
+        let mine = self.my_focus(ctx)?;
+        match owner_id {
+            Some(o) if o != mine => Err(BErr(format!(
+                "worker {name} belongs to focus {o}, not to yours ({mine}): ask that master, or --any-focus when the user says so"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    // -- the window's view of a pane ------------------------------------------------------------------------------------
+    /// The pane's state, or None when the worker has none (never started, removed, or a restarted window that numbers another
+    /// pane the same: the name must match).
+    pub(crate) fn pane_info(&self, meta: &Value) -> Option<Value> {
+        let p = self.m.pane(meta["pane"].as_u64()? as u32).ok()?;
+        let st = p.state();
+        (st["name"] == meta["name"]).then_some(st)
+    }
+
+    /// (state, busy): state is alive|dead|gone|dialog|stopped.
+    pub(crate) fn state_and_busy(&self, meta: &Value) -> (&'static str, bool) {
+        if truthy(&meta["stopped"]) {
+            return ("stopped", false);
+        }
+        let Some(info) = self.pane_info(meta) else { return ("gone", false) };
+        if info["proc"] != "alive" {
+            return ("dead", false);
+        }
+        let ui = info["ui"].as_str().unwrap_or("");
+        if DIALOG_UI.contains(&ui) {
+            return ("dialog", false);
+        }
+        let last_send = meta["last_send"].as_f64().unwrap_or(0.0);
+        let busy = ui == "busy"
+            || unix_now() - last_send < self.cfg.busy_send_s
+            || file_age(self.transcript(meta).as_deref()) < self.cfg.busy_file_s;
+        ("alive", busy)
+    }
+
+    fn screen_text(&self, meta: &Value, lines: usize, scrollback: bool) -> String {
+        meta["pane"].as_u64().and_then(|p| self.m.pane(p as u32).ok()).map(|p| p.screen_text(lines, scrollback).join("\n")).unwrap_or_default()
+    }
+
+    /// The NEEDS_USER line of a pane that shows a dialog: `trust` (with the one step) or the generic `dialog`.
+    fn needs_dialog(&self, o: &mut Out, name: &str, ui: Option<&str>, buffered: bool) {
+        if ui == Some("trust") {
+            let then = if buffered { format!("`worker.py send --name {name} --buffered` types the brief") } else { "send the brief again".to_string() };
+            o.out(&[
+                "NEEDS_USER",
+                name,
+                "trust",
+                &format!(
+                    "open the pane and answer the folder-trust question once (the cursor starts on `No, exit`: pick Yes); then {then} (if the pane ended: `worker.py resume --name {name}`)"
+                ),
+            ]);
+        } else {
+            o.out(&["NEEDS_USER", name, "dialog"]);
+        }
+    }
+
+    /// ready | dialog | timeout: the input box is showing, empty, and the pane is not working.
+    fn wait_ready(&self, meta: &Value) -> &'static str {
+        let give_up = Instant::now() + self.cfg.ready_wait;
+        loop {
+            if let Some(info) = self.pane_info(meta) {
+                if info["proc"] == "alive" {
+                    let ui = info["ui"].as_str().unwrap_or("");
+                    if DIALOG_UI.contains(&ui) {
+                        return "dialog";
+                    }
+                    if ui == "idle" && info["draft"] != json!(true) {
+                        return "ready";
+                    }
+                }
+            }
+            if Instant::now() >= give_up {
+                return "timeout";
+            }
+            std::thread::sleep(ms(250));
+        }
+    }
+
+    // -- the claude command ----------------------------------------------------------------------------------------------
+    fn claude_argv(&self, ctx: &CallCtx, meta: &Value, resume: bool) -> Vec<String> {
+        let env = self.master_env(ctx);
+        let mut claude = self.cfg.claude.clone().unwrap_or_else(|| {
+            let c = shlex_split(env.get("BRIDGE_CLAUDE").map(String::as_str).unwrap_or(""));
+            if c.is_empty() { vec!["claude".into()] } else { c }
+        });
+        if claude.len() == 1 && !claude[0].contains('/') {
+            let found = which(&claude[0], env.get("PATH").map(String::as_str).unwrap_or(""));
+            claude[0] = found.unwrap_or_else(|| claude[0].clone());
+        }
+        claude.extend([
+            if resume { "--resume" } else { "--session-id" }.to_string(),
+            meta["session_id"].as_str().unwrap_or("").to_string(),
+            "--permission-mode".into(),
+            meta["permission_mode"].as_str().unwrap_or("bypassPermissions").to_string(),
+        ]);
+        if let Some(m) = meta["model"].as_str().filter(|s| !s.is_empty()) {
+            claude.extend(["--model".to_string(), m.to_string()]);
+        }
+        let mut settings: Value = serde_json::from_str(&self.m.hook_settings()).unwrap_or_else(|_| json!({}));
+        if let Some(exe) = &self.cfg.mcp_exe {
+            settings["permissions"] = json!({"allow": [ma_proto::tool::ALLOW_RULE]});
+            let mut srv = json!({"command": exe, "args": ["mcp"]});
+            if let Some(sock) = &self.m.cfg.sock {
+                srv["env"] = json!({"MASTER_AGENT_SOCK": sock});
+            }
+            claude.push(format!("--mcp-config={}", json!({"mcpServers": {ma_proto::tool::SERVER_NAME: srv}})));
+        }
+        claude.extend(["--settings".to_string(), settings.to_string()]);
+        claude
+    }
+
+    fn spawn(self: &Arc<Self>, ctx: &CallCtx, meta: &Value, resume: bool, account: &str) -> R<u32> {
+        let spec = SpawnReq {
+            name: meta["name"].as_str().unwrap_or("").to_string(),
+            argv: self.claude_argv(ctx, meta, resume),
+            cwd: meta["cwd"].as_str().unwrap_or("").to_string(),
+            env: worker_env(&self.master_env(ctx), account),
+            ..SpawnReq::default()
+        };
+        let pane = self.m.spawn(spec).map_err(|e| BErr(e.msg))?;
+        self.watch(meta, pane.id);
+        Ok(pane.id)
+    }
+
+    fn kill_pane(&self, meta: &Value) {
+        if let Some(p) = meta["pane"].as_u64() {
+            let _ = self.m.kill(p as u32, true, true);
+        }
+    }
+
+    /// A pane whose process ends on its own tells the owning focus (worker.py _tui_died): `[pane ended, exit status S]`.
+    fn watch(self: &Arc<Self>, meta: &Value, pane: u32) {
+        let me = self.clone();
+        let (name, sid) = (meta["name"].as_str().unwrap_or("").to_string(), meta["session_id"].as_str().unwrap_or("").to_string());
+        let pid = self.m.pane(pane).map(|p| p.state()["pid"].clone()).unwrap_or(Value::Null);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(ms(200));
+            if me.m.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let Ok(p) = me.m.pane(pane) else { return };
+            let st = p.state();
+            if st["pid"] != pid || st["stopped"] == json!(true) {
+                return; // respawned, or ended by a tool on purpose
+            }
+            if st["proc"] == "dead" {
+                me.pane_ended(&name, &sid, st["exit_status"].as_i64().map(|s| s as i32));
+                return;
+            }
+        });
+    }
+
+    fn pane_ended(&self, name: &str, sid: &str, status: Option<i32>) {
+        let Ok(d) = self.dir(name) else { return };
+        let Ok(Some(meta)) = load_json(&meta_path(&d)) else { return };
+        if meta["backend"] != "tui" || truthy(&meta["stopped"]) || meta["session_id"] != sid {
+            return;
+        }
+        let owner = self.notes.owner_of(&format!("cli_{sid}")).or_else(|| self.notes.owner_of(sid));
+        if let Some(f) = owner {
+            let s = status.map_or("?".to_string(), |s| s.to_string());
+            self.notes.append_inbox(
+                &f,
+                &json!({"type": "stop", "ts": local_stamp(), "session": sid, "host": format!("cli_{sid}"), "cwd": meta["cwd"], "text": format!("[pane ended, exit status {s}]")}),
+            );
+        }
+        self.events.pane_ended(name, sid, status);
+    }
+
+    // -- sending ----------------------------------------------------------------------------------------------------------
+    /// The ERROR of a refused send, in the words the skill uses.
+    fn refusal(&self, o: &mut Out, name: &str, e: &ApiErr, buffered: bool, ui: Option<String>) -> BErr {
+        match e.code {
+            code::DEAD => BErr(format!("worker {name} is dead: `worker.py resume --name {name}` continues it")),
+            code::DIALOG => {
+                self.needs_dialog(o, name, ui.as_deref().or(Some(&e.msg)), buffered);
+                BErr(format!("worker {name} shows a dialog only the user answers (in its pane); if the pane shows none (misdetected), --force types anyway"))
+            }
+            code::BUSY => busy_err(name),
+            code::DRAFT => draft_err(name),
+            code::NOT_SUBMITTED => BErr(format!("not_submitted: worker {name}'s pane did not start a turn; look at it with `worker.py read --name {name}` or the viewer")),
+            code::NO_HOLD => BErr(format!("worker {name} has no buffered brief")),
+            code::NO_PANE => BErr(format!("worker {name} is gone: `worker.py resume --name {name}` continues it")),
+            _ => BErr(e.msg.clone()),
+        }
+    }
+
+    /// Type one message through the window (once: the msg_id makes a retry a repeat).
+    fn send_to(&self, o: &mut Out, meta: &Value, d: &Path, text: &str, queue: bool, force: bool, buffered: bool) -> R<()> {
+        update_meta(d, &[("last_send", json!(unix_now()))])?;
+        let pane = meta["pane"].as_u64().unwrap_or(0) as u32;
+        match self.m.send(pane, Some(hex_id()), text.to_string(), queue, force, buffered) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let ui = if e.code == code::DIALOG { self.pane_info(meta).and_then(|i| i["ui"].as_str().map(String::from)) } else { None };
+                Err(self.refusal(o, meta["name"].as_str().unwrap_or(""), &e, buffered, ui))
+            }
+        }
+    }
+
+    fn check_send(&self, o: &mut Out, a: &Value, name: &str, meta: &Value) -> R<()> {
+        let (queue, force, buffered) = (flag(a, "queue"), flag(a, "force"), flag(a, "buffered"));
+        let (state, busy) = self.state_and_busy(meta);
+        let mut info = if state == "alive" || state == "dialog" { self.pane_info(meta) } else { None };
+        let held = truthy(&meta["buffered"]);
+        if state == "dialog" && !force {
+            let ui = info.as_ref().and_then(|i| i["ui"].as_str().map(String::from));
+            self.needs_dialog(o, name, ui.as_deref(), held);
+            return Err(BErr(format!("worker {name} shows a dialog only the user answers (in its pane); if the pane shows none (misdetected), --force types anyway")));
+        }
+        if state != "alive" && state != "dialog" {
+            return Err(BErr(format!("worker {name} is {state}: `worker.py resume --name {name}` continues it")));
+        }
+        if buffered && !held {
+            return Err(BErr(format!("worker {name} has no buffered brief")));
+        }
+        if busy && !(queue || force) {
+            return Err(busy_err(name));
+        }
+        if info.as_ref().map_or(false, |i| i["ui"] == "starting") && !force {
+            // claude is still loading (a resumed session takes a while): typing now is lost
+            let ready = self.wait_ready(meta);
+            if ready == "dialog" {
+                let ui = self.pane_info(meta).and_then(|i| i["ui"].as_str().map(String::from));
+                self.needs_dialog(o, name, ui.as_deref(), held);
+                return Err(BErr(format!("worker {name} shows a dialog only the user answers (in its pane)")));
+            }
+            if ready != "ready" {
+                return Err(BErr(format!("worker {name} is still starting (no input box yet): send again in a few seconds")));
+            }
+            info = self.pane_info(meta);
+        }
+        if info.as_ref().map_or(false, |i| i["draft"] == json!(true)) && !force {
+            return Err(draft_err(name));
+        }
+        if buffered && !force {
+            // the brief is typed into the input box, so it must be there (as `start` waits for it)
+            let ready = self.wait_ready(meta);
+            if ready != "ready" {
+                return Err(BErr(format!(
+                    "worker {name} is not at its input box ({ready}): answer its pane first, then `worker.py send --name {name} --buffered` again"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // -- worker_send -------------------------------------------------------------------------------------------------------
+    pub(crate) fn send(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let name = req(a, "name")?;
+        let _lock = self.worker_lock(name)?;
+        let d = self.dir(name)?;
+        let meta = load_meta(&d)?;
+        self.check_owner(ctx, a, name, &meta)?;
+        let (buffered, force) = (flag(a, "buffered"), flag(a, "force"));
+        if force {
+            self.need_quote(ctx, a, "force")?;
+        }
+        let mut text = if buffered { String::new() } else { clean_text(sarg(a, "text").unwrap_or("")) };
+        if !buffered && py_strip(&text).is_empty() {
+            return Err(BErr::new("empty message"));
+        }
+        if meta["backend"] != "tui" {
+            return Err(BErr(format!("worker {name} is not a window worker (backend {})", meta["backend"].as_str().unwrap_or("?"))));
+        }
+        if !buffered {
+            text = guard_text(&text, force, false).map_err(BErr)?;
+        }
+        self.check_send(o, a, name, &meta)?;
+        if !buffered {
+            record_sent(&d, &text)?; // before it is typed: the Stop hook may read the transcript at once
+        }
+        if buffered {
+            update_meta(&d, &[("buffered", json!(false))])?;
+        }
+        self.send_to(o, &meta, &d, &text, flag(a, "queue"), force, buffered)?;
+        o.out(&["SENT", name]);
+        Ok(())
+    }
+
+    // -- worker_start --------------------------------------------------------------------------------------------------------
+    /// What `focus.py own --worker cli_<sid> --name N` does: the Stop hook reports the session as `cli_<sid>`.
+    fn register(&self, ctx: &CallCtx, o: &mut Out, sid: &str, name: &str) -> R<()> {
+        let worker = format!("cli_{sid}");
+        match self.notes.own(ctx, &worker, Some(name), false) {
+            Ok(lines) => {
+                o.early.extend(lines);
+                Ok(())
+            }
+            Err(e) => Err(BErr(format!("the worker runs but no focus owns it ({e}); run: focus.py own --worker {worker} --name {name}"))),
+        }
+    }
+
+    /// `stop` ends the worker for good: it leaves its focus, so it is not kept in the focus's worker list forever.
+    fn disown(&self, ctx: &CallCtx, o: &mut Out, meta: &Value) {
+        let Some(sid) = meta["session_id"].as_str().filter(|s| !s.is_empty()) else { return };
+        for w in [format!("cli_{sid}"), sid.to_string()] {
+            if self.notes.owner_of(&w).is_some() {
+                match self.notes.own(ctx, &w, None, true) {
+                    Ok(lines) => o.early.extend(lines),
+                    Err(e) => o.out(&["NOTICE", &format!("worker {} stays in its focus: {e}", meta["name"].as_str().unwrap_or(""))]),
+                }
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn start(self: &Arc<Self>, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let name = req(a, "name")?;
+        let _lock = self.worker_lock(name)?;
+        let d = self.dir(name)?;
+        let old = if d.is_dir() { load_json(&meta_path(&d))?.unwrap_or_else(|| json!({})) } else { json!({}) };
+        if truthy(&old) {
+            self.check_owner(ctx, a, name, &old)?;
+        }
+        let focus = self.my_focus(ctx)?;
+        if flag(a, "resume") {
+            return self.resume(ctx, a, o, name, &d, &focus);
+        }
+        // validate --cwd first, then the brief (a wrong call must not eat the brief)
+        let cwd = sarg(a, "cwd").unwrap_or("");
+        if cwd.is_empty() || !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir() {
+            return Err(BErr(format!("--cwd must be an absolute path of an existing folder: {cwd}")));
+        }
+        let brief = self.brief(sarg(a, "brief").unwrap_or(""))?;
+        let claim = list(a, "claim");
+        if !claim.is_empty() {
+            self.claim_for_start(ctx, o, name, &claim)?;
+        }
+        let r = self.start_locked(ctx, a, o, name, &d, &old, &brief, &focus, cwd);
+        if r.is_err() && !claim.is_empty() {
+            let _ = self.notes.release(ctx, name); // start failed: the claim is over
+        }
+        r
+    }
+
+    fn brief(&self, raw: &str) -> R<String> {
+        let brief = clean_text(raw);
+        if py_strip(&brief).is_empty() {
+            return Err(BErr::new("empty brief"));
+        }
+        guard_text(&brief, false, true).map_err(BErr)
+    }
+
+    /// worker_start's `claim`: the paths the worker will edit; one that overlaps another worker's claim refuses the start.
+    fn claim_for_start(&self, ctx: &CallCtx, o: &mut Out, name: &str, paths: &[String]) -> R<()> {
+        let lines = self.notes.claim(ctx, name, paths).map_err(BErr)?;
+        let overlaps: Vec<&String> = lines.iter().filter(|l| l.starts_with("OVERLAP\t")).collect();
+        if overlaps.is_empty() {
+            return Ok(());
+        }
+        o.lines.extend(overlaps.iter().map(|l| l.to_string()));
+        let f: Vec<&str> = overlaps[0].split('\t').collect();
+        let _ = self.notes.release(ctx, name);
+        Err(BErr(format!(
+            "claim overlap: worker {} (focus {}) holds {}, which overlaps {}: start it in its own worktree and name {} in the brief, or claim with `focus` (a warning, never a refusal)",
+            f.get(2).unwrap_or(&"?"),
+            f.get(1).unwrap_or(&"?"),
+            f.get(3).unwrap_or(&"?"),
+            f.get(4).unwrap_or(&"?"),
+            f.get(2).unwrap_or(&"?")
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_locked(self: &Arc<Self>, ctx: &CallCtx, a: &Value, o: &mut Out, name: &str, d: &Path, old: &Value, brief: &str, focus: &str, cwd: &str) -> R<()> {
+        if d.is_dir() {
+            let (state, _) = if old["backend"] == "tui" { self.state_and_busy(old) } else { ("gone", false) };
+            if state == "alive" || state == "dialog" {
+                return Err(BErr(format!(
+                    "worker {name} is running (pane {}): send to it, or stop it first",
+                    old.get("pane").map_or("None".to_string(), |p| p.to_string())
+                )));
+            }
+            if state == "dead" {
+                self.kill_pane(old);
+            }
+            std::fs::remove_dir_all(d).map_err(|e| BErr(format!("cannot remove {}: {e}", d.display())))?;
+        }
+        let sid = uuid4();
+        let account = self.account(ctx);
+        let mut meta = json!({
+            "name": name, "backend": "tui", "cwd": cwd, "session_id": sid, "model": sarg(a, "model").unwrap_or(""),
+            "permission_mode": "bypassPermissions", "session": format!("bridge-{focus}"), "focus": focus, "started": now_iso(),
+            "read_off": 0, "wait_off": 0, "sock": self.m.cfg.sock.as_ref().map(|s| s.display().to_string()).unwrap_or_default(),
+            "account": account,
+        });
+        if flag(a, "job") {
+            meta["job"] = json!(true);
+            if flag(a, "keep") {
+                meta["job_keep"] = json!(true);
+            }
+        }
+        if mkdir_private(d).is_err() {
+            return Err(BErr(format!("worker {name} exists (another start of it is running): `worker.py status --name {name}`")));
+        }
+        let pane = self.spawn(ctx, &meta, false, &account)?;
+        meta["pane"] = json!(pane);
+        write_meta(d, &meta)?;
+        o.out(&["STARTED", name, &sid, "tui", &pane.to_string()]);
+        self.register(ctx, o, &sid, name)?; // before the brief: the worker's first Stop is then `stop`, never `unowned`
+        self.first_message(o, name, d, &meta, brief)
+    }
+
+    /// The brief (or a resume's message) once the input box shows; a dialog keeps it in the window's memory, never a file.
+    fn first_message(&self, o: &mut Out, name: &str, d: &Path, meta: &Value, text: &str) -> R<()> {
+        record_sent(d, text)?;
+        let ready = self.wait_ready(meta);
+        if ready != "ready" {
+            if let Ok(p) = self.m.pane(meta["pane"].as_u64().unwrap_or(0) as u32) {
+                p.hold(text.to_string()); // the window's memory only, never a file
+            }
+            update_meta(d, &[("buffered", json!(true))])?;
+            if ready == "dialog" {
+                let ui = self.pane_info(meta).and_then(|i| i["ui"].as_str().map(String::from));
+                self.needs_dialog(o, name, ui.as_deref(), true); // never typed into
+            } else {
+                o.out(&["NEEDS_USER", name, "prompt-not-ready"]);
+            }
+            return Ok(());
+        }
+        self.send_to(o, meta, d, text, false, false, false)
+    }
+
+    /// The same session id in a pane again: a dead pane is restarted in place, a gone one gets a new pane.
+    fn resume(self: &Arc<Self>, ctx: &CallCtx, a: &Value, o: &mut Out, name: &str, d: &Path, focus: &str) -> R<()> {
+        let meta = load_meta(d)?;
+        if meta["backend"] != "tui" {
+            return Err(BErr(format!("worker {name} is not a window worker (backend {})", meta["backend"].as_str().unwrap_or("headless"))));
+        }
+        let brief = match sarg(a, "brief") {
+            Some(b) if !b.trim().is_empty() => self.brief(b)?,
+            _ => String::new(),
+        };
+        let (state, _) = self.state_and_busy(&meta);
+        if state == "alive" || state == "dialog" {
+            return Err(BErr(format!("worker {name} is running (pane {}): send to it", meta["pane"])));
+        }
+        let acct = self.resume_account(ctx, &meta);
+        let master = self.account(ctx);
+        if acct != master {
+            let show = |s: &str| if s.is_empty() { "(unset)".to_string() } else { s.to_string() };
+            o.out(&["NOTICE", &format!("worker {name} resumes under CLAUDE_CONFIG_DIR={} (where its session is), the master's is {}", show(&acct), show(&master))]);
+        }
+        if let Some(c) = sarg(a, "cwd") {
+            if c != meta["cwd"].as_str().unwrap_or("") {
+                o.out(&["NOTICE", &format!("worker {name} resumes in its own folder {} (its session lives there)", meta["cwd"].as_str().unwrap_or(""))]);
+            }
+        }
+        if truthy(&meta["buffered"]) && brief.is_empty() {
+            o.out(&["NOTICE", &format!("the brief that waited for the dialog answer was dropped: send it again with `worker.py send --name {name}`")]);
+        }
+        let pane = if state == "dead" {
+            let pane = meta["pane"].as_u64().unwrap_or(0) as u32;
+            self.m
+                .respawn(pane, self.claude_argv(ctx, &meta, true), Some(worker_env(&self.master_env(ctx), &acct)), meta["cwd"].as_str().map(String::from))
+                .map_err(|e| BErr(e.msg))?;
+            self.watch(&meta, pane);
+            pane
+        } else {
+            self.spawn(ctx, &meta, true, &acct)?
+        };
+        let sock = self.m.cfg.sock.as_ref().map(|s| s.display().to_string()).unwrap_or_default();
+        let meta = update_meta(
+            d,
+            &[("pane", json!(pane)), ("sock", json!(sock)), ("focus", json!(focus)), ("stopped", json!(false)), ("buffered", json!(false)), ("account", json!(acct))],
+        )?;
+        o.out(&["STARTED", name, meta["session_id"].as_str().unwrap_or(""), "tui", &pane.to_string()]);
+        self.register(ctx, o, meta["session_id"].as_str().unwrap_or(""), name)?; // `stop` took the worker out of its focus: a resumed one is owned again
+        if !brief.is_empty() {
+            self.first_message(o, name, d, &meta, &brief)?;
+        }
+        Ok(())
+    }
+
+    // -- worker_stop ---------------------------------------------------------------------------------------------------------
+    pub(crate) fn stop(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let name = req(a, "name")?;
+        let _lock = self.worker_lock(name)?;
+        let d = self.dir(name)?;
+        let meta = load_meta(&d)?;
+        self.check_owner(ctx, a, name, &meta)?;
+        let sid = meta["session_id"].as_str().unwrap_or("-");
+        if flag(a, "keep") {
+            // only drop ownership: the pane keeps running, for the user to watch or steer
+            self.disown(ctx, o, &meta);
+            o.out(&["NOTICE", &format!("worker {name} left its focus; its pane keeps running (`focus` own takes it back)")]);
+            return Ok(());
+        }
+        self.kill_pane(&meta);
+        update_meta(&d, &[("stopped", json!(true))])?;
+        o.out(&["WORKER_STOPPED", name, sid]);
+        self.disown(ctx, o, &meta);
+        Ok(())
+    }
+
+    // -- worker_read ---------------------------------------------------------------------------------------------------------
+    pub(crate) fn read(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let name = req(a, "name")?;
+        let d = self.dir(name)?;
+        let meta = load_meta(&d)?;
+        self.check_owner(ctx, a, name, &meta)?;
+        let (state, _) = self.state_and_busy(&meta);
+        let lines = a.get("lines").and_then(|v| v.as_u64()).map(|n| n as usize);
+        let shown;
+        match sarg(a, "mode").unwrap_or("screen") {
+            "history" => {
+                let path = self.transcript(&meta);
+                if path.is_none() {
+                    return Err(BErr(format!("no transcript for session {} yet", meta["session_id"].as_str().unwrap_or(""))));
+                }
+                let (records, offset) = match lines {
+                    // the last N records of the whole transcript; the read mark stays
+                    Some(n) => {
+                        let (all, off) = new_records(path.as_deref(), 0);
+                        let skip = all.len().saturating_sub(n);
+                        (all.into_iter().skip(skip).collect::<Vec<_>>(), off)
+                    }
+                    // what is new since the last read
+                    None => new_records(path.as_deref(), meta["read_off"].as_u64().unwrap_or(0)),
+                };
+                let rendered = render(name, &records);
+                shown = records.len();
+                o.lines.extend(rendered);
+                if lines.is_none() {
+                    update_meta(&d, &[("read_off", json!(offset))])?;
+                }
+            }
+            "turn" => {
+                match last_finished_turn(self.transcript(&meta).as_deref()) {
+                    Some((text, interrupted)) => {
+                        o.lines.extend(report_lines(name, false, &text));
+                        if interrupted {
+                            o.out(&["NOTICE", name, "interrupted: the turn was cut short with Esc; the text above is what it said so far"]);
+                        }
+                    }
+                    None => o.out(&["NOTICE", &format!("worker {name} has no finished turn yet")]),
+                }
+                shown = 0;
+            }
+            _ => {
+                if self.pane_info(&meta).is_none() {
+                    return Err(BErr(format!("worker {name} is {state}: no screen; `worker.py read --name {name} --history` shows its transcript")));
+                }
+                let text = redact(&self.screen_text(&meta, lines.unwrap_or(60), true));
+                let mut n = 0;
+                for line in text.trim_end().lines() {
+                    o.out(&["SCREEN", name, &one_line(line.trim_end())]);
+                    n += 1;
+                }
+                shown = n;
+            }
+        }
+        o.out(&["READ", name, state, &format!("lines={shown}")]);
+        Ok(())
+    }
+
+    // -- status, results (for master_status and the events lane) -----------------------------------------------------------
+    /// `CLI_WORKER` lines (and `PANE_GONE` / `NEEDS_USER` after one that needs it) of every window worker of the notes folder.
+    pub fn status_lines(&self, only: Option<&str>) -> Vec<String> {
+        let root = self.root().join("workers");
+        let mut names: Vec<String> = match only {
+            Some(n) => vec![n.to_string()],
+            None => std::fs::read_dir(&root).map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default(),
+        };
+        names.sort();
+        let mut out = Out::new(self.cfg.words);
+        for n in names {
+            let Ok(d) = self.dir(&n) else { continue };
+            let Ok(Some(meta)) = load_json(&meta_path(&d)) else { continue };
+            if meta["backend"] != "tui" {
+                continue;
+            }
+            let (state, busy) = self.state_and_busy(&meta);
+            let age = file_age(self.transcript(&meta).as_deref());
+            let last = if age < 1e8 { age as i64 } else { age_seconds(meta["started"].as_str()).min(1e9) as i64 };
+            let acct = match meta.get("account") {
+                None => "?".to_string(),
+                Some(v) => match v.as_str().unwrap_or("") {
+                    "" => "default".into(),
+                    s => Path::new(s.trim_end_matches('/')).file_name().map_or("default".into(), |f| f.to_string_lossy().into_owned()),
+                },
+            };
+            let sid = meta["session_id"].as_str().filter(|s| !s.is_empty()).unwrap_or("-");
+            out.out(&[
+                "CLI_WORKER", &n, state, "tui", &meta["pane"].as_u64().map_or("-".to_string(), |p| p.to_string()),
+                meta["cwd"].as_str().unwrap_or("-"), sid, &format!("busy={}", if busy { "yes" } else { "no" }), &format!("last={last}s"), &format!("acct={acct}"),
+            ]);
+            if state == "dead" || state == "gone" {
+                out.out(&["PANE_GONE", &n, state]);
+            } else if state == "dialog" {
+                let ui = self.pane_info(&meta).and_then(|i| i["ui"].as_str().map(String::from));
+                self.needs_dialog(&mut out, &n, ui.as_deref(), truthy(&meta["buffered"]));
+            }
+        }
+        out.lines
+    }
+
+    /// The turn that ended since the last call (the skill's `wait`, without waiting): (text, interrupted), the read mark moved.
+    pub fn take_result(&self, name: &str) -> R<Option<(String, bool)>> {
+        let d = self.dir(name)?;
+        let meta = load_meta(&d)?;
+        let (_, busy) = self.state_and_busy(&meta);
+        if busy {
+            return Ok(None);
+        }
+        match turn_end(self.transcript(&meta).as_deref(), meta["wait_off"].as_u64().unwrap_or(0)) {
+            Some((end, text, interrupted)) => {
+                update_meta(&d, &[("wait_off", json!(end))])?;
+                Ok(Some((text, interrupted)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // -- jobs ---------------------------------------------------------------------------------------------------------------------
+    /// A `job` worker's Stop: report, then stop the pane (unless keep). Off the hook's thread: stopping waits for the process.
+    pub(crate) fn job_stop(self: &Arc<Self>, pane: u32) {
+        let Ok(rd) = std::fs::read_dir(self.root().join("workers")) else { return };
+        for e in rd.filter_map(|e| e.ok()) {
+            let Ok(Some(meta)) = load_json(&meta_path(&e.path())) else { continue };
+            if meta["backend"] == "tui" && meta["pane"].as_u64() == Some(pane as u64) && truthy(&meta["job"]) && !truthy(&meta["stopped"]) && !truthy(&meta["job_done"]) {
+                let (me, name) = (self.clone(), e.file_name().to_string_lossy().into_owned());
+                std::thread::spawn(move || me.finish_job(&name));
+                return;
+            }
+        }
+    }
+
+    fn finish_job(&self, name: &str) {
+        let end = Instant::now() + Duration::from_secs(15);
+        let result = loop {
+            match self.take_result(name) {
+                Ok(Some(r)) => break r,
+                Ok(None) if Instant::now() < end => std::thread::sleep(ms(200)),
+                _ => return,
+            }
+        };
+        let Ok(d) = self.dir(name) else { return };
+        let Ok(_lock) = self.worker_lock(name) else { return };
+        let Ok(meta) = update_meta(&d, &[("job_done", json!(true))]) else { return };
+        self.events.job_report(name, &redact(&result.0), result.1);
+        if !truthy(&meta["job_keep"]) {
+            self.kill_pane(&meta);
+            let _ = update_meta(&d, &[("stopped", json!(true))]);
+            let ctx = CallCtx { role: ma_proto::tool::Role::Master, pane: self.m.master.load(std::sync::atomic::Ordering::SeqCst) };
+            self.disown(&ctx, &mut Out::new(self.cfg.words), &meta);
+        }
+    }
+
+    // -- worker_view -------------------------------------------------------------------------------------------------------------
+    fn layout(&self, action: &str, pane: Option<u32>) -> R<Value> {
+        let local = self.m.layout.lock().unwrap().as_ref().map(|f| f(action, pane));
+        match local {
+            Some(r) => r,
+            None => self.m.remote_layout(action, pane),
+        }
+        .map_err(BErr)
+    }
+
+    pub(crate) fn view(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let action = req(a, "action")?;
+        match action {
+            "show" | "hide" => {
+                let r = self.layout(if action == "hide" { "column_hide" } else { "column_show" }, None)?;
+                let was = r["was_visible"].as_bool().unwrap_or(false);
+                let tag = if action == "hide" { "VIEWER_DETACHED" } else if was { "VIEWER_ATTACHED" } else { "VIEWER_OPENED" };
+                o.out(&[tag, "master-agent window"]);
+            }
+            "zoom" | "focus" => {
+                let name = req(a, "name").map_err(|_| BErr(format!("{action} needs name: the worker to {action}")))?;
+                let meta = load_meta(&self.dir(name)?)?;
+                self.check_owner(ctx, a, name, &meta)?;
+                let Some(pane) = self.pane_info(&meta).map(|i| i["pane"].as_u64().unwrap_or(0) as u32) else {
+                    return Err(BErr(format!("worker {name} has no pane (it is {}): `worker.py resume --name {name}` continues it", self.state_and_busy(&meta).0)));
+                };
+                self.layout(action, Some(pane))?;
+                o.out(&["LAYOUT", action, name]);
+            }
+            "rebalance" => {
+                self.layout("rebalance", None)?;
+                o.out(&["LAYOUT", "rebalance", "-"]);
+            }
+            other => return Err(BErr(format!("unknown action: {other}"))),
+        }
+        Ok(())
+    }
+
+    // -- focus -------------------------------------------------------------------------------------------------------------------
+    pub(crate) fn focus(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let action = req(a, "action")?;
+        let notes = |r: Result<Vec<String>, String>, o: &mut Out| -> R<()> {
+            o.lines.extend(r.map_err(BErr)?);
+            Ok(())
+        };
+        match action {
+            "claim" => {
+                let (name, paths) = (req(a, "name")?, list(a, "claim"));
+                if paths.is_empty() {
+                    return Err(BErr::new("claim needs claim: the paths or areas the worker will edit"));
+                }
+                notes(self.notes.claim(ctx, name, &paths), o)
+            }
+            "release" => notes(self.notes.release(ctx, req(a, "name")?), o),
+            "own" | "move" => {
+                let name = req(a, "name")?;
+                let meta = load_meta(&self.dir(name)?)?;
+                let sid = meta["session_id"].as_str().unwrap_or("");
+                if sid.is_empty() {
+                    return Err(BErr(format!("worker {name} has no session")));
+                }
+                let worker = [format!("cli_{sid}"), sid.to_string()].into_iter().find(|w| self.notes.owner_of(w).is_some()).unwrap_or(format!("cli_{sid}"));
+                if action == "own" {
+                    return notes(self.notes.own(ctx, &worker, Some(name), false), o);
+                }
+                let to = req(a, "to").map_err(|_| BErr::new("move needs to: the focus to hand the worker to"))?;
+                if let Some(src) = self.notes.owner_of(&worker) {
+                    if src != self.my_focus(ctx)? {
+                        self.need_quote(ctx, a, "moving another focus's worker")?;
+                    }
+                }
+                notes(self.notes.move_worker(ctx, &worker, to), o)
+            }
+            "join" => notes(self.notes.join(ctx, sarg(a, "to")), o),
+            "prune" => notes(self.notes.prune(ctx), o),
+            other => Err(BErr(format!("unknown action: {other}"))),
+        }
+    }
+}
+
+fn busy_err(name: &str) -> BErr {
+    BErr(format!(
+        "busy: worker {name} is working; wait for its result (`worker.py wait --name {name}`), or --queue to type it anyway (it joins the running turn: one combined answer); --force when the pane is idle and this is a misdetection"
+    ))
+}
+
+fn draft_err(name: &str) -> BErr {
+    BErr(format!("draft: worker {name}'s input box holds text typed by the user; sending now would mix the two. Wait, or --force appends the message to it"))
+}

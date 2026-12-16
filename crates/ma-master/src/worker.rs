@@ -1,0 +1,188 @@
+//! Lane C: the worker tools of the master (worker_start, worker_send, worker_read, worker_stop, worker_view, focus) as one
+//! [`ToolLayer`] on the ma-core [`Manager`]. Semantics, texts and files are worker_tui.py's (and worker.py's, focus.py's); the notes
+//! side (focus records, claims) sits behind [`WorkerNotes`], the user's-own-words gate behind [`QuoteGate`], and what lane D wants
+//! to hear (a pane that ended, a job's report) behind [`WorkerEvents`].
+use crate::worker_files::BErr;
+use crate::worker_hints::{with_do, word_line, Words};
+use crate::worker_notes::WorkerNotes;
+use ma_core::Manager;
+use ma_proto::tool::{CallCtx, HookReply, ToolLayer, ToolOut};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The tools this layer answers (route them: `Router::new().route(WorkerLayer::TOOLS, Arc::new(layer))`).
+pub const TOOLS: &[&str] = &["worker_start", "worker_send", "worker_read", "worker_stop", "worker_view", "focus"];
+
+/// Does the user's own typed text allow this? `quote` is what the model says the user wrote. Lane E (gates) checks it against
+/// the prompts the user really typed in the master pane; [`AnyQuote`] only demands that there is one.
+pub trait QuoteGate: Send + Sync {
+    fn accept(&self, ctx: &CallCtx, quote: &str) -> Result<(), String>;
+}
+
+pub struct AnyQuote;
+
+impl QuoteGate for AnyQuote {
+    fn accept(&self, _: &CallCtx, quote: &str) -> Result<(), String> {
+        if quote.trim().is_empty() {
+            Err("the quote is empty".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// What the worker tools tell the events lane.
+pub trait WorkerEvents: Send + Sync {
+    /// A worker's pane ended on its own (not stopped by a tool): `status` is its exit status.
+    fn pane_ended(&self, _name: &str, _session: &str, _status: Option<i32>) {}
+    /// A `job` worker finished its turn: its report (redacted, whole). Then its pane is stopped unless it was started with keep.
+    fn job_report(&self, _name: &str, _text: &str, _interrupted: bool) {}
+}
+
+pub struct NoEvents;
+impl WorkerEvents for NoEvents {}
+
+#[derive(Clone)]
+pub struct WorkerCfg {
+    pub words: Words,
+    /// how long a start / send waits for the input box (worker_tmux READY_WAIT_S)
+    pub ready_wait: Duration,
+    /// a send this recent counts as busy: the screen has not repainted yet (BUSY_SEND_S)
+    pub busy_send_s: f64,
+    /// a transcript this fresh counts as busy (BUSY_FILE_S)
+    pub busy_file_s: f64,
+    /// the master's environment, from which a worker's is made; None: the master pane's own, else this process's
+    pub base_env: Option<BTreeMap<String, String>>,
+    /// the claude command (BRIDGE_CLAUDE in the master's environment, else `claude`)
+    pub claude: Option<Vec<String>>,
+    /// HOME, where transcripts are looked for
+    pub home: Option<PathBuf>,
+    /// the master-agent binary: when set, a worker's claude gets the `master` MCP server (ask_master, report) and its allow rule
+    pub mcp_exe: Option<PathBuf>,
+}
+
+impl Default for WorkerCfg {
+    fn default() -> Self {
+        let f = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        WorkerCfg {
+            words: Words::Tool,
+            ready_wait: Duration::from_secs_f64(f("BRIDGE_TMUX_READY_S", 60.0)),
+            busy_send_s: f("BRIDGE_TMUX_BUSY_S", 2.0),
+            busy_file_s: f("BRIDGE_TMUX_FILE_S", 1.5),
+            base_env: None,
+            claude: None,
+            home: None,
+            mcp_exe: None,
+        }
+    }
+}
+
+/// What a tool prints: the skill's lines. `early` are the lines the skill's focus.py prints at once (OWNED, REMOVED), before the
+/// ones worker.py collects and prints at the end.
+pub struct Out {
+    pub early: Vec<String>,
+    pub lines: Vec<String>,
+    pub words: Words,
+}
+
+impl Out {
+    pub fn new(words: Words) -> Out {
+        Out { early: vec![], lines: vec![], words }
+    }
+
+    pub fn out(&mut self, fields: &[&str]) {
+        self.lines.push(fields.join("\t"));
+    }
+
+    pub fn finish(self, err: Option<BErr>) -> ToolOut {
+        let mut lines: Vec<String> = self.early;
+        lines.extend(self.lines);
+        if let Some(e) = &err {
+            lines.push(format!("ERROR\t{}", e.0.replace('\n', " ")));
+        }
+        let words = self.words;
+        let lines: Vec<String> = lines.iter().map(|l| word_line(l, words)).collect();
+        let text = with_do(&lines, words).join("\n");
+        if err.is_some() {
+            ToolOut::err(text)
+        } else {
+            ToolOut::ok(text)
+        }
+    }
+}
+
+pub(crate) struct Inner {
+    pub m: Arc<Manager>,
+    pub notes: Arc<dyn WorkerNotes>,
+    pub gate: Arc<dyn QuoteGate>,
+    pub events: Arc<dyn WorkerEvents>,
+    pub cfg: WorkerCfg,
+}
+
+#[derive(Clone)]
+pub struct WorkerLayer(pub(crate) Arc<Inner>);
+
+impl WorkerLayer {
+    pub const TOOLS: &'static [&'static str] = TOOLS;
+
+    pub fn new(m: Arc<Manager>, notes: Arc<dyn WorkerNotes>) -> WorkerLayer {
+        WorkerLayer(Arc::new(Inner { m, notes, gate: Arc::new(AnyQuote), events: Arc::new(NoEvents), cfg: WorkerCfg::default() }))
+    }
+
+    fn rebuild(self, f: impl FnOnce(&mut Inner)) -> WorkerLayer {
+        let i = Arc::try_unwrap(self.0).unwrap_or_else(|_| panic!("configure a WorkerLayer before it is shared"));
+        let mut i = i;
+        f(&mut i);
+        WorkerLayer(Arc::new(i))
+    }
+
+    /// `CLI_WORKER` lines (+ `PANE_GONE` / `NEEDS_USER`) of the window workers: for master_status.
+    pub fn status_lines(&self, only: Option<&str>) -> Vec<String> {
+        self.0.status_lines(only)
+    }
+
+    /// The turn that ended since the last call (the skill's `wait` without waiting): (text, interrupted); moves the read mark.
+    pub fn take_result(&self, name: &str) -> Result<Option<(String, bool)>, String> {
+        self.0.take_result(name).map_err(|e| e.0)
+    }
+
+    pub fn with_gate(self, gate: Arc<dyn QuoteGate>) -> WorkerLayer {
+        self.rebuild(|i| i.gate = gate)
+    }
+
+    pub fn with_events(self, events: Arc<dyn WorkerEvents>) -> WorkerLayer {
+        self.rebuild(|i| i.events = events)
+    }
+
+    pub fn with_cfg(self, cfg: WorkerCfg) -> WorkerLayer {
+        self.rebuild(|i| i.cfg = cfg)
+    }
+}
+
+impl ToolLayer for WorkerLayer {
+    fn call(&self, ctx: &CallCtx, name: &str, args: &Value) -> ToolOut {
+        let i = &self.0;
+        let mut o = Out::new(i.cfg.words);
+        let r = match name {
+            "worker_start" => i.start(ctx, args, &mut o),
+            "worker_send" => i.send(ctx, args, &mut o),
+            "worker_read" => i.read(ctx, args, &mut o),
+            "worker_stop" => i.stop(ctx, args, &mut o),
+            "worker_view" => i.view(ctx, args, &mut o),
+            "focus" => i.focus(ctx, args, &mut o),
+            other => Err(BErr(format!("{other}: not a worker tool"))),
+        };
+        o.finish(r.err())
+    }
+
+    /// A worker's Stop ends a `job`: its report goes to the events lane and its pane is stopped (unless it was started with keep).
+    fn on_hook(&self, ctx: &CallCtx, event: &str, _payload: &Value) -> Option<HookReply> {
+        if event == "Stop" {
+            self.0.job_stop(ctx.pane);
+        }
+        None
+    }
+}
