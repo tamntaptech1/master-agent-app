@@ -5,7 +5,6 @@ version.workspace = true
 license.workspace = true
 description = "The project notes of Master Agent: focus, claims, items and shared memory, as plain files"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

@@ -5,7 +5,6 @@ version.workspace = true
 license.workspace = true
 description = "The stdio MCP server and the claude argument injection of Master Agent"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

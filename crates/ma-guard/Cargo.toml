@@ -5,7 +5,6 @@ version.workspace = true
 license.workspace = true
 description = "Output redaction, the user_quote gate and the opt-in master guard of Master Agent"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

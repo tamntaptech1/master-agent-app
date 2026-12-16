@@ -5,7 +5,6 @@ version.workspace = true
 license.workspace = true
 description = "Master Agent: one master claude session and its worker sessions in a grid TUI, steered through MCP tools"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

@@ -5,7 +5,6 @@ version.workspace = true
 license.workspace = true
 description = "The terminal UI of Master Agent: panes, grid and rail layouts, cards, copy mode"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

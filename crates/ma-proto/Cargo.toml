@@ -5,7 +5,6 @@ version.workspace = true
 license.workspace = true
 description = "Wire types and tool definitions shared by the Master Agent crates"
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
