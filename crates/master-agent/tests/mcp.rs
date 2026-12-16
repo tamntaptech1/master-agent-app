@@ -520,3 +520,75 @@ fn real_claude_as_the_master_pane_command_gets_the_tools() {
     });
     assert!(text.contains("notes=ok"), "{text}");
 }
+
+/// THE integration evidence: a real claude (haiku) is the master pane. Over the real socket and the real layers it calls master_start,
+/// worker_start (the worker is a fake claude TUI in a real PTY) and master_status, and the status result shows the worker.
+#[test]
+#[ignore]
+fn real_claude_master_starts_a_focus_and_a_worker_and_sees_it_in_master_status() {
+    let name = "real-e2e";
+    let io = PathBuf::from(format!("/tmp/ma-mcp-fx-{name}"));
+    let _ = std::fs::remove_dir_all(&io);
+    std::fs::create_dir_all(&io).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ma-master/tests/fake_claude_tui.py");
+    let wrapper = io.join("fake-claude.sh");
+    std::fs::write(&wrapper, format!("#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\nexec python3 -I '{}' \"$@\"\n", fake.display())).unwrap();
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = io.join("stream.jsonl");
+    // the daemon's folder (where the notes live) is the folder the daemon starts in: Daemon::start_with makes it a git repo
+    let repo = PathBuf::from(format!("/tmp/ma-mcp-{name}"));
+    let prompt = format!(
+        "Call these MCP tools in this order, each exactly once, and nothing else: 1. master_start with title 'e2e'. 2. worker_start with name 'fake1', cwd '{}', brief 'say hi'. 3. master_status. Then reply with the single word DONE.",
+        repo.display()
+    );
+    let args = format!("-p \"{prompt}\" {ISOLATED} --model haiku --output-format stream-json --verbose --max-turns 10");
+    let script = format!("exec '{BIN}' claude-shim claude {args} > '{}'", out.display());
+    let env = env_pairs();
+    let mut env: Vec<(String, String)> = env;
+    for (k, v) in [
+        ("BRIDGE_CLAUDE", wrapper.display().to_string()),
+        ("FAKE_HOOKS", "1".into()),
+        ("FAKE_WORK_S", "1".into()),
+        ("FAKE_LOG", io.join("worker-typed.jsonl").display().to_string()),
+        ("FAKE_TRANSCRIPT", io.join("worker-transcript.jsonl").display().to_string()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+    ] {
+        env.retain(|(a, _)| a != k);
+        env.push((k.to_string(), v));
+    }
+    // what the window's prompt script gives its shim (this pane runs the shim helper directly): the hooks that tell the daemon the session id
+    let hooks = ma_core::Manager::new(ma_core::Config { exe: PathBuf::from(BIN), ..ma_core::Config::default() }).hook_settings();
+    env.retain(|(a, _)| a != "MASTER_AGENT_SETTINGS");
+    env.push(("MASTER_AGENT_SETTINGS".into(), hooks));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start_with(name, &["sh", "-c", &script], &env, true);
+    let (uses, results, last) = wait_for("claude's result event", 170, || {
+        let r = parse_stream(&out);
+        (!r.2.is_null()).then_some((r.0, r.1, r.2))
+    });
+    eprintln!("master pane state: {}", d.ctl().req("state", json!({"pane": 1})));
+    let at = |n: &str| uses.iter().position(|u| u == n).unwrap_or_else(|| panic!("{n} was not called: {uses:?}\n{last}"));
+    let (a, b, c) = (at("mcp__master__master_start"), at("mcp__master__worker_start"), at("mcp__master__master_status"));
+    assert!(a < b && b < c, "order: {uses:?}");
+    let all = results.join("\n");
+    // tool results are JSON strings: a tab shows as \t
+    assert!(all.contains("CREATED\\te2e-"), "master_start: {all}");
+    assert!(all.contains("STARTED\\tfake1"), "worker_start: {all}");
+    let status = results.last().unwrap();
+    assert!(status.contains("FOCUS\\te2e-") && status.contains("workers=1") && status.contains("CLI_WORKER\\tfake1\\t"), "master_status: {status}");
+    assert!(status.contains("LAYERS"), "{status}");
+    assert_eq!(last["permission_denials"].as_array().map_or(0, |a| a.len()), 0, "{last}");
+    assert_eq!(last["is_error"], false, "{last}");
+    // the worker really runs in its own pane and got its brief; the notes folder holds the focus and the worker
+    let mut ctl = d.ctl();
+    let panes = ctl.req("list", json!({}));
+    let names: Vec<String> = panes["panes"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap_or("").to_string()).collect();
+    assert!(names.contains(&"fake1".to_string()), "{names:?}");
+    wait_for("the fake worker received its brief", 30, || std::fs::read_to_string(io.join("worker-typed.jsonl")).ok().filter(|t| t.contains("say hi")));
+    let notes = repo.join(".claude/session-bridge-notes");
+    assert!(notes.join("workers/fake1/meta.json").is_file());
+    let focus = std::fs::read_dir(notes.join("focus")).unwrap().flatten().next().unwrap().path().join("focus.json");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(focus).unwrap()).unwrap();
+    assert_eq!(rec["workers"].as_array().unwrap().len(), 1, "{rec}");
+    std::fs::write(io.join("EVIDENCE.txt"), format!("tool order: {uses:?}\nmaster_status result:\n{status}\n")).unwrap();
+}
