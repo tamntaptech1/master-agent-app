@@ -132,18 +132,14 @@ fn what_the_user_types_in_a_worker_pane_is_user_msg_what_the_tool_typed_is_not()
 }
 
 #[test]
-fn ask_master_and_report_become_events_from_the_workers_pane() {
+fn a_worker_question_and_report_reach_the_bus_through_the_worker_calls_sink() {
+    use ma_master::WorkerCalls;
     let e = E::new();
-    e.start("api", "b");
-    let w = e.wctx("api");
-    let o = e.events.call(&w, "ask_master", &json!({"question": "which db?\nsecret=abcdefgh12345678"}));
-    assert!(!o.is_error && o.text.starts_with("QUESTION_SENT"), "{}", o.text);
-    let o = e.events.call(&w, "report", &json!({"text": "half way"}));
-    assert!(!o.is_error, "{}", o.text);
+    e.events.question("api", "web-aaaa", "which db?\nsecret=abcdefgh12345678");
+    e.events.report("api", "web-aaaa", "half way");
     let lines = e.bus_lines();
     assert!(lines.contains(&"QUESTION\tapi\twhich db?\\nsecret=[redacted]".to_string()), "{lines:?}");
     assert!(lines.contains(&"RESULT\tapi\tfalse\thalf way".to_string()), "{lines:?}");
-    assert!(e.events.call(&e.mctx(), "ask_master", &json!({"question": "x"})).is_error, "a master has no one to ask");
 }
 
 #[test]
@@ -246,15 +242,31 @@ fn the_pr_lane_reaches_the_master_as_one_envelope_with_the_tag_lines() {
 }
 
 #[test]
-fn the_messages_the_window_typed_into_the_master_are_known_to_the_quote_gate() {
+fn what_the_window_types_into_the_master_is_recorded_in_the_prompt_ledger_before_it_is_typed() {
+    use ma_guard::PromptLedger;
+    struct Rec(std::sync::Mutex<Vec<(u32, String, usize)>>, std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl PromptLedger for Rec {
+        fn record_prompt(&self, _: u32, _: &str) {}
+        fn record_tui_text(&self, pane: u32, text: &str) {
+            let typed_so_far = self.1.lock().unwrap().len();
+            self.0.lock().unwrap().push((pane, text.to_string(), typed_so_far));
+        }
+        fn user_prompts(&self, _: u32) -> Vec<String> {
+            vec![]
+        }
+    }
     let e = E::new();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let rec = std::sync::Arc::new(Rec(Default::default(), seen.clone()));
+    e.events.set_ledger(rec.clone());
     e.events.start();
     e.events.push("DUE", &["i1".into(), "x".into()]);
     e.until("typed", || envelopes(&e).len() == 1);
-    let typed = e.master_got().remove(0);
-    assert!(e.events.take_typed(&typed), "an event message is never the user's word");
-    assert!(!e.events.take_typed(&typed), "consumed once");
-    assert!(!e.events.take_typed("something the user typed"));
+    let r = rec.0.lock().unwrap().clone();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0, e.master);
+    assert_eq!(r[0].1, e.master_got()[0], "the very text that was typed");
+    assert_eq!(r[0].2, 0, "recorded before the master had received anything");
 }
 
 #[test]

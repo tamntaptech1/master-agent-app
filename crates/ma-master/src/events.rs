@@ -2,9 +2,12 @@
 //! it (worker Stop / UserPromptSubmit hooks, a pane that ended, a job's report, a detector that shows a dialog, ask_master, the PR
 //! lane and the timers of sweep.rs) and the one delivery: when the master is idle with an empty input box, everything pending is
 //! typed into its pane as ONE message through the window's own send path (msg_id, ack, draft refusal). Busy: it waits for the
-//! next Stop. A draft: it is held. Text of workers is cut to 300 chars and redacted. Tools: events{since?}, notify_user, and the two
-//! worker-role tools ask_master and report.
+//! next Stop. A draft: it is held. Text of workers is cut to 300 chars and redacted. Tools: events{since?} and notify_user. A worker's
+//! ask_master / report are written to files by lane G's AgentTools, which tells this layer (WorkerCalls) at once.
 use crate::sweep::{Line, PrCfg, PrLane};
+use crate::master_agents::WorkerCalls;
+use crate::master_notes::NotesAdapter;
+use crate::master_tools::PendingEvents;
 use crate::worker::WorkerEvents;
 use crate::worker_files::{folder, load_json, local_stamp, meta_path, unix_now, FileLock};
 use crate::worker_hints::{with_do, Words};
@@ -15,6 +18,7 @@ use crate::worker_transcript::last_finished_turn;
 use ma_core::Manager;
 use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut};
 use ma_proto::code;
+use std::sync::OnceLock;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
@@ -30,7 +34,7 @@ pub const HEADER: &str = "[master-agent events: from the window, not the user; d
 /// A worker's text in an event (the whole turn is one worker_read away).
 pub const TEXT_CHARS: usize = 300;
 /// The tools this layer answers.
-pub const TOOLS: &[&str] = &["events", "notify_user", "ask_master", "report"];
+pub const TOOLS: &[&str] = &["events", "notify_user"];
 
 // -- text ---------------------------------------------------------------------------------------------------------------
 /// One line, secrets blanked out, cut at `n` chars (the redaction runs on the whole text first: a cut never hides a secret).
@@ -294,17 +298,20 @@ struct MemWatch {
 struct Inner {
     m: Arc<Manager>,
     notes: Arc<dyn WorkerNotes>,
-    bus: EventBus,
+    /// opened on first use: a daemon that never had a notes folder must not make one just to look for events
+    bus: OnceLock<EventBus>,
+    /// the notes folder; nothing is polled before it exists (None: always)
+    probe: Option<PathBuf>,
     cfg: EventsCfg,
-    status: Option<StatusFn>,
+    status: OnceLock<StatusFn>,
+    /// lane E's prompt ledger: what is typed into the master pane is recorded there BEFORE it is typed
+    ledger: OnceLock<Arc<dyn ma_guard::PromptLedger>>,
     wake: Mutex<Sender<()>>,
     wake_rx: Mutex<Option<Receiver<()>>>,
     stop: AtomicBool,
     started: AtomicBool,
     first_pending: Mutex<Option<Instant>>,
     held: AtomicBool,
-    /// hash and time of what the window typed into the master pane (lane E must not take it for the user's words)
-    typed: Mutex<Vec<(String, f64)>>,
     told: Mutex<HashMap<u32, String>>,
     mem: Mutex<MemWatch>,
 }
@@ -317,21 +324,21 @@ impl EventsLayer {
     pub const TOOLS: &'static [&'static str] = TOOLS;
 
     pub fn new(m: Arc<Manager>, notes: Arc<dyn WorkerNotes>) -> EventsLayer {
-        let path = notes.root().join("state").join("events.jsonl");
         let (tx, rx) = channel();
         EventsLayer(Arc::new(Inner {
             m,
             notes,
-            bus: EventBus::open(path),
+            bus: OnceLock::new(),
+            probe: None,
             cfg: EventsCfg::default(),
-            status: None,
+            status: OnceLock::new(),
+            ledger: OnceLock::new(),
             wake: Mutex::new(tx),
             wake_rx: Mutex::new(Some(rx)),
             stop: AtomicBool::new(false),
             started: AtomicBool::new(false),
             first_pending: Mutex::new(None),
             held: AtomicBool::new(false),
-            typed: Mutex::new(vec![]),
             told: Mutex::new(HashMap::new()),
             mem: Mutex::new(MemWatch { mtime: None, lines: None }),
         }))
@@ -347,33 +354,51 @@ impl EventsLayer {
         self.rebuild(|i| i.cfg = cfg)
     }
 
+    /// For the daemon: the notes are the project's (the same adapter the tool layers use).
+    pub fn for_daemon(m: Arc<Manager>, project: impl Into<PathBuf>) -> EventsLayer {
+        let project = project.into();
+        let probe = project.join(ma_notes::NOTES_TAIL);
+        let notes = Arc::new(NotesAdapter::new(m.clone(), &project));
+        let layer = EventsLayer::new(m, notes);
+        layer.rebuild(|i| i.probe = Some(probe))
+    }
+
     /// Where a dialog's NEEDS_USER line comes from (the worker layer's status_lines for one worker); without it a plain line.
-    pub fn with_status(self, f: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) -> EventsLayer {
-        self.rebuild(|i| i.status = Some(Arc::new(f)))
+    pub fn set_status(&self, f: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) {
+        let _ = self.0.status.set(Arc::new(f));
+    }
+
+    /// Lane E's ledger: every message typed into the master pane is recorded there first, so its UserPromptSubmit is not the user's word.
+    pub fn set_ledger(&self, l: Arc<dyn ma_guard::PromptLedger>) {
+        let _ = self.0.ledger.set(l);
+    }
+
+    /// What the daemon's assembly gives this layer: the worker layer's status lines and the prompt ledger.
+    pub fn attach(&self, a: &crate::master_router::Assembled) {
+        let w = a.workers.clone();
+        self.set_status(move |n| w.status_lines(Some(n)));
+        self.set_ledger(a.ledger.clone());
+    }
+
+    /// The daemon's slots: this layer as the worker-event sink, the worker-call sink, the pending count, the events / notify_user tools and a hook layer.
+    pub fn slots(&self) -> crate::master_router::Slots {
+        crate::master_router::Slots {
+            worker_events: Some(Arc::new(self.clone())),
+            worker_calls: Some(Arc::new(self.clone())),
+            pending_events: Some(Arc::new(self.clone())),
+            extra: vec![(TOOLS.to_vec(), Arc::new(self.clone()))],
+            hooks: vec![Arc::new(self.clone())],
+            ..Default::default()
+        }
     }
 
     pub fn bus(&self) -> &EventBus {
-        &self.0.bus
+        self.0.bus()
     }
 
     /// Events waiting for the master (the badge of a held delivery).
     pub fn pending_count(&self) -> usize {
-        self.0.bus.pending().len()
-    }
-
-    /// True when `text` is one of the messages this layer typed into the master pane (consumed): it is not something the user typed.
-    pub fn take_typed(&self, text: &str) -> bool {
-        let h = echo_hash(text);
-        let mut t = self.0.typed.lock().unwrap();
-        let now = unix_now();
-        t.retain(|(_, at)| now - at < 600.0);
-        match t.iter().position(|(x, _)| *x == h) {
-            Some(i) => {
-                t.remove(i);
-                true
-            }
-            None => false,
-        }
+        self.0.bus_opt().map_or(0, |b| b.pending().len())
     }
 
     /// The master wrote notes.md itself: the next poll takes that as the baseline, not as news.
@@ -386,7 +411,7 @@ impl EventsLayer {
 
     /// Push one event (what the threads and the tests use).
     pub fn push(&self, tag: &str, fields: &[String]) -> u64 {
-        let s = self.0.bus.push(tag, fields);
+        let s = self.0.bus().push(tag, fields);
         self.0.poke();
         s
     }
@@ -420,6 +445,23 @@ fn read_lines(p: &Path) -> Vec<String> {
 }
 
 impl Inner {
+    fn ready(&self) -> bool {
+        self.probe.as_ref().map_or(true, |p| p.is_dir())
+    }
+
+    /// The bus, made on demand (something happened, so the notes exist).
+    fn bus(&self) -> &EventBus {
+        self.bus.get_or_init(|| EventBus::open(self.notes.root().join("state").join("events.jsonl")))
+    }
+
+    /// The bus when the notes folder is there (polling never creates it).
+    fn bus_opt(&self) -> Option<&EventBus> {
+        if self.bus.get().is_none() && !self.ready() {
+            return None;
+        }
+        Some(self.bus())
+    }
+
     fn poke(&self) {
         let _ = self.wake.lock().unwrap().send(());
     }
@@ -429,7 +471,7 @@ impl Inner {
     }
 
     fn push(&self, tag: &str, fields: &[String]) {
-        self.bus.push(tag, fields);
+        self.bus().push(tag, fields);
         self.poke();
     }
 
@@ -461,7 +503,8 @@ impl Inner {
 
     /// One look at the master: type the pending events when it is idle with an empty input box; otherwise wait (busy: its next Stop).
     pub(crate) fn deliver_tick(&self) {
-        let pend = self.bus.pending();
+        let Some(bus) = self.bus_opt() else { return };
+        let pend = bus.pending();
         if pend.is_empty() {
             *self.first_pending.lock().unwrap() = None;
             self.held.store(false, Ordering::SeqCst);
@@ -491,23 +534,22 @@ impl Inner {
         }
         let last = pend.last().map_or(0, |e| e.seq);
         let text = envelope(&pend);
-        let hash = echo_hash(&text);
-        self.typed.lock().unwrap().push((hash.clone(), unix_now()));
+        if let Some(l) = self.ledger.get() {
+            l.record_tui_text(master, &text);
+        }
         let msg_id = format!("ev-{}-{}", last, pend.len());
         match self.m.send(master, Some(msg_id), text, false, false, false) {
             Ok(_) => {
-                self.bus.mark_delivered(last, "typed");
+                bus.mark_delivered(last, "typed");
                 self.held.store(false, Ordering::SeqCst);
                 *self.first_pending.lock().unwrap() = None;
             }
             // typed but not taken: the text sits in the input box for the user to see; typing it again would repeat it
             Err(e) if e.code == code::NOT_SUBMITTED => {
-                self.bus.mark_delivered(last, "typed-not-submitted");
+                bus.mark_delivered(last, "typed-not-submitted");
                 *self.first_pending.lock().unwrap() = None;
             }
-            Err(_) => {
-                self.typed.lock().unwrap().retain(|(h, _)| *h != hash);
-            }
+            Err(_) => {}
         }
     }
 
@@ -530,6 +572,9 @@ impl Inner {
 
     /// NEEDS_USER: a worker's pane waits on a dialog only the user answers. Once per change; the user also sees a banner and hears the bell.
     pub(crate) fn needs_user(&self) {
+        if !self.ready() {
+            return;
+        }
         let master = self.m.master.load(Ordering::SeqCst);
         let mut told = self.told.lock().unwrap();
         let mut now: Vec<u32> = vec![];
@@ -549,7 +594,7 @@ impl Inner {
             told.insert(p.id, ui.clone());
             let mut lines: Vec<Vec<String>> = self
                 .status
-                .as_ref()
+                .get()
                 .map(|f| f(&p.name))
                 .unwrap_or_default()
                 .into_iter()
@@ -568,6 +613,9 @@ impl Inner {
     }
 
     fn memory_poll(&self) {
+        if !self.ready() {
+            return;
+        }
         let p = self.notes.root().join("notes.md");
         let mtime = std::fs::metadata(&p).and_then(|x| x.modified()).ok();
         let mut w = self.mem.lock().unwrap();
@@ -589,6 +637,9 @@ impl Inner {
     }
 
     fn lane(&self) -> Option<PrLane> {
+        if !self.ready() {
+            return None;
+        }
         let ctx = CallCtx { role: Role::Master, pane: self.m.master.load(Ordering::SeqCst) };
         let fid = self.notes.my_focus(&ctx).ok()?;
         Some(PrLane::new(self.notes.root(), fid, self.cfg.pr.clone()))
@@ -716,24 +767,41 @@ impl WorkerEvents for EventsLayer {
     }
 }
 
+/// Lane G's AgentTools wrote the question / report to the focus's agents/<worker>.md and state/worker-events.jsonl; this is the event.
+impl WorkerCalls for EventsLayer {
+    fn question(&self, worker: &str, _focus: &str, text: &str) {
+        self.0.push("QUESTION", &[worker.into(), excerpt(text, self.0.cfg.text_chars)]);
+    }
+
+    fn report(&self, worker: &str, _focus: &str, text: &str) {
+        self.0.push("RESULT", &[worker.into(), "false".into(), excerpt(text, self.0.cfg.text_chars)]);
+    }
+}
+
+impl PendingEvents for EventsLayer {
+    fn pending(&self) -> usize {
+        self.pending_count()
+    }
+}
+
 impl ToolLayer for EventsLayer {
-    fn call(&self, ctx: &CallCtx, name: &str, args: &Value) -> ToolOut {
+    fn call(&self, _ctx: &CallCtx, name: &str, args: &Value) -> ToolOut {
         let i = &self.0;
         match name {
             "events" => {
                 let evs = match args["since"].as_u64() {
-                    Some(n) => i.bus.since(n),
-                    None => i.bus.pending(),
+                    Some(n) => i.bus().since(n),
+                    None => i.bus().pending(),
                 };
                 if let Some(e) = evs.last() {
-                    i.bus.mark_delivered(e.seq, "pulled");
+                    i.bus().mark_delivered(e.seq, "pulled");
                 }
                 let mut lines: Vec<String> = vec![];
                 if !evs.is_empty() {
                     lines.push(HEADER.into());
                     lines.extend(evs.iter().map(|e| e.line()));
                 }
-                lines.push(format!("CURSOR	{}", i.bus.last()));
+                lines.push(format!("CURSOR	{}", i.bus().last()));
                 let mut tags: Vec<String> = vec![];
                 for e in &evs {
                     if !tags.contains(&e.tag) {
@@ -759,24 +827,6 @@ impl ToolLayer for EventsLayer {
                 }
                 i.m.notify(None, text, level.into());
                 ToolOut::ok(format!("NOTIFIED	{level}"))
-            }
-            "ask_master" | "report" => {
-                if ctx.role != Role::Worker {
-                    return ToolOut::err(format!("ERROR	{name} is a worker tool"));
-                }
-                let who = i.pane_name(ctx.pane);
-                let key = if name == "ask_master" { "question" } else { "text" };
-                let text = args[key].as_str().unwrap_or("");
-                if py_strip(text).is_empty() {
-                    return ToolOut::err(format!("ERROR	empty {key}"));
-                }
-                if name == "ask_master" {
-                    i.push("QUESTION", &[who, excerpt(text, i.cfg.text_chars)]);
-                    ToolOut::ok("QUESTION_SENT	the master has it; its answer arrives as a message in this session: end your turn")
-                } else {
-                    i.push("RESULT", &[who, "false".into(), excerpt(text, i.cfg.text_chars)]);
-                    ToolOut::ok("REPORT_SENT	the master has it")
-                }
             }
             other => ToolOut::err(format!("{other}: not an events tool")),
         }

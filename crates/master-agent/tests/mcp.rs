@@ -281,7 +281,7 @@ fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
     assert!(t.contains("OK   mcp: master-agent answered, 12 tools"), "{t}");
     // each layer of the tool surface
     assert!(t.contains("OK   layer notes: answering, /") && t.contains("OK   layer workers: answering"), "{t}");
-    assert!(t.contains("INFO layer events: not installed yet") && t.contains("OK   layer gates: answering"), "{t}");
+    assert!(t.contains("OK   layer events: answering") && t.contains("OK   layer gates: answering"), "{t}");
     assert!(t.ends_with("exit=0\n"), "{t}");
     drop(d);
 }

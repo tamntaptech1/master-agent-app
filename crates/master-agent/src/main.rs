@@ -91,18 +91,17 @@ fn boot(sock: Option<PathBuf>, state_file: &Option<PathBuf>, truecolor: bool) ->
     boot_with(sock, state_file, Config { truecolor, ..Config::default() })
 }
 
-/// What later lanes plug into the daemon's tool layer (see `ma_master::Slots`). LANE D SLOT: the events / notify_user tools, the
-/// worker-event sink, pending events and the hooks of the events bus go here; until then `events` and `notify_user` are answered by the stub.
-fn slots() -> ma_master::Slots {
-    ma_master::Slots::default()
-}
-
 /// The tools the control socket answers: the master tools (ma-notes), the worker tools, ask_master / report, behind ma-guard's redaction
-/// and user_quote gate (`ma_master::assemble`). What nobody routed (events, notify_user: lane D) is answered by the stub.
+/// and user_quote gate (`ma_master::assemble`), with the events lane (lane D) in its slots: events, notify_user, the bus, delivery to the master pane,
+/// the PR lane and the timers. What nobody routed is answered by the stub.
 fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool::ToolLayer> {
     let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let stub = std::sync::Arc::new(ma_mcp::stub::StubTools::new(m.clone()));
-    std::sync::Arc::new(ma_master::assemble(m.clone(), ma_master::MasterOpts::new(project, Some(m.cfg.exe.clone())), slots(), stub).router)
+    let events = ma_master::EventsLayer::for_daemon(m.clone(), project.clone());
+    let assembled = ma_master::assemble(m.clone(), ma_master::MasterOpts::new(project, Some(m.cfg.exe.clone())), events.slots(), stub);
+    events.attach(&assembled);
+    events.start();
+    std::sync::Arc::new(assembled.router)
 }
 
 fn boot_with(sock: Option<PathBuf>, state_file: &Option<PathBuf>, base: Config) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {

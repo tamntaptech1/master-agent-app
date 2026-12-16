@@ -102,7 +102,8 @@ impl E {
         let events = EventsLayer::new(m.clone(), notes.clone());
         let slot: Arc<Mutex<Option<WorkerLayer>>> = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
-        let events = events.with_cfg(cfg).with_status(move |n| s2.lock().unwrap().as_ref().map(|w| w.status_lines(Some(n))).unwrap_or_default());
+        let events = events.with_cfg(cfg);
+        events.set_status(move |n| s2.lock().unwrap().as_ref().map(|w| w.status_lines(Some(n))).unwrap_or_default());
         let wcfg = WorkerCfg {
             words: ma_master::worker_hints::Words::Tool,
             ready_wait: Duration::from_secs(10),
