@@ -61,11 +61,15 @@ impl World {
 
     /// a UI process in its own PTY: `master-agent attach [-- wrapper]`
     fn attach(&self, cols: u16, rows: u16, with_master_cmd: bool) -> Win {
+        self.attach_cmd(cols, rows, with_master_cmd.then(|| self.wrapper.clone()))
+    }
+
+    fn attach_cmd(&self, cols: u16, rows: u16, master: Option<PathBuf>) -> Win {
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new(BIN);
         cmd.arg("attach");
-        if with_master_cmd {
-            cmd.args(["--", self.wrapper.to_str().unwrap()]);
+        if let Some(m) = &master {
+            cmd.args(["--", m.to_str().unwrap()]);
         }
         cmd.cwd(&self.dir);
         cmd.env_clear();
@@ -498,6 +502,32 @@ fn window_resizes_reach_the_panes_in_the_daemon() {
     let (w1, _) = agree(&mut c, 200).unwrap();
     assert!(w1 > w0, "the master grew with the window: {w0} -> {w1}");
     win.wait_for("Claude Code"); // and the window's own copy is still drawn
+}
+
+/// How a master started inside master-agent finds the window: $MASTER_AGENT_SOCK / $MASTER_AGENT_TOKEN in its environment (worker.py then
+/// picks the tui backend by itself). In daemon mode that is the daemon's socket, and it answers.
+#[test]
+fn the_master_pane_in_the_daemon_gets_the_daemons_socket_and_token_and_they_work() {
+    let w = World::new("masterenv");
+    let script = w.dir.join("dump-env");
+    std::fs::write(&script, format!("#!/bin/sh\nenv > {}/master.env\nsleep 120\n", w.dir.display())).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _win = w.attach_cmd(120, 30, Some(script));
+    let st = w.state();
+    let env_file = w.dir.join("master.env");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !env_file.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let env = std::fs::read_to_string(&env_file).expect("the master pane ran");
+    let var = |k: &str| env.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(str::to_string);
+    assert_eq!(var("MASTER_AGENT_SOCK").as_deref(), st["sock"].as_str(), "{env}");
+    assert_eq!(var("MASTER_AGENT_TOKEN").as_deref(), st["token"].as_str());
+    // and what worker.py does with them: hello with that token on that socket
+    let s = UnixStream::connect(var("MASTER_AGENT_SOCK").unwrap()).unwrap();
+    let mut c = Ctl { r: BufReader::new(s.try_clone().unwrap()), w: s, hook_settings: String::new(), dir: w.dir.clone() };
+    let r = c.call(json!({"op": "hello", "proto": 1, "token": var("MASTER_AGENT_TOKEN").unwrap()}));
+    assert_eq!(r["ok"], true, "{r}");
 }
 
 #[test]
