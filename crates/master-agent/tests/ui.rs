@@ -836,33 +836,100 @@ fn ui_resize_fuzz_never_panics() {
     assert!(o.exited(0).is_none());
 }
 
-/// No `-- <cmd>`: the master pane says "please start claude code", then the login shell ($SHELL -l -i) in the current
-/// directory. Nothing runs claude by itself (a `claude` on PATH records it if anything does).
+fn stub(p: PathBuf, body: String) {
+    std::fs::write(&p, body).unwrap();
+    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+const ASK: &str = "type the command that starts claude";
+
+/// No `-- <cmd>`: the master pane asks for the claude command and nothing runs claude until it is typed
+/// (a `claude` on PATH records it if anything does).
 #[test]
-fn ui_default_master_is_the_banner_and_a_shell_not_claude() {
-    let dir = PathBuf::from("/tmp/ma-fx-shelldefault"); // fixtures: launch_with wipes /tmp/ma-ui-shelldefault
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let exec = |p: PathBuf, body: String| {
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    };
-    exec(dir.join("bin/claude"), format!("#!/bin/sh\necho ran > {}/claude.ran\nexec sleep 60\n", dir.display()));
-    exec(dir.join("myshell"), format!("#!/bin/sh\necho \"$@ | $PWD\" > {d}/shell.args\nprintf 'SHELL-PROMPT> '\nexec sleep 60\n", d = dir.display()));
-    let path = format!("{}/bin:{}", dir.display(), std::env::var("PATH").unwrap());
-    let shell = dir.join("myshell").display().to_string();
-    let mut o = Outer::launch_with("shelldefault", 100, 30, &[("PATH", &path), ("SHELL", &shell)], false);
-    o.wait_for("SHELL-PROMPT>");
+fn ui_default_master_asks_first_and_never_starts_claude_unasked() {
+    let fx = PathBuf::from("/tmp/ma-fx-ask"); // fixtures: launch_with wipes /tmp/ma-ui-<name>
+    let _ = std::fs::remove_dir_all(&fx);
+    std::fs::create_dir_all(fx.join("bin")).unwrap();
+    stub(fx.join("bin/claude"), format!("#!/bin/sh\necho ran > {}/claude.ran\nexec sleep 60\n", fx.display()));
+    let path = format!("{}/bin:{}", fx.display(), std::env::var("PATH").unwrap());
+    let mut o = Outer::launch_with("ask", 100, 30, &[("PATH", &path), ("SHELL", "/bin/sh")], false);
+    o.wait_for(ASK);
     std::thread::sleep(Duration::from_millis(1500)); // long enough for a wrongly started claude to have run
     let t = snap(&o);
-    assert!(!dir.join("claude.ran").exists(), "start must not run claude");
-    let args = std::fs::read_to_string(dir.join("shell.args")).unwrap();
-    assert!(args.starts_with("-l -i | ") && args.contains("ma-ui-shelldefault"), "login, interactive, current dir: {args}");
-    let lines: Vec<&str> = t.lines().collect();
-    let banner = lines.iter().position(|l| l.contains("please start claude code")).unwrap_or_else(|| panic!("banner:\n{t}"));
-    let prompt = lines.iter().position(|l| l.contains("SHELL-PROMPT>")).unwrap();
-    assert!(banner < prompt, "the banner is above the shell prompt:\n{t}");
-    assert!(lines[0].contains("shell") && !lines[0].contains("starting") && !lines[0].contains("idle") && !lines[0].contains("busy"), "header:\n{t}");
-    insta::assert_snapshot!("default_master_banner_100x30", t);
+    assert!(!fx.join("claude.ran").exists(), "start must not run claude without the prompt");
+    assert!(t.contains("(empty line = claude;") && t.lines().any(|l| l.trim_end() == ">"), "{t}");
+    assert!(t.lines().next().unwrap().contains("no claude"), "a pane at the prompt is not a claude:\n{t}");
+    let c = o.ctl().call(json!({"op": "list"}));
+    assert_eq!(c["panes"][0]["ui"], "starting", "{c}");
+    insta::assert_snapshot!("master_prompt_100x30", t);
+    let _ = o.child.kill();
+}
+
+/// What is typed at the prompt is the command that runs: through $SHELL -ic, in the folder master-agent started from; Enter on an
+/// empty line runs `claude`; when it ends the prompt comes back.
+#[test]
+fn ui_typed_command_is_what_runs() {
+    let fx = PathBuf::from("/tmp/ma-fx-typed");
+    let _ = std::fs::remove_dir_all(&fx);
+    std::fs::create_dir_all(&fx).unwrap();
+    stub(fx.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n", fx.display()));
+    let shell = fx.join("myshell").display().to_string();
+    let mut o = Outer::launch_with("typed", 100, 30, &[("SHELL", &shell)], false);
+    o.wait_for(ASK);
+    let runs_n = || std::fs::read_to_string(fx.join("runs.txt")).map_or(0, |s| s.lines().count());
+    let until = |n: usize| {
+        let t0 = Instant::now();
+        while runs_n() < n && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    o.send(b"cc --model opus 'a b'\r");
+    until(1);
+    std::thread::sleep(Duration::from_millis(800));
+    o.wait_for(ASK); // the prompt is back after the command ended
+    o.send(b"\r");
+    until(2);
+    std::thread::sleep(Duration::from_millis(800));
+    o.wait_for(ASK);
+    let runs = std::fs::read_to_string(fx.join("runs.txt")).unwrap();
+    let lines: Vec<&str> = runs.lines().collect();
+    assert_eq!(lines.len(), 2, "{runs}");
+    assert!(lines[0].starts_with("-ic cc --model opus 'a b' | ") && lines[0].ends_with("ma-ui-typed"), "typed command, current folder: {runs}");
+    assert!(lines[1].starts_with("-ic claude | "), "empty line = claude: {runs}");
+    let _ = o.child.kill();
+}
+
+/// The claude that the typed command starts (a child of the shell wrapper) reports to the pane like a spawned one: hooks reach it, its
+/// status follows, and at the prompt again it is no claude.
+#[test]
+fn ui_typed_claude_gets_hooks_then_prompt_is_no_claude_again() {
+    let fx = PathBuf::from("/tmp/ma-fx-hooked");
+    let _ = std::fs::remove_dir_all(&fx);
+    std::fs::create_dir_all(&fx).unwrap();
+    // an interactive shell stand-in that runs the command line like a shell would (PATH lookup finds the window's claude shim first)
+    stub(fx.join("myshell"), "#!/bin/sh\nexec sh -c \"$2\"\n".into());
+    let shell = fx.join("myshell").display().to_string();
+    let path = format!("/tmp/ma-ui-hooked:{}", std::env::var("PATH").unwrap()); // launch_with puts the fake-claude `claude` wrapper there
+    let mut o = Outer::launch_with("hooked", 120, 30, &[("PATH", &path), ("SHELL", &shell)], false);
+    o.wait_for(ASK);
+    let mut c = o.ctl();
+    let state = |c: &mut Ctl| c.call(json!({"op": "list"}))["panes"][0].clone();
+    o.send(b"claude\r");
+    o.wait_for("Claude Code");
+    o.wait("idle once its input box shows", |t| t.contains("○ master"));
+    o.send(b"hello\r");
+    let t0 = Instant::now();
+    while state(&mut c)["signals"]["submits"] != 1 && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let s = state(&mut c);
+    assert_eq!(s["signals"]["submits"], 1, "the UserPromptSubmit hook reached the pane through the shim: {s}");
+    assert!(s["session_id"].is_string(), "{s}");
+    o.wait("idle again after the turn", |t| t.contains("○ master"));
+    o.send(b"/exit\r");
+    o.wait("prompt again", |t| t.contains("no claude") && t.contains(ASK));
+    let s = state(&mut c);
+    assert_eq!(s["ui"], "starting", "at the prompt the pane is no claude: {s}");
+    assert_eq!(s["signals"]["s1_busy"], false, "{s}");
     let _ = o.child.kill();
 }

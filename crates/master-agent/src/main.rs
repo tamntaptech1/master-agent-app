@@ -172,11 +172,54 @@ fn main() -> Result<()> {
     }
 }
 
-/// No `-- <cmd>`: the master pane says "please start claude code", then runs the user's interactive login shell in the current
-/// directory; they type claude (or their alias, with their flags) themselves. Nothing here starts claude.
-fn default_master_argv() -> Vec<String> {
+/// The master pane without `-- <cmd>`: ask for the command that starts claude (Enter = claude), run it in this folder through
+/// the user's interactive shell (so aliases and flags work), and come back to the question when it ends. Never runs claude unasked.
+/// $0 = name, $1 = the shell, $2 = this executable (reports SessionEnd after each run, so a killed claude does not leave a stale "busy").
+const PROMPT_SCRIPT: &str = r#"trap : INT
+while :; do
+  # a killed program may leave the tty raw and its terminal modes on
+  stty sane 2>/dev/null; printf '\033[0m\033[?25h\033[?1049l\033[?2004l\033[?1000l\033[?1002l\033[?1003l\033[?1006l'
+  # push what the last command left into the scrollback: an old screen must not look like a live one
+  n=$(stty size 2>/dev/null | cut -d' ' -f1); i=0; n=$(( ${n:-50} * 2 ))
+  while [ "$i" -lt "$n" ]; do printf '\n'; i=$((i+1)); done; printf '\033[H'
+  printf '\n  master-agent: type the command that starts claude, then Enter\n  (empty line = claude;  e.g.  cc   or   claude --model opus)\n\n> '
+  IFS= read -r cmd || { r=$?; [ "$r" -gt 128 ] && continue; exit 0; }
+  [ -n "$cmd" ] || cmd=claude
+  "$1" -ic "$cmd"
+  "$2" hook SessionEnd </dev/null
+done"#;
+
+fn default_master_argv(exe: &std::path::Path) -> Vec<String> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    vec!["/bin/sh".into(), "-c".into(), "printf 'please start claude code\\n\\n'; exec \"$0\" -l -i".into(), shell]
+    vec!["/bin/sh".into(), "-c".into(), PROMPT_SCRIPT.into(), "master-agent".into(), shell, exe.display().to_string()]
+}
+
+/// A `claude` first on the pane's PATH that adds the window's hooks (`--settings`) unless the command line has its own, so the
+/// claude that the typed command starts (an alias, a function, another folder's flags) reports to this pane like a spawned one.
+fn make_shim(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let f = dir.join("claude");
+    std::fs::write(
+        &f,
+        r#"#!/bin/sh
+self=${0%/*}
+real=
+oldifs=$IFS; IFS=:
+for d in $PATH; do
+  [ "$d" = "$self" ] && continue
+  [ -x "$d/claude" ] && [ ! -d "$d/claude" ] && { real="$d/claude"; break; }
+done
+IFS=$oldifs
+[ -n "$real" ] || { echo "claude: command not found" >&2; exit 127; }
+for a in "$@"; do
+  case "$a" in --settings|--settings=*) exec "$real" "$@";; esac
+done
+[ -n "$MASTER_AGENT_SETTINGS" ] && exec "$real" --settings "$MASTER_AGENT_SETTINGS" "$@"
+exec "$real" "$@"
+"#,
+    )?;
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
 }
 
 fn ui(cli: Cli) -> Result<()> {
@@ -189,7 +232,8 @@ fn ui(cli: Cli) -> Result<()> {
     };
     let prefix = parse_prefix(&cli.prefix)?;
     let (m, sock, token) = boot(None, &cli.state_file, caps.depth == ma_ui::caps::Depth::True)?;
-    let mut argv = if cli.claude.is_empty() { default_master_argv() } else { cli.claude.clone() };
+    let ask = cli.claude.is_empty();
+    let mut argv = if ask { default_master_argv(&m.cfg.exe) } else { cli.claude.clone() };
     // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
     if is_claude && !argv.iter().any(|a| a == "--settings") {
@@ -198,13 +242,20 @@ fn ui(cli: Cli) -> Result<()> {
     }
     let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     env.insert("MASTER_AGENT_TOKEN".into(), token);
+    let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
+    if ask {
+        make_shim(&shim)?;
+        env.insert("PATH".into(), format!("{}:{}", shim.display(), env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into())));
+        env.insert("MASTER_AGENT_SETTINGS".into(), m.hook_settings());
+    }
     let (rows, cols) = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
     let cwd = std::env::current_dir()?.display().to_string();
     let pane = m
         .spawn(ma_proto::SpawnReq { name: "master".into(), argv, cwd, env, rows: Some(rows), cols: Some(cols), on_exit: None })
         .map_err(|e| anyhow::anyhow!("cannot start the master: {}", e.msg))?;
-    let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master: pane.id, caps, col_pct: cli.master_pct.clamp(20, 80) });
+    let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master: pane.id, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask });
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_dir_all(&shim);
     if let Some(f) = &cli.state_file {
         let _ = std::fs::remove_file(f);
     }
@@ -216,16 +267,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_master_is_the_banner_then_the_login_shell_never_claude() {
+    fn default_master_asks_first_and_never_starts_claude_itself() {
         std::env::set_var("SHELL", "/bin/fish");
-        let a = default_master_argv();
+        let a = default_master_argv(std::path::Path::new("/x/master-agent"));
         assert_eq!(&a[..2], ["/bin/sh", "-c"]);
-        assert!(a[2].starts_with("printf 'please start claude code") && a[2].ends_with("exec \"$0\" -l -i"), "{}", a[2]);
-        assert_eq!(a[3], "/bin/fish");
+        assert!(a[2].contains("read -r cmd") && a[2].contains("-ic \"$cmd\""), "{}", a[2]);
+        assert_eq!(&a[4..], ["/bin/fish", "/x/master-agent"]);
         std::env::set_var("SHELL", "");
-        assert_eq!(default_master_argv()[3], "/bin/zsh");
-        std::env::remove_var("SHELL");
-        assert_eq!(default_master_argv()[3], "/bin/zsh");
-        assert!(!default_master_argv().iter().any(|x| x.contains("claude") && !x.contains("please start claude code")));
+        assert_eq!(default_master_argv(std::path::Path::new("/x"))[4], "/bin/zsh");
+        // the only place claude appears is the default for an empty line, behind the read
+        let s = PROMPT_SCRIPT;
+        assert!(s.find("read -r").unwrap() < s.find("cmd=claude").unwrap());
+        assert_eq!(s.matches("claude").count(), 4, "only text and the empty-line default mention claude: {s}");
     }
 }

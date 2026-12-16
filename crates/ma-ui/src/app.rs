@@ -25,6 +25,8 @@ pub struct UiOpts {
     pub master: u32,
     pub caps: Caps,
     pub col_pct: u16,
+    /// the master pane asks for the claude command first: while no claude shows in it, say so instead of "starting"
+    pub ask_master: bool,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -63,6 +65,7 @@ struct App {
     caps: Caps,
     prefix: u8,
     master: u32,
+    ask_master: bool,
     focus: u32,
     lopts: Opts,
     layout: Layout,
@@ -125,14 +128,14 @@ impl App {
         self.info.clear();
         for p in self.m.panes() {
             let s = p.state();
-            // the master pane may be a plain shell (the user starts claude in it): no input box is not "starting"
-            let plain = s["ui"] == "starting" && p.st.lock().unwrap().spec.argv.first().map_or(false, |a| std::path::Path::new(a).file_name().map_or(true, |n| n != "claude"));
+            // the master pane asks for the claude command first: until a claude shows in it, it is not "starting"
+            let plain = self.ask_master && p.id == self.master && s["ui"] == "starting";
             self.info.insert(
                 p.id,
                 Info {
                     name: if p.id == self.master { "master".into() } else { p.name.clone() },
                     dead: s["proc"] != "alive",
-                    ui: if plain { "shell".to_string() } else { s["ui"].as_str().unwrap_or("").to_string() },
+                    ui: if plain { "no claude".to_string() } else { s["ui"].as_str().unwrap_or("").to_string() },
                     since_ms: s["since_ms"].as_u64().unwrap_or(0),
                     exit_status: s["exit_status"].as_i64(),
                 },
@@ -824,6 +827,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         caps: opts.caps,
         prefix: opts.prefix,
         master: opts.master,
+        ask_master: opts.ask_master,
         focus: opts.master,
         lopts: Opts { master_pct: opts.col_pct, ..Opts::default() },
         layout: Layout::default(),
@@ -876,7 +880,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
                 dirty = true;
             }
             // headers and the status bar show state and age: keep them fresh (faster while a pane is not settled)
-            let settled = app.info.values().all(|i| i.ui == "idle" || i.ui == "shell" || i.dead);
+            let settled = app.info.values().all(|i| i.ui == "idle" || i.ui == "no claude" || i.dead);
             if !app.pending.is_empty() || app.info_at.elapsed() > Duration::from_millis(if settled { 1000 } else { 250 }) {
                 dirty = true;
             }
