@@ -1,0 +1,13 @@
+[package]
+name = "ma-guard"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ma-proto = { version = "0.1.0", path = "../ma-proto" }
+regex = "1.13.2"
+serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"
