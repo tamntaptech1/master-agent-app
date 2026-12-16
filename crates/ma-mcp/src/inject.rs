@@ -17,7 +17,8 @@ const NO_SESSION: &[&str] = &[
 ];
 
 pub fn mcp_config(exe: &Path) -> Value {
-    json!({"mcpServers": {SERVER_NAME: {"command": exe.display().to_string(), "args": ["mcp"]}}})
+    // alwaysLoad: the tools are in the model's prompt from the first turn, never behind tool search (claude 2.1.348 accepts the key)
+    json!({"mcpServers": {SERVER_NAME: {"command": exe.display().to_string(), "args": ["mcp"], "alwaysLoad": true}}})
 }
 
 pub fn mcp_config_json(exe: &Path) -> String {

@@ -317,7 +317,7 @@ fn the_claude_shim_adds_the_flags_once_and_keeps_the_users_own() {
     };
     let a = run(&["--mcp-config", "mine.json", "--settings", r#"{"model":"opus"}"#, "-p", "hello world"]);
     assert_eq!(a.iter().filter(|x| x.starts_with("--mcp-config=")).count(), 1, "{a:?}");
-    assert!(a[0].starts_with("--mcp-config={\"mcpServers\":{\"master\":{\"args\":[\"mcp\"],\"command\":\""), "{a:?}");
+    assert!(a[0].starts_with("--mcp-config={\"mcpServers\":{\"master\":{\"alwaysLoad\":true,\"args\":[\"mcp\"],\"command\":\""), "{a:?}");
     let i = a.iter().position(|x| x == "--mcp-config").unwrap();
     assert_eq!(a[i + 1], "mine.json");
     assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1, "{a:?}");
@@ -431,6 +431,8 @@ fn env_pairs() -> Vec<(String, String)> {
     std::env::vars().collect()
 }
 
+/// Without the user's own settings (they may allow every MCP tool already): the only allow rule is the one the window adds.
+const ISOLATED: &str = "--setting-sources project --permission-mode default";
 const ASK: &str = "Call the MCP tool master_status exactly once, then reply with the single word DONE.";
 
 /// Lines of a claude stream-json file: (tool_use names, tool_result texts, result event).
@@ -475,7 +477,7 @@ fn real_run(name: &str, script_for: impl Fn(&Path) -> String) -> (Daemon, Vec<St
 #[test]
 #[ignore]
 fn real_claude_calls_master_status_over_the_real_socket_through_the_shim() {
-    let args = format!("-p '{ASK}' --model haiku --output-format stream-json --verbose --max-turns 4");
+    let args = format!("-p '{ASK}' {ISOLATED} --model haiku --output-format stream-json --verbose --max-turns 4");
     let (d, uses, results, last) = real_run("real-shim", |out| format!("exec '{BIN}' claude-shim claude {args} > '{}'", out.display()));
     assert!(uses.contains(&"mcp__master__master_status".to_string()), "tool_use: {uses:?}\n{last}");
     let r = results.join("\n");
@@ -491,10 +493,10 @@ fn real_claude_calls_master_status_over_the_real_socket_through_the_shim() {
 fn real_claude_without_the_allow_rule_is_denied_the_tool() {
     let cfg = ma_mcp::inject::mcp_config_json(Path::new(BIN));
     let (_d, _uses, results, last) = real_run("real-noallow", |out| {
-        format!("exec claude --mcp-config='{cfg}' -p '{ASK}' --model haiku --output-format stream-json --verbose --max-turns 4 > '{}'", out.display())
+        format!("exec claude --mcp-config='{cfg}' -p '{ASK}' {ISOLATED} --model haiku --output-format stream-json --verbose --max-turns 4 > '{}'", out.display())
     });
     let denied = last["permission_denials"].as_array().map_or(0, |a| a.len());
-    assert!(denied > 0 || !results.join("").contains("STATUS"), "expected a denial: {last}");
+    assert!(denied > 0 && !results.join("").contains("STATUS"), "expected a denial and no tool result: {last}\n{results:?}");
 }
 
 /// The master pane IS claude (-- claude ...): spawn_master adds the flags; the pane's screen shows the answer.
@@ -503,7 +505,7 @@ fn real_claude_without_the_allow_rule_is_denied_the_tool() {
 fn real_claude_as_the_master_pane_command_gets_the_tools() {
     let env = env_pairs();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let d = Daemon::start_with("real-direct", &["claude", "-p", "Call the MCP tool master_status exactly once and print its output verbatim, nothing else.", "--model", "haiku", "--max-turns", "4"], &env, true);
+    let d = Daemon::start_with("real-direct", &["claude", "-p", "Call the MCP tool master_status exactly once and print its output verbatim, nothing else.", "--setting-sources", "project", "--permission-mode", "default", "--model", "haiku", "--max-turns", "4"], &env, true);
     let mut c = d.ctl();
     let text = wait_for("claude's answer on the pane's screen", 150, || {
         let rows = c.req("screen", json!({"pane": 1, "lines": 60}))["rows"].to_string();
