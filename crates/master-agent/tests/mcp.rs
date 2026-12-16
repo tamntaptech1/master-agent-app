@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
 
+/// The binary the daemons run: the debug build, or the one scripts/ship-check.sh names (the release binary, found by PATH-less absolute path).
+fn bin() -> String {
+    std::env::var("MA_SHIP_BIN").unwrap_or_else(|_| BIN.to_string())
+}
+
 fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -64,7 +69,7 @@ impl Daemon {
         std::fs::create_dir_all(&dir).unwrap();
         // the daemon's folder is the project: the notes live in its repository
         assert!(Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
-        let mut c = Command::new(BIN);
+        let mut c = Command::new(bin());
         c.arg("serve").arg("--").args(master).current_dir(&dir);
         if !inherit {
             c.env_clear();
@@ -661,7 +666,9 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
     std::fs::create_dir_all(&io).unwrap();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ma-master/tests/fake_claude_tui.py");
     let wrapper = io.join("fake-claude.sh");
-    std::fs::write(&wrapper, format!("#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\nexec python3 -I '{}' \"$@\"\n", fake.display())).unwrap();
+    // the fake worker is test scaffolding: its interpreter may sit outside the PATH the product is checked with (MA_FAKE_PYTHON, absolute)
+    let py = std::env::var("MA_FAKE_PYTHON").unwrap_or_else(|_| "python3".into());
+    std::fs::write(&wrapper, format!("#!/bin/sh\nif [ \"$1\" = agents ]; then echo '[]'; exit 0; fi\nexec '{py}' -I '{}' \"$@\"\n", fake.display())).unwrap();
     std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let repo = PathBuf::from(format!("/tmp/ma-mcp-{name}")); // the daemon's folder = the master's cwd = the project
     // a clean environment: this test may itself run inside a claude session, whose CLAUDE_CODE_* variables must not reach the master
@@ -681,6 +688,7 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
         }
     }
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    eprintln!("master-agent binary: {}  PATH: {}", bin(), std::env::var("PATH").unwrap_or_default());
     let d = Daemon::start_with(name, &["claude", "--model", "haiku", "--permission-mode", "default", "--setting-sources", "project"], &env, false);
     let mut c = d.ctl();
     let master = 1;
@@ -804,7 +812,7 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
     }
     std::fs::write(
         io.join("EVIDENCE.txt"),
-        format!("master transcript: {}\nsession: {session}\ntool order: {uses:?}\nenvelope record #{envelope_at}\nrefused (envelope words): {}\naccepted (typed words): {}\n", transcript.display(), bad["text"], good["text"]),
+        format!("master transcript: {}\nsession: {session}\nbinary: {}\ntool order: {uses:?}\nenvelope record #{envelope_at}\nrefused (envelope words): {}\naccepted (typed words): {}\n", transcript.display(), bin(), bad["text"], good["text"]),
     )
     .unwrap();
     eprintln!("EVIDENCE: master transcript {}", transcript.display());
