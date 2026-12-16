@@ -16,7 +16,7 @@ expression: t
  │      ⡀⠤⠐⠂⠒⠐⠄   ⣀⠂   Start an agent in this folder.                                             │
  │    ⡰⠊        ⢠⡌                                                                                │
  │   ⡎  ⢠⣤⡀  ⢀⣤⡄         claude                                                                1  │
- │  ⢸   ⢸⡏⠻⣄⣠⠟⢹⡇   ⡁   ▸ claude-personal  CLAUDE_CONFIG_DIR=~/.clau…  ctrl+e edit  ctrl+d delete  │
+ │  ⢸   ⢸⡏⠻⣄⣠⠟⢹⡇   ⡁   ▸ claude-personal  CLAUDE_CONFIG_DIR=~/.claude-personal claude             │
  │  ⢸   ⢸⡇ ⠉⠋ ⢸⡇   ⡅     claude-sub  CLAUDE_CONFIG_DIR=~/.claude-sub claude                    3  │
  │   ⢇  ⠸⠇    ⠸⠇  ⡘      New command…                                                     ctrl+n  │
  │    ⠳⣄        ⡠⠎       Run a one-off command…                                           ctrl+o  │

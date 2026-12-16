@@ -10,7 +10,7 @@ expression: t
  │                                    │
  │    claude                       1  │
  │  ▸ claude-personal  CLAUDE_CONFI…  │
- │    claude-sub  CLAUDE_CONFIG_…  3  │
+ │    claude-sub  CLAUDE_CONFIG_DIR…  │
  │    New command…            ctrl+n  │
  │    Run a one-off command…  ctrl+o  │
  │    Quit                    ctrl+q  │

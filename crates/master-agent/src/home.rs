@@ -386,9 +386,9 @@ impl Home {
             Item::Quit => ("Quit".into(), None, vec!["ctrl+q".into()]),
         };
         let marker = if selected { "▸ " } else { "  " };
-        // the longest hint that still leaves some room for the command line, else the shortest one that fits beside the name
-        let fits = |h: &String, extra: usize| w >= 2 + width(&name) + 2 + width(h) + extra;
-        let hint = hints.iter().find(|h| fits(h, if cmd.is_some() { 12 } else { 0 })).or_else(|| hints.iter().rev().find(|h| fits(h, 0))).cloned().unwrap_or_default();
+        // a hint is shown only when it fits after the whole command line; otherwise the command gets the room (cut with … if it must)
+        let need = 2 + width(&name) + cmd.as_ref().map_or(0, |c| 2 + width(c));
+        let hint = hints.iter().find(|h| w >= need + 2 + width(h)).cloned().unwrap_or_default();
         let hint_w = width(&hint);
         let left = w.saturating_sub(2 + if hint_w > 0 { hint_w + 2 } else { 0 });
         let name_s = fit(&name, left);
