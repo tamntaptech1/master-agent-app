@@ -1335,3 +1335,343 @@ fn ui_home_dump_grid() {
     let _ = o.child.kill();
 }
 
+
+// ---- fullscreen button: "[ full ]" / "[ back ]" at the right end of every pane header (plan-tui-fullscreen-button) ----------------
+
+fn fs_info(c: &mut Ctl) -> Value {
+    let r = c.call(json!({"op": "layout", "action": "info"}));
+    assert_eq!(r["ok"], true, "{r}");
+    r
+}
+
+/// the button rectangle of a pane in the window's layout info (None: no button shown)
+fn fs_button(info: &Value, pane: u64) -> Option<(u16, u16)> {
+    let p = info["panes"].as_array().unwrap().iter().find(|p| p["pane"] == pane)?;
+    let b = p.get("button")?;
+    (!b.is_null()).then(|| (b["x"].as_u64().unwrap() as u16, b["y"].as_u64().unwrap() as u16))
+}
+
+/// pty size [rows, cols] of a pane, as the daemon-side list reports it
+fn fs_size(c: &mut Ctl, name: &str) -> Value {
+    c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["size"].clone()
+}
+
+fn fs_until(c: &mut Ctl, what: &str, pred: impl Fn(&mut Ctl) -> bool) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while !pred(c) {
+        assert!(Instant::now() < end, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn fs_click(o: &mut Outer, x: u16, y: u16) {
+    o.send(&mouse(0, x, y, true));
+    o.send(&mouse(0, x, y, false));
+}
+
+fn fs_header_rect(info: &Value, pane: u64) -> (u16, u16, u16) {
+    let p = info["panes"].as_array().unwrap().iter().find(|p| p["pane"] == pane).unwrap();
+    (p["header"]["x"].as_u64().unwrap() as u16, p["header"]["y"].as_u64().unwrap() as u16, p["header"]["w"].as_u64().unwrap() as u16)
+}
+
+#[test]
+fn ui_fullscreen_button_zooms_and_restores() {
+    let mut o = Outer::launch("fs-zoom", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.send(PREFIX);
+    o.send(b"2");
+    o.wait_for("[○ana]");
+    let before = o.settle();
+    let split = snap(&o);
+    assert_eq!(before.matches("[ full ]").count(), 2, "one button per pane header:\n{before}");
+    insta::assert_snapshot!("fullscreen_split", split);
+    let (master_size, ana_size) = (fs_size(&mut c, "master"), fs_size(&mut c, "ana"));
+    let info = fs_info(&mut c);
+    let (bx, by) = fs_button(&info, ana).expect("ana has a button");
+    fs_click(&mut o, bx + 3, by);
+    let t = o.wait("ana fullscreen: one pane, no divider, header says back", |t| !t.contains('│') && t.contains("[ back ]"));
+    assert_eq!(t.matches("[ back ]").count(), 1, "{t}");
+    let info = fs_info(&mut c);
+    assert_eq!((info["zoom"].clone(), info["focus"].clone()), (json!(true), json!(ana)), "{info}");
+    fs_until(&mut c, "ana's pty has the whole body", |c| fs_size(c, "ana") == json!([38, 160]));
+    assert_eq!(fs_size(&mut c, "master"), master_size, "the hidden master keeps its size");
+    o.settle();
+    insta::assert_snapshot!("fullscreen_worker", snap(&o));
+    let (bx, by) = fs_button(&fs_info(&mut c), ana).expect("the zoomed pane keeps its button");
+    fs_click(&mut o, bx + 3, by);
+    o.wait("split again", |t| t.contains('│') && !t.contains("[ back ]"));
+    fs_until(&mut c, "ana's pty is back to the split size", |c| fs_size(c, "ana") == ana_size);
+    o.settle();
+    assert_eq!(snap(&o), split, "restored: the very same split screen as before");
+}
+
+#[test]
+fn ui_fullscreen_button_on_unfocused_pane_focuses_then_zooms() {
+    let mut o = Outer::launch("fs-unfocused", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    // a header press outside the button only focuses
+    let info = fs_info(&mut c);
+    let (hx, hy, _) = fs_header_rect(&info, ana);
+    fs_click(&mut o, hx + 2, hy);
+    o.wait_for("[○ana]");
+    assert_eq!(fs_info(&mut c)["zoom"], false);
+    let (mx, my, _) = fs_header_rect(&info, info["panes"][0]["pane"].as_u64().unwrap());
+    fs_click(&mut o, mx + 2, my);
+    o.wait_for("[○master]");
+    assert_eq!(fs_info(&mut c)["zoom"], false);
+    // one click on the button of the unfocused pane: focused and fullscreen
+    let (bx, by) = fs_button(&info, ana).unwrap();
+    fs_click(&mut o, bx, by);
+    let t = o.wait("ana focused and fullscreen", |t| !t.contains('│') && t.contains("[○ana]"));
+    assert!(t.contains("[ back ]"), "{t}");
+    assert_eq!(fs_info(&mut c)["focus"], json!(ana));
+}
+
+#[test]
+fn ui_fullscreen_key_and_button_share_state() {
+    let mut o = Outer::launch("fs-key", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.send(PREFIX);
+    o.send(b"2");
+    o.wait_for("[○ana]");
+    let last = |t: &str| t.lines().last().unwrap_or("").to_string();
+    assert!(!last(&o.text()).contains("z back"), "no way-back hint while split");
+    o.send(PREFIX);
+    o.send(b"z");
+    let t = o.wait("fullscreen by key: button reads back", |t| !t.contains('│') && t.contains("[ back ]"));
+    assert!(last(&t).contains("z back"), "the status bar names the way back:\n{t}");
+    let (bx, by) = fs_button(&fs_info(&mut c), ana).unwrap();
+    fs_click(&mut o, bx, by);
+    let t = o.wait("button restored the split", |t| t.contains('│') && !t.contains("[ back ]"));
+    assert!(!last(&t).contains("z back"), "{t}");
+    o.send(PREFIX);
+    o.send(b"z");
+    o.wait("fullscreen again by key", |t| !t.contains('│') && t.contains("[ back ]"));
+    let r = c.call(json!({"op": "layout", "action": "zoom"}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("bare ctl zoom toggles the focused pane back", |t| t.contains('│') && t.contains("[ full ]"));
+}
+
+#[test]
+fn ui_fullscreen_ctl_zoom_with_a_pane() {
+    let o = Outer::launch("fs-ctl", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    let info = fs_info(&mut c);
+    assert_eq!(info["focus"].as_u64().unwrap() != ana, true, "master has the focus: {info}");
+    for p in info["panes"].as_array().unwrap() {
+        assert!(p["button"]["w"].as_u64().unwrap() > 0, "every pane reports its button rect: {info}");
+    }
+    let r = c.call(json!({"op": "layout", "action": "zoom", "pane": ana}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("ana fullscreen though the master was focused", |t| !t.contains('│') && t.contains(" ana "));
+    let info = fs_info(&mut c);
+    assert_eq!((info["zoom"].clone(), info["focus"].clone()), (json!(true), json!(ana)), "{info}");
+    assert_eq!(info["panes"].as_array().unwrap().len(), 1);
+    let r = c.call(json!({"op": "layout", "action": "zoom", "pane": ana}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("the same call again restores", |t| t.contains('│'));
+    assert_eq!(fs_info(&mut c)["zoom"], false);
+}
+
+#[test]
+fn ui_fullscreen_other_panes_keep_running_and_dialogs_show() {
+    let mut o = Outer::launch("fs-hidden", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let r = c.call(json!({"op": "spawn", "name": "tick", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"},
+        "argv": ["sh", "-c", "i=0; while true; do i=$((i+1)); echo tick$i; sleep 0.1; done"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let tick = r["pane"].as_u64().unwrap();
+    o.wait_for("tick3");
+    // master focused: prefix z -> the master alone
+    o.send(PREFIX);
+    o.send(b"z");
+    o.wait("master fullscreen", |t| !t.contains('│') && t.contains("[ back ]"));
+    let last_tick = |c: &mut Ctl| {
+        let r = c.call(json!({"op": "screen", "pane": tick, "lines": 200}));
+        r["rows"].as_array().unwrap().iter().filter_map(|l| l.as_str()?.strip_prefix("tick")?.trim().parse::<u64>().ok()).max().unwrap_or(0)
+    };
+    let n0 = last_tick(&mut c);
+    let size0 = fs_size(&mut c, "tick");
+    fs_until(&mut c, "the hidden pane keeps printing", |c| last_tick(c) >= n0 + 10);
+    assert_eq!(fs_size(&mut c, "tick"), size0, "and keeps its size");
+    // a dialog in a hidden pane: red flag in the status bar, nothing typed into it
+    c.worker("dlg", "trust", &[]);
+    let t = o.wait("dialog flagged while fullscreen", |t| t.contains("!dlg(trust)"));
+    assert!(!t.contains('│'), "still fullscreen: {t}");
+    // a hidden worker ends: dead flag and the banner
+    let dlg = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "dlg").unwrap()["pane"].as_u64().unwrap();
+    let r = c.call(json!({"op": "kill", "pane": dlg, "remove": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("ended banner or dead flag", |t| t.contains("dlg ended") || t.contains("dlg(dead)"));
+    o.wait_for("dlg(dead)");
+}
+
+#[test]
+fn ui_fullscreen_ends_when_the_zoomed_worker_is_removed() {
+    let o = Outer::launch("fs-removed", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    let r = c.call(json!({"op": "layout", "action": "zoom", "pane": ana}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("ana fullscreen", |t| !t.contains('│') && t.contains("[ back ]"));
+    // dead but not removed: still fullscreen, header says ended
+    let r = c.call(json!({"op": "kill", "pane": ana, "remove": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    let t = o.wait("ended header", |t| t.contains("ended (status"));
+    assert!(!t.contains('│'), "a dead pane stays fullscreen: {t}");
+    assert_eq!(fs_info(&mut c)["zoom"], true);
+    // removed: back to the split layout with the master focused (not a silent fullscreen master)
+    let r = c.call(json!({"op": "kill", "pane": ana, "remove": true}));
+    assert_eq!(r["ok"], true, "{r}");
+    fs_until(&mut c, "zoom cleared", |c| fs_info(c)["zoom"] == false);
+    let info = fs_info(&mut c);
+    assert_eq!(info["focus"].as_u64().unwrap() != ana, true, "{info}");
+    o.wait("master focused", |t| t.contains("[○master]") || t.contains("[◌master]"));
+}
+
+#[test]
+fn ui_fullscreen_button_hidden_when_nothing_to_zoom() {
+    // the master alone: nothing to hide
+    let o = Outer::launch("fs-alone", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let master = fs_info(&mut c)["panes"][0]["pane"].as_u64().unwrap();
+    assert_eq!(fs_button(&fs_info(&mut c), master), None);
+    assert!(!o.text().contains("[ full ]"), "{}", o.text());
+    drop(c);
+    drop(o);
+    // 90 columns: one pane at a time, a tab bar instead of headers: no button; fullscreen there has the way back
+    let mut o = Outer::launch("fs-narrow", 90, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    assert!(!o.text().contains("[ full ]"), "{}", o.text());
+    o.send(PREFIX);
+    o.send(b"z");
+    o.wait_for("[ back ]");
+    drop(c);
+    drop(o);
+    // profile no-mouse: a dead button is worse than none; the key still works
+    let mut o = Outer::launch("fs-nomouse", 160, 40, &[("MASTER_AGENT_PROFILE", "no-mouse")]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    assert!(!o.text().contains("[ full ]"), "{}", o.text());
+    o.send(PREFIX);
+    o.send(b"z");
+    let t = o.wait("prefix z still fullscreens", |t| !t.contains('│'));
+    assert!(!t.contains("[ back ]"), "{t}");
+    assert_eq!(fs_info(&mut c)["zoom"], true);
+}
+
+#[test]
+fn ui_fullscreen_button_press_is_not_forwarded_or_selected() {
+    let mut o = Outer::launch("fs-swallow", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let got = o.dir.join("mouse.got");
+    // a child that asks for mouse reports (1000 + SGR 1006) and records every byte it receives
+    let script = format!("printf '\\033[?1000h\\033[?1006h'; stty raw -echo; echo ready; cat > {}", got.display());
+    let r = c.call(json!({"op": "spawn", "name": "mouse", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", script]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let pane = r["pane"].as_u64().unwrap();
+    o.wait_for("ready");
+    o.send(PREFIX);
+    o.send(b"2");
+    o.wait_for("[◌mouse]");
+    std::thread::sleep(Duration::from_millis(300)); // the screen has seen the mode switch
+    let info = fs_info(&mut c);
+    let (bx, by) = fs_button(&info, pane).unwrap();
+    // press on the button, drag over the (now fullscreen) pane, release
+    o.send(&mouse(0, bx + 2, by, true));
+    o.wait("fullscreen", |t| !t.contains('│') && t.contains("[ back ]"));
+    o.send(&mouse(32, 40, 10, true));
+    o.send(&mouse(32, 60, 12, true));
+    o.send(&mouse(0, 60, 12, false));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(std::fs::read(&got).unwrap_or_default(), Vec::<u8>::new(), "nothing of that press/drag/release reached the child");
+    assert!(o.term.lock().unwrap().callbacks().clip.is_empty(), "and nothing was copied");
+    // control: a click inside the pane IS reported to a child that asked for it
+    o.send(&mouse(0, 40, 10, true));
+    o.send(&mouse(0, 40, 10, false));
+    let end = Instant::now() + Duration::from_secs(5);
+    while std::fs::read(&got).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < end, "a content click never reached the child");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Evidence, not a check: before / during / after grids as json (docs/fullscreen/), rendered to PNGs by tools/render_grid.py.
+/// cargo test -p master-agent --test ui -- --ignored ui_fullscreen_dump_grids
+#[test]
+#[ignore]
+fn ui_fullscreen_dump_grids() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/fullscreen");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dump = |o: &Outer, name: &str, cols: u16, rows: u16| {
+        let cells: Vec<Vec<Value>> = {
+            let t = o.term.lock().unwrap();
+            let s = t.screen();
+            (0..rows).map(|y| (0..cols).map(|x| cell_json(s.cell(y, x).unwrap())).collect()).collect()
+        };
+        std::fs::write(dir.join(format!("{name}.json")), json!({"theme": "iterm2-dark", "cells": cells}).to_string()).unwrap();
+    };
+    let mut o = Outer::launch("fs-dump", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.send(PREFIX);
+    o.send(b"2");
+    o.wait_for("[○ana]");
+    o.settle();
+    dump(&o, "1-before", 160, 40);
+    let (bx, by) = fs_button(&fs_info(&mut c), ana).unwrap();
+    fs_click(&mut o, bx + 3, by);
+    o.wait("fullscreen", |t| !t.contains('│') && t.contains("[ back ]"));
+    o.settle();
+    dump(&o, "2-during", 160, 40);
+    let (bx, by) = fs_button(&fs_info(&mut c), ana).unwrap();
+    fs_click(&mut o, bx + 3, by);
+    o.wait("split", |t| t.contains('│') && !t.contains("[ back ]"));
+    o.settle();
+    dump(&o, "3-after", 160, 40);
+    drop(c);
+    drop(o);
+    let mut o = Outer::launch("fs-dump2", 90, 30, &[]);
+    o.wait_for("○ master");
+    o.ctl().worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    dump(&o, "4-no-button-90x30", 90, 30);
+    let _ = o.child.kill();
+    let mut o = Outer::launch("fs-dump3", 160, 40, &[("MASTER_AGENT_PROFILE", "no-mouse")]);
+    o.wait_for("○ master");
+    o.ctl().worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    dump(&o, "5-no-button-no-mouse", 160, 40);
+    let _ = o.child.kill();
+}

@@ -48,6 +48,8 @@ enum Mode {
 
 enum Drag {
     Divider,
+    /// a press on the fullscreen button: the rest of that gesture (drag, release) belongs to nobody, the layout changed under the pointer
+    Swallow,
     Select { pane: u32, from: (u16, u16), to: (u16, u16) },
 }
 
@@ -109,7 +111,42 @@ fn ago(ms: u64) -> String {
     if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else { format!("{}h", s / 3600) }
 }
 
+/// The fullscreen button: the right end of a pane header, 8 cells ("[ full ]" / "[ back ]"). None when the header is too short
+/// to keep its text next to it.
+const BUTTON_W: u16 = 8;
+const BUTTON_MIN_HEADER: u16 = 24;
+
+fn button_label(zoom: bool) -> &'static str {
+    if zoom { "[ back ]" } else { "[ full ]" }
+}
+
+fn button_rect(header: Rect) -> Option<Rect> {
+    (header.height > 0 && header.width >= BUTTON_MIN_HEADER).then(|| Rect { x: header.x + header.width - BUTTON_W, width: BUTTON_W, height: 1, ..header })
+}
+
 impl App {
+    /// Something to hide (more than one pane in the layout) or to restore (zoomed), and a mouse to click it with.
+    fn button_rect(&self, header: Rect) -> Option<Rect> {
+        if !self.caps.mouse || !(self.layout.panes.len() > 1 || self.lopts.zoom) {
+            return None;
+        }
+        button_rect(header)
+    }
+
+    /// Fullscreen a pane (focus it first), or restore the split when it already is the fullscreen one. None: the focused pane.
+    fn toggle_zoom(&mut self, pane: Option<u32>) {
+        let p = pane.unwrap_or(self.focus);
+        if !self.all().contains(&p) {
+            return;
+        }
+        if self.lopts.zoom && self.focus == p {
+            self.lopts.zoom = false;
+        } else {
+            self.focus_pane(p);
+            self.lopts.zoom = true;
+        }
+    }
+
     fn workers(&self) -> Vec<u32> {
         self.m.panes().iter().map(|p| p.id).filter(|id| *id != self.master).collect()
     }
@@ -185,7 +222,7 @@ impl App {
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
             "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit" },
-            "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content)})).collect::<Vec<_>>(),
+            "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
         });
         let now = Instant::now();
         for pr in self.layout.panes.clone() {
@@ -303,7 +340,11 @@ impl App {
                 t.push_str("  [copy mode]");
             }
         }
-        render::put(buf, r.x, r.y, r.x + r.width, &t, base);
+        let btn = self.button_rect(r);
+        render::put(buf, r.x, r.y, btn.map_or(r.x + r.width, |b| b.x.saturating_sub(1)), &t, base);
+        if let Some(b) = btn {
+            render::put(buf, b.x, b.y, b.x + b.width, button_label(self.lopts.zoom), base.add_modifier(Modifier::BOLD));
+        }
     }
 
     fn status(&self, buf: &mut ratatui::buffer::Buffer) {
@@ -315,12 +356,14 @@ impl App {
         render::fill(buf, r, bar);
         let mut x = r.x;
         let right = if self.prefix_pending {
-            " PREFIX: Tab next · 1-9 pane · z zoom · [ copy · t transcript · c column · ? help ".to_string()
+            " PREFIX: Tab next · 1-9 pane · z fullscreen · [ copy · t transcript · c column · ? help ".to_string()
         } else if let Mode::Copy(c, _) = &self.mode {
             match &c.typing {
                 Some((fwd, t)) => format!(" {}{} ", if *fwd { "/" } else { "?" }, t),
                 None => " COPY  j/k move · v/V select · y copy · / search · q quit ".to_string(),
             }
+        } else if self.lopts.zoom {
+            format!(" prefix: {}  z back  ? help ", prefix_name(self.prefix))
         } else {
             format!(" prefix: {}  ? help ", prefix_name(self.prefix))
         };
@@ -454,7 +497,7 @@ impl App {
                     self.focus_pane(*id);
                 }
             }
-            KeyCode::Char('z') => self.lopts.zoom = !self.lopts.zoom,
+            KeyCode::Char('z') => self.toggle_zoom(None),
             KeyCode::Char('c') => {
                 self.lopts.column = !self.lopts.column;
                 self.column_visible.store(self.lopts.column, Ordering::SeqCst);
@@ -539,6 +582,16 @@ impl App {
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
+        if let Some(Drag::Swallow) = self.drag {
+            match m.kind {
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.drag = None;
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => self.drag = None, // the release got lost: a new gesture
+                _ => return,
+            }
+        }
         // divider drag
         if let Some(Drag::Divider) = self.drag {
             match m.kind {
@@ -555,6 +608,14 @@ impl App {
             if self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
                 self.drag = Some(Drag::Divider);
                 return;
+            }
+            if let Some((id, _, true)) = hit {
+                let on_button = self.layout.panes.iter().find(|p| p.id == id).and_then(|p| self.button_rect(p.header)).map_or(false, |b| m.column >= b.x && m.column < b.x + b.width);
+                if on_button {
+                    self.toggle_zoom(Some(id));
+                    self.drag = Some(Drag::Swallow);
+                    return;
+                }
             }
             if let Some((id, _, _)) = hit {
                 if id != self.focus {
@@ -669,6 +730,11 @@ impl App {
             UiEvent::Removed(id) => {
                 self.scroll.remove(&id);
                 self.pending.remove(&id);
+                if self.lopts.zoom && self.focus == id {
+                    // the fullscreen pane is gone: back to the split, not a silent fullscreen master
+                    self.lopts.zoom = false;
+                    self.focus = self.master;
+                }
                 true
             }
             UiEvent::Exit(id) => {
@@ -734,17 +800,17 @@ impl App {
                         self.focus_pane(p);
                     }
                 }
-                "zoom" => self.lopts.zoom = !self.lopts.zoom,
+                "zoom" => self.toggle_zoom(pane),
                 _ => {}
             },
         }
     }
 }
 
-const HELP: [&str; 17] = [
+const HELP: [&str; 18] = [
     "prefix (default Ctrl-]) then:",
     "  Tab / o     next pane          1-9   pane by number (1 = master)",
-    "  z           zoom the focused pane",
+    "  z           fullscreen the focused pane (again: back)",
     "  c           show / hide the worker column",
     "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
     "  t           transcript of the focused session (clean history)",
@@ -754,6 +820,7 @@ const HELP: [&str; 17] = [
     "  q           quit (all panes end)       ?  this help      d  detach (attach mode)",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
+    "       click [ full ] in a pane header = fullscreen ([ back ] = restore)",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
     "other keys go to the focused pane unchanged.",
     "Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.",
@@ -941,4 +1008,35 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fullscreen_button_tests {
+    use super::*;
+
+    fn h(x: u16, w: u16) -> Rect {
+        Rect { x, y: 3, width: w, height: 1 }
+    }
+
+    #[test]
+    fn button_rect_is_the_right_end_of_the_header_8_wide() {
+        let b = button_rect(h(89, 71)).unwrap();
+        assert_eq!((b.x, b.y, b.width, b.height), (89 + 71 - 8, 3, 8, 1));
+        assert_eq!(b.x + b.width, 89 + 71, "flush with the header's right edge");
+    }
+
+    #[test]
+    fn button_rect_is_hidden_when_the_header_cannot_keep_its_text_next_to_it() {
+        assert!(button_rect(h(0, BUTTON_MIN_HEADER)).is_some());
+        assert!(button_rect(h(0, BUTTON_MIN_HEADER - 1)).is_none());
+        assert!(button_rect(Rect { height: 0, ..h(0, 80) }).is_none());
+    }
+
+    #[test]
+    fn button_label_names_the_next_state_and_both_labels_are_as_wide_as_the_button() {
+        assert_eq!(button_label(false), "[ full ]");
+        assert_eq!(button_label(true), "[ back ]");
+        assert_eq!(button_label(false).len() as u16, BUTTON_W);
+        assert_eq!(button_label(true).len() as u16, BUTTON_W);
+    }
 }

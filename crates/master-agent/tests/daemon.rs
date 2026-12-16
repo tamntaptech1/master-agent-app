@@ -584,3 +584,32 @@ fn the_home_screen_runs_through_the_daemon_and_quit_ends_everything() {
     }
     assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
 }
+
+
+#[test]
+fn fullscreen_button_works_through_attach() {
+    let (w, mut win) = busy_world("fullscreen");
+    let mut c = w.ctl();
+    let ana = c.list().iter().find(|p| p["name"] == "ana").unwrap()["pane"].as_u64().unwrap();
+    let info = c.call(json!({"op": "layout", "action": "info"}));
+    let p = info["panes"].as_array().unwrap().iter().find(|p| p["pane"] == ana).unwrap();
+    let (bx, by) = (p["button"]["x"].as_u64().unwrap(), p["button"]["y"].as_u64().unwrap());
+    let split = c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"].clone();
+    win.send(format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", bx + 2, by + 1, bx + 2, by + 1).as_bytes());
+    // the daemon-side pane is as big as the content rect the window laid out for it
+    c.until("ana fullscreen in the daemon", |c| {
+        let info = c.call(json!({"op": "layout", "action": "info"}));
+        let rect = &info["panes"][0]["content"];
+        info["zoom"] == true
+            && info["panes"][0]["pane"] == ana
+            && c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"] == json!([rect["h"], rect["w"]])
+    });
+    assert_eq!(c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"], json!([38, 160]));
+    win.wait("[ back ] in the window", |t| t.contains("[ back ]") && !t.contains('│'));
+    // detach + attach: a fresh window starts split again (layout state is not persisted)
+    win.prefixed(b"d");
+    assert_eq!(win.exited(10), Some(0));
+    let win2 = w.attach(160, 40, false);
+    win2.wait("split again", |t| t.contains('│') && t.contains("[ full ]") && !t.contains("[ back ]"));
+    c.until("ana back to its split size", |c| c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"] == split);
+}
