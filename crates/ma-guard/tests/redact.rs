@@ -1,3 +1,4 @@
+// NOTE: every key, token and password in this file is a made-up fixture that only has the SHAPE of a secret (to test redaction); none is real.
 use ma_guard::redact::{excerpt, one_line, redact, redact_skill, Redacting, EVENT_TEXT_CHARS};
 use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut};
 use serde_json::{json, Value};
@@ -113,7 +114,7 @@ fn ordinary_text_is_left_alone() {
     for s in [
         "STOPPED\tapi\tdone\tmerged PR #12 and pushed branch feat/x",
         "worker api is idle; 3 items open; next: review src/lib.rs",
-        "/home/user/master-agent/.claude/worktrees/mcp-gates/crates/ma-guard/src/lib.rs",
+        "/work/master-agent/.claude/worktrees/mcp-gates/crates/ma-guard/src/lib.rs",
         "uuid 6f1c2d3e-aaaa-bbbb-cccc-1234567890ab",
     ] {
         assert_eq!(redact(s), s);

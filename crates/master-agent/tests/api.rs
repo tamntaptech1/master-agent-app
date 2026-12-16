@@ -249,7 +249,7 @@ fn vn_paste_roundtrip() {
     let mut c = h.client();
     let p = c.spawn(h.fake("w", "idle", true, &[("FAKE_WORK_S", "0.2")]));
     c.idle(p);
-    let nfc = "Xin chào, tôi là Thanh. Tiếng Việt: ươ ế ợ ñ 日本語 🙂 é à";
+    let nfc = "Xin chào, tôi là Hoang. Tiếng Việt: ươ ế ợ ñ 日本語 🙂 é à";
     let nfd = "Tie\u{302}\u{301}ng Vie\u{323}\u{302}t: e\u{301} a\u{300} u\u{31b}\u{301}o\u{31b}\u{300}";
     let multi = "line one\n  indented — dòng hai\n\nline four";
     let mut big = String::new();

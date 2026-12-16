@@ -19,6 +19,6 @@ Not ported (workflow or legacy, not the harness): plan.py's gate on `own --remov
 (tool layer), the skill's watcher, hooks check and NEXT lines. Ints above 2^64 and `-0` in JSON are not byte stable.
 
 Tests (`cargo test -p ma-notes`): the skill's Python is the oracle (`python3 -I`, clock frozen by
-`tests/support/driver.py`), skipped when `/home/user/skills/master-agent` (or `MA_SKILL_DIR`) is absent.
+`tests/support/driver.py`), skipped unless `MA_SKILL_DIR` names the skill folder of the Python predecessor.
 `tests/golden/*.json` is Python's recorded output (`MASTER_AGENT_RECORD=1` rewrites it), so the golden tests run without it.
 The real notes folder is only copied (`MA_REAL_NOTES` overrides the path), never written.

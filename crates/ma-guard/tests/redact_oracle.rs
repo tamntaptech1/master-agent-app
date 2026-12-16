@@ -1,11 +1,12 @@
 //! Differential test: the skill's own `redact` (bridge-inbox.py, run by python3) against [`ma_guard::redact::redact_skill`]
 //! on its test strings and on a few thousand generated ones. Skipped (with a note) when the skill or python3 is not there.
+// NOTE: every key, token and password in this file is a made-up fixture that only has the SHAPE of a secret (to test redaction); none is real.
 use ma_guard::redact::redact_skill;
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const SKILL: &str = "/home/user/skills/master-agent";
+const SKILL: &str = "/nonexistent/oracle-dir";
 
 const PY: &str = r#"
 import importlib.util, json, sys

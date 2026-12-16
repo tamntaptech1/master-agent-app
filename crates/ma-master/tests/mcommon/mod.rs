@@ -178,7 +178,7 @@ pub fn python() -> String {
 }
 
 pub fn oracle_dir() -> Option<PathBuf> {
-    let d = PathBuf::from(std::env::var("MA_ORACLE_DIR").unwrap_or_else(|_| "/home/user/skills/master-agent".into()));
+    let d = PathBuf::from(std::env::var("MA_ORACLE_DIR").unwrap_or_else(|_| "/nonexistent/oracle-dir".into()));
     if !d.join("bridge.py").is_file() {
         eprintln!("SKIPPED live oracle: the skill folder is absent");
         return None;

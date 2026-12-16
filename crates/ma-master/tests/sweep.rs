@@ -159,7 +159,7 @@ fn due_items_are_told_once_and_the_skills_is_due_agrees() {
 
 // -- the skill's sweep.py --fast as the oracle ------------------------------------------------------------------------------
 fn oracle() -> Option<PathBuf> {
-    let d = PathBuf::from(std::env::var("MA_ORACLE_DIR").unwrap_or_else(|_| "/home/user/skills/master-agent".into()));
+    let d = PathBuf::from(std::env::var("MA_ORACLE_DIR").unwrap_or_else(|_| "/nonexistent/oracle-dir".into()));
     d.join("sweep.py").is_file().then_some(d)
 }
 

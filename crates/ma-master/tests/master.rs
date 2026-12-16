@@ -154,6 +154,7 @@ fn memory_adds_reads_and_edits_notes_md_under_the_skills_lock() {
 fn memory_is_not_redacted_but_every_other_output_is() {
     let g = G::new();
     g.ok("master_start", json!({"title": "Probe work"}));
+    // a made-up token of the shape of a GitHub one, not a real secret
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     g.ok("items", json!({"action": "add", "text": format!("rotate {secret}")}));
     let l = g.ok("items", json!({"action": "list"}));

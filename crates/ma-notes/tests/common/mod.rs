@@ -40,7 +40,7 @@ pub fn python_unfit() -> Option<String> {
 pub fn skill_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(
         std::env::var("MA_SKILL_DIR")
-            .unwrap_or_else(|_| "/home/user/skills/master-agent".into()),
+            .unwrap_or_else(|_| "/nonexistent/oracle-dir".into()),
     );
     if !dir.join("focus.py").is_file() {
         return None;

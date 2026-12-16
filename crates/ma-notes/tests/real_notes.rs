@@ -6,7 +6,7 @@ use common::*;
 use ma_notes::pyjson;
 use std::path::{Path, PathBuf};
 
-const REAL: &str = "/home/user/projects/app/.claude/session-bridge-notes";
+const REAL: &str = "/nonexistent/session-bridge-notes";
 
 fn real() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var("MA_REAL_NOTES").unwrap_or_else(|_| REAL.into()));

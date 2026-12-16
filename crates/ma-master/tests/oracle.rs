@@ -1,6 +1,7 @@
 //! The skill's own code as the oracle (worker.py + worker_tui.py + bridge-inbox.py, run as python3 -I): the same flow through the
 //! Python backend and through the Rust tools must print the same TAG lines, and the text rules must give the same text.
 //! Skipped when the skill folder is absent (MA_ORACLE_DIR overrides where it is).
+// NOTE: every key, token and password in this file is a made-up fixture that only has the SHAPE of a secret (to test redaction); none is real.
 mod common;
 use common::*;
 use ma_master::worker_redact::redact;
@@ -13,7 +14,7 @@ use std::io::Write;
 const A: &str = "local_aaaa1111-0000-0000-0000-000000000000";
 
 fn oracle() -> Option<PathBuf> {
-    let d = PathBuf::from(std::env::var("MA_ORACLE_DIR").unwrap_or_else(|_| "/home/user/skills/master-agent".into()));
+    let d = PathBuf::from(std::env::var("MA_ORACLE_DIR").unwrap_or_else(|_| "/nonexistent/oracle-dir".into()));
     (d.join("worker.py").is_file() && d.join("worker_tui.py").is_file()).then_some(d)
 }
 
