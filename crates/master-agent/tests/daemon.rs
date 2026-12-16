@@ -127,8 +127,12 @@ impl World {
         unsafe { libc::kill(self.daemon_pid(), 0) == 0 }
     }
 
-    /// asciicast v2: a recording of what the outer terminal received during the whole test
+    /// asciicast v2: a recording of what the outer terminal received during the whole test (written only with MASTER_AGENT_RECORD=1,
+    /// so a test run does not dirty the committed docs/p5/attach-detach-reattach.cast)
     fn save_cast(&self, path: &Path, cols: u16, rows: u16, title: &str) {
+        if std::env::var("MASTER_AGENT_RECORD").as_deref() != Ok("1") {
+            return;
+        }
         let mut out = format!("{}\n", json!({"version": 2, "width": cols, "height": rows, "title": title, "env": {"TERM": "xterm-256color"}}));
         for (t, b) in self.cast.lock().unwrap().iter() {
             out.push_str(&format!("{}\n", json!([(t * 1000.0).round() / 1000.0, "o", String::from_utf8_lossy(b)])));
