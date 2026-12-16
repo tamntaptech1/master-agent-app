@@ -78,6 +78,10 @@ struct App {
     sized: std::collections::HashSet<u32>,
     drag: Option<Drag>,
     quit: bool,
+    /// leaving ends every pane (false: a detach, the daemon's panes keep running)
+    quit_all: bool,
+    /// the daemon went away, or another UI attached: why
+    lost: Option<String>,
     info: HashMap<u32, Info>,
     info_at: Instant,
     title: String,
@@ -472,7 +476,14 @@ impl App {
                     self.on_paste(t);
                 }
             }
-            KeyCode::Char('d') => self.banner("detach arrives with the daemon (phase 5): quit with prefix q"),
+            KeyCode::Char('d') => {
+                if self.m.remote().is_some() {
+                    self.quit_all = false;
+                    self.quit = true;
+                } else {
+                    self.banner("detach needs the daemon: start with master-agent attach");
+                }
+            }
             KeyCode::Char('q') => self.mode = Mode::Quit,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => {
@@ -666,6 +677,12 @@ impl App {
                 }
                 true
             }
+            UiEvent::Detached(why) => {
+                self.lost = Some(why);
+                self.quit = true;
+                self.quit_all = false;
+                true
+            }
             UiEvent::Notify { text, .. } => {
                 let _ = self.out.write_all(b"\x07");
                 self.banner(text);
@@ -734,7 +751,7 @@ const HELP: [&str; 17] = [
     "  ]           send the prefix key itself to the pane",
     "  p           paste the in-app register (last copy)",
     "  r           restart the master pane when it has ended",
-    "  q           quit (all panes end)       ?  this help",
+    "  q           quit (all panes end)       ?  this help      d  detach (attach mode)",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
@@ -840,6 +857,8 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         sized: Default::default(),
         drag: None,
         quit: false,
+        quit_all: true,
+        lost: None,
         info: HashMap::new(),
         info_at: Instant::now() - Duration::from_secs(10),
         title: String::new(),
@@ -905,6 +924,16 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             last_draw = Instant::now();
             dirty = false;
         }
+    }
+    if let Some(remote) = m.remote() {
+        // attached to a daemon: leaving is a detach; only quit (prefix q, y) ends the daemon and its panes
+        if app.quit && app.quit_all && app.lost.is_none() {
+            remote.shutdown();
+        }
+        return match app.lost.take() {
+            Some(why) => Err(anyhow::anyhow!("{why}")),
+            None => Ok(()),
+        };
     }
     // quit: every pane gets SIGTERM at once (claude exits cleanly), then the process ends
     let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();

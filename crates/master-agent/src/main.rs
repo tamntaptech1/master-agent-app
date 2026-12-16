@@ -32,6 +32,7 @@ struct Cli {
 enum Cmd {
     /// Run the core and the control socket without a UI (tests, CI)
     Serve {
+        /// no master pane, no daemon files: for tests and CI
         #[arg(long)]
         headless: bool,
         #[arg(long)]
@@ -39,6 +40,19 @@ enum Cmd {
         /// write {"sock","token","pid"} here (mode 0600)
         #[arg(long)]
         state_file: Option<PathBuf>,
+        /// the master pane's command (default: the claude prompt); everything after --
+        #[arg(last = true)]
+        claude: Vec<String>,
+    },
+    /// Open the window on the daemon (started if it is not running): detach with prefix d, the panes keep running
+    Attach {
+        #[arg(long, env = "MASTER_AGENT_PREFIX", default_value = "ctrl-]")]
+        prefix: String,
+        #[arg(long, default_value_t = 55)]
+        master_pct: u16,
+        /// only used when this call starts the daemon: the master pane's command
+        #[arg(last = true)]
+        claude: Vec<String>,
     },
     /// Run by claude's hooks: forward the event (stdin JSON) to the pane's master-agent; never fails
     Hook { event: String },
@@ -147,12 +161,14 @@ fn ctl(raw: String, sock: Option<PathBuf>) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Some(Cmd::Serve { headless, sock, state_file }) => {
-            if !headless {
-                bail!("serve without --headless arrives with the daemon (phase 5)");
+        Some(Cmd::Serve { headless, sock, state_file, claude }) => {
+            if headless {
+                serve(sock, state_file)
+            } else {
+                daemon(claude)
             }
-            serve(sock, state_file)
         }
+        Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude),
         Some(Cmd::Hook { event }) => {
             hook(event);
             Ok(())
@@ -222,6 +238,31 @@ exec "$real" "$@"
     Ok(())
 }
 
+/// Spawn the master pane: `-- <cmd>` as given, or the prompt that asks for the claude command. Returns the pane id and the shim dir (to remove at the end).
+fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], size: (u16, u16)) -> Result<(u32, Option<PathBuf>, bool)> {
+    let ask = claude.is_empty();
+    let mut argv = if ask { default_master_argv(&m.cfg.exe) } else { claude.to_vec() };
+    // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
+    let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
+    if is_claude && !argv.iter().any(|a| a == "--settings") {
+        argv.insert(1, m.hook_settings());
+        argv.insert(1, "--settings".into());
+    }
+    let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    env.insert("MASTER_AGENT_TOKEN".into(), token.to_string());
+    let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
+    if ask {
+        make_shim(&shim)?;
+        env.insert("PATH".into(), format!("{}:{}", shim.display(), env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into())));
+        env.insert("MASTER_AGENT_SETTINGS".into(), m.hook_settings());
+    }
+    let cwd = std::env::current_dir()?.display().to_string();
+    let pane = m
+        .spawn(ma_proto::SpawnReq { name: "master".into(), argv, cwd, env, rows: Some(size.0), cols: Some(size.1), on_exit: None })
+        .map_err(|e| anyhow::anyhow!("cannot start the master: {}", e.msg))?;
+    Ok((pane.id, ask.then_some(shim), ask))
+}
+
 fn ui(cli: Cli) -> Result<()> {
     let caps = match ma_ui::caps::from_env() {
         Ok(c) => c,
@@ -232,34 +273,113 @@ fn ui(cli: Cli) -> Result<()> {
     };
     let prefix = parse_prefix(&cli.prefix)?;
     let (m, sock, token) = boot(None, &cli.state_file, caps.depth == ma_ui::caps::Depth::True)?;
-    let ask = cli.claude.is_empty();
-    let mut argv = if ask { default_master_argv(&m.cfg.exe) } else { cli.claude.clone() };
-    // hooks tell the window exactly when the master works / waits (and give the transcript overlay its file)
-    let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
-    if is_claude && !argv.iter().any(|a| a == "--settings") {
-        argv.insert(1, m.hook_settings());
-        argv.insert(1, "--settings".into());
-    }
-    let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
-    env.insert("MASTER_AGENT_TOKEN".into(), token);
-    let shim = server::socket_dir().join(format!("shim-{}", std::process::id()));
-    if ask {
-        make_shim(&shim)?;
-        env.insert("PATH".into(), format!("{}:{}", shim.display(), env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into())));
-        env.insert("MASTER_AGENT_SETTINGS".into(), m.hook_settings());
-    }
-    let (rows, cols) = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
-    let cwd = std::env::current_dir()?.display().to_string();
-    let pane = m
-        .spawn(ma_proto::SpawnReq { name: "master".into(), argv, cwd, env, rows: Some(rows), cols: Some(cols), on_exit: None })
-        .map_err(|e| anyhow::anyhow!("cannot start the master: {}", e.msg))?;
-    let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master: pane.id, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask });
+    let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
+    let (master, shim, ask) = spawn_master(&m, &token, &cli.claude, size)?;
+    let r = ma_ui::run(m, ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask });
     let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_dir_all(&shim);
+    if let Some(s) = shim {
+        let _ = std::fs::remove_dir_all(s);
+    }
     if let Some(f) = &cli.state_file {
         let _ = std::fs::remove_file(f);
     }
     r
+}
+
+// ---- the daemon: panes live here, the window is a client ---------------------------------------------------------
+
+fn daemon_files() -> (PathBuf, PathBuf) {
+    let d = server::socket_dir();
+    (d.join("daemon.sock"), d.join("daemon.json"))
+}
+
+fn daemon(claude: Vec<String>) -> Result<()> {
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN); // a closed window or a dropped ssh must not end the panes
+        libc::signal(libc::SIGTERM, on_term as *const () as usize);
+        libc::signal(libc::SIGINT, on_term as *const () as usize);
+    }
+    let (sock, state) = daemon_files();
+    let truecolor = std::env::var("MASTER_AGENT_TRUECOLOR").map_or(true, |v| v != "0");
+    let (m, sock, token) = boot(Some(sock), &Some(state.clone()), truecolor)?;
+    let (master, shim, ask) = spawn_master(&m, &token, &claude, (40, 120))?;
+    m.master.store(master, Ordering::SeqCst);
+    m.ask_master.store(ask, Ordering::SeqCst);
+    m.spawn_state_ticker();
+    while !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    m.shutdown.store(true, Ordering::SeqCst);
+    // every pane gets SIGTERM at once (claude exits cleanly), then the daemon ends
+    let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&state);
+    if let Some(s) = shim {
+        let _ = std::fs::remove_dir_all(s);
+    }
+    Ok(())
+}
+
+/// The daemon's socket and token if one answers; otherwise start one (detached, its own session) and wait for it.
+fn ensure_daemon(claude: &[String], truecolor: bool) -> Result<(PathBuf, String)> {
+    let (_, state) = daemon_files();
+    let alive = |state: &std::path::Path| -> Option<(PathBuf, String)> {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(state).ok()?).ok()?;
+        let (sock, token) = (PathBuf::from(v["sock"].as_str()?), v["token"].as_str()?.to_string());
+        let mut s = UnixStream::connect(&sock).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": ma_proto::PROTO, "token": token})).ok()?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).ok()?;
+        (serde_json::from_str::<Value>(&line).ok()?["ok"] == true).then_some((sock, token))
+    };
+    if let Some(d) = alive(&state) {
+        return Ok(d);
+    }
+    let dir = server::socket_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("daemon.log"))?;
+    let mut c = std::process::Command::new(std::env::current_exe()?);
+    c.arg("serve");
+    if !claude.is_empty() {
+        c.arg("--").args(claude);
+    }
+    c.env("MASTER_AGENT_TRUECOLOR", if truecolor { "1" } else { "0" });
+    c.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut c, || {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    c.spawn().context("cannot start the daemon")?;
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < end {
+        if let Some(d) = alive(&state) {
+            return Ok(d);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    bail!("the daemon did not come up (see {})", dir.join("daemon.log").display())
+}
+
+fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()> {
+    let caps = match ma_ui::caps::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR {e}");
+            std::process::exit(2);
+        }
+    };
+    let prefix = parse_prefix(&prefix)?;
+    let truecolor = caps.depth == ma_ui::caps::Depth::True;
+    let (sock, token) = ensure_daemon(&claude, truecolor)?;
+    let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ma_ui::run(a.manager, ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master })
 }
 
 #[cfg(test)]

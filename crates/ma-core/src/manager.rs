@@ -1,11 +1,13 @@
 use crate::config::Config;
 use crate::pane::{ApiErr, Pane};
+use crate::pane::Snap;
 use crate::screen::ScreenEvent;
+use crate::tap::{Frame, Remote, Tap};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use ma_proto::{code, SpawnReq};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What the UI (or any in-process client) hears about; the headless server drops them.
@@ -17,6 +19,8 @@ pub enum UiEvent {
     Removed(u32),
     Screen(u32, ScreenEvent),
     Notify { pane: Option<u32>, text: String, level: String },
+    /// UI side of an attach: the daemon is gone, or another UI took over (the reason)
+    Detached(String),
 }
 
 pub type LayoutFn = Box<dyn Fn(&str, Option<u32>) -> Result<Value, String> + Send + Sync>;
@@ -29,10 +33,32 @@ pub struct Manager {
     rx: Mutex<Option<Receiver<UiEvent>>>,
     sent: Mutex<HashMap<(u32, String), Arc<Mutex<Option<Value>>>>>,
     pub layout: Mutex<Option<LayoutFn>>,
+    /// daemon: the attached UI's queue
+    attach: Mutex<Option<Arc<Tap>>>,
+    /// daemon: layout requests waiting for the attached UI's answer
+    pending_layout: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
+    next_rid: AtomicU64,
+    /// daemon: the pane the UI treats as the master
+    pub master: AtomicU32,
+    /// daemon: the master pane starts at the "type the claude command" prompt (the UI labels it "no claude" until claude shows)
+    pub ask_master: AtomicBool,
+    /// daemon: a client asked to end the daemon
+    pub shutdown: AtomicBool,
+    /// UI side: this manager mirrors a daemon
+    remote: Option<Arc<dyn Remote>>,
 }
 
 impl Manager {
     pub fn new(cfg: Config) -> Arc<Manager> {
+        Manager::build(cfg, None)
+    }
+
+    /// The UI side of a daemon: panes are added by the attach stream, keys and resizes go to `remote`.
+    pub fn new_mirror(cfg: Config, remote: Arc<dyn Remote>) -> Arc<Manager> {
+        Manager::build(cfg, Some(remote))
+    }
+
+    fn build(cfg: Config, remote: Option<Arc<dyn Remote>>) -> Arc<Manager> {
         let (tx, rx) = bounded(4096);
         Arc::new(Manager {
             cfg: Arc::new(cfg),
@@ -42,7 +68,105 @@ impl Manager {
             rx: Mutex::new(Some(rx)),
             sent: Mutex::new(HashMap::new()),
             layout: Mutex::new(None),
+            attach: Mutex::new(None),
+            pending_layout: Mutex::new(HashMap::new()),
+            next_rid: AtomicU64::new(1),
+            master: AtomicU32::new(0),
+            ask_master: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            remote,
         })
+    }
+
+    pub fn remote(&self) -> Option<&Arc<dyn Remote>> {
+        self.remote.as_ref()
+    }
+
+    pub fn event_sender(&self) -> Sender<UiEvent> {
+        self.tx.clone()
+    }
+
+    pub fn mirror_add(&self, pane: Arc<Pane>) {
+        self.panes.lock().unwrap().insert(pane.id, pane.clone());
+        let _ = self.tx.try_send(UiEvent::Added(pane.id));
+    }
+
+    pub fn mirror_remove(&self, id: u32) {
+        self.panes.lock().unwrap().remove(&id);
+        let _ = self.tx.try_send(UiEvent::Removed(id));
+    }
+
+    // ---- daemon: the attached UI ---------------------------------------------------------------------------------
+
+    /// Daemon: a UI takes over. Every pane's snapshot and its tap are taken together; a UI that was attached is told and cut off.
+    pub fn attach(&self, tap: Arc<Tap>) -> Vec<(Snap, Value)> {
+        let panes = self.panes.lock().unwrap();
+        let mut slot = self.attach.lock().unwrap();
+        if let Some(old) = slot.replace(tap.clone()) {
+            old.send(Frame::Json(json!({"ev": "bye", "reason": "another master-agent attach took over"})));
+            old.cut();
+        }
+        panes.values().map(|p| (p.attach(tap.clone()), p.state())).collect()
+    }
+
+    /// Daemon: the UI went away (only if it is still the attached one); the panes keep running.
+    pub fn detach(&self, tap: &Arc<Tap>) {
+        let panes = self.panes.lock().unwrap();
+        let mut slot = self.attach.lock().unwrap();
+        if slot.as_ref().map_or(false, |t| Arc::ptr_eq(t, tap)) {
+            *slot = None;
+            for p in panes.values() {
+                p.untap();
+            }
+        }
+    }
+
+    pub fn broadcast(&self, v: Value) {
+        if let Some(t) = self.attach.lock().unwrap().clone() {
+            t.send(Frame::Json(v));
+        }
+    }
+
+    pub fn attached(&self) -> bool {
+        self.attach.lock().unwrap().is_some()
+    }
+
+    /// Daemon: send the panes' state to the attached UI every now and then (headers, status).
+    pub fn spawn_state_ticker(self: &Arc<Self>) {
+        let m = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if m.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if m.attached() {
+                let states: Vec<Value> = m.panes().iter().map(|p| p.state()).collect();
+                m.broadcast(json!({"ev": "state", "panes": states}));
+            }
+        });
+    }
+
+    /// A layout action for the UI that is attached to this daemon: it runs there, the answer comes back as a layout_reply.
+    pub fn remote_layout(&self, action: &str, pane: Option<u32>) -> Result<Value, String> {
+        let tap = self.attach.lock().unwrap().clone().ok_or("no UI attached: layout is not available")?;
+        let rid = self.next_rid.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = bounded(1);
+        self.pending_layout.lock().unwrap().insert(rid, tx);
+        tap.send(Frame::Json(json!({"ev": "layout", "rid": rid, "action": action, "pane": pane})));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(3)).map_err(|_| "the attached UI did not answer".to_string());
+        self.pending_layout.lock().unwrap().remove(&rid);
+        r?
+    }
+
+    pub fn layout_reply(&self, rid: u64, r: Result<Value, String>) {
+        if let Some(tx) = self.pending_layout.lock().unwrap().get(&rid) {
+            let _ = tx.try_send(r);
+        }
+    }
+
+    pub fn notify(&self, pane: Option<u32>, text: String, level: String) {
+        self.broadcast(json!({"ev": "notify", "pane": pane, "text": text, "level": level}));
+        let _ = self.tx.try_send(UiEvent::Notify { pane, text, level });
     }
 
     /// The single event stream for the UI; None after the first call.
@@ -64,14 +188,22 @@ impl Manager {
 
     pub fn spawn(&self, spec: SpawnReq) -> Result<Arc<Pane>, ApiErr> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let pane = Pane::new(id, spec, self.cfg.clone(), self.tx.clone())?;
-        self.panes.lock().unwrap().insert(id, pane.clone());
+        // the panes lock is held across the start so an attach cannot slip in between the tap and the insert
+        let mut panes = self.panes.lock().unwrap();
+        let tap = self.attach.lock().unwrap().clone();
+        let pane = Pane::new(id, spec, self.cfg.clone(), self.tx.clone(), tap)?;
+        panes.insert(id, pane.clone());
+        drop(panes);
         let _ = self.tx.try_send(UiEvent::Added(id));
         Ok(pane)
     }
 
     pub fn respawn(&self, id: u32, argv: Vec<String>, env: Option<BTreeMap<String, String>>, cwd: Option<String>) -> Result<Arc<Pane>, ApiErr> {
         let pane = self.pane(id)?;
+        if let Some(r) = &self.remote {
+            r.respawn(id, argv);
+            return Ok(pane);
+        }
         let mut spec = pane.st.lock().unwrap().spec.clone();
         spec.argv = argv;
         if let Some(e) = env {
@@ -92,6 +224,7 @@ impl Manager {
         pane.kill(drop_hold);
         if remove {
             self.panes.lock().unwrap().remove(&id);
+            self.broadcast(json!({"ev": "removed", "pane": id}));
             let _ = self.tx.try_send(UiEvent::Removed(id));
         }
         Ok(())

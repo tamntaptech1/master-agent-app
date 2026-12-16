@@ -22,7 +22,7 @@ expression: snap(&o)
                                 ]           send the prefix key itself to the pane
                                 p           paste the in-app register (last copy)
                                 r           restart the master pane when it has ended
-                                q           quit (all panes end)       ?  this help
+                                q           quit (all panes end)       ?  this help      d  detach (attach mode)
 
                               mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies
                                      drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection

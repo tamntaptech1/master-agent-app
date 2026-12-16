@@ -1,6 +1,7 @@
 use crate::config::{is_terminal_identity, Config};
 use crate::detect::{self, Inputs, S1};
 use crate::pty::{self, PtyCtl};
+use crate::tap::{Frame, Remote, Tap};
 use crate::screen::{text_with_scrollback, Screen, ScreenEvent, Vt100Screen};
 use crate::UiEvent;
 use crossbeam_channel::Sender;
@@ -56,6 +57,17 @@ pub struct Pane {
     input: Mutex<InputState>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     ctl: Mutex<Option<Box<dyn PtyCtl>>>,
+    /// daemon side: the attached UI's queue (lock order: st, then tap)
+    tap: Mutex<Option<Arc<Tap>>>,
+    /// UI side: this pane lives in a daemon; keys and resizes go there, the screen is fed from its stream
+    remote: Option<Arc<dyn Remote>>,
+    cached: Mutex<Value>,
+}
+
+/// What an attach needs of one pane.
+pub struct Snap {
+    pub info: Value,
+    pub ansi: Vec<u8>,
 }
 
 fn child_env(cfg: &Config, spec: &SpawnReq, id: u32) -> std::collections::BTreeMap<String, String> {
@@ -73,9 +85,26 @@ fn child_env(cfg: &Config, spec: &SpawnReq, id: u32) -> std::collections::BTreeM
 }
 
 impl Pane {
-    pub fn new(id: u32, spec: SpawnReq, cfg: Arc<Config>, tx: Sender<UiEvent>) -> Result<Arc<Pane>, ApiErr> {
+    pub fn new(id: u32, spec: SpawnReq, cfg: Arc<Config>, tx: Sender<UiEvent>, tap: Option<Arc<Tap>>) -> Result<Arc<Pane>, ApiErr> {
+        let pane = Pane::build(id, spec.clone(), cfg, tx, tap, None);
+        if let Some(t) = pane.tap.lock().unwrap().as_ref() {
+            let mut info = pane.info();
+            info["ev"] = "added".into();
+            t.send(Frame::Json(info));
+        }
+        pane.start(spec)?;
+        Ok(pane)
+    }
+
+    /// The UI's copy of a daemon pane: no child, its screen starts from the snapshot.
+    pub fn mirror(id: u32, name: &str, argv: Vec<String>, rows: u16, cols: u16, remote: Arc<dyn Remote>, cfg: Arc<Config>, tx: Sender<UiEvent>) -> Arc<Pane> {
+        let spec = SpawnReq { name: name.to_string(), argv, rows: Some(rows), cols: Some(cols), ..SpawnReq::default() };
+        Pane::build(id, spec, cfg, tx, None, Some(remote))
+    }
+
+    fn build(id: u32, spec: SpawnReq, cfg: Arc<Config>, tx: Sender<UiEvent>, tap: Option<Arc<Tap>>, remote: Option<Arc<dyn Remote>>) -> Arc<Pane> {
         let (rows, cols) = (spec.rows.unwrap_or(cfg.default_size.0), spec.cols.unwrap_or(cfg.default_size.1));
-        let pane = Arc::new(Pane {
+        Arc::new(Pane {
             id,
             name: spec.name.clone(),
             cfg: cfg.clone(),
@@ -100,9 +129,81 @@ impl Pane {
             input: Mutex::new(InputState { sending: false, pending: vec![] }),
             writer: Mutex::new(None),
             ctl: Mutex::new(None),
-        });
-        pane.start(spec)?;
-        Ok(pane)
+            tap: Mutex::new(tap),
+            remote,
+            cached: Mutex::new(json!({})),
+        })
+    }
+
+    pub fn info(&self) -> Value {
+        let st = self.st.lock().unwrap();
+        let (rows, cols) = st.screen.size();
+        json!({"pane": self.id, "name": self.name, "argv": st.spec.argv, "rows": rows, "cols": cols})
+    }
+
+    /// Daemon: hand this pane to an attached UI. The snapshot and the tap are taken under one lock, so no byte is lost or doubled.
+    pub fn attach(&self, tap: Arc<Tap>) -> Snap {
+        let mut st = self.st.lock().unwrap();
+        let (rows, cols) = st.screen.size();
+        let mut ansi = st.screen.scrollback_ansi();
+        ansi.extend(st.screen.state_ansi());
+        let info = json!({"pane": self.id, "name": self.name, "argv": st.spec.argv, "rows": rows, "cols": cols});
+        *self.tap.lock().unwrap() = Some(tap);
+        Snap { info, ansi }
+    }
+
+    pub fn untap(&self) {
+        *self.tap.lock().unwrap() = None;
+    }
+
+    // ---- UI side (mirror) --------------------------------------------------------------------------------------
+
+    pub fn is_mirror(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Bytes from the daemon: the screen only (the daemon answers the child's terminal queries).
+    pub fn feed(&self, bytes: &[u8]) {
+        let events = {
+            let mut st = self.st.lock().unwrap();
+            st.screen.process(bytes);
+            st.last_output = Instant::now();
+            let events = st.screen.take_events();
+            for e in &events {
+                match e {
+                    ScreenEvent::Title(t) => st.title = t.clone(),
+                    ScreenEvent::Bell => st.bell = true,
+                    _ => {}
+                }
+            }
+            events
+        };
+        for e in events {
+            let _ = self.tx.try_send(UiEvent::Screen(self.id, e));
+        }
+        let _ = self.tx.try_send(UiEvent::Dirty(self.id));
+    }
+
+    /// The daemon restarted the child: a fresh screen.
+    pub fn reset_screen(&self, rows: u16, cols: u16) {
+        self.st.lock().unwrap().screen = Box::new(Vt100Screen::new(rows, cols, self.cfg.scrollback));
+        let _ = self.tx.try_send(UiEvent::Dirty(self.id));
+    }
+
+    /// The daemon's state() of this pane (what the header shows).
+    pub fn apply_state(&self, v: &Value) {
+        {
+            let mut st = self.st.lock().unwrap();
+            if let Ok(p) = serde_json::from_value::<Proc>(v["proc"].clone()) {
+                st.proc = p;
+            }
+            st.exit_status = v["exit_status"].as_i64().map(|x| x as i32);
+            st.pid = v["pid"].as_u64().unwrap_or(0) as u32;
+            st.s1.transcript = v["transcript"].as_str().map(String::from);
+            st.s1.session_id = v["session_id"].as_str().map(String::from);
+        }
+        *self.cached.lock().unwrap() = v.clone();
+        let _ = self.tx.try_send(UiEvent::Dirty(self.id));
     }
 
     /// (Re)start the child in this pane: fresh screen, fresh signals.
@@ -127,6 +228,9 @@ impl Pane {
             st.carry.clear();
             st.stopped = false;
             st.ui_last = (Ui::Starting, Instant::now());
+        }
+        if let Some(t) = self.tap.lock().unwrap().as_ref() {
+            t.send(Frame::Json(json!({"ev": "reset", "pane": self.id, "rows": rows, "cols": cols})));
         }
         *self.writer.lock().unwrap() = Some(sp.writer);
         *self.ctl.lock().unwrap() = Some(sp.ctl);
@@ -194,6 +298,12 @@ impl Pane {
                     _ => {}
                 }
             }
+            let mut tap = self.tap.lock().unwrap();
+            if let Some(t) = tap.as_ref() {
+                if !t.send(Frame::Out(self.id, data.to_vec())) {
+                    *tap = None;
+                }
+            }
         }
         for r in replies {
             self.write_internal(&r);
@@ -215,6 +325,9 @@ impl Pane {
             st.exit_status = Some(status);
             (st.spec.on_exit.clone(), st.stopped, st.spec.name.clone())
         };
+        if let Some(t) = self.tap.lock().unwrap().as_ref() {
+            t.send(Frame::Json(json!({"ev": "exit", "pane": self.id, "status": status})));
+        }
         let _ = self.tx.try_send(UiEvent::Exit(self.id));
         let _ = self.tx.try_send(UiEvent::Dirty(self.id));
         if let (Some(argv), false) = (on_exit, stopped) {
@@ -247,6 +360,10 @@ impl Pane {
 
     /// Bytes from the user's keyboard, or a reply to a terminal query: held while a send is in flight, then replayed.
     pub fn write_internal(&self, bytes: &[u8]) {
+        if let Some(r) = &self.remote {
+            r.input(self.id, bytes);
+            return;
+        }
         let mut i = self.input.lock().unwrap();
         if i.sending {
             i.pending.extend_from_slice(bytes);
@@ -276,6 +393,9 @@ impl Pane {
             }
             st.screen.set_size(rows, cols);
         }
+        if let Some(r) = &self.remote {
+            r.resize(self.id, rows, cols);
+        }
         if let Some(c) = self.ctl.lock().unwrap().as_ref() {
             c.resize(rows, cols);
         }
@@ -286,6 +406,9 @@ impl Pane {
 
     /// proc, ui and the raw signals.
     pub fn state(&self) -> Value {
+        if self.remote.is_some() {
+            return self.cached.lock().unwrap().clone();
+        }
         let mut st = self.st.lock().unwrap();
         let rows = st.screen.rows();
         let draft = detect::draft_shown(&*st.screen);
@@ -303,7 +426,7 @@ impl Pane {
             st.ui_last = (v.ui, Instant::now());
         }
         json!({
-            "pane": self.id, "name": self.name, "proc": st.proc, "ui": v.ui,
+            "pane": self.id, "name": self.name, "proc": st.proc, "ui": v.ui, "size": [st.screen.size().0, st.screen.size().1],
             "since_ms": st.ui_last.1.elapsed().as_millis() as u64,
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
@@ -427,6 +550,9 @@ impl Pane {
     /// SIGTERM (P0: claude exits cleanly on it; a hard kill of a fresh claude counts as a fullscreen-renderer strike),
     /// SIGKILL after the grace.
     pub fn kill(&self, drop_hold: bool) {
+        if self.remote.is_some() {
+            return; // the daemon owns the child; ending it is the daemon's shutdown
+        }
         {
             let mut st = self.st.lock().unwrap();
             st.stopped = true;

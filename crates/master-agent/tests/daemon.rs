@@ -1,0 +1,519 @@
+//! P5: the daemon owns the panes, `master-agent attach` is a window on it. Every test drives the real binaries: a daemon process, and a
+//! UI process inside its own PTY (whose output feeds a vt100 "outer terminal" the test reads).
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::num::NonZeroU16;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
+const PREFIX: &[u8] = b"\x1d";
+
+fn fake_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake_claude.py").canonicalize().unwrap()
+}
+
+fn nz(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap()
+}
+
+/// One test's world: a private socket dir (MASTER_AGENT_DIR), so nothing touches a real daemon.
+struct World {
+    dir: PathBuf,
+    wrapper: PathBuf,
+    cast: Arc<Mutex<Vec<(f64, Vec<u8>)>>>,
+    t0: Instant,
+}
+
+impl World {
+    fn new(name: &str) -> World {
+        let dir = PathBuf::from(format!("/tmp/ma-d-{name}"));
+        // a leftover daemon of an earlier run of this test would answer instead of a fresh one
+        if let Ok(s) = std::fs::read_to_string(dir.join("daemon.json")) {
+            if let Some(pid) = serde_json::from_str::<Value>(&s).ok().and_then(|v| v["pid"].as_i64()) {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("claude");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
+        std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        World { dir, wrapper, cast: Arc::new(Mutex::new(vec![])), t0: Instant::now() }
+    }
+
+    fn base_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+            ("HOME".into(), std::env::var("HOME").unwrap()),
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("MASTER_AGENT_DIR".into(), self.dir.display().to_string()),
+            ("FAKE_LOG".into(), self.dir.join("master.log").display().to_string()),
+            ("FAKE_RAW".into(), self.dir.join("master.raw").display().to_string()),
+            ("FAKE_HOOKS".into(), "1".into()),
+        ]
+    }
+
+    /// a UI process in its own PTY: `master-agent attach [-- wrapper]`
+    fn attach(&self, cols: u16, rows: u16, with_master_cmd: bool) -> Win {
+        let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut cmd = CommandBuilder::new(BIN);
+        cmd.arg("attach");
+        if with_master_cmd {
+            cmd.args(["--", self.wrapper.to_str().unwrap()]);
+        }
+        cmd.cwd(&self.dir);
+        cmd.env_clear();
+        for (k, v) in self.base_env() {
+            cmd.env(k, v);
+        }
+        let child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let term = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)));
+        let t2 = term.clone();
+        let (cast, t0) = (self.cast.clone(), self.t0);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                cast.lock().unwrap().push((t0.elapsed().as_secs_f64(), buf[..n].to_vec()));
+                t2.lock().unwrap().process(&buf[..n]);
+            }
+        });
+        let writer = pty.master.take_writer().unwrap();
+        Win { master: Some(pty.master), writer: Some(writer), term, child }
+    }
+
+    fn state(&self) -> Value {
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(self.dir.join("daemon.json")) {
+                if let Ok(v) = serde_json::from_str(&s) {
+                    return v;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no daemon.json in {}", self.dir.display());
+    }
+
+    fn ctl(&self) -> Ctl {
+        let st = self.state();
+        let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
+        let mut c = Ctl { r: BufReader::new(s.try_clone().unwrap()), w: s, hook_settings: String::new(), dir: self.dir.clone() };
+        let r = c.call(json!({"op": "hello", "proto": 1, "token": st["token"]}));
+        assert_eq!(r["ok"], true, "{r}");
+        c.hook_settings = r["hook_settings"].as_str().unwrap().to_string();
+        c
+    }
+
+    fn daemon_pid(&self) -> i32 {
+        self.state()["pid"].as_i64().unwrap() as i32
+    }
+
+    /// the daemon's pid, or None when it is gone
+    fn daemon_alive(&self) -> bool {
+        unsafe { libc::kill(self.daemon_pid(), 0) == 0 }
+    }
+
+    /// asciicast v2: a recording of what the outer terminal received during the whole test
+    fn save_cast(&self, path: &Path, cols: u16, rows: u16, title: &str) {
+        let mut out = format!("{}\n", json!({"version": 2, "width": cols, "height": rows, "title": title, "env": {"TERM": "xterm-256color"}}));
+        for (t, b) in self.cast.lock().unwrap().iter() {
+            out.push_str(&format!("{}\n", json!([(t * 1000.0).round() / 1000.0, "o", String::from_utf8_lossy(b)])));
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // end the daemon (its panes die with it), then the files
+        if let Ok(s) = std::fs::read_to_string(self.dir.join("daemon.json")) {
+            if let Some(pid) = serde_json::from_str::<Value>(&s).ok().and_then(|v| v["pid"].as_i64()) {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                std::thread::sleep(Duration::from_millis(300));
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Win {
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    term: Arc<Mutex<vt100::Parser>>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+impl Win {
+    fn text(&self) -> String {
+        self.term.lock().unwrap().screen().contents()
+    }
+
+    fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let t = self.text();
+            if pred(&t) {
+                return t;
+            }
+            if Instant::now() > end {
+                panic!("timeout waiting for {what}; outer screen:\n{t}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_for(&self, needle: &str) -> String {
+        self.wait(&format!("{needle:?}"), |t| t.contains(needle))
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        let w = self.writer.as_mut().expect("the pty is closed");
+        w.write_all(bytes).unwrap();
+        w.flush().unwrap();
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        self.master.as_ref().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+        self.term.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
+    }
+
+    fn exited(&mut self, secs: u64) -> Option<u32> {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if let Ok(Some(st)) = self.child.try_wait() {
+                return Some(st.exit_code());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// prefix, then the key, as one write (the window reads them together)
+    fn prefixed(&mut self, key: &[u8]) {
+        self.send(PREFIX);
+        std::thread::sleep(Duration::from_millis(100));
+        self.send(key);
+    }
+
+    /// the terminal goes away without a word, like a dropped ssh: the kernel hangs the session up (SIGHUP to the window
+    /// process; the reader thread of this harness holds a dup of the pty master, so closing it would not do that here)
+    fn hang_up(&mut self) {
+        if let Some(pid) = self.child.process_id() {
+            unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+        }
+    }
+}
+
+impl Drop for Win {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+struct Ctl {
+    r: BufReader<UnixStream>,
+    w: UnixStream,
+    hook_settings: String,
+    dir: PathBuf,
+}
+
+impl Ctl {
+    fn call(&mut self, mut req: Value) -> Value {
+        req["id"] = json!(1);
+        writeln!(self.w, "{req}").unwrap();
+        let mut line = String::new();
+        self.r.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn worker(&mut self, name: &str, mode: &str) -> u64 {
+        let env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap(), "FAKE_MODE": mode,
+            "FAKE_LOG": self.dir.join(format!("{name}.log")), "FAKE_RAW": self.dir.join(format!("{name}.raw")), "FAKE_HOOKS": "1"});
+        let r = self.call(json!({"op": "spawn", "name": name, "cwd": self.dir, "env": env,
+            "argv": ["python3", "-I", fake_path(), "--settings", self.hook_settings]}));
+        assert_eq!(r["ok"], true, "{r}");
+        r["pane"].as_u64().unwrap()
+    }
+
+    fn log_pane(&mut self) -> u64 {
+        let r = self.call(json!({"op": "spawn", "name": "log", "cwd": self.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "seq 1 300; sleep 120"]}));
+        assert_eq!(r["ok"], true, "{r}");
+        r["pane"].as_u64().unwrap()
+    }
+
+    fn state(&mut self, pane: u64) -> Value {
+        self.call(json!({"op": "state", "pane": pane}))
+    }
+
+    fn list(&mut self) -> Vec<Value> {
+        self.call(json!({"op": "list"}))["panes"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn until(&mut self, what: &str, pred: impl Fn(&mut Ctl) -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !pred(self) {
+            assert!(Instant::now() < end, "timeout waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Make a snapshot independent of timing: "idle 12s" -> "idle Ns", keeping the width.
+fn norm(t: &str) -> String {
+    let chars: Vec<char> = t.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() && (i == 0 || chars[i - 1] == ' ') {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], 's' | 'm' | 'h') && (j + 1 == chars.len() || !chars[j + 1].is_alphanumeric()) {
+                out.push('N');
+                out.push(chars[j]);
+                out.extend(std::iter::repeat(' ').take(j - i - 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn raw(w: &World, name: &str) -> Vec<u8> {
+    std::fs::read(w.dir.join(format!("{name}.raw"))).unwrap_or_default()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A window with a master (fake claude), a worker and a log pane with scrollback, attached.
+fn busy_world(name: &str) -> (World, Win) {
+    let w = World::new(name);
+    let win = w.attach(160, 40, true); // starts the daemon: the master is the fake claude
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    c.worker("ana", "idle");
+    c.log_pane();
+    win.wait("three panes", |t| t.contains("ana") && t.contains("300"));
+    (w, win)
+}
+
+#[test]
+fn attach_starts_the_daemon_and_detach_leaves_it_running() {
+    let w = World::new("autostart");
+    assert!(!w.dir.join("daemon.json").exists());
+    let mut win = w.attach(140, 36, true);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let panes = c.list();
+    assert_eq!(panes.len(), 1, "{panes:?}");
+    assert_eq!(panes[0]["name"], "master");
+    // keys typed in the window reach the master pane in the daemon
+    win.send(b"x1 y2");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !contains(&raw(&w, "master"), b"x1 y2") && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(contains(&raw(&w, "master"), b"x1 y2"), "typed keys reached the pane through the daemon");
+    let pid = w.daemon_pid();
+    win.prefixed(b"d");
+    assert_eq!(win.exited(10), Some(0), "detach ends the window with status 0");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(w.daemon_alive(), "the daemon outlives the window");
+    assert_eq!(w.daemon_pid(), pid);
+    assert_eq!(c.list()[0]["proc"], "alive", "the master keeps running");
+}
+
+#[test]
+fn reattach_shows_the_same_screens_incl_scrollback() {
+    let (w, mut win) = busy_world("same");
+    win.send(b"draft text"); // a half-typed message sits in the master's input box
+    win.wait_for("draft text");
+    win.wait("all idle", |t| t.contains("○ master") && t.contains("○ ana"));
+    std::thread::sleep(Duration::from_millis(1200));
+    let trim = |s: String| s.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n");
+    let before = trim(norm(&win.text()));
+    win.prefixed(b"d");
+    assert_eq!(win.exited(10), Some(0));
+    // the second window starts from the daemon's snapshots
+    let win2 = w.attach(160, 40, false);
+    win2.wait("the panes are back", |t| t.contains("ana") && t.contains("300") && t.contains("draft text"));
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = trim(norm(&win2.text()));
+    if before != after {
+        let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+        for i in 0..b.len().max(a.len()) {
+            if b.get(i) != a.get(i) {
+                eprintln!("line {i}:\n  before: {:?}\n  after:  {:?}", b.get(i), a.get(i));
+            }
+        }
+    }
+    assert_eq!(before, after, "re-attach redraws the very same screens");
+    // and the scrollback came along: wheel up over the log pane (bottom right) shows lines that were above the visible ones
+    let mut win2 = win2;
+    for _ in 0..12 {
+        win2.send(b"\x1b[<64;120;36M");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    win2.wait("older log lines", |t| !t.contains("299") && t.contains("2"));
+    let t = win2.text();
+    assert!(!t.contains("300"), "scrolled back into the replayed scrollback:\n{t}");
+    w.save_cast(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/p5/attach-detach-reattach.cast").as_path(), 160, 40, "master-agent P5: attach, detach, re-attach shows the same screens");
+}
+
+#[test]
+fn killing_the_ui_leaves_the_panes_working() {
+    let (w, mut win) = busy_world("killui");
+    let mut c = w.ctl();
+    let ana = c.list().iter().find(|p| p["name"] == "ana").unwrap()["pane"].as_u64().unwrap();
+    c.until("ana idle", |c| c.state(ana)["ui"] == "idle");
+    let _ = win.child.kill(); // SIGKILL: no goodbye at all
+    assert!(win.exited(10).is_some());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(w.daemon_alive());
+    // the pane still takes a message and answers it, with nobody watching
+    let r = c.call(json!({"op": "send", "pane": ana, "text": "still there?"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let log = std::fs::read_to_string(w.dir.join("ana.log")).unwrap();
+    assert!(log.contains("still there?"), "{log}");
+    c.until("ana idle again", |c| c.state(ana)["ui"] == "idle");
+    // a new window shows what happened meanwhile
+    let win2 = w.attach(160, 40, false);
+    win2.wait("the reply to the message", |t| t.contains("answered") && t.contains("ana"));
+}
+
+#[test]
+fn a_dropped_ssh_hangs_the_ui_up_and_the_panes_survive() {
+    let (w, mut win) = busy_world("sshdrop");
+    let mut c = w.ctl();
+    let before: Vec<String> = c.list().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    win.hang_up(); // the pty master closes: SIGHUP to the window process
+    let code = win.exited(10);
+    assert!(code.is_some(), "the window process ends on SIGHUP");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(w.daemon_alive());
+    let panes = c.list();
+    assert_eq!(panes.iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>(), before);
+    assert!(panes.iter().all(|p| p["proc"] == "alive"), "{panes:?}");
+    // "log in again": the screens come back
+    let win2 = w.attach(120, 32, false);
+    win2.wait("everything is back", |t| t.contains("ana") && t.contains("Claude Code") && t.contains("300"));
+}
+
+#[test]
+fn a_second_attach_takes_over_and_the_first_says_so() {
+    let (w, mut win1) = busy_world("takeover");
+    let win2 = w.attach(140, 36, false);
+    win2.wait_for("ana");
+    assert!(win1.exited(10).is_some(), "the first window ends");
+    assert!(win1.text().contains("another master-agent attach took over"), "{}", win1.text());
+    assert!(w.daemon_alive());
+}
+
+#[test]
+fn the_daemon_ending_ends_the_window_cleanly() {
+    let (w, mut win) = busy_world("daemondies");
+    unsafe { libc::kill(w.daemon_pid(), libc::SIGKILL) };
+    assert!(win.exited(10).is_some(), "the window notices");
+    let t = win.text();
+    assert!(t.contains("daemon ended or the connection dropped"), "{t}");
+    // the terminal was given back: no alternate screen, the cursor is visible
+    assert!(!win.term.lock().unwrap().screen().alternate_screen(), "alternate screen left");
+}
+
+#[test]
+fn killing_the_daemon_kills_its_panes_and_the_next_attach_starts_fresh() {
+    let (w, win) = busy_world("daemonkill");
+    let mut c = w.ctl();
+    let pids: Vec<i64> = c.list().iter().map(|p| p["pid"].as_i64().unwrap()).collect();
+    let old = w.daemon_pid();
+    unsafe { libc::kill(old, libc::SIGKILL) };
+    drop(win);
+    // the children lose their terminal and end (they come back through `worker.py resume`, which continues their sessions)
+    let end = Instant::now() + Duration::from_secs(10);
+    while pids.iter().any(|p| unsafe { libc::kill(*p as i32, 0) } == 0) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(pids.iter().all(|p| unsafe { libc::kill(*p as i32, 0) } != 0), "panes of a killed daemon end: {pids:?}");
+    let win2 = w.attach(140, 36, true);
+    win2.wait_for("Claude Code");
+    assert_ne!(w.daemon_pid(), old, "a new daemon was started over the stale files");
+    assert_eq!(w.ctl().list().len(), 1);
+}
+
+#[test]
+fn layout_requests_reach_the_attached_window_through_the_daemon() {
+    let (w, mut win) = busy_world("layout");
+    let mut c = w.ctl();
+    let info = c.call(json!({"op": "layout", "action": "info"}));
+    assert_eq!(info["ok"], true, "{info}");
+    assert_eq!(info["cols"], 160, "{info}");
+    assert_eq!(info["panes"].as_array().unwrap().len(), 3, "{info}");
+    let r = c.call(json!({"op": "layout", "action": "column_hide"}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("worker column hidden", |t| !t.lines().next().unwrap_or("").contains("ana"));
+    // with nobody attached the same request says so
+    win.prefixed(b"d");
+    assert_eq!(win.exited(10), Some(0));
+    std::thread::sleep(Duration::from_millis(500));
+    let r = c.call(json!({"op": "layout", "action": "info"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("no UI attached"), "{r}");
+}
+
+#[test]
+fn window_resizes_reach_the_panes_in_the_daemon() {
+    let (w, win) = busy_world("resize");
+    let mut c = w.ctl();
+    // the master's size in the daemon must equal the content rect the window laid out for it
+    let agree = |c: &mut Ctl, cols: u64| -> Option<(u64, u64)> {
+        let info = c.call(json!({"op": "layout", "action": "info"}));
+        if info["cols"] != cols {
+            return None;
+        }
+        let rect = &info["panes"][0]["content"];
+        let size = c.list().iter().find(|p| p["name"] == "master").unwrap()["size"].clone();
+        (size == json!([rect["h"], rect["w"]])).then(|| (rect["w"].as_u64().unwrap(), rect["h"].as_u64().unwrap()))
+    };
+    c.until("the 160-column window's layout reached the daemon", |c| agree(c, 160).is_some());
+    let (w0, _) = agree(&mut c, 160).unwrap();
+    win.resize(200, 50);
+    c.until("the 200-column window's layout reached the daemon", |c| agree(c, 200).is_some());
+    let (w1, _) = agree(&mut c, 200).unwrap();
+    assert!(w1 > w0, "the master grew with the window: {w0} -> {w1}");
+    win.wait_for("Claude Code"); // and the window's own copy is still drawn
+}
+
+#[test]
+fn quitting_the_window_with_q_ends_the_daemon_and_its_panes() {
+    let (w, mut win) = busy_world("quitall");
+    let mut c = w.ctl();
+    let pids: Vec<i64> = c.list().iter().map(|p| p["pid"].as_i64().unwrap()).collect();
+    let pid = w.daemon_pid();
+    win.prefixed(b"q");
+    win.wait_for("quit?");
+    win.send(b"y");
+    assert_eq!(win.exited(10), Some(0));
+    let end = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
+    assert!(pids.iter().all(|p| unsafe { libc::kill(*p as i32, 0) } != 0), "and its panes");
+}

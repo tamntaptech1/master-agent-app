@@ -1,5 +1,7 @@
 //! The control socket: JSON lines over a unix socket (dir 0700, socket 0600, peer uid checked).
-use crate::manager::{Manager, UiEvent};
+use crate::manager::Manager;
+use crate::tap::{Frame, Tap};
+use base64::Engine;
 use crate::pane::ApiErr;
 use ma_proto::{code, err, ok, Envelope, Request, PROTO};
 use serde_json::{json, Value};
@@ -10,8 +12,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Where sockets and the daemon's files live (MASTER_AGENT_DIR overrides: tests, a second daemon).
 pub fn socket_dir() -> PathBuf {
-    PathBuf::from(format!("/tmp/master-agent-{}", unsafe { libc::geteuid() }))
+    match std::env::var("MASTER_AGENT_DIR") {
+        Ok(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(format!("/tmp/master-agent-{}", unsafe { libc::geteuid() })),
+    }
 }
 
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
@@ -69,7 +75,17 @@ fn client(m: Arc<Manager>, conn: UnixStream) {
         }
         let reply = match serde_json::from_str::<Envelope>(&line) {
             Err(e) => err(&Value::Null, code::BAD_REQUEST, e),
-            Ok(env) => handle(&m, &env.id, env.req, &mut authed),
+            Ok(env) => {
+                if matches!(env.req, Request::Attach {}) {
+                    if !authed {
+                        let _ = writeln!(out, "{}", err(&env.id, code::UNAUTHORIZED, "say hello first (with the token)"));
+                        continue;
+                    }
+                    attach_session(&m, &env.id, &mut out);
+                    return;
+                }
+                handle(&m, &env.id, env.req, &mut authed)
+            }
         };
         if writeln!(out, "{reply}").is_err() {
             break;
@@ -128,15 +144,38 @@ fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Valu
             m.kill(pane, remove, drop_hold)?;
             Ok(json!({}))
         }
-        Request::Layout { action, pane } => match m.layout.lock().unwrap().as_ref() {
-            Some(f) => f(&action, pane).map_err(|e| ApiErr::new(code::BAD_REQUEST, e)),
-            None => Err(ApiErr::new(code::BAD_REQUEST, "no UI attached: layout is not available")),
-        },
+        Request::Layout { action, pane } => {
+            let local = m.layout.lock().unwrap().as_ref().map(|f| f(&action, pane));
+            match local {
+                Some(r) => r.map_err(|e| ApiErr::new(code::BAD_REQUEST, e)),
+                None => m.remote_layout(&action, pane).map_err(|e| ApiErr::new(code::BAD_REQUEST, e)),
+            }
+        }
         Request::Notify { pane, text, level } => {
-            let _ = m.sender().try_send(UiEvent::Notify { pane, text, level });
+            m.notify(pane, text, level);
             Ok(json!({}))
         }
-        Request::Hello { .. } | Request::Hook { .. } => unreachable!(),
+        Request::Input { pane, data } => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| ApiErr::new(code::BAD_REQUEST, e.to_string()))?;
+            m.pane(pane)?.user_input(&bytes);
+            Ok(json!({}))
+        }
+        Request::Resize { pane, rows, cols } => {
+            m.pane(pane)?.resize(rows.max(1), cols.max(1));
+            Ok(json!({}))
+        }
+        Request::LayoutReply { rid, result, error } => {
+            m.layout_reply(rid, match error {
+                Some(e) => Err(e),
+                None => Ok(result),
+            });
+            Ok(json!({}))
+        }
+        Request::Shutdown {} => {
+            m.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({}))
+        }
+        Request::Hello { .. } | Request::Hook { .. } | Request::Attach {} => unreachable!(),
     })();
     match r {
         Ok(v) => ok(id, v),
@@ -146,4 +185,46 @@ fn handle(m: &Arc<Manager>, id: &Value, req: Request, authed: &mut bool) -> Valu
 
 fn fail(id: &Value, e: ApiErr) -> Value {
     err(id, e.code, e.msg)
+}
+
+/// The UI takes over this connection: the reply holds every pane's snapshot, then frames stream until it closes.
+fn attach_session(m: &Arc<Manager>, id: &Value, out: &mut UnixStream) {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (tap, rx) = Tap::new(8192);
+    let panes: Vec<Value> = m
+        .attach(tap.clone())
+        .into_iter()
+        .map(|(snap, state)| {
+            let mut i = snap.info;
+            i["snap"] = b64(&snap.ansi).into();
+            i["state"] = state;
+            i
+        })
+        .collect();
+    let reply = ok(id, json!({"proto": PROTO, "panes": panes, "master": m.master.load(std::sync::atomic::Ordering::SeqCst), "ask_master": m.ask_master.load(std::sync::atomic::Ordering::SeqCst)}));
+    if writeln!(out, "{reply}").is_err() {
+        m.detach(&tap);
+        return;
+    }
+    loop {
+        use crossbeam_channel::RecvTimeoutError;
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(frame) => {
+                let line = match frame {
+                    Frame::Out(pane, bytes) => json!({"ev": "out", "pane": pane, "b64": b64(&bytes)}),
+                    Frame::Json(v) => v,
+                };
+                if writeln!(out, "{line}").is_err() || line["ev"] == "bye" {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if tap.overflow.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = writeln!(out, "{}", json!({"ev": "bye", "reason": "too slow: attach again"}));
+            break;
+        }
+    }
+    m.detach(&tap);
 }

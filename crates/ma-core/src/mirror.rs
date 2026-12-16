@@ -1,0 +1,181 @@
+//! The UI side of a daemon: attach over the control socket, mirror every pane (own emulator, fed by the stream), send keys and
+//! resizes back. The UI code does not know the difference from in-process panes.
+use crate::config::Config;
+use crate::manager::{Manager, UiEvent};
+use crate::pane::Pane;
+use crate::tap::Remote;
+use base64::Engine;
+use crossbeam_channel::{unbounded, Sender};
+use ma_proto::PROTO;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::Arc;
+
+fn b64(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+/// Requests go out on their own connection, written by one thread, answers read and dropped by another.
+struct Conn {
+    tx: Sender<Value>,
+}
+
+impl Remote for Conn {
+    fn input(&self, pane: u32, bytes: &[u8]) {
+        let _ = self.tx.send(json!({"id": 0, "op": "input", "pane": pane, "data": b64(bytes)}));
+    }
+    fn resize(&self, pane: u32, rows: u16, cols: u16) {
+        let _ = self.tx.send(json!({"id": 0, "op": "resize", "pane": pane, "rows": rows, "cols": cols}));
+    }
+    fn respawn(&self, pane: u32, argv: Vec<String>) {
+        let _ = self.tx.send(json!({"id": 0, "op": "respawn", "pane": pane, "argv": argv}));
+    }
+    fn shutdown(&self) {
+        let _ = self.tx.send(json!({"id": 0, "op": "shutdown"}));
+        // give the writer thread a moment to put it on the wire before the process ends
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    fn layout_reply(&self, rid: u64, r: Result<Value, String>) {
+        let v = match r {
+            Ok(result) => json!({"id": 0, "op": "layout_reply", "rid": rid, "result": result}),
+            Err(e) => json!({"id": 0, "op": "layout_reply", "rid": rid, "error": e}),
+        };
+        let _ = self.tx.send(v);
+    }
+}
+
+fn hello(s: &mut UnixStream, r: &mut BufReader<UnixStream>, token: &str) -> Result<(), String> {
+    writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": PROTO, "token": token})).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|e| format!("bad hello reply: {e}"))?;
+    if v["ok"] != true {
+        return Err(format!("the daemon refused: {}", v["error"].as_str().unwrap_or("?")));
+    }
+    Ok(())
+}
+
+pub struct Attached {
+    pub manager: Arc<Manager>,
+    pub master: u32,
+    pub ask_master: bool,
+}
+
+fn make_pane(m: &Arc<Manager>, remote: &Arc<dyn Remote>, p: &Value) -> Arc<Pane> {
+    let (rows, cols) = (p["rows"].as_u64().unwrap_or(24) as u16, p["cols"].as_u64().unwrap_or(80) as u16);
+    let argv: Vec<String> = p["argv"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let pane = Pane::mirror(p["pane"].as_u64().unwrap_or(0) as u32, p["name"].as_str().unwrap_or("?"), argv, rows, cols, remote.clone(), m.cfg.clone(), m.event_sender());
+    if let Some(s) = p["snap"].as_str() {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
+            pane.feed(&bytes);
+        }
+    }
+    if p["state"].is_object() {
+        pane.apply_state(&p["state"]);
+    }
+    pane
+}
+
+/// Connect, take over the screens, and keep them in sync on a thread. Errors are the text to show the user.
+pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String> {
+    // 1. the request connection
+    let mut rs = UnixStream::connect(sock).map_err(|e| format!("cannot reach the daemon at {}: {e}", sock.display()))?;
+    let mut rr = BufReader::new(rs.try_clone().map_err(|e| e.to_string())?);
+    hello(&mut rs, &mut rr, token)?;
+    let (tx, rx) = unbounded::<Value>();
+    std::thread::spawn(move || {
+        while let Ok(v) = rx.recv() {
+            if writeln!(rs, "{v}").is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while rr.read_line(&mut line).map_or(false, |n| n > 0) {
+            line.clear();
+        }
+    });
+    let remote: Arc<dyn Remote> = Arc::new(Conn { tx });
+    let m = Manager::new_mirror(cfg, remote.clone());
+    // 2. the stream connection: its first reply carries the snapshots
+    let mut ss = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    let mut sr = BufReader::new(ss.try_clone().map_err(|e| e.to_string())?);
+    hello(&mut ss, &mut sr, token)?;
+    writeln!(ss, "{}", json!({"id": 1, "op": "attach"})).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    sr.read_line(&mut line).map_err(|e| e.to_string())?;
+    let reply: Value = serde_json::from_str(&line).map_err(|e| format!("bad attach reply: {e}"))?;
+    if reply["ok"] != true {
+        return Err(format!("attach refused: {}", reply["error"].as_str().unwrap_or("?")));
+    }
+    for p in reply["panes"].as_array().cloned().unwrap_or_default() {
+        let pane = make_pane(&m, &remote, &p);
+        m.mirror_add(pane);
+    }
+    let master = reply["master"].as_u64().unwrap_or(0) as u32;
+    let ask_master = reply["ask_master"].as_bool().unwrap_or(false);
+    let m2 = m.clone();
+    std::thread::spawn(move || {
+        let tx = m2.event_sender();
+        let mut why = "the daemon ended or the connection dropped".to_string();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if !sr.read_line(&mut line).map_or(false, |n| n > 0) {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let id = v["pane"].as_u64().unwrap_or(0) as u32;
+            match v["ev"].as_str().unwrap_or("") {
+                "out" => {
+                    if let (Ok(p), Some(s)) = (m2.pane(id), v["b64"].as_str()) {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) {
+                            p.feed(&bytes);
+                        }
+                    }
+                }
+                "added" => {
+                    let pane = make_pane(&m2, &remote, &v);
+                    m2.mirror_add(pane);
+                }
+                "removed" => m2.mirror_remove(id),
+                "exit" => {
+                    let _ = tx.try_send(UiEvent::Exit(id));
+                }
+                "reset" => {
+                    if let Ok(p) = m2.pane(id) {
+                        p.reset_screen(v["rows"].as_u64().unwrap_or(24) as u16, v["cols"].as_u64().unwrap_or(80) as u16);
+                    }
+                }
+                "state" => {
+                    for st in v["panes"].as_array().into_iter().flatten() {
+                        if let Ok(p) = m2.pane(st["pane"].as_u64().unwrap_or(0) as u32) {
+                            p.apply_state(st);
+                        }
+                    }
+                }
+                "notify" => {
+                    let _ = tx.try_send(UiEvent::Notify { pane: v["pane"].as_u64().map(|x| x as u32), text: v["text"].as_str().unwrap_or("").into(), level: v["level"].as_str().unwrap_or("").into() });
+                }
+                "layout" => {
+                    let rid = v["rid"].as_u64().unwrap_or(0);
+                    let r = match m2.layout.lock().unwrap().as_ref() {
+                        Some(f) => f(v["action"].as_str().unwrap_or(""), v["pane"].as_u64().map(|x| x as u32)),
+                        None => Err("the UI is not ready".to_string()),
+                    };
+                    remote.layout_reply(rid, r);
+                }
+                "bye" => {
+                    why = v["reason"].as_str().unwrap_or("detached by the daemon").to_string();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = tx.send(UiEvent::Detached(why));
+    });
+    Ok(Attached { manager: m, master, ask_master })
+}

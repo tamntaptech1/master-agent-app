@@ -6,6 +6,8 @@ pub mod pty;
 pub mod responder;
 pub mod screen;
 pub mod server;
+pub mod tap;
+pub mod mirror;
 
 pub use config::Config;
 pub use manager::{Manager, UiEvent};

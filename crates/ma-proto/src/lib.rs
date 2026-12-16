@@ -83,6 +83,16 @@ pub enum Request {
     /// UI: show/hide the worker column, focus, zoom (answered by the UI process; the headless server says unsupported).
     Layout { action: String, pane: Option<u32> },
     Notify { pane: Option<u32>, text: String, #[serde(default)] level: String },
+    /// A UI client takes over the screens: the reply carries every pane's snapshot, then this connection streams
+    /// {"ev":"out"|"added"|"removed"|"exit"|"reset"|"state"|"notify"|"layout"|"bye",...} lines until it closes.
+    Attach {},
+    /// Raw bytes (base64) from the attached UI's keyboard to a pane.
+    Input { pane: u32, data: String },
+    Resize { pane: u32, rows: u16, cols: u16 },
+    /// The attached UI's answer to a streamed {"ev":"layout","rid":N}.
+    LayoutReply { rid: u64, #[serde(default)] result: Value, error: Option<String> },
+    /// End the daemon and every pane in it.
+    Shutdown {},
     /// From `master-agent hook <event>` (run by claude): no token needed, the pane id says which pane.
     Hook { pane: u32, event: String, #[serde(default)] payload: Value },
 }

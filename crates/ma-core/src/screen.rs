@@ -70,6 +70,9 @@ pub trait Screen: Send {
     fn scrollback(&self) -> usize;
     /// ANSI that rebuilds this screen (text, attributes, cursor) in a fresh emulator of the same size: fixtures
     fn state_ansi(&self) -> Vec<u8>;
+    /// ANSI that replays the scrollback (oldest first) so that a fresh emulator of the same size ends with the same scrollback
+    /// and an empty screen; follow it with state_ansi(). The viewport is left at 0.
+    fn scrollback_ansi(&mut self) -> Vec<u8>;
 }
 
 /// scrollback + screen as text, the last max_lines lines (the viewport is left at 0)
@@ -191,5 +194,24 @@ impl Screen for Vt100Screen {
     }
     fn state_ansi(&self) -> Vec<u8> {
         self.p.screen().state_formatted().into_bytes()
+    }
+    fn scrollback_ansi(&mut self) -> Vec<u8> {
+        let (rows, cols) = self.size();
+        let total = self.scrollback_len();
+        let mut out = Vec::new();
+        for k in (1..=total).rev() {
+            self.p.screen_mut().set_scrollback(k);
+            if let Some(line) = self.p.screen().rows_formatted(0, cols).next() {
+                out.extend_from_slice(b"\x1b[m");
+                out.extend_from_slice(line.as_bytes());
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        self.p.screen_mut().set_scrollback(0);
+        if total > 0 {
+            // push the last lines of the replay off the screen too, into the scrollback
+            out.extend(std::iter::repeat(b"\r\n").take((rows as usize).saturating_sub(1)).flatten());
+        }
+        out
     }
 }
