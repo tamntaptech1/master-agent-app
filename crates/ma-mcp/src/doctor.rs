@@ -81,6 +81,26 @@ fn mcp_handshake(exe: &Path) -> Result<(String, usize), String> {
     r
 }
 
+/// One `name=state` item of the LAYERS line as a doctor line.
+fn layer_line(item: &str) -> Option<Line> {
+    let (k, state) = item.split_once('=')?;
+    let name = match k {
+        "notes" => "layer notes",
+        "workers" => "layer workers",
+        "events" => "layer events",
+        "gates" => "layer gates",
+        _ => return None,
+    };
+    Some(match state {
+        s if s.starts_with("ok") => line(Level::Ok, name, match s.strip_prefix("ok:") {
+            Some(d) => format!("answering, {d}"),
+            None => "answering".to_string(),
+        }),
+        "missing" => line(Level::Info, name, "not installed yet (its tools answer \"not implemented yet\")"),
+        s => line(if k == "notes" { Level::Fail } else { Level::Warn }, name, s.to_string()),
+    })
+}
+
 /// All checks, in order. `path` and the environment are read here so tests can run it in a pane.
 pub fn checks(exe: &Path) -> Vec<Line> {
     let mut v = vec![];
@@ -114,6 +134,20 @@ pub fn checks(exe: &Path) -> Vec<Line> {
         Some(p) if p.parent().map_or(false, is_shim_dir) => v.push(line(Level::Ok, "shim", format!("claude resolves to the window's shim {}: it adds --mcp-config and the allow rule", p.display()))),
         Some(p) => v.push(line(Level::Warn, "shim", format!("claude resolves to {}, not the window's shim: an alias with an absolute path (or a PATH reset in your shell rc) skips it, so that claude has no master tools (status bar: MCP ✗)", p.display()))),
         None => {}
+    }
+
+    // layers: what answers the tools in this window (master_status ends with a LAYERS line)
+    match Client::from_env().and_then(|mut c| c.request("tool", json!({"name": "master_status", "args": {}}))) {
+        Ok(r) if r["ok"] == true => {
+            let text = r["text"].as_str().unwrap_or("");
+            match text.lines().find(|l| l.starts_with("LAYERS\t")) {
+                None => v.push(line(Level::Warn, "layers", "master_status printed no LAYERS line (an older daemon?)")),
+                Some(l) => v.extend(l.split('\t').skip(1).filter_map(layer_line)),
+            }
+        }
+        Ok(r) if r["code"] == "forbidden" => v.push(line(Level::Info, "layers", "this pane is a worker's: the layers are listed from the master pane")),
+        Ok(r) => v.push(line(Level::Warn, "layers", reply_error(&r))),
+        Err(e) => v.push(line(Level::Warn, "layers", e)),
     }
 
     // mcp: the server as claude starts it

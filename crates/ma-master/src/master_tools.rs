@@ -2,8 +2,7 @@
 //! (bridge.py start, focus.py, memory.py, items.py print them without `do <TAG>:` hints, and so do these), with one addition per tool that the
 //! skill leaves to other scripts: `master_status` composes the window's view (focus, workers, claims, items, events, layers).
 //!
-//! The `user_quote` check (taking over another master's focus) goes through [`QuoteGate`]; the daemon installs [`crate::DenyQuotes`] until
-//! lane E's gate lands.
+//! The `user_quote` check (taking over another master's focus) goes through [`QuoteGate`]; the daemon installs lane E's ma-guard gate ([`crate::GuardGate`]).
 use crate::master_notes::NotesAdapter;
 use crate::worker::{QuoteGate, WorkerLayer};
 use ma_notes::pyutil::{gs, squash};
@@ -27,6 +26,8 @@ pub struct MasterLayer {
     events: Option<Arc<dyn PendingEvents>>,
     /// (layer, state) in the order master_status and doctor print them
     layers: Vec<(String, String)>,
+    /// LANE E: the prompts the user typed in this master pane (the gate reads them)
+    ledger: Option<Arc<dyn ma_guard::PromptLedger>>,
 }
 
 fn sarg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -59,15 +60,28 @@ fn kind_prefix<'a>(text: &'a str, kinds: &[&str], default: &'static str) -> (Str
     (default.to_string(), text)
 }
 
+/// The skill takes `YYYY-MM-DD` or `YYYY-MM-DD HH:MM`; an ISO `YYYY-MM-DDTHH:MM[:SS][Z]` is cut to that.
+fn due_arg(d: &str) -> String {
+    match (d.get(..10), d.as_bytes().get(10), d.get(11..16)) {
+        (Some(day), Some(b'T'), Some(hm)) => format!("{day} {hm}"),
+        _ => d.to_string(),
+    }
+}
+
 impl MasterLayer {
     pub const TOOLS: &'static [&'static str] = TOOLS;
 
     pub fn new(ad: Arc<NotesAdapter>, workers: WorkerLayer, gate: Arc<dyn QuoteGate>) -> MasterLayer {
-        MasterLayer { ad, workers, gate, events: None, layers: vec![] }
+        MasterLayer { ad, workers, gate, events: None, layers: vec![], ledger: None }
     }
 
     pub fn with_events(mut self, e: Arc<dyn PendingEvents>) -> MasterLayer {
         self.events = Some(e);
+        self
+    }
+
+    pub fn with_ledger(mut self, l: Arc<dyn ma_guard::PromptLedger>) -> MasterLayer {
+        self.ledger = Some(l);
         self
     }
 
@@ -181,7 +195,11 @@ impl MasterLayer {
 
     fn layers_line(&self) -> String {
         let mut f = vec!["LAYERS".to_string()];
-        f.extend(self.layers.iter().map(|(k, v)| format!("{k}={v}")));
+        f.extend(self.layers.iter().map(|(k, v)| match (k.as_str(), self.ad.notes()) {
+            ("notes", Ok(n)) => format!("notes=ok:{}", n.root.display()),
+            ("notes", Err(e)) => format!("notes=unavailable:{}", e.replace(['\t', '\n'], " ")),
+            _ => format!("{k}={v}"),
+        }));
         f.join("\t")
     }
 
@@ -253,7 +271,8 @@ impl MasterLayer {
                 let Some(text) = sarg(a, "text") else { return fail("items add needs text: the item (start it with ask:, wait: or later:; default wait)") };
                 let kinds: Vec<&str> = ma_notes::items::KINDS.iter().map(|(k, _)| *k).collect();
                 let (kind, text) = kind_prefix(text, &kinds, "wait");
-                done(notes.items_add(&me, &kind, None, sarg(a, "due"), text))
+                let due = sarg(a, "due").map(due_arg);
+                done(notes.items_add(&me, &kind, None, due.as_deref(), text))
             }
             "done" => {
                 let ids: Vec<String> = sarg(a, "id").unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(String::from).collect();
@@ -280,7 +299,12 @@ impl ToolLayer for MasterLayer {
     }
 
     /// The master's turns keep its focus alive (focus.py heartbeat): a skill master sees it attached, and TAKEN_OVER when another has it.
-    fn on_hook(&self, ctx: &CallCtx, event: &str, _payload: &Value) -> Option<ma_proto::tool::HookReply> {
+    fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) -> Option<ma_proto::tool::HookReply> {
+        if ctx.role == Role::Master && event == "UserPromptSubmit" {
+            if let Some(l) = &self.ledger {
+                l.record_prompt(ctx.pane, payload.get("prompt").and_then(Value::as_str).unwrap_or(""));
+            }
+        }
         if ctx.role == Role::Master && matches!(event, "UserPromptSubmit" | "Stop") {
             if let Ok((n, me)) = self.ad.with_me(ctx) {
                 let _ = n.heartbeat(&me);

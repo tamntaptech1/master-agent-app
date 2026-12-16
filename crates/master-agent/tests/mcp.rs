@@ -62,6 +62,8 @@ impl Daemon {
         let dir = PathBuf::from(format!("/tmp/ma-mcp-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // the daemon's folder is the project: the notes live in its repository
+        assert!(Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
         let mut c = Command::new(BIN);
         c.arg("serve").arg("--").args(master).current_dir(&dir);
         if !inherit {
@@ -182,8 +184,9 @@ fn master_pane_process_is_master_and_gets_the_12_master_tools() {
     let r = c.call("master_status", json!({}));
     assert_eq!(r["result"]["isError"], false, "{r}");
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("STATUS\tstub\tpanes=1\tcaller=master\tpane=1"), "{text}");
-    assert!(text.contains("PANE\t1\tmaster\tmaster\talive"), "{text}");
+    // the real layers answer: this master's claude has reported no session (an sh stands in for it), so it is not attached
+    assert!(text.starts_with("NOT_ATTACHED\tthe session of pane 1 is not known yet"), "{text}");
+    assert!(text.contains("NO_CLI_WORKERS") && text.contains("LAYERS\tnotes=ok:") && text.contains("\tgates=ok"), "{text}");
     // the window knows the master's claude has MCP (what the status bar's MCP ✗ is based on)
     let s = d.ctl().req("state", json!({"pane": 1}));
     assert_eq!(s["mcp"], true, "{s}");
@@ -209,9 +212,10 @@ fn worker_cannot_call_master_tool() {
         let t = r["result"]["content"][0]["text"].as_str().unwrap();
         assert!(t.contains("forbidden") && t.contains(&format!("{tool} is not a tool of a worker")), "{t}");
     }
-    // its own tools reach the layer (the stub answers "not implemented yet": the call was authorised)
+    // its own tools reach the real layer (authorised; this pane is no registered worker, so the layer says so)
     let r = c.call("report", json!({"text": "x"}));
-    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("report: not implemented yet"), "{r}");
+    let t = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t.contains("is not a worker of this window") && !t.contains("forbidden"), "{r}");
     // and the worker pane is marked as having MCP, the master's is not (nothing there called)
     assert_eq!(d.ctl().req("state", json!({"pane": 2}))["mcp"], true);
     assert_eq!(d.ctl().req("state", json!({"pane": 1}))["mcp"], false);
@@ -231,7 +235,7 @@ fn outside_a_pane_the_tool_op_needs_the_token_and_then_acts_as_master() {
     assert_eq!((r["role"].clone(), r["pane"].clone()), (json!("master"), json!(1)), "{r}");
     let r = c.req("tool", json!({"name": "master_status"}));
     assert_eq!(r["ok"], true, "{r}");
-    assert!(r["text"].as_str().unwrap().starts_with("STATUS\tstub"));
+    assert!(r["text"].as_str().unwrap().contains("LAYERS\tnotes=ok:"), "{r}");
     let r = c.req("tool", json!({"name": "report", "args": {}}));
     assert_eq!(r["code"], "forbidden", "{r}");
     let r = c.req("tool", json!({"name": "nope"}));
@@ -275,6 +279,9 @@ fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
     assert!(t.contains("OK   window: pane 1, role master, socket "), "{t}");
     assert!(t.contains("WARN shim: claude resolves to ") && t.contains("not the window's shim"), "{t}");
     assert!(t.contains("OK   mcp: master-agent answered, 12 tools"), "{t}");
+    // each layer of the tool surface
+    assert!(t.contains("OK   layer notes: answering, /") && t.contains("OK   layer workers: answering"), "{t}");
+    assert!(t.contains("INFO layer events: not installed yet") && t.contains("OK   layer gates: answering"), "{t}");
     assert!(t.ends_with("exit=0\n"), "{t}");
     drop(d);
 }
@@ -481,7 +488,7 @@ fn real_claude_calls_master_status_over_the_real_socket_through_the_shim() {
     let (d, uses, results, last) = real_run("real-shim", |out| format!("exec '{BIN}' claude-shim claude {args} > '{}'", out.display()));
     assert!(uses.contains(&"mcp__master__master_status".to_string()), "tool_use: {uses:?}\n{last}");
     let r = results.join("\n");
-    assert!(r.contains("STATUS") && r.contains("stub") && r.contains("caller=master"), "tool_result: {r}");
+    assert!(r.contains("LAYERS") && r.contains("notes=ok:") && r.contains("NO_CLI_WORKERS"), "tool_result: {r}");
     assert_eq!(last["permission_denials"].as_array().map_or(0, |a| a.len()), 0, "the allow rule let it through without a prompt: {last}");
     assert_eq!(last["is_error"], false, "{last}");
     assert_eq!(d.ctl().req("state", json!({"pane": 1}))["mcp"], true);
@@ -509,7 +516,7 @@ fn real_claude_as_the_master_pane_command_gets_the_tools() {
     let mut c = d.ctl();
     let text = wait_for("claude's answer on the pane's screen", 150, || {
         let rows = c.req("screen", json!({"pane": 1, "lines": 60}))["rows"].to_string();
-        (rows.contains("STATUS") && rows.contains("caller=master")).then_some(rows)
+        (rows.contains("LAYERS") && rows.contains("NO_CLI_WORKERS")).then_some(rows)
     });
-    assert!(text.contains("panes=1"), "{text}");
+    assert!(text.contains("notes=ok"), "{text}");
 }

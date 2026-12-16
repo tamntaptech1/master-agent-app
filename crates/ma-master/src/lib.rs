@@ -14,7 +14,7 @@ pub mod worker_transcript;
 
 pub use master_agents::{AgentTools, NoCalls, WorkerCalls};
 pub use master_notes::NotesAdapter;
-pub use master_router::{assemble, Assembled, DenyQuotes, MasterOpts, Slots};
+pub use master_router::{assemble, Assembled, GuardGate, MasterOpts, Slots};
 pub use master_tools::{MasterLayer, PendingEvents};
 pub use worker::{QuoteGate, WorkerCfg, WorkerEvents, WorkerLayer};
 pub use worker_notes::{FakeNotes, WorkerNotes};

@@ -23,6 +23,9 @@ struct Cli {
     /// the master's width in percent
     #[arg(long, default_value_t = 55)]
     master_pct: u16,
+    /// opt-in master guard: the master may not edit files (Edit/Write/NotebookEdit denied, Bash writes outside /tmp and git writes blocked)
+    #[arg(long, global = true, env = "MASTER_AGENT_GUARD_MASTER")]
+    guard_master: bool,
     /// the master pane's command (default: your login shell, where you start claude yourself); everything after --
     #[arg(last = true)]
     claude: Vec<String>,
@@ -54,6 +57,8 @@ enum Cmd {
         #[arg(last = true)]
         claude: Vec<String>,
     },
+    /// PreToolUse hook of --guard-master: reads the tool call on stdin, exit 2 denies a Bash command that writes files or git
+    GuardBash,
     /// Run by claude's hooks: forward the event (stdin JSON) to the pane's master-agent; never fails
     Hook { event: String },
     /// The MCP server (stdio) a claude of this window is configured with: the master or worker tools, by the pane it runs in
@@ -86,10 +91,18 @@ fn boot(sock: Option<PathBuf>, state_file: &Option<PathBuf>, truecolor: bool) ->
     boot_with(sock, state_file, Config { truecolor, ..Config::default() })
 }
 
-/// The tools the control socket answers. Lanes C-E route their tools here (one `.route(&[..], layer)` / `.hook(layer)` each);
-/// what nobody routed is answered by the stub (`master_status` from the panes, the rest "not implemented yet").
+/// What later lanes plug into the daemon's tool layer (see `ma_master::Slots`). LANE D SLOT: the events / notify_user tools, the
+/// worker-event sink, pending events and the hooks of the events bus go here; until then `events` and `notify_user` are answered by the stub.
+fn slots() -> ma_master::Slots {
+    ma_master::Slots::default()
+}
+
+/// The tools the control socket answers: the master tools (ma-notes), the worker tools, ask_master / report, behind ma-guard's redaction
+/// and user_quote gate (`ma_master::assemble`). What nobody routed (events, notify_user: lane D) is answered by the stub.
 fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool::ToolLayer> {
-    std::sync::Arc::new(ma_proto::tool::Router::new().fallback(std::sync::Arc::new(ma_mcp::stub::StubTools::new(m.clone()))))
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let stub = std::sync::Arc::new(ma_mcp::stub::StubTools::new(m.clone()));
+    std::sync::Arc::new(ma_master::assemble(m.clone(), ma_master::MasterOpts::new(project, Some(m.cfg.exe.clone())), slots(), stub).router)
 }
 
 fn boot_with(sock: Option<PathBuf>, state_file: &Option<PathBuf>, base: Config) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {
@@ -194,6 +207,10 @@ fn main() -> Result<()> {
         claude_shim(&raw[2], &raw[3..]);
     }
     let cli = Cli::parse();
+    if cli.guard_master {
+        // the shim and spawn_master read the variable, and the daemon and the master pane inherit it
+        std::env::set_var(ma_guard::master_guard::ENV_VAR, "1");
+    }
     match cli.cmd {
         Some(Cmd::Serve { headless, sock, state_file, claude }) => {
             if headless {
@@ -206,6 +223,7 @@ fn main() -> Result<()> {
         Some(Cmd::Hook { event }) => std::process::exit(hook(event)),
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
         Some(Cmd::Mcp) => std::process::exit(ma_mcp::stdio::run()),
+        Some(Cmd::GuardBash) => std::process::exit(ma_guard::master_guard::hook_main()),
         Some(Cmd::Doctor) => std::process::exit(ma_mcp::doctor::run(&std::env::current_exe()?)),
         Some(Cmd::Caps) => match ma_ui::caps::from_env() {
             Ok(c) => {
@@ -277,7 +295,7 @@ exec "$real" "$@"
 fn claude_shim(real: &str, args: &[String]) -> ! {
     let hooks = std::env::var("MASTER_AGENT_SETTINGS").ok().filter(|s| !s.is_empty());
     let args = match std::env::current_exe() {
-        Ok(exe) => ma_mcp::inject::inject_args(args, hooks.as_deref(), &exe),
+        Ok(exe) => ma_guard::finish_args(ma_mcp::inject::inject_args(args, hooks.as_deref(), &exe)),
         Err(_) => args.to_vec(),
     };
     let e = std::os::unix::process::CommandExt::exec(std::process::Command::new(real).args(&args));
@@ -293,7 +311,7 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
     if is_claude {
         // the window's hooks, the master MCP server and its allow rule, merged into the user's own --settings / --mcp-config
-        let rest = ma_mcp::inject::inject_args(&argv[1..], Some(&m.hook_settings()), &m.cfg.exe);
+        let rest = ma_guard::finish_args(ma_mcp::inject::inject_args(&argv[1..], Some(&m.hook_settings()), &m.cfg.exe));
         argv.truncate(1);
         argv.extend(rest);
     }

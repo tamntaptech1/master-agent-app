@@ -1,0 +1,86 @@
+[
+  {
+    "lines": [
+      "CREATED\tprobe-work-sido\tProbe work",
+      "EXCLUDED\t/.claude/session-bridge-notes/ added to <R>/.git/info/exclude",
+      "NEXT\tread <R>/.claude/session-bridge-notes/notes.md (top) and <R>/.claude/session-bridge-notes/focus/probe-work-sido/open-items.md"
+    ],
+    "step": "start"
+  },
+  {
+    "lines": [
+      "MINE\tprobe-work-sido\tProbe work",
+      "NEXT\tread <R>/.claude/session-bridge-notes/notes.md (top) and <R>/.claude/session-bridge-notes/focus/probe-work-sido/open-items.md"
+    ],
+    "step": "start again"
+  },
+  {
+    "lines": [
+      "ADDED\t- <TS> [probe-work-sido] decision: use rust"
+    ],
+    "step": "memory decision"
+  },
+  {
+    "lines": [
+      "ADDED\t- <TS> [probe-work-sido] fact: x y"
+    ],
+    "step": "memory default kind, spaces squashed"
+  },
+  {
+    "lines": [
+      "ITEM\ti1\twait\t<TS>\t-\tship it"
+    ],
+    "step": "item with due (ISO T accepted)"
+  },
+  {
+    "lines": [
+      "ITEM\ti2\task\t-\t-\twho pays"
+    ],
+    "step": "item ask"
+  },
+  {
+    "lines": [
+      "ITEM\ti1\twait\t<TS>\t-\tship it",
+      "ITEM\ti2\task\t-\t-\twho pays"
+    ],
+    "step": "items list"
+  },
+  {
+    "lines": [
+      "DONE\ti1"
+    ],
+    "step": "item done"
+  },
+  {
+    "lines": [
+      "ERROR\tno such item in probe-work-sido: i9"
+    ],
+    "step": "item done unknown"
+  },
+  {
+    "lines": [
+      "ERROR\t--due is not YYYY-MM-DD or YYYY-MM-DD HH:MM: tomorrow"
+    ],
+    "step": "item bad due"
+  },
+  {
+    "lines": [
+      "FOCUS\tprobe-work-sido\tunseen\tProbe work\titems=1\tworkers=0\theartbeat=0m",
+      "ASK\tprobe-work-sido\tattach one, or join again with --new --title"
+    ],
+    "step": "second master sees the first's focus"
+  },
+  {
+    "lines": [
+      "ERROR\tprobe-work-sido is held by another CLI session (cli_sidone-0000-0000-0000-000000000001), which may still be running; attaching it needs the user's go-ahead: --force"
+    ],
+    "step": "second master may not attach it"
+  },
+  {
+    "lines": [
+      "FOCUS\tprobe-work-sido\tunseen\tProbe work\titems=1\tworkers=0\theartbeat=0m",
+      "ASK\tprobe-work-sido\tattach one, or join again with --new --title"
+    ],
+    "step": "second master creates its own"
+  }
+]

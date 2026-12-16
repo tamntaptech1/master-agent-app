@@ -15,12 +15,24 @@ use ma_proto::tool::{CallCtx, Router, ToolLayer};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The user_quote gate until lane E's ma-guard lands: nothing is accepted, so take-over, force and any_focus are refused with a reason.
-pub struct DenyQuotes;
+/// Lane E's gate behind the worker layer's trait: a quote counts only when it is in a prompt the user typed in the master pane.
+pub struct GuardGate(pub ma_guard::QuoteGate);
 
-impl QuoteGate for DenyQuotes {
-    fn accept(&self, _: &CallCtx, _: &str) -> Result<(), String> {
-        Err("no user_quote gate is installed in this window yet, so no quote is accepted".into())
+impl QuoteGate for GuardGate {
+    fn accept(&self, ctx: &CallCtx, quote: &str) -> Result<(), String> {
+        self.0.check(ctx.pane, Some(quote)).map_err(|e| e.message("this action"))
+    }
+}
+
+/// A shared layer as a layer (Redacting wants an owned one).
+struct Shared(Arc<dyn ToolLayer>);
+
+impl ToolLayer for Shared {
+    fn call(&self, ctx: &CallCtx, name: &str, args: &serde_json::Value) -> ma_proto::tool::ToolOut {
+        self.0.call(ctx, name, args)
+    }
+    fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &serde_json::Value) -> Option<ma_proto::tool::HookReply> {
+        self.0.on_hook(ctx, event, payload)
     }
 }
 
@@ -46,7 +58,7 @@ impl MasterOpts {
 /// What later lanes plug in. Every field is optional: an empty `Slots::default()` is a working window.
 #[derive(Default)]
 pub struct Slots {
-    /// LANE E SLOT: the user_quote gate (default: [`DenyQuotes`])
+    /// LANE E: the user_quote gate (default: ma-guard's, fed from the master pane's UserPromptSubmit); a test may put its own here
     pub gate: Option<Arc<dyn QuoteGate>>,
     /// LANE D SLOT: hears a pane that ended and a job's report
     pub worker_events: Option<Arc<dyn WorkerEvents>>,
@@ -65,6 +77,9 @@ pub struct Assembled {
     pub notes: Arc<NotesAdapter>,
     pub workers: WorkerLayer,
     pub master: Arc<MasterLayer>,
+    /// The prompts the user typed in the master pane. LANE D: call `record_tui_text(master pane, text)` BEFORE typing an envelope or a nudge
+    /// into the master pane, or the hook that follows would count it as the user's words.
+    pub ledger: Arc<ma_guard::MemLedger>,
 }
 
 /// Build the daemon's tool layer. `fallback` answers the tools nobody routed (events, notify_user until lane D).
@@ -78,8 +93,8 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
     }
     let notes = Arc::new(ad);
 
-    let gate_state = if slots.gate.is_some() { "ok" } else { "deny-all" };
-    let gate: Arc<dyn QuoteGate> = slots.gate.unwrap_or_else(|| Arc::new(DenyQuotes));
+    let ledger = ma_guard::MemLedger::new();
+    let gate: Arc<dyn QuoteGate> = slots.gate.unwrap_or_else(|| Arc::new(GuardGate(ma_guard::QuoteGate::new(ledger.clone()))));
     let mut cfg = opts.worker_cfg.unwrap_or_default();
     if cfg.mcp_exe.is_none() {
         cfg.mcp_exe = opts.exe;
@@ -94,19 +109,21 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
         ("notes".to_string(), "ok".to_string()),
         ("workers".to_string(), "ok".to_string()),
         ("events".to_string(), events_state.to_string()),
-        ("gates".to_string(), gate_state.to_string()),
+        ("gates".to_string(), "ok".to_string()),
     ];
-    let mut master = MasterLayer::new(notes.clone(), workers.clone(), gate).with_layers(layers);
+    let mut master = MasterLayer::new(notes.clone(), workers.clone(), gate).with_layers(layers).with_ledger(ledger.clone());
     if let Some(p) = slots.pending_events {
         master = master.with_events(p);
     }
     let master = Arc::new(master);
     let agents = Arc::new(AgentTools::new(notes.clone(), m, slots.worker_calls.unwrap_or_else(|| Arc::new(NoCalls))));
 
+    // every tool output is redacted (lane E), except the user's own notes
+    let redacted = |l: Arc<dyn ToolLayer>| -> Arc<dyn ToolLayer> { Arc::new(ma_guard::Redacting::new(Shared(l)).skip(&["memory"])) };
     let mut router = Router::new()
-        .route(MasterLayer::TOOLS, master.clone())
-        .route(WorkerLayer::TOOLS, Arc::new(workers.clone()))
-        .route(AgentTools::TOOLS, agents)
+        .route(MasterLayer::TOOLS, redacted(master.clone()))
+        .route(WorkerLayer::TOOLS, redacted(Arc::new(workers.clone())))
+        .route(AgentTools::TOOLS, redacted(agents))
         .hook(Arc::new(workers.clone()))
         .hook(master.clone());
     for (names, layer) in slots.extra {
@@ -116,5 +133,5 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
     for h in slots.hooks {
         router = router.hook(h);
     }
-    Assembled { router: router.fallback(fallback), notes, workers, master }
+    Assembled { router: router.fallback(fallback), notes, workers, master, ledger }
 }
