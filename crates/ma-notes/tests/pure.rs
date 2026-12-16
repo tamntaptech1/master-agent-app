@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 fn run_python(cases: &Value) -> Option<Value> {
     let skill = common::skill_dir()?;
     use std::io::Write;
-    let mut child = std::process::Command::new("python3")
+    let mut child = std::process::Command::new(common::python())
         .args(["-I", "-B"])
         .arg(common::support("pure.py"))
         .arg(&skill)

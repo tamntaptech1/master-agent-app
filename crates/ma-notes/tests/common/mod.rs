@@ -15,12 +15,41 @@ pub const T0: i64 = 1797330158; // 2026-12-15T10:22:38Z
 pub const OFFSET: i64 = 7 * 3600; // the fake local zone: UTC+7, so local and UTC stamps differ
 pub const CONFIG_REPO: &str = "/work/project";
 
+/// The interpreter of every Python oracle: MA_ORACLE_PYTHON, else `python3` on PATH.
+pub fn python() -> String {
+    std::env::var("MA_ORACLE_PYTHON").unwrap_or_else(|_| "python3".into())
+}
+
+/// The oracle needs Python 3.11+: `datetime.fromisoformat` takes a trailing "Z" from there on, and an older one
+/// would answer None where the skill (written for a newer one) gives a time. None (with the reason) when it is older.
+pub fn python_unfit() -> Option<String> {
+    let out = Command::new(python())
+        .args(["-I", "-c", "import sys; print(sys.version_info[0], sys.version_info[1], sys.version.split()[0])"])
+        .output();
+    let text = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return Some(format!("{} does not run", python())),
+    };
+    let mut it = text.split_whitespace();
+    let (major, minor): (u32, u32) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    let ver = it.next().unwrap_or("?");
+    ((major, minor) < (3, 11))
+        .then(|| format!("{} {ver} lacks fromisoformat Z support, set MA_ORACLE_PYTHON", python()))
+}
+
 pub fn skill_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(
         std::env::var("MA_SKILL_DIR")
             .unwrap_or_else(|_| "/home/user/skills/master-agent".into()),
     );
-    dir.join("focus.py").is_file().then_some(dir)
+    if !dir.join("focus.py").is_file() {
+        return None;
+    }
+    if let Some(why) = python_unfit() {
+        eprintln!("SKIPPED: python3 oracle unusable: {why}");
+        return None;
+    }
+    Some(dir)
 }
 
 /// Skips the calling test (with a note) when the skill's Python is not on this machine.
@@ -182,7 +211,7 @@ pub fn copy_dir(from: &Path, to: &Path) {
 // -- running one command --------------------------------------------------------
 pub fn run_py(skill: &Path, side: &Side, who: &Who, at: i64, argv: &[&str]) -> Out {
     let (module, sub, rest) = (argv[0], argv[1], &argv[2..]);
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python());
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &side.home)
