@@ -34,6 +34,12 @@ pub fn repo_root(cwd: &Path) -> Option<PathBuf> {
     Some(realpath(&Path::new(&found).parent()?.to_string_lossy()))
 }
 
+/// No git: `<cwd>/.claude/session-bridge-notes`, only with a config.json. Parent folders are not searched.
+fn notes_in_cwd(cwd: &Path) -> Option<PathBuf> {
+    let notes = realpath(&cwd.to_string_lossy()).join(NOTES_TAIL);
+    notes.join("config.json").is_file().then_some(notes)
+}
+
 /// The skill's `notes_dir(arg, create)`: absolute, real. A folder that is not a notes folder yet is
 /// accepted only with `create`, and only at `<repo>/.claude/session-bridge-notes`.
 pub fn notes_dir(arg: Option<&str>, cwd: &Path, create: bool) -> Result<PathBuf> {
@@ -41,11 +47,14 @@ pub fn notes_dir(arg: Option<&str>, cwd: &Path, create: bool) -> Result<PathBuf>
         Some(a) => a.to_string(),
         None => match repo_root(cwd) {
             Some(root) => format!("{}/{NOTES_TAIL}", root.to_string_lossy()),
-            None => {
-                return err(format!(
-                    "not inside a git repository: pass --notes <project>/{NOTES_TAIL} (absolute; for a project with no .git too). `bridge.py start --notes <that path>` creates it"
-                ))
-            }
+            None => match notes_in_cwd(cwd) {
+                Some(notes) => notes.to_string_lossy().into_owned(),
+                None => {
+                    return err(format!(
+                        "not inside a git repository: pass --notes <project>/{NOTES_TAIL} (absolute; for a project with no .git too). `bridge.py start --notes <that path>` creates it"
+                    ))
+                }
+            },
         },
     };
     let home = std::env::var_os("HOME")

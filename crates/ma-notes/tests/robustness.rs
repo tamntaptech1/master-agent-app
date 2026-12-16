@@ -331,3 +331,69 @@ fn the_scenarios_print_every_tag_of_focus_items_and_memory() {
         "tags the scenarios never print: {missing:?} (seen: {seen:?})"
     );
 }
+
+const NOTES_REL: &str = ".claude/session-bridge-notes";
+
+/// A project with no .git but with its notes folder (config.json) right in cwd: the notes are found.
+#[test]
+fn no_git_folder_with_notes_in_cwd_resolves_to_them() {
+    let sb = Sandbox::new();
+    let proj = sb.root.join("nogit");
+    std::fs::create_dir_all(proj.join(NOTES_REL)).unwrap();
+    std::fs::write(proj.join(NOTES_REL).join("config.json"), "{}").unwrap();
+    for create in [false, true] {
+        let notes = Notes::for_project(&proj, create).unwrap();
+        assert_eq!(
+            notes.root,
+            std::fs::canonicalize(&proj).unwrap().join(NOTES_REL)
+        );
+    }
+}
+
+/// Parent folders are not searched; a notes-named folder without config.json is not picked; a folder with neither refuses as before.
+#[test]
+fn no_git_folder_without_its_own_configured_notes_still_refuses() {
+    let sb = Sandbox::new();
+    let proj = sb.root.join("nogit");
+    let sub = proj.join("a/b");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(proj.join(NOTES_REL)).unwrap();
+    std::fs::write(proj.join(NOTES_REL).join("config.json"), "{}").unwrap();
+    let stray = sb.root.join("stray");
+    std::fs::create_dir_all(stray.join(NOTES_REL)).unwrap();
+    let bare = sb.root.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    for cwd in [sub, proj.join("a"), stray, bare] {
+        let Err(e) = Notes::for_project(&cwd, false) else {
+            panic!("{cwd:?} must not resolve to a notes folder")
+        };
+        assert!(
+            e.message.starts_with("not inside a git repository: pass --notes"),
+            "{}",
+            e.message
+        );
+    }
+}
+
+/// A git repo keeps resolving to its own notes folder, even when a parent folder above it also has one.
+#[test]
+fn git_repo_still_resolves_to_its_own_notes_folder() {
+    let sb = Sandbox::new();
+    let outer = sb.root.join("outer");
+    let repo = outer.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(outer.join(NOTES_REL)).unwrap();
+    std::fs::write(outer.join(NOTES_REL).join("config.json"), "{}").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let notes = Notes::for_project(&repo.join("src"), true).unwrap();
+    assert_eq!(
+        notes.root,
+        std::fs::canonicalize(&repo).unwrap().join(NOTES_REL)
+    );
+}

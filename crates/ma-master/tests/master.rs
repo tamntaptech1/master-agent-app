@@ -231,3 +231,24 @@ fn the_router_answers_every_tool_but_the_two_of_lane_d_and_the_hooks_reach_the_l
     let after = std::fs::read_to_string(g.notes_dir().join("focus/probe-work-sido/focus.json")).unwrap();
     assert_ne!(before, after, "the Stop hook wrote a heartbeat");
 }
+
+/// A project folder with no .git (its notes folder was made with `--notes`): the whole master flow works.
+#[test]
+fn a_project_with_no_git_runs_the_whole_master_flow() {
+    let g = G::no_git();
+    assert!(!g.repo.join(".git").exists());
+    let l = g.ok("master_status", json!({}));
+    assert!(tabs(&l, "LAYERS")[0][1].starts_with("notes=ok:"), "{l:?}");
+    g.ok("master_start", json!({"title": "Probe work"}));
+    assert!(g.ok("memory", json!({"action": "add", "text": "decision: no git here"}))[0].contains("] decision: no git here"));
+    assert!(g.ok("memory", json!({"action": "read"})).iter().any(|x| x.contains("decision: no git here")));
+    let l = g.ok("worker_start", json!({"name": "api", "cwd": g.repo, "brief": "say hi"}));
+    assert!(l.iter().any(|x| x.starts_with("STARTED\tapi")), "{l:?}");
+    assert!(g.notes_dir().join("workers/api/meta.json").is_file());
+    let l = g.ok("master_status", json!({}));
+    assert_eq!(tabs(&l, "FOCUS")[0][4..6], ["items=0", "workers=1"], "{l:?}");
+    // the PR lane (sweep) skips a root that is not a git repository instead of failing
+    let lane = ma_master::PrLane::new(g.notes_dir(), "probe-work-sido".into(), ma_master::PrCfg::default());
+    assert!(lane.poll().is_empty());
+    assert!(!g.repo.join(".git").exists(), "nothing created a .git");
+}

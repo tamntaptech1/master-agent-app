@@ -36,6 +36,15 @@ pub fn git_init(repo: &Path) {
 
 impl G {
     pub fn new() -> G {
+        G::build(false)
+    }
+
+    /// A project folder with NO .git: only its `.claude/session-bridge-notes/config.json`; the daemon runs in that folder.
+    pub fn no_git() -> G {
+        G::build(true)
+    }
+
+    fn build(no_git: bool) -> G {
         // the user's global gitignore (it may ignore .claude) must not decide whether the notes need a .git/info/exclude entry
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -48,7 +57,14 @@ impl G {
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_hook.py"), &hook).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         let repo = root.join("repo");
-        git_init(&repo);
+        if no_git {
+            std::fs::create_dir_all(&repo).unwrap();
+            let notes = repo.join(".claude/session-bridge-notes");
+            std::fs::create_dir_all(&notes).unwrap();
+            std::fs::write(notes.join("config.json"), json!({"repo": repo}).to_string()).unwrap();
+        } else {
+            git_init(&repo);
+        }
         let sock = root.join("s.sock");
         let m = Manager::new(Config { exe: hook, sock: Some(sock.clone()), paste_pause_ms: 150, ..Config::default() });
         let cfg = WorkerCfg {
