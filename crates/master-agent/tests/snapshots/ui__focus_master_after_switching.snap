@@ -1,0 +1,5 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o).lines().last().unwrap().trim_end()
+---
+[○master] ○ana                                                                                                                           prefix: Ctrl-]  ? help

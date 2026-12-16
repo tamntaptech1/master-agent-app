@@ -1,0 +1,44 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ○ master  idle Ns                                                                      │ ! ana  trust Ns
+ ▐▛███▛█   Claude Code v2.1.348 (fake)                                                  │──────────────────────────────────────────────────────────────────────
+▝▜██████▀  Sonnet 5.5 with high effort                                                  │ Accessing workspace:
+ ▝▝   ▝▝   <dir>                                                    │
+                                                                                        │ <dir>
+                                                                                        │
+                                                                                        │ Quick safety check: Is this a project you created or one you trust?
+                                                                                        │
+                                                                                        │ Claude Code'll be able to read, edit, and execute files here.
+                                                                                        │
+                              master-agent keys
+                              prefix (default Ctrl-]) then:
+                                Tab / o     next pane          1-9   pane by number (1 = master)
+                                z           zoom the focused pane
+                                c           show / hide the worker column
+                                [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q
+                                t           transcript of the focused session (clean history)
+                                ]           send the prefix key itself to the pane
+                                p           paste the in-app register (last copy)
+                                r           restart the master pane when it has ended
+                                q           quit (all panes end)       ?  this help
+
+                              mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies
+                                     drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection
+                              other keys go to the focused pane unchanged.
+                              Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.
+                              OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.
+
+
+                                                                                        │
+                                                                                        │
+                                                                                        │
+─────────────────────────────────────────────────────────────────────────────────────── │
+❯ Try "edit <filepath> to…"                                                             │
+─────────────────────────────────────────────────────────────────────────────────────── │
+  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                                 │
+  v2.1.348  ◇ Concise                                                                   │
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                          │
+                                                                                        │
+[○master] !ana(trust)                                                                                                                    prefix: Ctrl-]  ? help

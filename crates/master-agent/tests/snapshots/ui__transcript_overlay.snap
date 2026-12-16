@@ -1,0 +1,40 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: "norm(&t).replace(&format!(\"/private{}\", o.dir.display()), \"<dir>\")"
+---
+ transcript: master · j/k scroll · g/G top/bottom · Esc close
+▌ Chạy ls giúp tôi
+
+  Được rồi, đang chạy.
+
+⚙ Bash: ls -la
+⚙ ⎿ total 0
+  Xong.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[○master]                                                                                                            prefix: Ctrl-]  ? help
