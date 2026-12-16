@@ -148,7 +148,7 @@ def submit():
     if text.strip() == "/exit":
         hook("SessionEnd")
         sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))
-    hook("UserPromptSubmit", prompt=text[:50])
+    hook("UserPromptSubmit", prompt=text if os.environ.get("FAKE_FULL_PROMPT") else text[:50])  # the real claude gives the whole prompt
     state["last"] = ["❯ " + text.split("\n")[0][:80]]
     state["busy_until"] = time.time() + WORK
     state["pending_answer"] = len(text.split("\n"))
