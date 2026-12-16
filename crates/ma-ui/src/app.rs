@@ -987,6 +987,11 @@ impl App {
                 }
                 "focus" => {
                     if let Some(p) = pane {
+                        // a focused worker is on screen: hidden, the column comes back (relayout would hand the focus to the master)
+                        if self.all().contains(&p) && p != self.master && !self.lopts.column {
+                            self.lopts.column = true;
+                            self.column_visible.store(true, Ordering::SeqCst);
+                        }
                         self.focus_pane(p);
                     }
                 }
@@ -1120,6 +1125,16 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             }
             let was = cv.load(Ordering::SeqCst);
             cmd_tx.send(Cmd::Layout(action.to_string(), pane)).map_err(|e| e.to_string())?;
+            // a focus the window did not take is an error, not a success: wait (briefly) until the layout shows it
+            if let (true, Some(p)) = (action == "focus", pane) {
+                let end = Instant::now() + Duration::from_secs(2);
+                while ij.lock().unwrap()["focus"].as_u64() != Some(p as u64) {
+                    if Instant::now() >= end {
+                        return Err(format!("the window did not focus pane {p}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
             Ok(serde_json::json!({"was_visible": was}))
         }));
     }

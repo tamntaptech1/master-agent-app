@@ -266,6 +266,11 @@ impl Manager {
         Ok(r)
     }
 
+    /// Named keys into a pane, no Enter added (see [`crate::keys`]); the bytes written.
+    pub fn keys(&self, id: u32, keys: &[String]) -> Result<usize, ApiErr> {
+        self.pane(id)?.send_keys(keys)
+    }
+
     pub fn hook_settings(&self) -> String {
         let q = format!("'{}'", self.cfg.exe.display().to_string().replace('\'', r"'\''"));
         let mut hooks = serde_json::Map::new();

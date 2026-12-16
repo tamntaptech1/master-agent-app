@@ -68,9 +68,9 @@ PY=/usr/bin/python3
 say "running the 6.5 e2e (real claude haiku master, fake workers) and the hostile-rc master ..."
 OUT="$SHIP/e2e.out"
 set +e
-env -i PATH="$BIN" HOME="$FRESH_HOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" LANG="${LANG:-en_US.UTF-8}" \
+env -i PATH="$BIN" HOME="$FRESH_HOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" USER="${USER:-}" LANG="${LANG:-en_US.UTF-8}" \
   MA_SHIP_BIN="$BIN/master-agent" MA_FAKE_PYTHON="$PY" \
-  "$TESTBIN" --ignored --nocapture --test-threads=1 real_interactive under_a_hostile_rc >"$OUT" 2>&1
+  "$TESTBIN" --ignored --nocapture --test-threads=1 real_interactive under_a_hostile_rc real_claude_trust_dialog >"$OUT" 2>&1
 RC=$?
 set -e
 grep -E '^(test |master-agent binary|master ui|calls that quoted|EVIDENCE)' "$OUT" | sed 's/^/  /'
@@ -82,5 +82,9 @@ EV=/tmp/ma-mcp-fx-real-interactive/EVIDENCE.txt
 [ -f "$EV" ] && sed 's/^/  evidence: /' "$EV" | cut -c1-400
 # the daemon really ran the release binary from the check PATH
 grep -q "binary: $BIN/master-agent" "$EV" || die "the e2e did not run the release binary"
+# worker_keys answered a real claude's folder-trust question, on the release binary
+KEV=/tmp/ma-mcp-fx-real-keys/EVIDENCE.txt
+grep -q "binary: $BIN/master-agent" "$KEV" || die "the worker_keys e2e did not run the release binary"
+grep -q "Yes, I trust this folder" "$KEV" || die "no evidence that the trust dialog was answered"
 say "PASS"
 say "GAPS: claude's login = existing CLAUDE_CONFIG_DIR + the Keychains symlink (a fresh login needs a person); fake workers need $PY by absolute path"

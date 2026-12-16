@@ -15,6 +15,7 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_ENV_DUMP   a file that gets {env, argv, cwd} at start
      FAKE_DRAFT_FILE when this file exists its content is typed into the input box (no Enter) and the file removed
      FAKE_EXIT_CODE  status of /exit (default 0)
+     FAKE_APPCURSOR=1 ask for application cursor keys (DECCKM) at start, as claude does: arrows then arrive as ESC O A/B
      FAKE_START_S    seconds the screen stays blank before the first draw and typed input is dropped (a resumed session loading)"""
 import fcntl
 import json
@@ -176,10 +177,10 @@ def on_bytes(data, final=False):
             state["pasting"], pending = True, pending[6:]
         elif pending.startswith(b"\x1b[201~"):
             state["pasting"], pending = False, pending[6:]
-        elif not final and any(m.startswith(pending) for m in (b"\x1b[200~", b"\x1b[201~", b"\x1b[B", b"\x1b[A")) and len(pending) < 6:
+        elif not final and any(m.startswith(pending) for m in (b"\x1b[200~", b"\x1b[201~", b"\x1b[B", b"\x1b[A", b"\x1bOB", b"\x1bOA")) and len(pending) < 6:
             state["pending_in"] = pending
             break
-        elif pending.startswith(b"\x1b[B") or pending.startswith(b"\x1b[A"):
+        elif pending[:3] in (b"\x1b[B", b"\x1b[A", b"\x1bOB", b"\x1bOA"):
             if state["mode"] == "trust":
                 state["choice"] = 1 if pending[2:3] == b"B" else 0
             pending = pending[3:]
@@ -215,6 +216,8 @@ signal.signal(signal.SIGWINCH, lambda *a: state.__setitem__("dirty", True))
 if os.environ.get("FAKE_QUERIES"):
     sys.stdout.write("\x1b[c\x1b[>0q\x1b[?u\x1b[6n")
 sys.stdout.write("\x1b[?2004h")
+if os.environ.get("FAKE_APPCURSOR"):
+    sys.stdout.write("\x1b[?1h")
 if MODE != "trust":
     hook("SessionStart", source="startup")
 _until = time.time() + float(os.environ.get("FAKE_START_S", "0"))

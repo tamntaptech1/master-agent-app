@@ -1,5 +1,6 @@
 pub mod config;
 pub mod detect;
+pub mod keys;
 pub mod manager;
 pub mod palette;
 pub mod pane;

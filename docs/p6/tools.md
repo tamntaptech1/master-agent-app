@@ -10,6 +10,7 @@ The MCP server is `master`, so a tool is called `mcp__master__<name>`.
 | [`master_status`](#master_status) | master |
 | [`worker_start`](#worker_start) | master |
 | [`worker_send`](#worker_send) | master |
+| [`worker_keys`](#worker_keys) | master |
 | [`worker_read`](#worker_read) | master |
 | [`worker_stop`](#worker_stop) | master |
 | [`worker_view`](#worker_view) | master |
@@ -76,6 +77,18 @@ Callable by: master.
 | `text` | string | yes | the message |
 | `user_quote` | string | no | the user's own words that allow force or any_focus |
 
+## worker_keys
+
+Type named keys into a worker's pane, with no Enter of its own: Up Down Left Right Enter Esc Tab Space Backspace, C-<letter> (Ctrl), or literal text. Arrows follow the pane's keyboard mode. While the pane shows a dialog (folder trust, permission, ...) it is refused without user_quote: use it there only on the user's explicit word, never to answer a dialog on your own.
+
+Callable by: master.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `keys` | array of string | yes | keys in order, e.g. ["Down", "Enter"]; an entry that is exactly a key name is that key, any other entry is typed as text |
+| `name` | string | yes | worker name |
+| `user_quote` | string | no | the user's own words that allow keys into a dialog |
+
 ## worker_read
 
 Read a worker: its screen, its last full turn, or its transcript. Redacted.
@@ -103,13 +116,13 @@ Callable by: master.
 
 ## worker_view
 
-Window layout: show or hide the worker column, zoom or focus a worker, rebalance, or arrange the workers as a grid of panes or one large pane with cards (rail).
+Window layout: show or hide the worker column, zoom or focus a worker by name, rebalance, arrange the workers as a grid of panes or one large pane with cards (rail), or read which pane has the focus (focused).
 
 Callable by: master.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `action` | one of `show`, `hide`, `zoom`, `focus`, `rebalance`, `grid`, `rail` | yes | layout action |
+| `action` | one of `show`, `hide`, `zoom`, `focus`, `focused`, `rebalance`, `grid`, `rail` | yes | layout action |
 | `name` | string | no | worker for zoom / focus |
 
 ## memory

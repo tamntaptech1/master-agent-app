@@ -460,6 +460,23 @@ impl Pane {
         self.st.lock().unwrap().hold = Some(text);
     }
 
+    // ---- keys ------------------------------------------------------------------------------------------------
+
+    /// Type named keys (see [`crate::keys`]) without an Enter of their own, encoded for the keyboard mode the pane's program asked for.
+    /// Refuses a pane that is not running, and any entry that cannot be typed (then nothing is typed). Returns the bytes written.
+    /// Whether the pane may be typed into (a dialog needs the user's word) is the caller's rule, as for `send`.
+    pub fn send_keys(&self, keys: &[String]) -> Result<usize, ApiErr> {
+        let bytes = {
+            let st = self.st.lock().unwrap();
+            if st.proc != Proc::Alive {
+                return Err(ApiErr::new(code::DEAD, format!("pane {} is not running", self.id)));
+            }
+            crate::keys::encode(keys, &st.screen.modes()).map_err(|e| ApiErr::new(code::BAD_REQUEST, e))?
+        };
+        self.write_internal(&bytes);
+        Ok(bytes.len())
+    }
+
     // ---- send ------------------------------------------------------------------------------------------------
 
     /// Type one message (bracketed paste, pause, Enter) and wait for proof that the turn started.

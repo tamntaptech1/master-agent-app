@@ -509,6 +509,42 @@ impl Inner {
         Ok(())
     }
 
+    // -- worker_keys -------------------------------------------------------------------------------------------------------
+    /// Named keys into the pane, no Enter of their own. A pane that shows a dialog is the user's to answer: keys into it need the
+    /// user's own words (`user_quote`), like `force` of worker_send. Any other living pane takes them, busy or not (Esc interrupts).
+    pub(crate) fn keys(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
+        let name = req(a, "name")?;
+        let _lock = self.worker_lock(name)?;
+        let d = self.dir(name)?;
+        let meta = load_meta(&d)?;
+        self.check_owner(ctx, a, name, &meta)?;
+        let keys = list(a, "keys");
+        if meta["backend"] != "tui" {
+            return Err(BErr(format!("worker {name} is not a window worker (backend {})", meta["backend"].as_str().unwrap_or("?"))));
+        }
+        let (state, _) = self.state_and_busy(&meta);
+        match state {
+            "alive" => {}
+            "dialog" => {
+                let ui = self.pane_info(&meta).and_then(|i| i["ui"].as_str().map(String::from)).unwrap_or_default();
+                self.need_quote(ctx, a, &format!("keys into worker {name}'s {ui} dialog (only the user answers it: use this on their explicit word)"))?;
+            }
+            other => return Err(BErr(format!("worker {name} is {other}: `worker.py resume --name {name}` continues it"))),
+        }
+        let pane = meta["pane"].as_u64().unwrap_or(0) as u32;
+        match self.m.keys(pane, &keys) {
+            Ok(_) => {
+                o.out(&["KEYS", name, &keys.len().to_string()]);
+                Ok(())
+            }
+            Err(e) => Err(match e.code {
+                code::DEAD => BErr(format!("worker {name} is dead: `worker.py resume --name {name}` continues it")),
+                code::NO_PANE => BErr(format!("worker {name} is gone: `worker.py resume --name {name}` continues it")),
+                _ => BErr(e.msg),
+            }),
+        }
+    }
+
     // -- worker_start --------------------------------------------------------------------------------------------------------
     /// What `focus.py own --worker cli_<sid> --name N` does: the Stop hook reports the session as `cli_<sid>`.
     fn register(&self, ctx: &CallCtx, o: &mut Out, sid: &str, name: &str) -> R<()> {
@@ -921,6 +957,12 @@ impl Inner {
                 let was = r["was_visible"].as_bool().unwrap_or(false);
                 let tag = if action == "hide" { "VIEWER_DETACHED" } else if was { "VIEWER_ATTACHED" } else { "VIEWER_OPENED" };
                 o.out(&[tag, "master-agent window"]);
+            }
+            "focused" => {
+                let r = self.layout("info", None)?;
+                let id = r["focus"].as_u64().ok_or_else(|| BErr::new("the window did not say which pane has the focus"))? as u32;
+                let who = if id == ctx.pane { "master".to_string() } else { self.m.pane(id).map(|p| p.name.clone()).unwrap_or_else(|_| "?".into()) };
+                o.out(&["FOCUSED", &who, &id.to_string()]);
             }
             "zoom" | "focus" => {
                 let name = req(a, "name").map_err(|_| BErr(format!("{action} needs name: the worker to {action}")))?;

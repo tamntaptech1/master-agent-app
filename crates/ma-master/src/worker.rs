@@ -1,4 +1,4 @@
-//! Lane C: the worker tools of the master (worker_start, worker_send, worker_read, worker_stop, worker_view, focus) as one
+//! Lane C: the worker tools of the master (worker_start, worker_send, worker_keys, worker_read, worker_stop, worker_view, focus) as one
 //! [`ToolLayer`] on the ma-core [`Manager`]. Semantics, texts and files are worker_tui.py's (and worker.py's, focus.py's); the notes
 //! side (focus records, claims) sits behind [`WorkerNotes`], the user's-own-words gate behind [`QuoteGate`], and what lane D wants
 //! to hear (a pane that ended, a job's report) behind [`WorkerEvents`].
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The tools this layer answers (route them: `Router::new().route(WorkerLayer::TOOLS, Arc::new(layer))`).
-pub const TOOLS: &[&str] = &["worker_start", "worker_send", "worker_read", "worker_stop", "worker_view", "focus"];
+pub const TOOLS: &[&str] = &["worker_start", "worker_send", "worker_keys", "worker_read", "worker_stop", "worker_view", "focus"];
 
 /// Does the user's own typed text allow this? `quote` is what the model says the user wrote. Lane E (gates) checks it against
 /// the prompts the user really typed in the master pane; [`AnyQuote`] only demands that there is one.
@@ -179,6 +179,7 @@ impl ToolLayer for WorkerLayer {
         let r = match name {
             "worker_start" => i.start(ctx, args, &mut o),
             "worker_send" => i.send(ctx, args, &mut o),
+            "worker_keys" => i.keys(ctx, args, &mut o),
             "worker_read" => i.read(ctx, args, &mut o),
             "worker_stop" => i.stop(ctx, args, &mut o),
             "worker_view" => i.view(ctx, args, &mut o),

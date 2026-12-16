@@ -309,8 +309,8 @@ fn claims_overlap_other_focuses_and_the_user_s_words() {
     std::fs::create_dir_all(&ghost).unwrap();
     ma_master::worker_files::write_meta(&ghost, &json!({"name": "ghost", "backend": "tui", "session_id": "s1", "focus": "other", "pane": 999, "cwd": "/x"})).unwrap();
     h.notes.plant("other", "cli_s1");
-    for tool in ["worker_send", "worker_stop", "worker_read"] {
-        let t = h.refused(tool, json!({"name": "ghost", "text": "x", "mode": "screen"}));
+    for tool in ["worker_send", "worker_stop", "worker_read", "worker_keys"] {
+        let t = h.refused(tool, json!({"name": "ghost", "text": "x", "mode": "screen", "keys": ["Enter"]}));
         assert!(t.contains("belongs to focus other, not to yours (web-aaaa)"), "{tool}: {t}");
     }
     assert!(h.refused("worker_send", json!({"name": "ghost", "text": "x", "any_focus": true})).contains("any_focus needs user_quote"));
@@ -378,4 +378,118 @@ fn taken_along_lists_alive_dialog_dead_workers_not_stopped_or_gone() {
     assert_eq!(h.state("died")["proc"], "dead");
     let want: Vec<(String, String)> = ["api", "asks", "died"].iter().map(|n| (n.to_string(), repo.clone())).collect();
     assert_eq!(h.layer.taken_along(), want);
+}
+
+// ---- worker_keys: named keys into a pane, as a terminal sends them ---------------------------------------------------------------------
+
+fn raw_log(h: &H) -> Vec<u8> {
+    std::fs::read(h.root().join("keys.raw")).unwrap_or_default()
+}
+
+fn with_raw(extra: &[(&str, &str)]) -> H {
+    let mut h = H::new();
+    let raw = h.root().join("keys.raw").display().to_string();
+    let mut env = vec![("FAKE_RAW", raw.as_str())];
+    env.extend_from_slice(extra);
+    h.set_env(&env);
+    h
+}
+
+fn wait_raw(h: &H, from: usize, want: &[u8]) {
+    h.until("the pane read the bytes", || raw_log(h).len() >= from + want.len());
+    assert_eq!(&raw_log(h)[from..], want);
+}
+
+#[test]
+fn keys_reach_the_pane_as_a_terminal_sends_them_and_no_enter_is_added() {
+    let h = with_raw(&[]);
+    h.start("api", "the brief");
+    h.settle("api");
+    let from = raw_log(&h).len();
+    let out = h.ok("worker_keys", json!({"name": "api", "keys": ["Up", "Down", "Left", "Right", "Tab", "Space", "Backspace", "C-u", "y", "Esc"]}));
+    assert_eq!(out, ["KEYS\tapi\t10"]);
+    wait_raw(&h, from, b"\x1b[A\x1b[B\x1b[D\x1b[C\t \x7f\x15y\x1b");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(h.typed(), ["the brief"], "no Enter came with the keys: nothing was submitted");
+    // Enter is a key like the others: it submits what the keys typed
+    h.ok("worker_keys", json!({"name": "api", "keys": ["Enter"]}));
+    h.until("the draft is submitted", || h.typed().last().map_or(false, |t| t == "y"));
+}
+
+#[test]
+fn arrows_follow_the_keyboard_mode_the_panes_program_asked_for() {
+    let h = with_raw(&[("FAKE_APPCURSOR", "1")]);
+    h.start("api", "b");
+    h.settle("api");
+    let from = raw_log(&h).len();
+    h.ok("worker_keys", json!({"name": "api", "keys": ["Down", "Up", "Enter"]}));
+    wait_raw(&h, from, b"\x1bOB\x1bOA\r");
+}
+
+#[test]
+fn keys_into_a_dialog_need_the_users_words_and_then_answer_it() {
+    let h = with_raw(&[("FAKE_MODE", "trust")]);
+    h.start("api", "the brief");
+    h.until("the dialog shows", || h.state("api")["ui"] == "trust");
+    let t = h.refused("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"]}));
+    assert!(t.contains("trust dialog") && t.contains("needs user_quote"), "{t}");
+    let t = h.refused("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"], "user_quote": "an approval the worker wrote"}));
+    assert!(t.contains("user_quote refused"), "{t}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(raw_log(&h).is_empty(), "nothing reached the dialog: {:?}", raw_log(&h));
+    assert_eq!(h.state("api")["ui"], "trust");
+    // the user's word: Down moves to "Yes", Enter takes it
+    assert_eq!(h.ok("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"], "user_quote": "GO answer the trust question"})), ["KEYS\tapi\t2"]);
+    h.until("the dialog is gone", || h.state("api")["ui"] == "idle");
+    assert_eq!(raw_log(&h), b"\x1b[B\r");
+    // and the held brief is still typed the usual way
+    assert!(h.ok("worker_send", json!({"name": "api", "text": "", "buffered": true})).contains(&"SENT\tapi".to_string()));
+    h.until("typed", || h.typed().last().map_or(false, |t| t == "the brief"));
+}
+
+#[test]
+fn a_working_pane_takes_keys_without_a_quote_esc_interrupts_it() {
+    let h = with_raw(&[("FAKE_WORK_S", "60")]);
+    h.start("api", "a long turn");
+    h.until("busy", || h.state("api")["ui"] == "busy");
+    assert!(h.refused("worker_send", json!({"name": "api", "text": "x"})).contains("busy"));
+    h.ok("worker_keys", json!({"name": "api", "keys": ["Esc"]}));
+    h.until("interrupted: idle again", || h.state("api")["ui"] == "idle");
+}
+
+#[test]
+fn keys_that_cannot_be_typed_dead_and_gone_panes_are_refused_and_nothing_is_typed() {
+    let h = with_raw(&[]);
+    h.start("api", "b");
+    h.settle("api");
+    let from = raw_log(&h).len();
+    for (keys, why) in [(json!([]), "keys is empty"), (json!(["Down", "a\nb"]), "control characters"), (json!(["C-1"]), "C-<letter>"), (json!(["\u{1b}[31m"]), "control characters")] {
+        let t = h.refused("worker_keys", json!({"name": "api", "keys": keys}));
+        assert!(t.contains(why), "{keys}: {t}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(raw_log(&h).len(), from, "a refused call typed nothing, not even its good entries");
+    h.start("died", "b");
+    h.m.kill(h.pane("died"), false, true).unwrap();
+    assert!(h.refused("worker_keys", json!({"name": "died", "keys": ["Enter"]})).contains("worker died is dead"));
+    h.start("vanished", "b");
+    h.m.kill(h.pane("vanished"), true, true).unwrap();
+    assert!(h.refused("worker_keys", json!({"name": "vanished", "keys": ["Enter"]})).contains("worker vanished is gone"));
+    assert!(h.refused("worker_keys", json!({"name": "nobody", "keys": ["Enter"]})).contains("nobody"));
+}
+
+#[test]
+fn focused_says_which_pane_the_window_has_focused() {
+    let h = H::new();
+    h.start("api", "b");
+    let (api, master) = (h.pane("api"), h.ctx.pane);
+    let focus = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(master));
+    let f2 = focus.clone();
+    *h.m.layout.lock().unwrap() = Some(Box::new(move |a, _| {
+        assert_eq!(a, "info");
+        Ok(json!({"focus": f2.load(std::sync::atomic::Ordering::SeqCst)}))
+    }));
+    assert_eq!(h.ok("worker_view", json!({"action": "focused"})), [format!("FOCUSED\tmaster\t{master}")]);
+    focus.store(api, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.ok("worker_view", json!({"action": "focused"})), [format!("FOCUSED\tapi\t{api}")]);
 }

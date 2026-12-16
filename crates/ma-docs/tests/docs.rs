@@ -65,7 +65,7 @@ fn every_tool_of_defs_is_mentioned_in_the_instructions() {
 #[test]
 fn the_master_index_lists_each_master_tool_once() {
     let index: Vec<&str> = INSTRUCTIONS.lines().filter_map(|l| l.strip_prefix("- `")).filter_map(|l| l.split('`').next()).collect();
-    assert_eq!(index, names_for(Role::Master), "the index lines are the 12 master tools, in defs() order");
+    assert_eq!(index, names_for(Role::Master), "the index lines are the 13 master tools, in defs() order");
 }
 
 #[test]

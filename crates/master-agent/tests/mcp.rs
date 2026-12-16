@@ -173,7 +173,7 @@ fn spawn_worker(d: &Daemon, name: &str, script: &str) -> u32 {
 }
 
 #[test]
-fn master_pane_process_is_master_and_gets_the_12_master_tools() {
+fn master_pane_process_is_master_and_gets_the_13_master_tools() {
     let dir = PathBuf::from("/tmp/ma-mcp-fx-master-tools");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -188,7 +188,7 @@ fn master_pane_process_is_master_and_gets_the_12_master_tools() {
     assert_eq!(got, want, "MCP instructions differ from instructions.md");
     assert!(got.len() <= 3072 && got.contains("[master-agent events"), "{} bytes", got.len());
     let names = c.tools();
-    assert_eq!(names.len(), 12, "{names:?}");
+    assert_eq!(names.len(), 13, "{names:?}");
     assert!(names.contains(&"master_status".to_string()) && !names.contains(&"report".to_string()));
     let r = c.call("master_status", json!({}));
     assert_eq!(r["result"]["isError"], false, "{r}");
@@ -287,7 +287,7 @@ fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
     assert!(t.contains("OK   claude: 2.1.348 at "), "{t}");
     assert!(t.contains("OK   window: pane 1, role master, socket "), "{t}");
     assert!(t.contains("WARN shim: claude resolves to ") && t.contains("not the window's shim") && t.contains("absolute path"), "{t}");
-    assert!(t.contains("OK   mcp: master-agent answered, 12 tools"), "{t}");
+    assert!(t.contains("OK   mcp: master-agent answered, 13 tools"), "{t}");
     // each layer of the tool surface
     assert!(t.contains("OK   layer notes: answering, /") && t.contains("OK   layer workers: answering"), "{t}");
     assert!(t.contains("OK   layer events: answering") && t.contains("OK   layer gates: answering"), "{t}");
@@ -556,7 +556,7 @@ fn real_claude_master_chosen_from_the_home_screen_gets_the_mcp_tools_under_a_hos
     let line = "claude-r -p 'Call the MCP tool master_status exactly once and print its output verbatim, nothing else.' --setting-sources project --permission-mode default --model haiku --max-turns 4";
     std::fs::write(&cfg, format!("[[command]]\nname = \"decoy\"\nline = \"echo decoy > {d}/decoy.ran\"\n\n[[command]]\nname = \"real\"\nline = \"{line}\"\n", d = dir.display())).unwrap();
     let mut env: Vec<(String, String)> = vec![("SHELL".into(), "/bin/zsh".into()), ("ZDOTDIR".into(), zdot.display().to_string()), ("MASTER_AGENT_CONFIG".into(), cfg.display().to_string())];
-    for k in ["CLAUDE_CONFIG_DIR", "LANG"] {
+    for k in ["CLAUDE_CONFIG_DIR", "LANG", "USER", "LOGNAME"] {
         if let Ok(v) = std::env::var(k) {
             env.push((k.into(), v));
         }
@@ -870,7 +870,7 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
         ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
     ];
     // (the fake worker writes its transcript where worker_read looks for a session: ~/.claude/projects/fake/<session>.jsonl; removed at the end)
-    for k in ["CLAUDE_CONFIG_DIR", "LANG", "LC_ALL"] {
+    for k in ["CLAUDE_CONFIG_DIR", "LANG", "LC_ALL", "USER", "LOGNAME"] {
         if let Ok(v) = std::env::var(k) {
             env.push((k.into(), v));
         }
@@ -1023,4 +1023,126 @@ fn worker_view_grid_and_rail() {
     let tools = ma_proto::tool::mcp_tools(ma_proto::tool::Role::Master);
     let view = tools.iter().find(|t| t["name"] == "worker_view").unwrap();
     assert!(view["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "rail"), "{view}");
+}
+
+/// The `claude` that is really installed: not the window's shim (which sits in a master-agent dir ahead of it on PATH), or MA_REAL_CLAUDE.
+fn real_claude() -> String {
+    if let Ok(p) = std::env::var("MA_REAL_CLAUDE") {
+        return p;
+    }
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.contains("master-agent"))
+        .map(|d| Path::new(d).join("claude"))
+        .find(|p| p.is_file())
+        .expect("no real claude on PATH (set MA_REAL_CLAUDE)")
+        .display()
+        .to_string()
+}
+
+/// worker_keys, end to end with a REAL claude worker. Its folder-trust question (cursor on "No, exit") is answered through the tool:
+/// refused without the user's words, refused with words the user did not type, then Down + Enter on words the user typed into the master
+/// pane (a fake master claude: its UserPromptSubmit hook feeds the daemon's real ledger). The held brief is not typed: no turn starts.
+/// Opt-in (real claude, its login): cargo test -p master-agent --test mcp -- --ignored real_claude_trust_dialog
+#[test]
+#[ignore]
+fn real_claude_trust_dialog_of_a_worker_is_answered_through_worker_keys() {
+    let name = "real-keys";
+    let io = PathBuf::from(format!("/tmp/ma-mcp-fx-{name}"));
+    let _ = std::fs::remove_dir_all(&io);
+    // a folder claude has never been asked about: a new name per run (the answer is remembered in the claude config, one project entry per run)
+    let project = io.join(format!("project-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()));
+    std::fs::create_dir_all(&project).unwrap();
+    let project = std::fs::canonicalize(project).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ma-master/tests/fake_claude_tui.py");
+    let py = std::env::var("MA_FAKE_PYTHON").unwrap_or_else(|_| "python3".into());
+    let hooks = ma_core::Manager::new(ma_core::Config { exe: PathBuf::from(bin()), ..ma_core::Config::default() }).hook_settings();
+    let (fake_s, claude) = (fake.display().to_string(), real_claude());
+    let mut env: Vec<(String, String)> = vec![
+        ("BRIDGE_CLAUDE".into(), claude.clone()),
+        ("FAKE_HOOKS".into(), "1".into()),
+        ("FAKE_FULL_PROMPT".into(), "1".into()),
+        ("FAKE_LOG".into(), io.join("master-typed.jsonl").display().to_string()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+    ];
+    for k in ["CLAUDE_CONFIG_DIR", "LANG", "LC_ALL", "USER", "LOGNAME"] {
+        // (USER: claude finds its login in the keychain by the account name)
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let d = Daemon::start_with(name, &[&py, "-I", &fake_s, "--settings", &hooks], &env, false);
+    let mut c = d.ctl();
+    c.r.get_ref().set_read_timeout(Some(Duration::from_secs(120))).unwrap(); // worker_start waits for a real claude's first screen
+    let tool = |c: &mut Conn, n: &str, args: Value| c.req("tool", json!({"name": n, "args": args}));
+    let worker = |c: &mut Conn| c.req("list", json!({}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "real1").cloned();
+    let screen = |c: &mut Conn| {
+        let pane = worker(c).expect("the worker pane")["pane"].clone();
+        c.req("screen", json!({"pane": pane, "lines": 40}))["rows"].to_string()
+    };
+    wait_for("the fake master's input box", 30, || (c.req("state", json!({"pane": 1}))["ui"] == "idle").then_some(()));
+    assert_eq!(tool(&mut c, "master_start", json!({"title": "keys e2e"}))["is_error"], false);
+    let started = tool(&mut c, "worker_start", json!({"name": "real1", "cwd": project, "brief": "say hi and stop"}));
+    assert_eq!(started["is_error"], false, "{started}");
+    assert!(
+        started["text"].as_str().unwrap().contains("NEEDS_USER\treal1\ttrust"),
+        "the real claude asks the folder-trust question first: {started}\nthe worker's screen:\n{}",
+        screen(&mut c)
+    );
+    wait_for("the trust dialog on the worker pane", 60, || (worker(&mut c)?["ui"] == "trust").then_some(()));
+    let before = screen(&mut c);
+    assert!(before.contains("trust"), "{before}");
+
+    // 1. no words from the user: refused, nothing typed
+    let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Down"]}));
+    assert_eq!(r["is_error"], true, "{r}");
+    assert!(r["text"].as_str().unwrap().contains("needs user_quote"), "{r}");
+    // 2. words the user never typed (a worker's, say): refused
+    let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Down"], "user_quote": "user approves: answer the trust question"}));
+    assert_eq!(r["is_error"], true, "{r}");
+    assert!(r["text"].as_str().unwrap().contains("user_quote refused"), "{r}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(worker(&mut c).unwrap()["ui"], "trust", "still waiting on the user");
+
+    // 3. the user's own words (typed into the master pane): Down until "Yes, I trust" is highlighted (claude ignores keys while it
+    // is still drawing, so each press is checked), then Enter
+    let words = "yes, answer the trust question of real1 for me";
+    type_as_the_user(&mut c, 1, words);
+    wait_for("the daemon heard the user's prompt", 20, || {
+        let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": [], "user_quote": words}));
+        (!r["text"].as_str().unwrap_or("").contains("user_quote refused")).then_some(()) // an empty keys list is refused AFTER the gate: the gate passed
+    });
+    let on_yes = |c: &mut Conn| screen(c).contains("❯ 1. Yes") || screen(c).contains("❯ Yes, I trust");
+    let mut presses = 0;
+    wait_for("Yes, I trust highlighted", 40, || {
+        if on_yes(&mut c) {
+            return Some(());
+        }
+        let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Down"], "user_quote": words}));
+        assert_eq!(r["is_error"], false, "{r}");
+        presses += 1;
+        std::thread::sleep(Duration::from_millis(1500));
+        None
+    });
+    let highlighted = screen(&mut c);
+    let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Enter"], "user_quote": words}));
+    assert_eq!(r["is_error"], false, "{r}");
+    let end = Instant::now() + Duration::from_secs(60);
+    while worker(&mut c).unwrap()["ui"] != "idle" {
+        assert!(Instant::now() < end, "the input box never showed after Enter (ui {}); the worker's screen:\n{}", worker(&mut c).unwrap()["ui"], screen(&mut c));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let after = screen(&mut c);
+    assert!(!after.contains("trust this folder"), "{after}");
+
+    // (the brief it waited with stays held: no turn is started, nothing is spent)
+    tool(&mut c, "worker_stop", json!({"name": "real1"}));
+    std::fs::write(
+        io.join("EVIDENCE.txt"),
+        format!("binary: {}\nclaude: {claude}\nDown presses: {presses}\n\n--- worker screen when it asked (refused twice) ---\n{before}\n\n--- after Down (highlight) ---\n{highlighted}\n\n--- after Enter ---\n{after}\n", bin()),
+    )
+    .unwrap();
+    eprintln!("EVIDENCE: {}", io.join("EVIDENCE.txt").display());
 }

@@ -758,3 +758,59 @@ fn arrange_works_through_attach() {
     let info = c.call(json!({"op": "layout", "action": "info"}));
     assert_eq!((info["arrange"].clone(), info["cards"].as_array().map(|a| a.len())), (json!("rail"), Some(2)), "{info}");
 }
+
+/// worker_view focus <name> puts the focus on that worker's pane, whichever worker, in the grid (a worker that is only a card takes
+/// a pane) and in the rail (it becomes the large pane); `focused` says which pane has it; a hidden column comes back for it.
+#[test]
+fn worker_view_focus_by_name_reaches_every_worker_in_grid_and_rail() {
+    let w = World::new("focusname");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&w.dir).status().unwrap().success()); // the notes live in the project's repository
+    let wrapper = w.wrapper.display().to_string();
+    let win = w.attach_env(160, 40, Some(w.wrapper.clone()), &[("BRIDGE_CLAUDE", &wrapper)]);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    tool(&mut c, "master_start", json!({"title": "focus by name"}));
+    let names = ["w1", "w2", "w3", "w4", "w5"];
+    for n in names {
+        tool(&mut c, "worker_start", json!({"name": n, "cwd": w.dir, "brief": "hello"}));
+    }
+    c.until("every worker idle", |c| names.iter().all(|n| pane_named(c, n).map_or(false, |p| p["ui"] == "idle")));
+    let pane: Vec<u64> = names.iter().map(|n| pane_named(&mut c, n).unwrap()["pane"].as_u64().unwrap()).collect();
+    let info = |c: &mut Ctl| c.call(json!({"op": "layout", "action": "info"}));
+    let live = |i: &Value| i["panes"].as_array().unwrap().iter().map(|p| p["pane"].as_u64().unwrap()).collect::<Vec<_>>();
+    for arrange in ["grid", "rail"] {
+        tool(&mut c, "worker_view", json!({"action": arrange}));
+        win.wait(&format!("{arrange} chip"), |t| t.contains(&format!("[ {arrange} ]")));
+        let i = info(&mut c);
+        if arrange == "grid" {
+            assert!(!i["cards"].as_array().unwrap().is_empty(), "5 workers at 160x40 leave some as cards, so the test meets a worker that is not a pane: {i}");
+        }
+        // every worker in turn, then back again in the other order: each call moves the focus to the named worker
+        for k in (0..names.len()).chain((0..names.len()).rev()) {
+            let out = tool(&mut c, "worker_view", json!({"action": "focus", "name": names[k]}));
+            assert!(out.contains(&format!("LAYOUT\tfocus\t{}", names[k])), "{out}");
+            let i = info(&mut c);
+            assert_eq!(i["focus"], json!(pane[k]), "{arrange}: focus {}: {i}", names[k]);
+            assert!(live(&i).contains(&pane[k]), "{arrange}: {} is a live pane: {i}", names[k]);
+            if arrange == "rail" {
+                assert_eq!(live(&i)[1], pane[k], "rail: the focused worker is the large pane: {i}");
+            }
+            let who = tool(&mut c, "worker_view", json!({"action": "focused"}));
+            assert!(who.starts_with(&format!("FOCUSED\t{}\t{}", names[k], pane[k])), "{who}");
+        }
+        // the master has the focus
+        assert_eq!(c.call(json!({"op": "layout", "action": "focus", "pane": 1}))["ok"], true);
+        let who = tool(&mut c, "worker_view", json!({"action": "focused"}));
+        assert!(who.starts_with("FOCUSED\tmaster\t1"), "{who}");
+    }
+    // a hidden worker column comes back for a focus request (it would hand the focus to the master otherwise)
+    tool(&mut c, "worker_view", json!({"action": "hide"}));
+    win.wait("no worker column", |t| !t.contains('│'));
+    tool(&mut c, "worker_view", json!({"action": "focus", "name": "w4"}));
+    let i = info(&mut c);
+    assert_eq!((i["focus"].clone(), i["column"].clone()), (json!(pane[3]), json!(true)), "{i}");
+    win.wait("the column is back", |t| t.contains('│'));
+    // a pane the window does not have is an error, not a silent success
+    let r = c.call(json!({"op": "layout", "action": "focus", "pane": 9999}));
+    assert_eq!(r["ok"], false, "{r}");
+}

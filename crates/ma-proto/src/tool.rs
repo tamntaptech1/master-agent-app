@@ -245,6 +245,21 @@ pub fn defs() -> &'static [ToolDef] {
             },
         },
         ToolDef {
+            name: "worker_keys",
+            roles: M,
+            description: "Type named keys into a worker's pane, with no Enter of its own: Up Down Left Right Enter Esc Tab Space Backspace, C-<letter> (Ctrl), or literal text. Arrows follow the pane's keyboard mode. While the pane shows a dialog (folder trust, permission, ...) it is refused without user_quote: use it there only on the user's explicit word, never to answer a dialog on your own.",
+            schema: || {
+                obj(
+                    vec![
+                        ("name", s("worker name")),
+                        ("keys", arr("keys in order, e.g. [\"Down\", \"Enter\"]; an entry that is exactly a key name is that key, any other entry is typed as text")),
+                        ("user_quote", s("the user's own words that allow keys into a dialog")),
+                    ],
+                    &["name", "keys"],
+                )
+            },
+        },
+        ToolDef {
             name: "worker_read",
             roles: M,
             description: "Read a worker: its screen, its last full turn, or its transcript. Redacted.",
@@ -278,11 +293,11 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "worker_view",
             roles: M,
-            description: "Window layout: show or hide the worker column, zoom or focus a worker, rebalance, or arrange the workers as a grid of panes or one large pane with cards (rail).",
+            description: "Window layout: show or hide the worker column, zoom or focus a worker by name, rebalance, arrange the workers as a grid of panes or one large pane with cards (rail), or read which pane has the focus (focused).",
             schema: || {
                 obj(
                     vec![
-                        ("action", e(&["show", "hide", "zoom", "focus", "rebalance", "grid", "rail"], "layout action")),
+                        ("action", e(&["show", "hide", "zoom", "focus", "focused", "rebalance", "grid", "rail"], "layout action")),
                         ("name", s("worker for zoom / focus")),
                     ],
                     &["action"],
@@ -394,16 +409,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surface_is_12_master_and_2_worker_tools() {
+    fn surface_is_13_master_and_2_worker_tools() {
         assert_eq!(
             names_for(Role::Master),
-            ["master_start", "master_status", "worker_start", "worker_send", "worker_read", "worker_stop", "worker_view", "memory", "items", "focus", "events", "notify_user"]
+            ["master_start", "master_status", "worker_start", "worker_send", "worker_keys", "worker_read", "worker_stop", "worker_view", "memory", "items", "focus", "events", "notify_user"]
         );
         assert_eq!(names_for(Role::Worker), ["ask_master", "report"]);
         let mut all: Vec<_> = defs().iter().map(|d| d.name).collect();
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 14, "names are unique");
+        assert_eq!(all.len(), 15, "names are unique");
     }
 
     #[test]
