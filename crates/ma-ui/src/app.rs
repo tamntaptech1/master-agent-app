@@ -1,0 +1,869 @@
+//! The window: master pane left, workers right, status bar, prefix keys, mouse, copy mode, overlays.
+use crate::caps::Caps;
+use crate::copymode::{self, Copy};
+use crate::keys;
+use crate::layout::{self, Layout, Opts};
+use crate::overlay::{self, Overlay};
+use crate::{clipboard, render};
+use base64::Engine;
+use crossbeam_channel::{select, unbounded, Receiver, Sender};
+use ma_core::screen::{MouseMode, ScreenEvent};
+use ma_core::{Manager, UiEvent};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::{execute, terminal as cterm};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::{DefaultTerminal, Frame};
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct UiOpts {
+    pub prefix: u8,
+    pub master: u32,
+    pub caps: Caps,
+    pub col_pct: u16,
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+enum Cmd {
+    Layout(String, Option<u32>),
+}
+
+enum Mode {
+    Normal,
+    Copy(Copy, u32),
+    Transcript(Overlay),
+    Help,
+    Quit,
+}
+
+enum Drag {
+    Divider,
+    Select { pane: u32, from: (u16, u16), to: (u16, u16) },
+}
+
+#[derive(Clone, Default)]
+struct Info {
+    name: String,
+    dead: bool,
+    ui: String,
+    since_ms: u64,
+    exit_status: Option<i64>,
+}
+
+struct App {
+    m: Arc<Manager>,
+    caps: Caps,
+    prefix: u8,
+    master: u32,
+    focus: u32,
+    lopts: Opts,
+    layout: Layout,
+    mode: Mode,
+    prefix_pending: bool,
+    banner: Option<(String, Instant)>,
+    register: String,
+    scroll: HashMap<u32, usize>,
+    pending: HashMap<u32, ((u16, u16), Instant)>,
+    sized: std::collections::HashSet<u32>,
+    drag: Option<Drag>,
+    quit: bool,
+    info: HashMap<u32, Info>,
+    info_at: Instant,
+    title: String,
+    input_tx: Sender<(u32, Vec<u8>)>,
+    column_visible: Arc<AtomicBool>,
+    out: std::io::Stdout,
+}
+
+fn glyph(i: &Info) -> (char, Color) {
+    if i.dead {
+        return ('✗', Color::Red);
+    }
+    match i.ui.as_str() {
+        "busy" => ('●', Color::Yellow),
+        "idle" => ('○', Color::Green),
+        "trust" | "dialog" | "permission" | "held" => ('!', Color::Red),
+        _ => ('◌', Color::DarkGray),
+    }
+}
+
+fn ago(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else { format!("{}h", s / 3600) }
+}
+
+impl App {
+    fn workers(&self) -> Vec<u32> {
+        self.m.panes().iter().map(|p| p.id).filter(|id| *id != self.master).collect()
+    }
+
+    fn all(&self) -> Vec<u32> {
+        let mut v = vec![self.master];
+        v.extend(self.workers());
+        v
+    }
+
+    fn banner(&mut self, s: impl Into<String>) {
+        self.banner = Some((s.into(), Instant::now()));
+    }
+
+    fn refresh_info(&mut self) {
+        if self.info_at.elapsed() < Duration::from_millis(150) && !self.info.is_empty() {
+            return;
+        }
+        self.info_at = Instant::now();
+        self.info.clear();
+        for p in self.m.panes() {
+            let s = p.state();
+            self.info.insert(
+                p.id,
+                Info {
+                    name: if p.id == self.master { "master".into() } else { p.name.clone() },
+                    dead: s["proc"] != "alive",
+                    ui: s["ui"].as_str().unwrap_or("").to_string(),
+                    since_ms: s["since_ms"].as_u64().unwrap_or(0),
+                    exit_status: s["exit_status"].as_i64(),
+                },
+            );
+        }
+    }
+
+    fn send_keys(&mut self, id: u32, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.scroll.remove(&id);
+            let _ = self.input_tx.send((id, bytes));
+        }
+    }
+
+    fn focus_pane(&mut self, id: u32) {
+        if self.all().contains(&id) {
+            self.focus = id;
+            let ws = self.workers();
+            if let Some(p) = layout::page_of(&ws, id, self.layout_body_h()) {
+                if id != self.master {
+                    self.lopts.page = p;
+                }
+            }
+        }
+    }
+
+    fn layout_body_h(&self) -> u16 {
+        self.layout.status.y.max(1)
+    }
+
+    // ---- layout ----------------------------------------------------------------------------------------------
+
+    fn relayout(&mut self, area: Rect) {
+        if !self.all().contains(&self.focus) {
+            self.focus = self.master;
+        }
+        if !self.lopts.column && self.focus != self.master && !self.lopts.zoom {
+            self.focus = self.master;
+        }
+        let ws = self.workers();
+        self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
+        let now = Instant::now();
+        for pr in self.layout.panes.clone() {
+            let Ok(p) = self.m.pane(pr.id) else { continue };
+            let want = (pr.content.height.max(1), pr.content.width.max(1));
+            if p.st.lock().unwrap().screen.size() == want {
+                self.pending.remove(&pr.id);
+                self.sized.insert(pr.id);
+                continue;
+            }
+            match self.pending.get(&pr.id) {
+                Some((w, since)) if *w == want && now.duration_since(*since) >= Duration::from_millis(50) => {
+                    p.resize(want.0, want.1);
+                    self.pending.remove(&pr.id);
+                }
+                Some((w, _)) if *w == want => {}
+                _ if !self.sized.contains(&pr.id) => {
+                    p.resize(want.0, want.1);
+                    self.sized.insert(pr.id);
+                }
+                _ => {
+                    self.pending.insert(pr.id, (want, now));
+                }
+            }
+        }
+    }
+
+    // ---- drawing ---------------------------------------------------------------------------------------------
+
+    fn render(&self, f: &mut Frame) {
+        let area = f.area();
+        let buf = f.buffer_mut();
+        render::fill(buf, area, Style::default());
+        let tabs: Vec<u32> = if self.layout.tabbed { self.all() } else { vec![] };
+        for pr in &self.layout.panes {
+            let focused = pr.id == self.focus;
+            self.header(buf, pr.header, pr.id, focused, &tabs);
+            match &self.mode {
+                Mode::Copy(c, id) if *id == pr.id => render::copy_view(buf, pr.content, c),
+                _ => {
+                    if let Ok(p) = self.m.pane(pr.id) {
+                        let mut st = p.st.lock().unwrap();
+                        let off = self.scroll.get(&pr.id).copied().unwrap_or(0);
+                        let sel = match &self.drag {
+                            Some(Drag::Select { pane, from, to }) if *pane == pr.id => Some((*from, *to)),
+                            _ => None,
+                        };
+                        render::pane_cells(buf, pr.content, &mut *st.screen, off, &self.caps, sel);
+                    }
+                }
+            }
+        }
+        if let Some(d) = self.layout.divider {
+            for y in d.y..d.y + d.height {
+                render::put(buf, d.x, y, d.x + 1, "│", Style::default().add_modifier(Modifier::DIM));
+            }
+        }
+        let body = Rect { height: self.layout.status.y.saturating_sub(area.y), ..area };
+        match &self.mode {
+            Mode::Transcript(o) => {
+                render::overlay_view(buf, body, o);
+            }
+            Mode::Help => render::text_box(buf, body, "master-agent keys", &HELP),
+            Mode::Quit => render::text_box(buf, body, "quit?", &["All panes end (master and workers).", "", "y  quit      any other key  stay"]),
+            _ => {}
+        }
+        self.status(buf);
+        // the real cursor of the focused pane (the terminal's IME preedit appears there)
+        if matches!(self.mode, Mode::Normal) && self.scroll.get(&self.focus).copied().unwrap_or(0) == 0 {
+            if let (Some(pr), Ok(p)) = (self.layout.panes.iter().find(|p| p.id == self.focus), self.m.pane(self.focus)) {
+                let st = p.st.lock().unwrap();
+                if !st.screen.cursor_hidden() && st.proc == ma_proto::Proc::Alive {
+                    let (r, c) = st.screen.cursor();
+                    if r < pr.content.height && c < pr.content.width {
+                        f.set_cursor_position((pr.content.x + c, pr.content.y + r));
+                    }
+                }
+            }
+        }
+        if let Mode::Copy(c, id) = &self.mode {
+            if let Some(pr) = self.layout.panes.iter().find(|p| p.id == *id) {
+                let row = c.cur.0.saturating_sub(c.top) as u16;
+                let col: usize = c.lines[c.cur.0].chars().take(c.cur.1).map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)).sum();
+                if row < pr.content.height && (col as u16) < pr.content.width {
+                    f.set_cursor_position((pr.content.x + col as u16, pr.content.y + row));
+                }
+            }
+        }
+    }
+
+    fn header(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, focused: bool, tabs: &[u32]) {
+        if r.height == 0 {
+            return;
+        }
+        let base = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
+        render::fill(buf, r, base);
+        if !tabs.is_empty() {
+            let mut x = r.x;
+            for t in tabs {
+                let i = self.info.get(t).cloned().unwrap_or_default();
+                let (g, _) = glyph(&i);
+                let st = if *t == self.focus { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
+                x = render::put(buf, x, r.y, r.x + r.width, &format!(" {g} {} ", i.name), st);
+            }
+            return;
+        }
+        let i = self.info.get(&id).cloned().unwrap_or_default();
+        let (g, _) = glyph(&i);
+        let mut t = format!(" {g} {}  {}", i.name, if i.dead { format!("ended (status {})", i.exit_status.unwrap_or(-1)) } else { format!("{} {}", i.ui, ago(i.since_ms)) });
+        if let Some(off) = self.scroll.get(&id).filter(|o| **o > 0) {
+            t.push_str(&format!("  [scroll +{off}]"));
+        }
+        if let Mode::Copy(_, cid) = &self.mode {
+            if *cid == id {
+                t.push_str("  [copy mode]");
+            }
+        }
+        render::put(buf, r.x, r.y, r.x + r.width, &t, base);
+    }
+
+    fn status(&self, buf: &mut ratatui::buffer::Buffer) {
+        let r = self.layout.status;
+        if r.width == 0 {
+            return;
+        }
+        let bar = Style::default().add_modifier(Modifier::REVERSED);
+        render::fill(buf, r, bar);
+        let mut x = r.x;
+        let right = if self.prefix_pending {
+            " PREFIX: Tab next · 1-9 pane · z zoom · [ copy · t transcript · c column · ? help ".to_string()
+        } else if let Mode::Copy(c, _) = &self.mode {
+            match &c.typing {
+                Some((fwd, t)) => format!(" {}{} ", if *fwd { "/" } else { "?" }, t),
+                None => " COPY  j/k move · v/V select · y copy · / search · q quit ".to_string(),
+            }
+        } else {
+            format!(" prefix: {}  ? help ", prefix_name(self.prefix))
+        };
+        let rw = right.chars().count() as u16;
+        let left_max = r.x + r.width.saturating_sub(rw);
+        if let Some((b, _)) = &self.banner {
+            render::put(buf, x, r.y, left_max, &format!(" {b}"), bar.add_modifier(Modifier::BOLD));
+        } else {
+            for id in self.all() {
+                let i = self.info.get(&id).cloned().unwrap_or_default();
+                let (g, col) = glyph(&i);
+                let extra = if i.dead { "(dead)".to_string() } else if matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held") { format!("({})", i.ui) } else { String::new() };
+                let focused = id == self.focus;
+                x = render::put(buf, x, r.y, left_max, if focused { "[" } else { " " }, bar);
+                x = render::put(buf, x, r.y, left_max, &g.to_string(), bar.fg(col).add_modifier(Modifier::BOLD));
+                x = render::put(buf, x, r.y, left_max, &format!("{}{extra}", i.name), if focused { bar.add_modifier(Modifier::BOLD) } else { bar });
+                x = render::put(buf, x, r.y, left_max, if focused { "]" } else { " " }, bar);
+            }
+            if self.layout.pages.1 > 1 {
+                render::put(buf, x, r.y, left_max, &format!(" page {}/{}", self.layout.pages.0 + 1, self.layout.pages.1), bar);
+            }
+        }
+        render::put(buf, left_max, r.y, r.x + r.width, &right, bar);
+    }
+
+    // ---- input -----------------------------------------------------------------------------------------------
+
+    fn pane_at(&self, col: u16, row: u16) -> Option<(u32, Rect, bool)> {
+        self.layout.panes.iter().find_map(|p| {
+            let inside = |r: Rect| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height;
+            if inside(p.content) { Some((p.id, p.content, false)) } else if inside(p.header) { Some((p.id, p.header, true)) } else { None }
+        })
+    }
+
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Paste(s) => self.on_paste(s),
+            Event::Mouse(m) => self.on_mouse(m),
+            _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, s: String) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let Ok(p) = self.m.pane(self.focus) else { return };
+        let bracketed = p.st.lock().unwrap().screen.modes().bracketed_paste;
+        // bracketed when the child asked for it; else the markers are dropped (and the text typed as is)
+        let clean = s.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        let mut bytes = Vec::with_capacity(clean.len() + 12);
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[200~");
+        }
+        bytes.extend_from_slice(clean.as_bytes());
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[201~");
+        }
+        for chunk in bytes.chunks(4096) {
+            self.send_keys(self.focus, chunk.to_vec());
+        }
+    }
+
+    fn on_key(&mut self, k: KeyEvent) {
+        let (width, body_h) = (self.layout_width(), self.layout_body_h());
+        match &mut self.mode {
+            Mode::Copy(c, id) => {
+                let id = *id;
+                match c.key(&k) {
+                    copymode::Out::Exit => self.mode = Mode::Normal,
+                    copymode::Out::Yank(t) => {
+                        self.mode = Mode::Normal;
+                        self.copy_text(&t, id);
+                    }
+                    copymode::Out::None => {}
+                }
+                return;
+            }
+            Mode::Transcript(o) => {
+                let (total, h) = (o.lines(width).len(), body_h.saturating_sub(1) as usize);
+                if o.key(&k, total, h) {
+                    self.mode = Mode::Normal;
+                }
+                return;
+            }
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            Mode::Quit => {
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.quit = true;
+                }
+                self.mode = Mode::Normal;
+                return;
+            }
+            Mode::Normal => {}
+        }
+        if self.prefix_pending {
+            self.prefix_pending = false;
+            self.prefix_cmd(k);
+            return;
+        }
+        if keys::is_prefix(&k, self.prefix) {
+            self.prefix_pending = true;
+            return;
+        }
+        let Ok(p) = self.m.pane(self.focus) else { return };
+        let (modes, alive) = {
+            let st = p.st.lock().unwrap();
+            (st.screen.modes(), st.proc == ma_proto::Proc::Alive)
+        };
+        if alive {
+            self.send_keys(self.focus, keys::encode_key(&k, &modes));
+        }
+    }
+
+    fn layout_width(&self) -> usize {
+        self.layout.status.width as usize
+    }
+
+    fn prefix_cmd(&mut self, k: KeyEvent) {
+        let all = self.all();
+        let idx = all.iter().position(|i| *i == self.focus).unwrap_or(0);
+        match k.code {
+            KeyCode::Tab | KeyCode::Char('o') | KeyCode::Char('n') => self.focus_pane(all[(idx + 1) % all.len()]),
+            KeyCode::BackTab | KeyCode::Char('p') if k.code == KeyCode::BackTab => self.focus_pane(all[(idx + all.len() - 1) % all.len()]),
+            KeyCode::Char(c @ '1'..='9') => {
+                if let Some(id) = all.get(c as usize - '1' as usize) {
+                    self.focus_pane(*id);
+                }
+            }
+            KeyCode::Char('z') => self.lopts.zoom = !self.lopts.zoom,
+            KeyCode::Char('c') => {
+                self.lopts.column = !self.lopts.column;
+                self.column_visible.store(self.lopts.column, Ordering::SeqCst);
+                if !self.lopts.column {
+                    self.focus = self.master;
+                }
+            }
+            KeyCode::Char('[') => self.enter_copy(),
+            KeyCode::Char('t') => self.enter_transcript(),
+            KeyCode::Char(']') => {
+                let f = self.focus;
+                self.send_keys(f, vec![self.prefix]);
+            }
+            KeyCode::Char('p') => {
+                let t = self.register.clone();
+                if t.is_empty() {
+                    self.banner("the register is empty (copy something first)");
+                } else {
+                    self.on_paste(t);
+                }
+            }
+            KeyCode::Char('d') => self.banner("detach arrives with the daemon (phase 5): quit with prefix q"),
+            KeyCode::Char('q') => self.mode = Mode::Quit,
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('r') => {
+                let dead = self.info.get(&self.focus).map_or(false, |i| i.dead);
+                if dead && self.focus == self.master {
+                    let argv = self.m.pane(self.master).map(|p| p.st.lock().unwrap().spec.argv.clone()).unwrap_or_default();
+                    if self.m.respawn(self.master, argv, None, None).is_err() {
+                        self.banner("could not restart the master");
+                    }
+                } else {
+                    self.banner("r restarts the master pane when it has ended");
+                }
+            }
+            KeyCode::Esc => {}
+            _ => self.banner(format!("unknown prefix key (? for help)")),
+        }
+    }
+
+    fn enter_copy(&mut self) {
+        let Ok(p) = self.m.pane(self.focus) else { return };
+        let lines = p.screen_text(200_000, true);
+        let h = self.layout.panes.iter().find(|x| x.id == self.focus).map_or(20, |x| x.content.height as usize);
+        self.mode = Mode::Copy(Copy::new(lines, h), self.focus);
+    }
+
+    fn enter_transcript(&mut self) {
+        let Ok(p) = self.m.pane(self.focus) else { return };
+        let path = p.st.lock().unwrap().s1.transcript.clone().filter(|t| !t.is_empty());
+        let Some(path) = path else {
+            self.banner("no transcript yet: no session hook seen for this pane");
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                let name = self.info.get(&self.focus).map(|i| i.name.clone()).unwrap_or_default();
+                self.mode = Mode::Transcript(Overlay { title: format!("transcript: {name}"), entries: overlay::parse(&t), scroll: None });
+            }
+            Err(e) => self.banner(format!("cannot read the transcript: {e}")),
+        }
+    }
+
+    fn copy_text(&mut self, text: &str, _pane: u32) {
+        if text.is_empty() {
+            return;
+        }
+        self.register = text.to_string();
+        let how = clipboard::copy(text, &self.caps, &mut self.out);
+        let hint = if how == "register" { " (no clipboard path here: prefix p pastes it)" } else { "" };
+        self.banner(format!("copied {} chars via {how}{hint}", text.chars().count()));
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        // divider drag
+        if let Some(Drag::Divider) = self.drag {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let w = self.layout.status.width.max(1) as u32;
+                    self.lopts.master_pct = (m.column as u32 * 100 / w).clamp(20, 80) as u16;
+                }
+                _ => self.drag = None,
+            }
+            return;
+        }
+        let hit = self.pane_at(m.column, m.row);
+        if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+            if self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
+                self.drag = Some(Drag::Divider);
+                return;
+            }
+            if let Some((id, _, _)) = hit {
+                if id != self.focus {
+                    self.focus_pane(id);
+                }
+            }
+        }
+        // an ongoing selection drag
+        if let Some(Drag::Select { pane, from, .. }) = &self.drag {
+            let (pane, from) = (*pane, *from);
+            if let Some(pr) = self.layout.panes.iter().find(|p| p.id == pane) {
+                let c = pr.content;
+                let to = (m.column.clamp(c.x, c.x + c.width - 1) - c.x, m.row.clamp(c.y, c.y + c.height - 1) - c.y);
+                match m.kind {
+                    MouseEventKind::Drag(MouseButton::Left) => self.drag = Some(Drag::Select { pane, from, to }),
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        self.drag = None;
+                        let text = self.selection_text(pane, from, to);
+                        self.copy_text(&text, pane);
+                    }
+                    _ => {}
+                }
+            } else {
+                self.drag = None;
+            }
+            return;
+        }
+        let Some((id, rect, header)) = hit else { return };
+        if header || id != self.focus {
+            return;
+        }
+        let Ok(p) = self.m.pane(id) else { return };
+        let (modes, sb_len) = {
+            let st = p.st.lock().unwrap();
+            (st.screen.modes(), st.screen.scrollback_len())
+        };
+        let (lc, lr) = (m.column - rect.x, m.row - rect.y);
+        if modes.mouse != MouseMode::None && !m.modifiers.contains(KeyModifiers::SHIFT) {
+            if let Some(b) = keys::encode_mouse(&m, lc, lr, &modes) {
+                self.send_keys(id, b);
+            }
+            return;
+        }
+        match m.kind {
+            MouseEventKind::ScrollUp => {
+                let o = self.scroll.entry(id).or_insert(0);
+                *o = (*o + 3).min(sb_len);
+            }
+            MouseEventKind::ScrollDown => {
+                let o = self.scroll.entry(id).or_insert(0);
+                *o = o.saturating_sub(3);
+            }
+            MouseEventKind::Down(MouseButton::Left) => self.drag = Some(Drag::Select { pane: id, from: (lc, lr), to: (lc, lr) }),
+            _ => {}
+        }
+    }
+
+    fn selection_text(&self, pane: u32, a: (u16, u16), b: (u16, u16)) -> String {
+        let Ok(p) = self.m.pane(pane) else { return String::new() };
+        let mut st = p.st.lock().unwrap();
+        let off = self.scroll.get(&pane).copied().unwrap_or(0);
+        if off > 0 {
+            st.screen.set_scrollback(off);
+        }
+        let (a, b) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+        let mut lines = Vec::new();
+        for y in a.1..=b.1 {
+            let (x0, x1) = (if y == a.1 { a.0 } else { 0 }, if y == b.1 { b.0 } else { u16::MAX });
+            let mut line = String::new();
+            let mut x = x0;
+            while x <= x1 {
+                match st.screen.cell(y, x) {
+                    Some(c) => {
+                        if !c.cont {
+                            line.push_str(if c.text.is_empty() { " " } else { &c.text });
+                        }
+                    }
+                    None => break,
+                }
+                x += 1;
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        if off > 0 {
+            st.screen.set_scrollback(0);
+        }
+        lines.join("\n")
+    }
+
+    fn on_ui(&mut self, e: UiEvent) -> bool {
+        match e {
+            UiEvent::Dirty(_) | UiEvent::Added(_) => true,
+            UiEvent::Removed(id) => {
+                self.scroll.remove(&id);
+                self.pending.remove(&id);
+                true
+            }
+            UiEvent::Exit(id) => {
+                if let Some(i) = self.info.get(&id).map(|i| i.name.clone()) {
+                    self.banner(format!("{i} ended"));
+                }
+                true
+            }
+            UiEvent::Notify { text, .. } => {
+                let _ = self.out.write_all(b"\x07");
+                self.banner(text);
+                true
+            }
+            UiEvent::Screen(id, ev) => {
+                match ev {
+                    ScreenEvent::Title(t) if id == self.focus => {
+                        let t = format!("master-agent: {}", t.chars().filter(|c| !c.is_control()).collect::<String>());
+                        if t != self.title {
+                            let _ = write!(self.out, "\x1b]2;{t}\x07");
+                            self.title = t;
+                        }
+                    }
+                    ScreenEvent::Clipboard(b64) => {
+                        // child copy (OSC 52 write): same path as ours; reads never get through
+                        if b64 != "?" && b64.len() <= clipboard::OSC52_MAX * 2 {
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                                if let Ok(t) = String::from_utf8(bytes) {
+                                    self.copy_text(&t, id);
+                                }
+                            }
+                        }
+                    }
+                    ScreenEvent::Bell => {
+                        let _ = self.out.write_all(b"\x07");
+                    }
+                    _ => {}
+                }
+                false
+            }
+        }
+    }
+
+    fn on_cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::Layout(action, pane) => match action.as_str() {
+                "column_show" => {
+                    self.lopts.column = true;
+                    self.column_visible.store(true, Ordering::SeqCst);
+                }
+                "column_hide" => {
+                    self.lopts.column = false;
+                    self.column_visible.store(false, Ordering::SeqCst);
+                    self.focus = self.master;
+                }
+                "focus" => {
+                    if let Some(p) = pane {
+                        self.focus_pane(p);
+                    }
+                }
+                "zoom" => self.lopts.zoom = !self.lopts.zoom,
+                _ => {}
+            },
+        }
+    }
+}
+
+const HELP: [&str; 17] = [
+    "prefix (default Ctrl-]) then:",
+    "  Tab / o     next pane          1-9   pane by number (1 = master)",
+    "  z           zoom the focused pane",
+    "  c           show / hide the worker column",
+    "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
+    "  t           transcript of the focused session (clean history)",
+    "  ]           send the prefix key itself to the pane",
+    "  p           paste the in-app register (last copy)",
+    "  r           restart the master pane when it has ended",
+    "  q           quit (all panes end)       ?  this help",
+    "",
+    "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
+    "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
+    "other keys go to the focused pane unchanged.",
+    "Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.",
+    "OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.",
+    "",
+];
+
+fn prefix_name(p: u8) -> String {
+    if p < 0x20 { format!("Ctrl-{}", (p + 0x40) as char) } else { (p as char).to_string() }
+}
+
+fn restore_modes(out: &mut impl Write) {
+    let _ = execute!(
+        out,
+        event::DisableMouseCapture,
+        event::DisableBracketedPaste,
+        event::DisableFocusChange,
+        cterm::EndSynchronizedUpdate
+    );
+}
+
+/// Run the window until quit. The caller has spawned the master pane (id = opts.master) and the control server.
+pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<()> {
+    unsafe {
+        for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            libc::signal(s, on_signal as *const () as usize);
+        }
+    }
+    let mut terminal = ratatui::init();
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_modes(&mut std::io::stdout());
+        prev(info);
+    }));
+    let mut out = std::io::stdout();
+    if opts.caps.paste {
+        execute!(out, event::EnableBracketedPaste)?;
+    }
+    if opts.caps.mouse {
+        execute!(out, event::EnableMouseCapture)?;
+    }
+    execute!(out, event::EnableFocusChange)?;
+    let r = run_loop(&mut terminal, m, opts);
+    restore_modes(&mut std::io::stdout());
+    ratatui::restore();
+    r
+}
+
+fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<()> {
+    let (in_tx, in_rx) = unbounded::<Event>();
+    std::thread::spawn(move || {
+        while let Ok(ev) = event::read() {
+            if in_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+    let (key_tx, key_rx) = unbounded::<(u32, Vec<u8>)>();
+    {
+        // writes to a child can block when it does not read: never on the UI thread
+        let m = m.clone();
+        std::thread::spawn(move || {
+            while let Ok((id, bytes)) = key_rx.recv() {
+                if let Ok(p) = m.pane(id) {
+                    p.user_input(&bytes);
+                }
+            }
+        });
+    }
+    let ui_rx: Receiver<UiEvent> = m.take_events().expect("one UI per manager");
+    let (cmd_tx, cmd_rx) = unbounded::<Cmd>();
+    let column_visible = Arc::new(AtomicBool::new(true));
+    {
+        let cv = column_visible.clone();
+        *m.layout.lock().unwrap() = Some(Box::new(move |action, pane| {
+            let was = cv.load(Ordering::SeqCst);
+            cmd_tx.send(Cmd::Layout(action.to_string(), pane)).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"was_visible": was}))
+        }));
+    }
+    let mut app = App {
+        m: m.clone(),
+        caps: opts.caps,
+        prefix: opts.prefix,
+        master: opts.master,
+        focus: opts.master,
+        lopts: Opts { master_pct: opts.col_pct, ..Opts::default() },
+        layout: Layout::default(),
+        mode: Mode::Normal,
+        prefix_pending: false,
+        banner: None,
+        register: String::new(),
+        scroll: HashMap::new(),
+        pending: HashMap::new(),
+        sized: Default::default(),
+        drag: None,
+        quit: false,
+        info: HashMap::new(),
+        info_at: Instant::now() - Duration::from_secs(10),
+        title: String::new(),
+        input_tx: key_tx,
+        column_visible,
+        out: std::io::stdout(),
+    };
+    let started = Instant::now();
+    let test_panic = std::env::var_os("MASTER_AGENT_TEST_PANIC").is_some(); // test hook: proves the terminal is restored after a panic
+    let frame_gap = Duration::from_millis(16);
+    let mut last_draw = Instant::now() - frame_gap;
+    let mut dirty = true;
+    let mut last_tick = Instant::now();
+    while !app.quit && !STOP.load(Ordering::SeqCst) {
+        let wait = if dirty { frame_gap.saturating_sub(last_draw.elapsed()) } else if app.pending.is_empty() { Duration::from_millis(100) } else { Duration::from_millis(25) };
+        select! {
+            recv(in_rx) -> ev => { if let Ok(ev) = ev { app.on_event(ev); dirty = true; } else { break; } }
+            recv(ui_rx) -> e => { if let Ok(e) = e { dirty |= app.on_ui(e); } }
+            recv(cmd_rx) -> c => { if let Ok(c) = c { app.on_cmd(c); dirty = true; } }
+            default(wait) => {}
+        }
+        while let Ok(ev) = in_rx.try_recv() {
+            app.on_event(ev);
+            dirty = true;
+        }
+        while let Ok(e) = ui_rx.try_recv() {
+            dirty |= app.on_ui(e);
+        }
+        while let Ok(c) = cmd_rx.try_recv() {
+            app.on_cmd(c);
+            dirty = true;
+        }
+        if last_tick.elapsed() >= Duration::from_millis(100) {
+            last_tick = Instant::now();
+            if app.banner.as_ref().map_or(false, |(_, t)| t.elapsed() > Duration::from_secs(4)) {
+                app.banner = None;
+                dirty = true;
+            }
+            // headers and the status bar show state and age: keep them fresh (faster while a pane is not settled)
+            let settled = app.info.values().all(|i| i.ui == "idle" || i.dead);
+            if !app.pending.is_empty() || app.info_at.elapsed() > Duration::from_millis(if settled { 1000 } else { 250 }) {
+                dirty = true;
+            }
+        }
+        if test_panic && started.elapsed() > Duration::from_millis(1500) {
+            panic!("MASTER_AGENT_TEST_PANIC");
+        }
+        if dirty && last_draw.elapsed() >= frame_gap {
+            app.refresh_info();
+            let size = terminal.size()?;
+            app.relayout(Rect { x: 0, y: 0, width: size.width, height: size.height });
+            let _ = execute!(std::io::stdout(), cterm::BeginSynchronizedUpdate);
+            terminal.draw(|f| app.render(f))?;
+            let _ = execute!(std::io::stdout(), cterm::EndSynchronizedUpdate);
+            last_draw = Instant::now();
+            dirty = false;
+        }
+    }
+    // quit: every pane gets SIGTERM at once (claude exits cleanly), then the process ends
+    let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
