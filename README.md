@@ -29,14 +29,14 @@ Workers are ordinary Claude Code sessions: you can click into any pane and type.
 From Git:
 
 ```sh
-cargo install --git https://github.com/trmquang93/master-agent master-agent
+cargo install --git https://github.com/trmquang93/master-agent-app master-agent
 ```
 
 From source:
 
 ```sh
-git clone https://github.com/trmquang93/master-agent
-cd master-agent
+git clone https://github.com/trmquang93/master-agent-app
+cd master-agent-app
 cargo build --release
 install -m 755 target/release/master-agent ~/.local/bin/   # any directory on PATH
 ```

@@ -19,4 +19,4 @@ body:
       label: What you do today instead
   - type: markdown
     attributes:
-      value: Linux, Windows and other coding agents are on the [roadmap](https://github.com/trmquang93/master-agent/blob/main/docs/ROADMAP.md); no need to request them again.
+      value: Linux, Windows and other coding agents are on the [roadmap](https://github.com/trmquang93/master-agent-app/blob/main/docs/ROADMAP.md); no need to request them again.

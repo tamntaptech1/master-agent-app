@@ -19,4 +19,4 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-[0.1.0]: https://github.com/trmquang93/master-agent/releases/tag/v0.1.0
+[0.1.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.1.0

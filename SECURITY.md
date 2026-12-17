@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem. Use GitHub's private reporting: **Security** tab of https://github.com/trmquang93/master-agent, then **Report a vulnerability**.
+Please do not open a public issue for a security problem. Use GitHub's private reporting: **Security** tab of https://github.com/trmquang93/master-agent-app, then **Report a vulnerability**.
 
 Include the version (`master-agent --version`), macOS version, what you did and what happened. You should get an answer within a week.
 

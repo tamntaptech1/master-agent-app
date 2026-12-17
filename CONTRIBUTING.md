@@ -5,8 +5,8 @@ Thanks for helping. Master Agent is a Rust workspace (`crates/*`); the binary is
 ## Set up
 
 ```sh
-git clone https://github.com/trmquang93/master-agent
-cd master-agent
+git clone https://github.com/trmquang93/master-agent-app
+cd master-agent-app
 cargo build
 cargo test --workspace
 ```
