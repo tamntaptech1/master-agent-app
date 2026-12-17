@@ -38,6 +38,24 @@ Goal: a worker (and the master) can be Codex CLI, Gemini CLI, OpenCode or Aider,
 
 Plan: put what is Claude-specific behind one `Agent` trait (an adapter), keep the grid, daemon, notes and MCP tools agent-neutral, and ship one adapter per agent. Claude Code stays the reference adapter.
 
+### Design principle: three primitives
+
+An agent needs to give Master Agent only three things to work as a worker or master:
+
+1. **Finish signal**: the worker is done with its turn.
+2. **Decision signal**: the worker is waiting on a person (a permission, a question).
+3. **MCP communication**: it can call the `report` and `ask_master` tools, and the master's tools.
+
+The third is the most portable, so it comes first: a worker that calls `report` when done and `ask_master` when it needs a decision needs no per-agent parsing at all. The first two then act as a safety net for what the model forgot or what the agent shows on its own (native permission dialogs), with three tiers per agent, best first:
+
+| Tier | Source of the signal | Reliability |
+| --- | --- | --- |
+| 1 | the agent's own hook or notify feature | exact; exists only in some agents |
+| 2 | the worker calls the MCP tools | exact if the brief is followed; depends on the model |
+| 3 | screen / PTY heuristics (output quiet and prompt visible, known dialog titles) | works for any CLI, fuzzy, breaks with UI changes |
+
+Running workers in an auto-approve mode removes most native dialogs and makes tier 3 matter less. An agent with no MCP client (Aider, as far as we know) can still be started and read, but is limited to tier 3. Check each agent's current MCP and hook support before building its adapter; this page is not a promise about their features.
+
 What is Claude-specific today, and what the adapter has to provide:
 
 | Concern | Where in the code | Claude Code behaviour it relies on | Adapter must give |
@@ -58,7 +76,7 @@ Agent-neutral already: the daemon and control socket, PTY panes and screen emula
 Order of work:
 
 1. Extract the `Agent` trait from the table above with Claude as the only implementation; no behaviour change, tests unchanged.
-2. A "plain terminal agent" adapter: screen-only state, no MCP, no hooks (works for anything with a prompt, shows the limits).
+2. A "plain terminal agent" adapter: tier 3 only (screen-only state, no MCP, no hooks). It works for anything with a prompt and shows the limits.
 3. Codex CLI and Gemini CLI (both read MCP server config), then OpenCode, then Aider (no MCP: master can start and read it, workers cannot call `report`).
 4. Mixed windows: a master of one kind with workers of another.
 
