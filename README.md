@@ -4,6 +4,8 @@
 
 ![Master Agent: a master session and its workers in a grid of live panes](docs/assets/demo.gif)
 
+*The demo and screenshots use a scripted mock of `claude` in a throwaway folder, so no real session or account data is shown. The app hosts real Claude Code sessions.*
+
 <p align="center"><img src="docs/assets/social-preview.png" alt="Master Agent" width="640"></p>
 
 ## What it is
@@ -109,5 +111,7 @@ More: [restart](docs/restart/README.md), [worker grid](docs/grid/README.md), [ho
 ## Contributing, security, license
 
 [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · MIT, see [LICENSE](LICENSE).
+
+Looking for the earlier Claude Code *skill* version? It is at [trmquang93/master-agent](https://github.com/trmquang93/master-agent) and is no longer maintained.
 
 Master Agent is an independent project, not affiliated with or endorsed by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.
