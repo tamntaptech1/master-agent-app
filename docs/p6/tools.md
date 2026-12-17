@@ -24,7 +24,7 @@ The MCP server is `master`, so a tool is called `mcp__master__<name>`.
 
 ## master_start
 
-Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses (ASK). Taking over a live focus needs user_quote.
+Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses of this folder (ASK); a focus of another folder is not listed but can still be attached by id. Taking over a live focus needs user_quote.
 
 Callable by: master.
 

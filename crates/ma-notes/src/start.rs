@@ -107,7 +107,7 @@ impl Notes {
         Ok(config)
     }
 
-    fn notes_repo(&self) -> Result<String> {
+    pub(crate) fn notes_repo(&self) -> Result<String> {
         let config = crate::pyjson::load_or(&self.path("config.json"), crate::json!({}))?;
         Ok(
             match config

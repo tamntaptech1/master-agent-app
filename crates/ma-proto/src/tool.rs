@@ -185,7 +185,7 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "master_start",
             roles: M,
-            description: "Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses (ASK). Taking over a live focus needs user_quote.",
+            description: "Attach this master to a focus (a titled body of work) or create one. Without arguments it lists the focuses of this folder (ASK); a focus of another folder is not listed but can still be attached by id. Taking over a live focus needs user_quote.",
             schema: || {
                 obj(
                     vec![

@@ -58,7 +58,8 @@ impl NotesAdapter {
             Some(a) => Notes::open_or_create(a),
             None => Notes::for_project(&self.project, true),
         }
-        .map_err(refusal)?;
+        .map_err(refusal)?
+        .with_folder(&self.project);
         if let Some(cmd) = &self.claude_cmd {
             n.claude_cmd = cmd.clone();
         }

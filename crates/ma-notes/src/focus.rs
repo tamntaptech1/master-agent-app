@@ -507,6 +507,9 @@ impl Notes {
         }
         let mut waiting = vec![];
         for id in records.keys().cloned().collect::<Vec<_>>() {
+            if !self.in_folder(&records[&id]) {
+                continue; // another folder's focus: neither listed nor suggested (attach by id still works)
+            }
             let rec = records.get_mut(&id).unwrap();
             if !self.retire_stale_cli(rec).is_empty() {
                 self.save_record(rec)?;
@@ -606,9 +609,53 @@ impl Notes {
             f.write_all(format!("# Open items: {title}\n").as_bytes())
                 .map_err(|e| io_err("cannot write", &md, e))?;
         }
-        let rec = json!({"id": fid, "title": title, "session": self.new_session(me), "past_sessions": json!([]), "workers": json!([]), "claims": json!([])});
+        let mut rec = json!({"id": fid, "title": title, "session": self.new_session(me), "past_sessions": json!([]), "workers": json!([]), "claims": json!([])});
+        if let Some(folder) = &self.folder {
+            set(&mut rec, "folder", json!(folder.to_string_lossy().into_owned()));
+        }
         self.save_record(&rec)?;
         Ok(tl!("CREATED", fid, title))
+    }
+
+    /// Whether `rec` belongs to `self.folder` (always true without one). A focus records its folder when it is
+    /// created. An older one has none: it belongs where its master sessions ran (the `cwd` in their transcripts;
+    /// any one session in this folder is enough); with no transcript to read, it belongs to the folder that
+    /// holds the notes (config.json `repo`).
+    fn in_folder(&self, rec: &Value) -> bool {
+        let Some(folder) = &self.folder else {
+            return true;
+        };        if let Some(f) = rec.get("folder").and_then(Value::as_str).filter(|f| !f.is_empty()) {
+            return realpath(f) == *folder;
+        }
+        let mut known = false;
+        for s in session(rec).into_iter().chain(list(rec, "past_sessions")) {
+            let sid = match gs(s, "cli") {
+                "" => gs(s, "host").strip_prefix("cli_").unwrap_or(""),
+                cli => cli,
+            };
+            if let Some(cwd) = self.transcript_cwd(sid) {
+                known = true;
+                if realpath(&cwd) == *folder {
+                    return true;
+                }
+            }
+        }
+        if known {
+            return false;
+        }
+        self.notes_repo().is_ok_and(|r| realpath(&r) == *folder)
+    }
+
+    /// The `cwd` the first lines of a session's transcript name.
+    fn transcript_cwd(&self, session_id: &str) -> Option<String> {
+        use std::io::BufRead;
+        let file = std::fs::File::open(self.find_transcript(session_id)?).ok()?;
+        std::io::BufReader::new(file)
+            .lines()
+            .take(200)
+            .map_while(|l| l.ok())
+            .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+            .find_map(|v| v.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty()).map(String::from))
     }
 
     pub fn list(&self, me: &Me, sessions: &SessionsArg) -> Result<Lines> {

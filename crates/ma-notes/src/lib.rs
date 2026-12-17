@@ -158,6 +158,9 @@ pub struct Notes {
     /// CLAUDE_CONFIG_DIR: where transcripts live besides `~/.claude*`.
     pub claude_config_dir: Option<PathBuf>,
     pub probe: Arc<dyn WorkerProbe>,
+    /// The folder the caller works in (a master's cwd, real path). Set: new focuses record it and `join`
+    /// lists only the focuses of this folder. Unset (the skill's own CLI): every focus of the store.
+    pub folder: Option<PathBuf>,
 }
 
 impl Notes {
@@ -177,6 +180,7 @@ impl Notes {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
             probe: Arc::new(StoppedOnly),
+            folder: None,
         }
     }
 
@@ -205,6 +209,11 @@ impl Notes {
 
     pub fn with_clock(mut self, clock: Clock) -> Notes {
         self.clock = clock;
+        self
+    }
+    /// Scope `join` (listing, ASK) to the focuses of `folder`, and record it in the focuses created from here.
+    pub fn with_folder(mut self, folder: &Path) -> Notes {
+        self.folder = Some(pyutil::realpath(&folder.to_string_lossy()));
         self
     }
     pub fn with_probe(mut self, probe: Arc<dyn WorkerProbe>) -> Notes {
