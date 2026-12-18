@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A pane that was idle and now has no prompt on screen stays idle while its output is younger than this (a repaint), not "starting".
+const REPAINT_HOLD_MS: u64 = 1000;
+
 #[derive(Debug)]
 pub struct ApiErr {
     pub code: &'static str,
@@ -439,30 +442,34 @@ impl Pane {
         let mut st = self.st.lock().unwrap();
         let rows = st.screen.rows();
         let draft = detect::draft_shown(&*st.screen);
+        let quiet_ms = st.last_output.elapsed().as_millis() as u64;
         let v = detect::ui(
             &Inputs {
                 rows: &rows,
                 s1: &st.s1,
-                quiet_ms: st.last_output.elapsed().as_millis() as u64,
+                quiet_ms,
                 since_send_ms: st.last_send.map(|t| t.elapsed().as_millis() as u64),
                 draft,
             },
             &self.cfg.timing,
         );
-        if st.ui_last.0 != v.ui {
-            st.ui_last = (v.ui, Instant::now());
+        // "starting" means claude has not shown its prompt yet. A pane that was idle and now repaints (a resize or a zoom makes claude
+        // redraw: the output resets quiet_ms and the input box may be gone for a moment) is not starting: keep idle until the output stops.
+        let ui = if v.ui == Ui::Starting && st.ui_last.0 == Ui::Idle && quiet_ms < REPAINT_HOLD_MS { Ui::Idle } else { v.ui };
+        if st.ui_last.0 != ui {
+            st.ui_last = (ui, Instant::now());
         }
         json!({
-            "pane": self.id, "name": self.name, "proc": st.proc, "ui": v.ui, "size": [st.screen.size().0, st.screen.size().1],
+            "pane": self.id, "name": self.name, "proc": st.proc, "ui": ui, "size": [st.screen.size().0, st.screen.size().1],
             "since_ms": st.ui_last.1.elapsed().as_millis() as u64,
-            "dialog_title": detect::attention_title(&rows, v.ui),
+            "dialog_title": detect::attention_title(&rows, ui),
             "ended_ms": st.ended_at.map(|t| t.elapsed().as_millis() as u64),
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
             "mcp": self.mcp.load(Ordering::SeqCst),
             "signals": {"s1_busy": st.s1.busy, "s3_busy": v.s3_busy, "prompt": v.prompt, "healed": v.healed,
-                        "quiet_ms": st.last_output.elapsed().as_millis() as u64,
+                        "quiet_ms": quiet_ms,
                         "submits": st.s1.submits, "stops": st.s1.stops, "attention": st.s1.attention},
         })
     }
