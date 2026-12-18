@@ -2,6 +2,7 @@
 use crate::caps::Caps;
 use crate::copymode::{self, Copy};
 use crate::keys;
+use crate::outertty;
 use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
 use crate::{cards, clipboard, dots, prefs, render};
@@ -46,8 +47,13 @@ pub enum Exit {
 static STOP: AtomicBool = AtomicBool::new(false);
 /// The kitty keyboard flag was pushed on the outer terminal and still has to be popped (restore_modes also runs from the panic hook).
 static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
+/// SIGCONT arrived (the window was stopped and continued): whatever ran meanwhile may have changed the terminal, so it is checked at once.
+static CONT: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+}
+extern "C" fn on_cont(_: libc::c_int) {
+    CONT.store(true, Ordering::SeqCst);
 }
 
 enum Cmd {
@@ -125,6 +131,8 @@ struct App {
     mode: Mode,
     prefix_pending: bool,
     banner: Option<(String, Instant)>,
+    /// the terminal may have changed under the window (focus gained, resize): the next loop turn checks that it is still raw
+    check_tty: bool,
     /// how long the banner stays (4 s; the "Updated to" line 8 s)
     banner_ttl: Duration,
     /// (state, version) of the last `update` event: a change to "installed" is announced once
@@ -903,6 +911,7 @@ impl App {
                 self.restore = None;
                 self.on_mouse(m)
             }
+            Event::FocusGained | Event::Resize(..) => self.check_tty = true,
             _ => {}
         }
     }
@@ -1464,18 +1473,39 @@ fn restore_modes(out: &mut impl Write) {
     );
 }
 
+/// The input modes the window asks the outer terminal for (again, when the terminal was found changed).
+fn enable_modes(out: &mut impl Write, caps: &Caps) -> std::io::Result<()> {
+    if caps.paste {
+        execute!(out, event::EnableBracketedPaste)?;
+    }
+    if caps.mouse {
+        execute!(out, event::EnableMouseCapture)?;
+    }
+    execute!(out, event::EnableFocusChange)
+}
+
 /// Run the window until quit. The caller has spawned the master pane (id = opts.master) and the control server.
 pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     unsafe {
         for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             libc::signal(s, on_signal as *const () as usize);
         }
+        libc::signal(libc::SIGCONT, on_cont as *const () as usize);
     }
+    // ratatui::init() installs a panic hook that gives the terminal back (raw mode off, alternate screen left) when ANY thread panics. A thread
+    // other than this one dying does not end the window, which then ran on with a cooked terminal (nothing typed reached it). The hook below
+    // replaces it: the terminal is given back only when this thread panics (the window ends); a panic elsewhere is reported, not acted on.
+    let ui_thread = std::thread::current().id();
+    let orig = std::panic::take_hook();
     let mut terminal = ratatui::init();
-    let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_modes(&mut std::io::stdout());
-        prev(info);
+        if std::thread::current().id() == ui_thread {
+            restore_modes(&mut std::io::stdout());
+            ratatui::restore();
+            orig(info);
+        } else {
+            outertty::background_panic(info);
+        }
     }));
     let mut out = std::io::stdout();
     // Without this the terminal sends Shift+Enter as a plain CR. Only a terminal that answers the kitty query gets the flag:
@@ -1485,13 +1515,7 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
         execute!(out, event::PushKeyboardEnhancementFlags(event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         KEYS_PUSHED.store(true, Ordering::SeqCst);
     }
-    if opts.caps.paste {
-        execute!(out, event::EnableBracketedPaste)?;
-    }
-    if opts.caps.mouse {
-        execute!(out, event::EnableMouseCapture)?;
-    }
-    execute!(out, event::EnableFocusChange)?;
+    enable_modes(&mut out, &opts.caps)?;
     let r = run_loop(&mut terminal, m, opts);
     restore_modes(&mut std::io::stdout());
     ratatui::restore();
@@ -1564,6 +1588,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         mode: Mode::Normal,
         prefix_pending: false,
         banner: None,
+        check_tty: false,
         banner_ttl: Duration::from_secs(4),
         update_seen: None,
         sticky: false,
@@ -1598,10 +1623,18 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
     }
     let started = Instant::now();
     let test_panic = std::env::var_os("MASTER_AGENT_TEST_PANIC").is_some(); // test hook: proves the terminal is restored after a panic
+    if std::env::var_os("MASTER_AGENT_TEST_THREAD_PANIC").is_some() {
+        // test hook: a thread other than the window's own panics while the window goes on
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(1500));
+            panic!("MASTER_AGENT_TEST_THREAD_PANIC");
+        });
+    }
     let frame_gap = Duration::from_millis(16);
     let mut last_draw = Instant::now() - frame_gap;
     let mut dirty = true;
     let mut last_tick = Instant::now();
+    let mut last_heal = Instant::now();
     while !app.quit && !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
         let wait = if dirty { frame_gap.saturating_sub(last_draw.elapsed()) } else if app.pending.is_empty() { Duration::from_millis(100) } else { Duration::from_millis(25) };
         select! {
@@ -1635,6 +1668,26 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             if !app.pending.is_empty() || app.info_at.elapsed() > Duration::from_millis(if settled { 1000 } else { 250 }) {
                 dirty = true;
             }
+        }
+        // the outer terminal must still be raw (cheap: one tcgetattr): at once after a focus-in, a resize or a SIGCONT, else once a second
+                if app.check_tty || CONT.swap(false, Ordering::SeqCst) || last_heal.elapsed() >= Duration::from_secs(1) {
+            app.check_tty = false;
+            last_heal = Instant::now();
+            if let Some(back) = outertty::heal() {
+                let why = back.join(" ");
+                outertty::log_line(&format!("the outer terminal had left raw mode ({why}): raw mode put back"));
+                let _ = enable_modes(&mut std::io::stdout(), &app.caps);
+                // what the cooked terminal echoed is on the screen: wipe it and repaint everything (Terminal::clear would ask the terminal
+                // where the cursor is and wait up to 2 s for the answer)
+                let _ = execute!(std::io::stdout(), cterm::Clear(cterm::ClearType::All));
+                terminal.swap_buffers();
+                app.banner_long(format!("terminal had left raw mode ({why}): restored (see ui.log)"));
+                dirty = true;
+            }
+        }
+        if let Some(msg) = outertty::take_background_panic() {
+            app.banner_long(msg);
+            dirty = true;
         }
         if test_panic && started.elapsed() > Duration::from_millis(1500) {
             panic!("MASTER_AGENT_TEST_PANIC");

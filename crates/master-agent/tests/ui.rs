@@ -469,6 +469,75 @@ fn ui_resize_and_narrow_tabs() {
     insta::assert_snapshot!("wide_200x50", dir_placeholder(&o, norm(&t)));
 }
 
+/// The line discipline of the outer terminal, as the window's own tty has it right now (read on the master side of the window's pty).
+#[derive(Debug, Clone, Copy)]
+struct Tty {
+    icanon: bool,
+    echo: bool,
+    isig: bool,
+    iexten: bool,
+    icrnl: bool,
+    ixon: bool,
+}
+
+impl Tty {
+    /// raw as the window needs it: no line editing, no echo, no signals from keys, CR stays CR, ^S / ^Q reach the app
+    fn raw(&self) -> bool {
+        !(self.icanon || self.echo || self.isig || self.iexten || self.icrnl || self.ixon)
+    }
+}
+
+impl Outer {
+    fn tty(&self) -> Tty {
+        use std::os::fd::AsRawFd;
+        let fd = self.master.as_raw_fd().expect("the pty master has a descriptor");
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0, "tcgetattr on the pty master: {}", std::io::Error::last_os_error());
+        Tty { icanon: t.c_lflag & libc::ICANON != 0, echo: t.c_lflag & libc::ECHO != 0, isig: t.c_lflag & libc::ISIG != 0, iexten: t.c_lflag & libc::IEXTEN != 0, icrnl: t.c_iflag & libc::ICRNL != 0, ixon: t.c_iflag & libc::IXON != 0 }
+    }
+
+    fn assert_raw(&self, when: &str) {
+        let t = self.tty();
+        assert!(t.raw(), "the outer terminal is not raw {when}: {t:?}");
+    }
+
+    /// Force the outer terminal cooked, the way the bug left it (icanon, echo, isig, iexten, icrnl, ixon back on).
+    fn make_cooked(&self) {
+        use std::os::fd::AsRawFd;
+        let fd = self.master.as_raw_fd().expect("the pty master has a descriptor");
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(fd, &mut t) };
+        t.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN | libc::ECHOCTL;
+        t.c_iflag |= libc::ICRNL | libc::IXON;
+        assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) }, 0, "tcsetattr on the pty master: {}", std::io::Error::last_os_error());
+        assert!(!self.tty().raw(), "the harness really made the terminal cooked");
+    }
+
+    /// raw again within `within`
+    fn wait_raw(&self, within: Duration, what: &str) {
+        let end = Instant::now() + within;
+        while !self.tty().raw() {
+            assert!(Instant::now() < end, "the outer terminal stayed cooked for {within:?} {what}: {:?}", self.tty());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What the window itself wrote to ui.log in its private socket dir (a window started with MASTER_AGENT_DIR=<dir>/ma): "" when nothing.
+    fn ui_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("ma/ui.log")).unwrap_or_default()
+    }
+
+    /// Raw now and a heal tick later, AND the window never had to put raw mode back (the self-heal would hide the bug it exists for): the terminal
+    /// was never touched, not merely repaired.
+    fn assert_untouched(&self, when: &str) {
+        self.assert_raw(when);
+        std::thread::sleep(Duration::from_millis(1300)); // the window checks once a second
+        self.assert_raw(when);
+        let log = self.ui_log();
+        assert!(!log.contains("left raw mode"), "the window had to put raw mode back {when}:\n{log}");
+    }
+}
+
 fn assert_restored(o: &Outer) {
     let t = o.term.lock().unwrap();
     let s = t.screen();
@@ -515,6 +584,31 @@ fn ui_terminal_restored_on_quit_sigterm_and_panic() {
     assert!(matches!(code, Some(c) if c != 0), "panic exits non-zero: {code:?}");
     std::thread::sleep(Duration::from_millis(200));
     assert_restored(&o);
+}
+
+/// Root cause of "the outer terminal went cooked while the window ran": ratatui::init() installs a panic hook that calls restore() (raw mode off,
+/// alternate screen left) for a panic on ANY thread, and a thread other than the window's own dying does not end the process.
+/// Pass: a thread panics; the window keeps raw mode and its modes, says so in a banner and in ui.log, and nothing is printed over the screen.
+#[test]
+fn outer_tty_stays_raw_when_a_background_thread_panics() {
+    let mut o = restartable("tty-thread-panic", 120, 30, &[("MASTER_AGENT_TEST_THREAD_PANIC", "1")]);
+    o.wait_for("○ master");
+    o.assert_raw("after startup");
+    o.wait_for("a thread panicked (MASTER_AGENT_TEST_THREAD_PANIC)"); // 1.5 s after the loop starts
+    o.assert_untouched("after a background thread panicked");
+    assert!(o.exited(0).is_none(), "the window is still running");
+    {
+        let t = o.term.lock().unwrap();
+        assert!(t.screen().alternate_screen() && t.screen().bracketed_paste(), "the window still owns the terminal's modes");
+        assert_ne!(t.screen().mouse_protocol_mode(), vt100::MouseProtocolMode::None, "and the mouse");
+    }
+    let log = o.ui_log();
+    assert!(log.contains("panicked at") && log.contains("MASTER_AGENT_TEST_THREAD_PANIC"), "the panic is in ui.log: {log:?}");
+    assert!(!std::fs::read_to_string(o.dir.join("stderr.txt")).unwrap_or_default().contains("panicked"), "nothing was printed to the terminal");
+    // and the window still takes keys
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
 }
 
 #[test]
@@ -4438,4 +4532,133 @@ fn ui_a_window_leaves_the_work_another_live_window_has_alone() {
     std::fs::remove_file(&sock).unwrap();
     let v = saved_until(&rx, "this window takes the file over", |v| worker_names(v) == ["bob"]);
     assert_eq!(v["owner"]["pid"], json!(o.child.process_id().unwrap()));
+}
+
+// ---- the outer terminal stays raw (docs: a cooked outer tty = nothing typed reaches the window) -----------------------------------------------
+
+fn private_dir(name: &str) -> String {
+    format!("/tmp/ma-ui-{}-{name}/ma", std::process::id())
+}
+
+/// Pass: from the first byte the window writes, for every kind of terminal (one that answers the colour/keyboard queries, one that does not), the
+/// outer terminal is raw and the window never had to put it back. (The probe turns raw mode on and off once before the window turns it on.)
+#[test]
+fn outer_tty_is_raw_from_startup_and_never_touched_for_every_kind_of_terminal() {
+    for (name, kind) in [("silent", Term::Silent), ("legacy", Term::Legacy), ("kitty", Term::Kitty)] {
+        let name = format!("tty-start-{name}");
+        let o = Outer::launch_term(&name, 120, 30, &[("MASTER_AGENT_DIR", &private_dir(&name))], true, kind);
+        o.wait_for("○ master");
+        o.assert_untouched(&format!("after startup on a {name} terminal"));
+    }
+}
+
+/// Pass: the home screen (its own process, on the pane's tty) runs a command, ends, and comes back; the outer terminal is raw all along.
+#[test]
+fn outer_tty_stays_raw_through_the_home_screen_and_a_command_that_runs_and_ends() {
+    let fx = Fx::new("tty-home");
+    fx.config(THREE);
+    let (path, shell, cfg, dir) = (format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap()), fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string(), private_dir("tty-home-a"));
+    let o = Outer::launch_with("tty-home-a", 100, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &dir)], false);
+    o.wait_for(HOME);
+    o.assert_raw("on the home screen");
+    let mut o = o;
+    o.send(b"\r");
+    fx.wait_runs(&o, 1);
+    o.wait_for(HOME);
+    o.assert_untouched("after a command ran and the home screen came back");
+}
+
+/// Pass: the window re-executes itself in place (same pid, same tty), twice: raw before, raw after each, never healed; keys still reach it.
+#[test]
+fn outer_tty_stays_raw_across_a_restart_exec_twice() {
+    let mut o = restartable("tty-rexec", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    o.assert_raw("before the restart");
+    restart_now(&mut o);
+    until("the master started a second time", 30, || argv_starts(&o).len() >= 2);
+    o.wait_for("restored 1/1");
+    o.assert_untouched("after the first restart");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    restart_now(&mut o);
+    until("the master started a third time", 30, || argv_starts(&o).len() >= 3);
+    o.wait("the master is idle again", |t| t.contains("○ master"));
+    o.assert_untouched("after the second restart");
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+}
+
+/// Pass: the updater (a fake GitHub, curl in a thread of the window) checks, installs, and checks again on request; the outer terminal stays raw.
+#[test]
+fn outer_tty_stays_raw_through_an_update_check_and_install() {
+    let uw = UpdWorld::new(false);
+    uw.publish();
+    let mut o = uw.launch("tty-upd", 120, 30);
+    o.wait_for("○ master");
+    o.wait_for("Updated to v99.0.0. Restart to apply (Ctrl-] R).");
+    open_update_overlay(&mut o);
+    o.send(b"c");
+    std::thread::sleep(Duration::from_millis(800));
+    o.send(ESC);
+    o.assert_untouched("after the update was checked and installed");
+}
+
+/// Pass: a pane whose program runs stty sane / stty cooked / reset (on its own tty, and on /dev/tty, which must be the pane's) changes only its own
+/// tty: the pane really ends up cooked, the outer terminal is raw and untouched.
+#[test]
+fn outer_tty_stays_raw_when_a_pane_runs_stty_sane_stty_cooked_and_reset() {
+    let o = restartable("tty-pane", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let out = o.dir.join("pane-tty.txt");
+    let script = format!("stty sane; stty cooked echo icanon icrnl isig; stty sane </dev/tty; reset </dev/tty >/dev/tty 2>&1; stty cooked </dev/tty; stty -a </dev/tty > {o}; echo done >> {o}; sleep 600", o = out.display());
+    let r = c.call(json!({"op": "spawn", "name": "sty", "cwd": o.dir, "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap(), "TERM": "xterm-256color"}, "argv": ["sh", "-c", script]}));
+    assert_eq!(r["ok"], true, "{r}");
+    until("the pane ran its stty commands", 30, || std::fs::read_to_string(&out).unwrap_or_default().ends_with("done\n"));
+    let stty = std::fs::read_to_string(&out).unwrap();
+    assert!(stty.split_whitespace().any(|w| w == "icanon") && stty.split_whitespace().any(|w| w == "echo"), "the pane's own tty is cooked (the commands did run on it): {stty}");
+    o.assert_untouched("after a pane ran stty sane, stty cooked and reset");
+}
+
+/// Pass: the outer terminal is forced cooked (every flag the bug left: icanon echo isig iexten icrnl ixon); within 2 s it is raw again, the window
+/// says so, the cause hint is in ui.log, and typed bytes (the prefix 0x1d, then R) reach the window.
+#[test]
+fn a_cooked_outer_tty_is_put_back_within_two_seconds_and_keys_reach_the_window_again() {
+    let mut o = restartable("tty-heal", 120, 30, &[]);
+    o.wait_for("○ master");
+    o.assert_untouched("after startup");
+    o.make_cooked();
+    o.wait_raw(Duration::from_secs(2), "");
+    o.wait_for("terminal had left raw mode (icanon echo isig iexten icrnl ixon): restored");
+    let log = o.ui_log();
+    assert!(log.contains("the outer terminal had left raw mode (icanon echo isig iexten icrnl ixon): raw mode put back"), "{log:?}");
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"x");
+    o.wait("the box closed", |t| !t.contains("restart?"));
+    assert!(o.exited(0).is_none());
+}
+
+/// Pass: a SIGCONT or a resize makes the window look at the outer terminal at once (not at the next one-second check): four tries at
+/// different moments of the second, each raw again within 450 ms.
+#[test]
+fn sigcont_and_a_resize_put_a_cooked_outer_tty_back_at_once() {
+    let mut o = restartable("tty-cont", 120, 30, &[]);
+    o.wait_for("○ master");
+    let pid = o.child.process_id().unwrap() as i32;
+    for (i, how) in ["SIGCONT", "resize"].into_iter().cycle().take(8).enumerate() {
+        std::thread::sleep(Duration::from_millis(230 * (i as u64 % 4) + 40));
+        o.make_cooked();
+        if how == "SIGCONT" {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        } else {
+            o.resize(121 + (i as u16 / 2) % 2, 30); // another width each time: an unchanged size sends no SIGWINCH
+        }
+        o.wait_raw(Duration::from_millis(450), &format!("after a {how} (try {i})"));
+    }
+    assert!(o.exited(0).is_none());
 }

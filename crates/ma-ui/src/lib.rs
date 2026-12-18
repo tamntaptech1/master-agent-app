@@ -6,6 +6,7 @@ pub mod copymode;
 pub mod dots;
 pub mod keys;
 pub mod layout;
+pub mod outertty;
 pub mod overlay;
 pub mod prefs;
 pub mod render;

@@ -194,6 +194,15 @@ impl Win {
         w.flush().unwrap();
     }
 
+    /// The outer terminal's line discipline, read on the master side of the window's pty: (icanon, echo, isig, iexten, icrnl, ixon) all off = raw.
+    fn raw(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = self.master.as_ref().unwrap().as_raw_fd().expect("the pty master has a descriptor");
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0);
+        t.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN) == 0 && t.c_iflag & (libc::ICRNL | libc::IXON) == 0
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         self.master.as_ref().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         self.term.lock().unwrap().screen_mut().set_size(nz(rows), nz(cols));
@@ -1235,4 +1244,39 @@ fn after_a_sigkill_the_home_screen_resumes_the_master_and_the_workers_and_contin
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+// ---- the outer terminal stays raw ---------------------------------------------------------------------------------------------------------
+
+/// Pass: the window's terminal is raw (and the window never had to put it back: its ui.log is empty of "left raw mode") when it starts the daemon,
+/// when a second attach takes over, and after the daemon restarts everything and the window re-executes itself in place.
+#[test]
+fn outer_tty_stays_raw_through_daemon_start_take_over_and_restart() {
+    let w = World::new("tty-raw");
+    let untouched = |win: &Win, when: &str| {
+        assert!(win.raw(), "the outer terminal is not raw {when}");
+        std::thread::sleep(Duration::from_millis(1300)); // the window checks once a second
+        assert!(win.raw(), "the outer terminal is not raw {when}");
+        let log = std::fs::read_to_string(w.dir.join("ui.log")).unwrap_or_default();
+        assert!(!log.contains("left raw mode"), "the window had to put raw mode back {when}:\n{log}");
+    };
+    let win1 = w.attach(140, 36, true); // starts the daemon
+    win1.wait_for("Claude Code");
+    untouched(&win1, "after the daemon started");
+    let mut win1 = win1;
+    let win2 = w.attach(140, 36, false); // takes over
+    win2.wait_for("Claude Code");
+    assert!(win1.exited(10).is_some(), "the first window ends");
+    untouched(&win2, "after a second attach took over");
+    let (mut win2, daemon1) = (win2, w.daemon_pid());
+    let win_pid = win2.child.process_id();
+    let mut c = w.ctl();
+    let r = c.call(json!({"op": "layout", "action": "restart"}));
+    assert_eq!(r["ok"], true, "{r}");
+    c.until("a new daemon", |_| daemon_pid_now(&w).map_or(false, |p| p != daemon1));
+    win2.wait_for("Start an agent in this folder."); // (the second attach had no command: the new daemon shows the home screen)
+    assert!(win2.exited(0).is_none() && win2.child.process_id() == win_pid, "the window process was re-executed in place");
+    untouched(&win2, "after the restart");
+    win2.prefixed(b"R");
+    win2.wait_for("restart?");
 }

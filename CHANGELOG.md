@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - A deliberate Quit reaches a slow window: the quit frame is the last frame of the attach stream and the daemon waits for it to be written before it exits.
 - Attaching in the middle of an escape sequence or a UTF-8 character no longer garbles the screen: the attach snapshot carries the unfinished end of the pane's output.
 - The restart box reads the pane state of the moment it opens.
+- The window's terminal no longer goes cooked while the window runs (what was typed was echoed under the input box and the prefix key did nothing): a panic on any thread other than the window's own used to run ratatui's panic hook, which switched raw mode off and left the alternate screen while the window went on. Only a panic of the window's own thread gives the terminal back now; a panic elsewhere is shown as a banner and written to `ui.log` (next to the control socket).
+- Self-healing terminal: at a focus-in, a resize, a SIGCONT and once a second the window checks that the outer terminal is still raw (icanon, echo, isig, iexten, icrnl, ixon off). When something turned it cooked, the window puts raw mode back, repaints, shows "terminal had left raw mode (...): restored" and writes a line to `ui.log`.
 
 ## [0.1.0]
 
