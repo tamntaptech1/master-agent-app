@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Attach mode: `Ctrl-] R`, then `y` restarts only the window. The new binary runs in the same terminal and attaches to the daemon that is still running: its panes, their claude processes and tool subprocesses, running turns, screens, scrollback and unsent text are untouched (nothing is cut, nothing is "continued"), and the window comes back with the same focus, fullscreen, column and divider. `e` in the same box restarts everything (the daemon too, every session resumes with `--resume`: the old restart) for when the daemon's own code has to change; the ctl action `layout restart` still means everything and the new `layout restart_window` is the window-only one. Standalone (plain `master-agent`) is unchanged. See docs/restart.
+- A window that attaches to a daemon of another version says so on the status bar (`daemon is 0.5.0, window is 0.5.1: restart everything to update the daemon`) and keeps working: the protocol is the same. The hello now carries the window's version; a protocol mismatch names both versions.
+
+### Changed
+- Attach mode: after an update, `master_status`'s `UPDATE` line, the status bar's "Updated to ..." line and `master-agent update` (when a daemon runs) say that `Ctrl-] R` restarts the window only and that the daemon's own code needs `Ctrl-] R` then `e` (restart everything). The standalone text is unchanged.
+- `master-agent hook` and the MCP server wait up to 1.2 s for a socket that is not there yet (nothing is sent before it connects, so nothing is delivered twice) instead of dropping the event or failing at once; the hook still ends within its 2 s.
+
 ### Fixed
 - The first message of a new master session names the full tool (`mcp__master__master_start`, and `tools.mcp__master__master_start` from a REPL script) and says once that every master tool is `mcp__master__<name>`, so a claude that reaches its tools from a script no longer fails on `tools.master_start`; the instructions say the same.
 
