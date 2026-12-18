@@ -21,6 +21,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
                      the transcript on (~/.claude/projects/fake/<session id>.jsonl unless FAKE_TRANSCRIPT): a user record with a uuid per submit, an
                      assistant end_turn record when the turn ends (a turn cut by SIGTERM has none)
      FAKE_BUSY_FOOTER=1 while a turn runs, "esc to interrupt" opens the footer line (a narrow pane would cut it off and read as idle)
+     FAKE_LINKS=1    four lines of links under the header: an OSC 8 link, a plain URL, and one URL claude-style (an OSC 8 per row, the same id and the whole URI on each)
+     FAKE_MOUSE=1    ask for mouse reports (1003 + 1006) like claude does
      FAKE_CFG_DIR    a folder with <basename of the cwd>.json = {"mode": ..., "work_s": ...}: one fake claude per folder behaves differently"""
 import fcntl
 import json
@@ -145,7 +147,13 @@ def draw():
     put(1, " ▐▛███▛█   Claude Code v2.1.348 (fake)")
     put(2, "▝▜██████▀  Sonnet 5.5 with high effort")
     put(3, " ▝▝   ▝▝   " + os.getcwd())
-    r = 5
+    if os.environ.get("FAKE_LINKS"):
+        osc = lambda uri, label: "\x1b]8;id=k1;%s\x07%s\x1b]8;;\x07" % (uri, label)
+        out.append("\x1b[5;1H  docs: " + osc("https://example.com/docs", "the docs") + " and more")
+        out.append("\x1b[7;1H  plain https://example.com/plain/path?x=1, ok")
+        out.append("\x1b[9;1H" + osc("https://example.com/long/hard/wrapped/url", "https://example.com/long/hard/"))
+        out.append("\x1b[10;1H" + osc("https://example.com/long/hard/wrapped/url", "wrapped/url"))
+    r = 12 if os.environ.get("FAKE_LINKS") else 5
     for line in state["last"]:
         put(r, line)
         r += 1
@@ -273,6 +281,8 @@ signal.signal(signal.SIGWINCH, on_winch)
 if os.environ.get("FAKE_QUERIES"):
     sys.stdout.write("\x1b[c\x1b[>0q\x1b[?u\x1b[6n")
 sys.stdout.write("\x1b[?2004h")
+if os.environ.get("FAKE_MOUSE"):  # claude asks for every mouse event (1003) in SGR form (1006)
+    sys.stdout.write("\x1b[?1003h\x1b[?1006h")
 if MODE != "trust":
     session_start()
 draw()

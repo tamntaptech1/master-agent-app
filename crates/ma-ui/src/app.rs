@@ -6,7 +6,7 @@ use crate::outertty;
 use crate::dashboard::{self, Cursor, Move, Moved};
 use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
-use crate::{board, cards, clipboard, dots, prefs, render};
+use crate::{board, cards, clipboard, dots, openurl, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ma_core::screen::{MouseMode, ScreenEvent};
@@ -1915,6 +1915,10 @@ impl App {
                     MouseEventKind::Drag(MouseButton::Left) => self.drag = Some(Drag::Select { pane, from, to }),
                     MouseEventKind::Up(MouseButton::Left) => {
                         self.drag = None;
+                        // a click (no drag) on a link opens it; a drag over one still selects and copies
+                        if from == to && self.open_link_at(pane, from) {
+                            return;
+                        }
                         let text = self.selection_text(pane, from, to);
                         self.copy_text(&text, pane);
                     }
@@ -1972,6 +1976,32 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => self.drag = Some(Drag::Select { pane: id, from: (lc, lr), to: (lc, lr) }),
             _ => {}
         }
+    }
+
+    /// The web link under a pane cell (column, row), as the pane shows it now (scrolled back or not): opened in the browser, with a banner saying
+    /// what was opened (the text of an OSC 8 link can say one thing and point at another). False when there is no link there.
+    fn open_link_at(&mut self, pane: u32, (col, row): (u16, u16)) -> bool {
+        let Ok(p) = self.m.pane(pane) else { return false };
+        let url = {
+            let mut st = p.st.lock().unwrap();
+            let off = self.scroll.get(&pane).copied().unwrap_or(0);
+            if off > 0 {
+                st.screen.set_scrollback(off);
+            }
+            let url = st.screen.link_at(row, col);
+            if off > 0 {
+                st.screen.set_scrollback(0);
+            }
+            url
+        };
+        let Some(url) = url else { return false };
+        let shown: String = if url.chars().count() > 90 { url.chars().take(89).chain(std::iter::once('…')).collect() } else { url.clone() };
+        if openurl::open(&url) {
+            self.banner(format!("opened {shown}"));
+        } else {
+            self.banner(format!("could not open {shown} (no open / xdg-open?)"));
+        }
+        true
     }
 
     fn selection_text(&self, pane: u32, a: (u16, u16), b: (u16, u16)) -> String {

@@ -527,6 +527,93 @@ fn ui_resize_and_narrow_tabs() {
     insta::assert_snapshot!("wide_200x50", dir_placeholder(&o, norm(&t)));
 }
 
+/// Where a text is on the outer screen: (column, row) of its first char (the panes here are ASCII up to it).
+fn at_text(o: &Outer, needle: &str) -> (u16, u16) {
+    let t = o.text();
+    t.lines().enumerate().find_map(|(y, l)| l.find(needle).map(|b| (l[..b].chars().count() as u16, y as u16))).unwrap_or_else(|| panic!("{needle:?} is not on the screen:\n{t}"))
+}
+
+/// A folder with an `open` and an `xdg-open` that only write their arguments to `opened.txt` (the browser is never started); the PATH to use.
+fn fake_browser(name: &str) -> (PathBuf, String) {
+    let dir = PathBuf::from(format!("/tmp/ma-ui-{}-{name}-bin", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for cmd in ["open", "xdg-open"] {
+        std::fs::write(dir.join(cmd), format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}/opened.txt\n", dir.display())).unwrap();
+        std::fs::set_permissions(dir.join(cmd), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    (dir, path)
+}
+
+fn opened(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("opened.txt")).unwrap_or_default().lines().map(String::from).collect()
+}
+
+fn wait_opened(dir: &Path, n: usize) -> Vec<String> {
+    let end = Instant::now() + Duration::from_secs(10);
+    while opened(dir).len() < n {
+        assert!(Instant::now() < end, "the browser was not asked for {n} link(s); got {:?}", opened(dir));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    opened(dir)
+}
+
+/// Pass: a click on a link a pane shows opens its target in the browser: an OSC 8 link whose text is not its target, a long one that claude
+/// wraps and links row by row (either row opens the whole URL), and a plain URL (the comma after it is not part of it). A click on other
+/// text opens nothing, and the window says what it opened.
+#[test]
+fn ui_a_click_on_a_link_in_a_pane_opens_its_target_in_the_browser() {
+    let (bin, path) = fake_browser("links");
+    let mut o = Outer::launch("links", 160, 40, &[("FAKE_LINKS", "1"), ("PATH", &path)]);
+    o.wait_for("the docs");
+    o.settle();
+    let (x, y) = at_text(&o, "the docs");
+    click(&mut o, x as u64 + 4, y as u64);
+    assert_eq!(wait_opened(&bin, 1), ["https://example.com/docs"]);
+    o.wait_for("opened https://example.com/docs");
+    let (x, y) = at_text(&o, "wrapped/url");
+    click(&mut o, x as u64 + 2, y as u64);
+    assert_eq!(wait_opened(&bin, 2)[1], "https://example.com/long/hard/wrapped/url", "the second row of a wrapped link opens the whole URL");
+    let (x, y) = at_text(&o, "https://example.com/long/hard/");
+    click(&mut o, x as u64 + 25, y as u64);
+    assert_eq!(wait_opened(&bin, 3)[2], "https://example.com/long/hard/wrapped/url", "and so does the first row");
+    let (x, y) = at_text(&o, "https://example.com/plain");
+    click(&mut o, x as u64 + 12, y as u64);
+    assert_eq!(wait_opened(&bin, 4)[3], "https://example.com/plain/path?x=1");
+    let (x, y) = at_text(&o, "and more");
+    click(&mut o, x as u64 + 2, y as u64);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(opened(&bin).len(), 4, "text next to a link is not a link: {:?}", opened(&bin));
+    assert!(o.exited(0).is_none());
+}
+
+/// Pass: a program that reads the mouse (claude asks for every event) keeps its clicks: a plain click on a link goes to it and opens nothing;
+/// a Shift-click (the terminal's usual "not for the program") opens the link and sends nothing.
+#[test]
+fn ui_in_a_pane_that_reads_the_mouse_only_a_shift_click_opens_a_link() {
+    let (bin, path) = fake_browser("links-mouse");
+    let mut o = Outer::launch("links-mouse", 160, 40, &[("FAKE_LINKS", "1"), ("FAKE_MOUSE", "1"), ("PATH", &path)]);
+    o.wait_for("the docs");
+    o.settle();
+    let (x, y) = at_text(&o, "the docs");
+    click(&mut o, x as u64 + 4, y as u64);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !contains(&raw_of(&o, "master"), b"\x1b[<0;") {
+        assert!(Instant::now() < end, "a plain click reaches the program: {:?}", String::from_utf8_lossy(&raw_of(&o, "master")));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(opened(&bin).is_empty(), "a plain click does not open it: {:?}", opened(&bin));
+    let sent = raw_of(&o, "master").len();
+    o.send(&mouse(4, x + 4, y, true));
+    o.send(&mouse(4, x + 4, y, false));
+    assert_eq!(wait_opened(&bin, 1), ["https://example.com/docs"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(raw_of(&o, "master").len(), sent, "a Shift-click is not sent to the program");
+    assert!(o.exited(0).is_none());
+}
+
 /// The line discipline of the outer terminal, as the window's own tty has it right now (read on the master side of the window's pty).
 #[derive(Debug, Clone, Copy)]
 struct Tty {
@@ -3832,6 +3919,42 @@ fn ui_popup_mouse_drag_selects_and_copies_like_in_a_pane() {
     o.send(&mouse(0, x + 20, y, false));
     o.wait_for("copied 11 chars");
     assert_eq!(info(&mut c)["popup"]["pane"], json!(pane[0]));
+}
+
+#[test]
+fn ui_popup_click_on_a_link_opens_it_like_in_a_pane_and_the_frame_stays_inert() {
+    // Pass: in the quick look over the board a click on a link opens its target (the popup is a pane), the popup stays open, and a click on
+    // its frame (border) opens nothing and does not close it.
+    let (bin, path) = fake_browser("popuplinks");
+    let mut o = Outer::launch("popuplinks", 120, 40, &[("PATH", &path)]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let pane = c.worker("ana", "idle", &[("FAKE_LINKS", "1")]);
+    wait_idle(&o, &["ana".to_string()]);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard") && lane_cards(i, "Idle").len() == 1);
+    std::thread::sleep(Duration::from_millis(400));
+    let i = open_popup(&mut o, &mut c, "ana");
+    let inner = i["popup"]["inner"].clone();
+    let end = Instant::now() + Duration::from_secs(15);
+    while !screen_in(&o, &inner).contains("the docs") {
+        assert!(Instant::now() < end, "the popup never showed the links:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    o.settle();
+    let (x, y) = at_text(&o, "the docs");
+    click(&mut o, x as u64 + 4, y as u64);
+    assert_eq!(wait_opened(&bin, 1), ["https://example.com/docs"]);
+    let (x, y) = at_text(&o, "wrapped/url");
+    click(&mut o, x as u64 + 2, y as u64);
+    assert_eq!(wait_opened(&bin, 2)[1], "https://example.com/long/hard/wrapped/url");
+    assert_eq!(info(&mut c)["popup"]["pane"], json!(pane), "the popup is still open");
+    let (fx, fy, fw) = (i["popup"]["rect"]["x"].as_u64().unwrap(), i["popup"]["rect"]["y"].as_u64().unwrap(), i["popup"]["rect"]["w"].as_u64().unwrap());
+    click(&mut o, fx, fy + 6); // the left border, level with the links
+    click(&mut o, fx + fw - 1, fy + 6);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(opened(&bin).len(), 2, "the frame opens nothing: {:?}", opened(&bin));
+    assert_eq!(info(&mut c)["popup"]["pane"], json!(pane), "a click on the frame does not close it");
 }
 
 #[test]
