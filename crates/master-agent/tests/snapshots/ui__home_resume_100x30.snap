@@ -1,0 +1,34 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ◌ master  no claude Ns
+
+
+
+
+
+ ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │                                                                                                │
+ │                     master-agent  0.3.0                                                        │
+ │                                                                                                │
+ │      ⡀⠤⠐⠂⠒⠐⠄   ⣀⠂   Start an agent in this folder.                                             │
+ │    ⡰⠊        ⢠⡌                                                                                │
+ │   ⡎  ⢠⣤⡀  ⢀⣤⡄       ▸ Resume the last work  saved 3 days ago · master + 2 workers           r  │
+ │  ⢸   ⢸⡏⠻⣄⣠⠟⢹⡇   ⡁     claude                                                                1  │
+ │  ⢸   ⢸⡇ ⠉⠋ ⢸⡇   ⡅     claude-standard  CLAUDE_CONFIG_DIR=~/.claude-standard claude          2  │
+ │   ⢇  ⠸⠇    ⠸⠇  ⡘      claude-sub  CLAUDE_CONFIG_DIR=~/.claude-sub claude                    3  │
+ │    ⠳⣄        ⡠⠎       New command…                                                     ctrl+n  │
+ │      ⠑⠒⠤⠤⠤⠤⠒⠊         Run a one-off command…                                           ctrl+o  │
+ │                       Quit                                                             ctrl+q  │
+ │                                                                                                │
+ │                     ↑↓ select · enter run · r resume · ctrl+e edit · ctrl+d delete             │
+ │                                                                                                │
+ ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+[◌master]                                                 prefix: Ctrl-]  q quit  R restart  ? help

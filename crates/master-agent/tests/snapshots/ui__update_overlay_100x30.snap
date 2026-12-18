@@ -13,13 +13,13 @@ expression: snap(&o)
 
 
 
-      update
-      master-agent 0.2.0 (running)
-      installed: v99.0.0, restart to apply
-      auto-update: on    last check: just now
-
-      [R] restart now   [c] check now   [a] turn auto-update off   [x] dismiss   [Esc] close
-
+     ╭─ update ───────────────────────────────────────────────────────────────────────────────╮
+     │ master-agent 0.3.0 (running)                                                           │
+     │ installed: v99.0.0, restart to apply                                                   │
+     │ auto-update: on    last check: just now                                                │
+     │                                                                                        │
+     │ [R] restart now   [c] check now   [a] turn auto-update off   [x] dismiss   [Esc] close │
+     ╰────────────────────────────────────────────────────────────────────────────────────────╯
 
 
 

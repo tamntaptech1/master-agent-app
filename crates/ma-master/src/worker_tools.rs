@@ -276,6 +276,7 @@ impl Inner {
 
     /// The NEEDS_USER line of a pane that shows a dialog: `trust` (with the one step) or the generic `dialog`.
     fn needs_dialog(&self, o: &mut Out, name: &str, ui: Option<&str>, buffered: bool) {
+        self.events.dialog_told(name);
         if ui == Some("trust") {
             let then = if buffered { format!("`worker.py send --name {name} --buffered` types the brief") } else { "send the brief again".to_string() };
             o.out(&[

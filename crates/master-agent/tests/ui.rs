@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 mod fake;
 
 const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
+/// the frames of a busy worker's dot (ma-ui dots.rs)
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[derive(Default)]
 struct Cb {
@@ -80,12 +82,13 @@ impl Outer {
         let bin = env.iter().find(|(k, _)| *k == "MA_TEST_BIN").map_or(BIN.to_string(), |(_, v)| v.to_string());
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", &format!("exec {bin} --state-file {d}/state.json {tail} 2>{d}/stderr.txt", d = dir.display(), tail = if master_cmd { format!("-- {}", wrapper.display()) } else { String::new() })]);
-        cmd.cwd(&dir);
+        // MA_TEST_CWD=<folder>: the folder master-agent starts in (one that outlives the window, so a second window finds what the first one saved)
+        cmd.cwd(env.iter().find(|(k, _)| *k == "MA_TEST_CWD").map_or(dir.clone(), |(_, v)| PathBuf::from(v)));
         cmd.env_clear();
         for (k, v) in [("PATH", std::env::var("PATH").unwrap()), ("HOME", std::env::var("HOME").unwrap()), ("TERM", "xterm-256color".into()),
                        ("COLORTERM", "truecolor".into()), ("LANG", "en_US.UTF-8".into()), ("SSH_CONNECTION", "1 2 3 4".into()),
                        ("FAKE_LOG", dir.join("master.log").display().to_string()), ("FAKE_RAW", dir.join("master.raw").display().to_string()),
-                       ("FAKE_HOOKS", "1".into())] {
+                       ("FAKE_HOOKS", "1".into()), ("FAKE_SOURCE", "resume".into())] {
             cmd.env(k, v);
         }
         cmd.env("MASTER_AGENT_CONFIG", dir.join("commands.toml")); // never the user's own commands file
@@ -126,7 +129,16 @@ impl Outer {
         Outer { master: pty.master, writer, term, raw, child, dir }
     }
 
+    /// The screen as text, a busy worker's spinner frame read as its resting dot "●": the dot moves ten times a second and no wait,
+    /// settle or snapshot should depend on the frame. The dot tests read `frames`.
     fn text(&self) -> String {
+        // (a lone braille char only: the home screen's logo is drawn in braille)
+        let braille = |c: Option<&char>| c.is_some_and(|c| ('\u{2800}'..='\u{28ff}').contains(c));
+        let t: Vec<char> = self.frames().chars().collect();
+        (0..t.len()).map(|i| if SPINNER.contains(&t[i]) && !braille(i.checked_sub(1).and_then(|p| t.get(p))) && !braille(t.get(i + 1)) { '●' } else { t[i] }).collect()
+    }
+
+    fn frames(&self) -> String {
         let t = self.term.lock().unwrap();
         let rows: Vec<String> = t.screen().rows(0, t.screen().size().1.get()).map(|r| r.replace('\u{a0}', " ").trim_end().to_string()).collect();
         rows.join("\n").trim_end().to_string()
@@ -234,7 +246,7 @@ impl Ctl {
     /// a fake-claude worker pane, like worker_tui.py starts one
     fn worker(&mut self, name: &str, mode: &str, extra: &[(&str, &str)]) -> u64 {
         let mut env = json!({"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap(), "FAKE_MODE": mode,
-            "FAKE_LOG": self.dir.join(format!("{name}.log")), "FAKE_RAW": self.dir.join(format!("{name}.raw")), "FAKE_HOOKS": "1"});
+            "FAKE_LOG": self.dir.join(format!("{name}.log")), "FAKE_RAW": self.dir.join(format!("{name}.raw")), "FAKE_HOOKS": "1", "FAKE_SOURCE": "resume"});
         for (k, v) in extra {
             env[*k] = json!(v);
         }
@@ -781,7 +793,7 @@ fn ui_inside_tmux() {
     let conf = dir.join("tmux.conf");
     std::fs::write(&conf, "set -g mouse on\nset -g set-clipboard on\nset -g default-terminal tmux-256color\nset -ga terminal-features ',*:clipboard'\n").unwrap();
     let cmd = format!(
-        "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+        "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
         d = dir.display(), bin = BIN, w = wrapper.display()
     );
     let o = std::process::Command::new(&t.bin)
@@ -846,7 +858,7 @@ fn ui_inside_tmux_shift_enter_needs_the_documented_tmux_settings() {
         let conf_path = dir.join("tmux.conf");
         std::fs::write(&conf_path, format!("set -g default-terminal tmux-256color\n{conf}")).unwrap();
         let cmd = format!(
-            "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+            "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
             d = dir.display(), bin = BIN, w = wrapper.display()
         );
         let o = std::process::Command::new(&t.bin)
@@ -1395,6 +1407,140 @@ fn ui_home_claude_gets_hooks_then_home_is_no_claude_again() {
     let s = state(&mut c);
     assert_eq!(s["ui"], "starting", "at the home screen the pane is no claude: {s}");
     assert_eq!(s["signals"]["s1_busy"], false, "{s}");
+    let _ = o.child.kill();
+}
+
+// ---- the master starts by itself after a home-screen choice ---------------------------------------------------------------------------
+
+/// A window with no `-- <cmd>`: the saved commands run through a stand-in shell (sh -c, like a shell runs a line), the fake claude is found
+/// behind the window's shim. FAKE_SOURCE is empty: the fake says what the real claude says (startup, or resume for --resume / --continue).
+fn home_window(name: &str, cmds: &[(&str, &str)], extra: &[(&str, &str)]) -> Outer {
+    let fx = Fx::new(name);
+    stub(fx.dir.join("myshell"), "#!/bin/sh\nexec sh -c \"$2\"\n".into());
+    let toml: String = cmds.iter().map(|(n, l)| format!("[[command]]\nname = {n:?}\nline = {l:?}\n\n")).collect();
+    fx.config(&toml);
+    let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
+    let (path, shell, cfg, argv) = (format!("{d}:{}", std::env::var("PATH").unwrap()), fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string(), format!("{d}/argv.log"));
+    let mut env = vec![("PATH", path.as_str()), ("SHELL", shell.as_str()), ("MASTER_AGENT_CONFIG", cfg.as_str()), ("FAKE_SOURCE", ""), ("FAKE_ARGV", argv.as_str())];
+    env.extend_from_slice(extra);
+    let o = Outer::launch_with(name, 120, 30, &env, false);
+    o.wait_for(HOME);
+    o
+}
+
+/// the first messages the master got from the window (its SESSION event, given by the SessionStart hook; the fake claude logs what it submits)
+fn session_msgs(o: &Outer) -> Vec<(String, String)> {
+    typed(o).into_iter().filter(|t| t.1.contains("do SESSION:")).collect()
+}
+
+/// Pass: whatever saved command the user picks (plain, another CLAUDE_CONFIG_DIR, a shell function), the claude it starts gets ONE message from the
+/// window, once it shows its input box, that tells it to call master_start; nothing is typed again later, and a second claude (home screen
+/// again, another choice) is a new master session with its own message.
+#[test]
+fn ui_home_choice_starts_the_master_by_itself_once_per_session() {
+    let cmds = [("plain", "claude"), ("sub", "CLAUDE_CONFIG_DIR=~/.claude-sub claude"), ("fn", "cc() { claude \"$@\"; }; cc --model x")];
+    let mut o = home_window("autostart", &cmds, &[]);
+    for n in 1..=3 {
+        o.send(n.to_string().as_bytes());
+        o.wait_for("Claude Code");
+        until(&format!("session message #{n} reached the master"), 20, || session_msgs(&o).len() == n);
+        o.wait("the master answered and is idle", |t| t.contains("○ master"));
+        std::thread::sleep(Duration::from_secs(3)); // long enough for a second typing to have happened
+        let msgs = session_msgs(&o);
+        assert_eq!(msgs.len(), n, "one message per claude started from the home screen: {msgs:?}");
+        let text = &msgs[n - 1].1;
+        assert!(text.starts_with("[master-agent events: from the window, not the user"), "{text}");
+        assert!(text.contains("SESSION\tstartup") && text.contains("master_start"), "{text}");
+        o.send(b"/exit\r");
+        o.wait_for(HOME);
+    }
+    let sids: std::collections::BTreeSet<String> = session_msgs(&o).into_iter().map(|m| m.0).collect();
+    assert_eq!(sids.len(), 3, "three claudes, three sessions, one message each");
+    // the window's MCP server and hooks reach each of them by flags, whatever the command (and its CLAUDE_CONFIG_DIR) is
+    let argv = std::fs::read_to_string(o.dir.join("argv.log")).unwrap();
+    assert_eq!(argv.lines().filter(|l| l.contains("mcpServers") && l.contains("SessionStart")).count(), 3, "{argv}");
+}
+
+/// Pass: a claude that does not take the hook's first message (the real 2.1.352 starts no turn from initialUserMessage) is typed the same words once,
+/// after a short wait, when its input box is idle and empty; a draft is never typed over, and nothing is typed twice.
+#[test]
+fn ui_home_session_message_is_typed_once_when_claude_ignores_the_hook_message_and_waits_for_a_draft() {
+    let mut o = home_window("autotyped", &[("plain", "claude")], &[("FAKE_IGNORE_INITIAL", "1")]);
+    o.send(b"\r");
+    o.wait("idle", |t| t.contains("○ master"));
+    o.send(b"half a thought");
+    o.wait_for("half a thought");
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(typed(&o).is_empty(), "held while there is a draft: {:?}", typed(&o));
+    assert!(o.text().contains("half a thought"), "the draft is untouched:\n{}", o.text());
+    o.send(b"\x15"); // ctrl-u: the user clears the box
+    until("the message once the draft is gone", 20, || session_msgs(&o).len() == 1);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(typed(&o).len(), 1, "typed once: {:?}", typed(&o));
+    assert!(typed(&o)[0].1.contains("SESSION\tstartup") && !typed(&o)[0].1.contains("half a thought"));
+    // resume / a second claude: the same rules
+    o.send(b"/exit\r");
+    o.wait_for(HOME);
+    o.send(b"\r");
+    until("the second claude's own message", 20, || session_msgs(&o).len() == 2);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(session_msgs(&o).len(), 2, "{:?}", typed(&o));
+}
+
+/// Pass: a command that resumes a session (--resume, --continue: claude reports source "resume") already has its context: nothing is typed.
+#[test]
+fn ui_home_resumed_command_gets_no_session_message() {
+    let mut o = home_window("autoresume", &[("resume", "claude --resume 11111111-2222-4333-8444-555555555555"), ("cont", "claude --continue")], &[]);
+    for n in 1..=2 {
+        o.send(n.to_string().as_bytes());
+        o.wait_for("Claude Code");
+        o.wait("idle", |t| t.contains("○ master"));
+        std::thread::sleep(Duration::from_secs(4));
+        let said: Vec<_> = typed(&o).into_iter().filter(|t| t.1 != "/exit").collect(); // the test's own /exit is not the window's
+        assert!(said.is_empty(), "a resumed session is not told to start: {said:?}");
+        o.send(b"/exit\r");
+        o.wait_for(HOME);
+    }
+}
+
+/// Pass: nothing is typed into the pane at all (the message is claude's own first message, from the SessionStart hook), so the folder-trust dialog
+/// is never answered for the user: not a byte reaches it; claude runs the hook once the user has answered, and the message arrives once.
+#[test]
+fn ui_home_session_message_comes_after_the_dialog_and_never_answers_it() {
+    let mut o = home_window("autodialog", &[("plain", "claude")], &[("FAKE_MODE", "trust")]);
+    o.send(b"\r");
+    o.wait_for("Yes, I trust");
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(session_msgs(&o).is_empty(), "nothing while the dialog shows: {:?}", typed(&o));
+    assert_eq!(std::fs::read(o.dir.join("master.raw")).map(|b| b.len()).unwrap_or(0), 0, "nothing was typed into the dialog");
+    o.send(DOWN);
+    o.send(b"\r"); // the user's own answer: "Yes, I trust this folder"
+    until("the message after the dialog", 20, || session_msgs(&o).len() == 1);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(session_msgs(&o).len(), 1, "{:?}", typed(&o));
+}
+
+/// The hook never fails a claude and prints nothing without a window: no socket variables, or a socket nobody listens on, is exit 0 with no output.
+#[test]
+fn session_start_hook_is_silent_and_exit_0_without_a_window() {
+    for env in [vec![], vec![("MASTER_AGENT_SOCK", "/nonexistent/ma.sock"), ("MASTER_AGENT_PANE", "1")]] {
+        let mut cmd = std::process::Command::new(BIN);
+        cmd.args(["hook", "SessionStart"]).env_clear().envs(env).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(br#"{"source":"startup","session_id":"s"}"#).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    }
+}
+
+/// Decision: a master started with `-- <cmd>` (no home screen) is a master pane like any other: a fresh claude there gets the same message once.
+#[test]
+fn ui_dash_dash_command_master_gets_the_session_message_once() {
+    let mut o = Outer::launch("dashstart", 100, 30, &[("FAKE_SOURCE", "startup")]);
+    o.wait_for("Claude Code");
+    until("the session message", 20, || session_msgs(&o).len() == 1);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(session_msgs(&o).len(), 1, "{:?}", typed(&o));
     let _ = o.child.kill();
 }
 
@@ -1978,13 +2124,14 @@ fn ui_restart_from_a_home_screen_choice_runs_the_same_saved_command_with_resume(
     let path = format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap());
     let (shell, cfg) = (fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string());
     let (sock_dir, argv) = (format!("/tmp/ma-ui-{}-rhome-a/ma", std::process::id()), format!("/tmp/ma-ui-{}-rhome-a/argv.log", std::process::id()));
-    let mut o = Outer::launch_with("rhome-a", 100, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("FAKE_ARGV", &argv)], false);
+    let mut o = Outer::launch_with("rhome-a", 100, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("FAKE_ARGV", &argv), ("FAKE_SOURCE", "")], false);
     o.wait_for(HOME);
     o.send(b"\r"); // the first row: claude
     o.wait_for("Claude Code");
     let mut c = o.ctl();
     let sid1 = wait_master_sid(&mut c);
     assert_eq!(fx.runs().len(), 1, "{:?}", fx.runs());
+    until("the new session was told to start", 20, || session_msgs(&o).len() == 1);
     let raw_at = o.raw.lock().unwrap().len();
     o.send(PREFIX);
     o.send(b"R");
@@ -1998,6 +2145,8 @@ fn ui_restart_from_a_home_screen_choice_runs_the_same_saved_command_with_resume(
     assert!(!shown.contains(HOME), "the home screen was not shown before the saved command ran");
     let mut c2 = o.ctl();
     assert_eq!(wait_master_sid(&mut c2), sid1, "same session id");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(session_msgs(&o).len(), 1, "the resumed master is not told to start again: {:?}", typed(&o));
     // when that claude ends, the home screen comes back as usual and nothing runs by itself
     o.send(b"/exit\r");
     o.wait_for(HOME);
@@ -2177,6 +2326,50 @@ fn real_claude_master_remembers_across_a_restart() {
     });
     println!("EVIDENCE session {sid1} transcript {transcript}");
     let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_file(&cfg);
+}
+
+/// Opt-in (spends one to three haiku turns): the master is a REAL interactive claude started from the home screen. The user types NOTHING (they only
+/// answer the folder-trust question): claude runs the window's SessionStart hook, takes its initialUserMessage as the first message, and the master
+/// calls master_start by itself. Uses the real HOME (the login lives in its keychain; claude records the temp folder as trusted in the config dir)
+/// and the existing CLAUDE_CONFIG_DIR login. Run it from a shell outside a master-agent window: a window's own `claude` shim on PATH makes the two shims call each other.
+/// Run: CLAUDE_CONFIG_DIR=... cargo test -p master-agent --test ui -- --ignored --nocapture real_claude_master_starts
+#[test]
+#[ignore]
+fn real_claude_master_starts_by_itself_from_the_home_screen() {
+    let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR").expect("CLAUDE_CONFIG_DIR: the existing claude login");
+    let tag = format!("/tmp/ma-ui-{}-rself", std::process::id());
+    let cfg = format!("{tag}-commands.toml");
+    std::fs::write(&cfg, "[[command]]\nname = \"haiku\"\nline = \"claude --model haiku --permission-mode default --setting-sources project\"\n").unwrap();
+    let sock_dir = format!("{tag}/ma");
+    // USER / LOGNAME: claude reads its login from the keychain under the user's name
+    let (user, logname) = (std::env::var("USER").unwrap_or_default(), std::env::var("LOGNAME").unwrap_or_default());
+    let mut o = Outer::launch_with("rself", 140, 40, &[("CLAUDE_CONFIG_DIR", &cfg_dir), ("USER", &user), ("LOGNAME", &logname), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir)], false);
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    o.wait_for(HOME);
+    o.send(b"\r");
+    let mut c = o.ctl();
+    let end = Instant::now() + Duration::from_secs(240);
+    let mut transcript = String::new();
+    loop {
+        let s = c.call(json!({"op": "state", "pane": 1}));
+        if s["ui"] == "trust" {
+            std::thread::sleep(Duration::from_secs(2)); // the user's own answer: Down to "Yes, I trust", Enter
+            let t = o.text();
+            if t.contains("❯ Yes, I trust") || t.contains("❯ 1. Yes, I trust") { o.send(b"\r") } else { o.send(DOWN) }
+        }
+        transcript = s["transcript"].as_str().unwrap_or("").to_string();
+        let recs: Vec<Value> = std::fs::read_to_string(&transcript).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let first_user = recs.iter().find(|r| r["type"] == "user").map(|r| r.to_string()).unwrap_or_default();
+        let called = recs.iter().any(|r| r["type"] == "assistant" && r.to_string().contains("mcp__master__master_start"));
+        if called {
+            assert!(first_user.contains("[master-agent events") && first_user.contains("SESSION"), "the first message was the window's SESSION event: {first_user}");
+            break;
+        }
+        assert!(Instant::now() < end, "the master never called master_start by itself (ui {}):\n{}", s["ui"], o.text());
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    println!("EVIDENCE transcript {transcript}");
     let _ = std::fs::remove_file(&cfg);
 }
 
@@ -3181,4 +3374,1060 @@ fn ui_update_dev_build_has_no_chip_and_no_u_overlay_noise() {
     let t = o.text();
     assert!(t.contains("off: this binary was not built by the release workflow"), "{t}");
     assert!(!t.contains("[c] check now") && t.contains("[a] turn auto-update off"), "{t}");
+}
+
+// ---- state dots: a coloured glyph on the bar's own background, busy spins, a dialog blinks -------------------------------------------
+
+/// One look at the dot before `name` in the status bar (the bottom row): glyph, reverse video, the colours the terminal was told to use,
+/// and the column of the name (it must never move).
+#[derive(Debug, PartialEq)]
+struct Dot {
+    glyph: String,
+    inverse: bool,
+    fg: vt100::Color,
+    bg: vt100::Color,
+    name_col: u16,
+}
+
+fn dot_of(o: &Outer, name: &str) -> Option<Dot> {
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    let (rows, cols) = (s.size().0.get(), s.size().1.get());
+    let cells: Vec<String> = (0..cols).map(|c| s.cell(rows - 1, c).map_or(String::new(), |c| c.contents().to_string())).collect();
+    let chars: Vec<&str> = name.split("").filter(|c| !c.is_empty()).collect();
+    let at = (1..cols as usize).find(|i| chars.iter().enumerate().all(|(k, ch)| cells.get(i + k).map(String::as_str) == Some(*ch)))?;
+    let c = s.cell(rows - 1, at as u16 - 1)?;
+    Some(Dot { glyph: c.contents().to_string(), inverse: c.inverse(), fg: c.fgcolor(), bg: c.bgcolor(), name_col: at as u16 })
+}
+
+fn dot_samples(o: &Outer, name: &str, n: usize, gap_ms: u64) -> Vec<Dot> {
+    (0..n)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(gap_ms));
+            // a banner ("dlg needs you") takes the bar's room for a few seconds
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                match dot_of(o, name) {
+                    Some(d) => break d,
+                    None if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+                    None => panic!("no dot before {name:?} in the status bar:\n{}", o.frames()),
+                }
+            }
+        })
+        .collect()
+}
+
+/// A worker that is in the middle of a turn.
+fn busy_worker(o: &Outer, c: &mut Ctl, name: &str) {
+    let p = c.worker(name, "idle", &[("FAKE_WORK_S", "120")]);
+    o.wait(&format!("{name} idle"), |t| t.contains(&format!("○ {name}")));
+    let r = c.call(json!({"op": "send", "pane": p, "text": "work"}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait(&format!("{name} busy"), |t| t.contains(&format!("● {name}")));
+}
+
+const DEFAULT: vt100::Color = vt100::Color::Default;
+// the dot colours (ma-ui dots.rs): mid-tones of the 256-colour cube that read on a black and on a white background (never RGB, even on a true colour terminal).
+const BUSY: vt100::Color = vt100::Color::Idx(130);
+const IDLE: vt100::Color = vt100::Color::Idx(28);
+const ASKS: vt100::Color = vt100::Color::Idx(161);
+
+#[test]
+fn ui_status_dots_are_coloured_glyphs_on_the_bar_and_a_busy_one_spins_in_place() {
+    // Pass: no dot paints a block (reverse video with the state colour as the glyph's colour and the bar's own background), idle stays "○",
+    // busy shows at least four different spinner frames within 1.5 s, and no name moves while it does.
+    let o = Outer::launch("dots_busy", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    busy_worker(&o, &mut c, "cy");
+    let (busy, idle) = (dot_samples(&o, "cy", 30, 50), dot_samples(&o, "ana", 30, 50));
+    let frames: std::collections::BTreeSet<&str> = busy.iter().map(|d| d.glyph.as_str()).collect();
+    assert!(frames.len() >= 4 && frames.iter().all(|g| g.chars().all(|c| SPINNER.contains(&c))), "spinner frames over 1.5 s: {frames:?}");
+    for d in &busy {
+        assert_eq!((d.inverse, d.fg, d.bg), (true, DEFAULT, BUSY), "busy: amber glyph on the bar's background, no block: {d:?}");
+    }
+    assert!(busy.iter().all(|d| d.name_col == busy[0].name_col), "the name does not move while the dot spins");
+    for d in &idle {
+        assert_eq!((d.glyph.as_str(), d.inverse, d.fg, d.bg), ("○", true, DEFAULT, IDLE), "idle is still and green: {d:?}\n{}", o.frames());
+    }
+    assert!(idle.iter().all(|d| d.name_col == idle[0].name_col));
+    // the bar's own cells (the name) carry the plain reverse video the dot's background is compared with
+    let t = o.term.lock().unwrap();
+    let name = t.screen().cell(29, busy[0].name_col).unwrap();
+    assert_eq!((name.inverse(), name.fgcolor(), name.bgcolor()), (true, DEFAULT, DEFAULT));
+}
+
+#[test]
+fn ui_status_dot_of_a_dialog_blinks_between_lit_and_dimmed_without_moving() {
+    let o = Outer::launch("dots_dialog", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("dlg", "trust", &[]);
+    o.wait_for("! dlg");
+    let s = dot_samples(&o, "dlg(trust)", 40, 50);
+    assert!(s.iter().all(|d| d.glyph == "!" && d.inverse && d.fg == DEFAULT && d.name_col == s[0].name_col), "{s:?}");
+    let lit = s.iter().filter(|d| d.bg == ASKS).count();
+    let dim = s.iter().filter(|d| d.bg == DEFAULT).count();
+    assert!(lit >= 5 && dim >= 5 && lit + dim == s.len(), "the dot blinks over 2 s: {lit} lit, {dim} dimmed, the rest {s:?}");
+}
+
+#[test]
+fn ui_reduced_motion_keeps_the_dots_still_and_no_color_keeps_them_uncoloured() {
+    let o = Outer::launch("dots_still", 120, 30, &[("MASTER_AGENT_REDUCE_MOTION", "1")]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    busy_worker(&o, &mut c, "cy");
+    let s = dot_samples(&o, "cy", 24, 50);
+    assert!(s.iter().all(|d| d.glyph == "●" && d.bg == BUSY && d.inverse && d.fg == DEFAULT), "busy: still and lit: {s:?}");
+    c.worker("dlg", "trust", &[]);
+    o.wait_for("! dlg");
+    let s = dot_samples(&o, "dlg(trust)", 24, 50);
+    assert!(s.iter().all(|d| d.glyph == "!" && d.bg == ASKS && d.inverse && d.fg == DEFAULT), "dialog: still and lit: {s:?}");
+    drop(o);
+    let o = Outer::launch("dots_nocolor", 120, 30, &[("NO_COLOR", "1")]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    busy_worker(&o, &mut c, "cy");
+    let s = dot_samples(&o, "cy", 30, 50);
+    assert!(s.iter().all(|d| d.inverse && d.fg == DEFAULT && d.bg == DEFAULT), "no colour at all: {s:?}");
+    assert!(s.iter().map(|d| d.glyph.as_str()).collect::<std::collections::BTreeSet<_>>().len() >= 4, "but it still spins");
+}
+
+#[test]
+fn ui_an_idle_window_draws_no_animation_frames_and_a_busy_one_does() {
+    let o = Outer::launch("dots_timer", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.settle();
+    let frames_in = |o: &Outer, ms: u64| {
+        let from = o.raw.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(ms));
+        let raw = o.raw.lock().unwrap();
+        let new = String::from_utf8_lossy(&raw[from..]).into_owned();
+        (new.chars().filter(|c| SPINNER.contains(c)).count(), raw.len() - from)
+    };
+    let (idle_frames, idle_bytes) = frames_in(&o, 2000);
+    assert_eq!(idle_frames, 0, "nothing is busy: no spinner frame is drawn");
+    busy_worker(&o, &mut c, "cy");
+    let (busy_frames, busy_bytes) = frames_in(&o, 2000);
+    assert!(busy_frames >= 15, "a busy worker is redrawn on the timer: {busy_frames} frames in 2 s ({busy_bytes} bytes)");
+    assert!(idle_bytes * 3 < busy_bytes, "idle {idle_bytes} bytes in 2 s (only the age counters), busy {busy_bytes}");
+}
+
+/// Every "dot, space, name" on the outer screen whose dot passes `glyph` (a pane header or a card; the status bar has no space there):
+/// how each cell is drawn.
+fn dots_before(o: &Outer, name: &str, glyph: impl Fn(&str) -> bool) -> Vec<(bool, vt100::Color, vt100::Color)> {
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    let (rows, cols) = (s.size().0.get(), s.size().1.get());
+    let want: Vec<String> = format!(" {name} ").chars().map(String::from).collect();
+    let mut out = vec![];
+    for r in 0..rows - 1 {
+        let cells: Vec<String> = (0..cols).map(|c| s.cell(r, c).map_or(String::new(), |c| c.contents().to_string())).collect();
+        for i in 1..cols as usize {
+            if cells[i..].starts_with(&want) && glyph(&cells[i - 1]) {
+                let c = s.cell(r, i as u16 - 1).unwrap();
+                out.push((c.inverse(), c.fgcolor(), c.bgcolor()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn ui_dots_in_headers_and_cards_are_never_blocks_selected_or_not() {
+    // Pass: wherever the dot of a worker is drawn (header, card, focused or not, selected card in reverse video) it is a glyph in the state
+    // colour on the row's own background: a plain row has the default background, a reverse-video row shows the colour as the glyph's.
+    let mut o = Outer::launch("dots_cards", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("cy", "idle", &[("FAKE_WORK_S", "120")]);
+    c.worker("ana", "idle", &[]);
+    o.wait("workers up", |t| t.contains("○ cy") && t.contains("○ ana"));
+    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    let p = c.call(json!({"op": "send", "pane": 2, "text": "work"}));
+    assert_eq!(p["ok"], true, "{p}");
+    o.wait("cy busy", |t| t.contains("● cy"));
+    let mut seen = std::collections::BTreeSet::new();
+    for n in ["1", "2", "3", "2", "1"] {
+        o.send(PREFIX);
+        o.send(n.as_bytes());
+        let busy = |g: &str| g == "●" || g.chars().all(|c| SPINNER.contains(&c));
+        let idle = |g: &str| g == "○";
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(100));
+            for (name, colour, glyph) in [("cy", BUSY, &busy as &dyn Fn(&str) -> bool), ("ana", IDLE, &idle)] {
+                for (inverse, fg, bg) in dots_before(&o, name, glyph) {
+                    if inverse {
+                        assert_eq!((fg, bg), (DEFAULT, colour), "{name}: reverse video shows the colour as the glyph's, the row's own background behind it");
+                    } else {
+                        assert_eq!((fg, bg), (colour, DEFAULT), "{name}: a plain row has the default background");
+                    }
+                    seen.insert((name, inverse));
+                }
+            }
+        }
+    }
+    for want in [("cy", false), ("cy", true), ("ana", false), ("ana", true)] {
+        assert!(seen.contains(&want), "never saw {want:?} (plain and selected/focused rows, both kinds): {seen:?}\n{}", o.frames());
+    }
+}
+
+// ---- the status bar is clickable: every session's tab and every item that has a key (docs/ui: status bar) --------------------------------------
+
+/// The clickable items of the status bar as the window says it drew them: (act, x, y, width).
+fn bar_items(c: &mut Ctl) -> Vec<(String, u64, u64, u64)> {
+    info(c)["bar"].as_array().unwrap().iter().map(|b| (b["act"].as_str().unwrap().to_string(), b["rect"]["x"].as_u64().unwrap(), b["rect"]["y"].as_u64().unwrap(), b["rect"]["w"].as_u64().unwrap())).collect()
+}
+
+/// The cells x..x+w of the outer screen's row y, as drawn.
+fn cells_at(o: &Outer, x: u64, y: u64, w: u64) -> String {
+    let t = o.term.lock().unwrap();
+    (x..x + w).map(|c| t.screen().cell(y as u16, c as u16).map_or(String::new(), |c| c.contents().to_string())).map(|s| if s.is_empty() { " ".into() } else { s }).collect()
+}
+
+/// The cells x..x+w read `want` (the screen may trail the window's own report by a frame).
+fn cells_are(o: &Outer, x: u64, y: u64, w: u64, want: &str) {
+    until(&format!("cells {x}..{} of row {y} to read {want:?}", x + w), 10, || cells_at(o, x, y, w) == want);
+}
+
+fn mode_of(c: &mut Ctl) -> String {
+    info(c)["mode"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn ui_status_bar_tabs_focus_their_pane_on_click_in_every_layout_and_width() {
+    // Pass: in the grid, the rail, fullscreen, and at 90 and 60 columns, the tab of the master and of each worker is exactly the cells it is drawn in
+    // (mark, dot, name, mark), a click on its first, dot or last cell focuses that pane, and the cell after the last tab does nothing.
+    let mut o = Outer::launch("bar_tabs", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let names = ["ana", "bob", "cy"];
+    let workers = spawn_workers(&mut c, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+    o.wait("workers up", |t| names.iter().all(|n| t.contains(n)));
+    let master = info(&mut c)["focus"].as_u64().unwrap();
+    let mut order: Vec<(u64, &str)> = vec![(master, "master")];
+    order.extend(workers.iter().copied().zip(names));
+    for (what, cols, rows) in [("grid", 160, 40), ("rail", 160, 40), ("zoom", 160, 40), ("narrow 90", 90, 30), ("narrow 60", 60, 24)] {
+        o.resize(cols, rows);
+        // (a layout command is applied by the window a moment after the call returns: wait for what it changes, never click before)
+        let arrange = if what == "rail" { "rail" } else { "grid" };
+        c.call(json!({"op": "layout", "action": format!("arrange_{arrange}")}));
+        wait_info(&mut c, "arranged", |i| i["arrange"] == json!(arrange));
+        let zoom = |c: &mut Ctl, on: bool| {
+            let i = info(c);
+            if i["zoom"].as_bool().unwrap() != on {
+                // on: the master goes fullscreen; off: the fullscreen pane (the focused one) is toggled back
+                c.call(json!({"op": "layout", "action": "zoom", "pane": if on { json!(master) } else { i["focus"].clone() }}));
+                wait_info(c, "zoom changed", |i| i["zoom"].as_bool().unwrap() == on);
+            }
+        };
+        zoom(&mut c, what == "zoom");
+        let y = rows as u64 - 1;
+        // drawn text of each tab: mark, dot, name, mark; the tabs follow each other from the first cell (the screen may trail the window's own
+        // report by a frame, so the check is repeated until it holds or 10 s are over)
+        let end = Instant::now() + Duration::from_secs(10);
+        let (items, next) = loop {
+            let items: Vec<_> = bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect();
+            let checked = (|| -> Result<u64, String> {
+                if items.len() != 4 || items[0].2 != y {
+                    return Err(format!("{what}: the tabs are not all there yet: {items:?}"));
+                }
+                let mut next = 0;
+                for (item, (id, name)) in items.iter().zip(&order) {
+                    if item.0 != format!("focus:{id}") || item.1 != next {
+                        return Err(format!("{what}: {name}'s tab is not next to the one before it, in pane order: {items:?}"));
+                    }
+                    next = item.1 + item.3;
+                    let text: Vec<char> = cells_at(&o, item.1, y, item.3).chars().collect();
+                    let framed = matches!(text[0], '[' | ' ') && matches!(text[text.len() - 1], ']' | ' ');
+                    if !framed || text[2..text.len() - 1].iter().collect::<String>() != *name {
+                        return Err(format!("{what}: the rect of {name} is not its mark, dot, name and mark: {text:?}"));
+                    }
+                }
+                match cells_at(&o, next, y, 1).as_str() {
+                    " " => Ok(next),
+                    other => Err(format!("{what}: the cell after the last tab is {other:?}, not blank")),
+                }
+            })();
+            match checked {
+                Ok(next) => break (items, next),
+                Err(e) if Instant::now() > end => panic!("{e}\n{}", o.frames()),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        // clicks: every tab, on its first cell, its dot and its last cell, each time a different pane than before
+        zoom(&mut c, what == "zoom");
+        if info(&mut c)["focus"] != json!(master) {
+            c.call(json!({"op": "layout", "action": "focus", "pane": master}));
+            wait_info(&mut c, "master focused", |i| i["focus"] == json!(master));
+        }
+        for (k, item) in items.iter().rev().chain(items.iter().rev()).chain(items.iter().rev()).enumerate() {
+            let want = item.0.trim_start_matches("focus:").parse::<u64>().unwrap();
+            if info(&mut c)["focus"] == json!(want) {
+                continue;
+            }
+            let off = [0, 1, item.3 - 1][k % 3];
+            click(&mut o, item.1 + off, y);
+            wait_info(&mut c, &format!("{what}: a click on cell {off} of the tab focuses pane {want}"), |i| i["focus"] == json!(want));
+        }
+        // the blank after the last tab (and the text of the bar) does nothing
+        let before = info(&mut c)["focus"].clone();
+        click(&mut o, next, y);
+        std::thread::sleep(Duration::from_millis(200));
+        let i = info(&mut c);
+        assert_eq!((i["focus"].clone(), i["mode"].as_str().unwrap()), (before, "normal"), "{what}: a click beside the tabs does nothing");
+    }
+}
+
+#[test]
+fn ui_status_bar_tab_cells_do_not_move_while_a_dot_spins_and_a_click_on_the_dot_focuses() {
+    let mut o = Outer::launch("bar_spin", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    busy_worker(&o, &mut c, "cy");
+    let first = bar_items(&mut c);
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(bar_items(&mut c), first, "the hit areas stay put while the dot moves");
+    }
+    let cy = first[2].clone();
+    assert_eq!(first[1].0, format!("focus:{ana}"), "master, ana, cy");
+    let dot = cells_at(&o, cy.1 + 1, cy.2, 1);
+    assert!(dot == "●" || SPINNER.contains(&dot.chars().next().unwrap()), "the dot is in the tab's second cell: {dot:?}");
+    cells_are(&o, cy.1 + 2, cy.2, cy.3 - 3, "cy"); // the name in the cells after the dot
+    click(&mut o, cy.1 + 1, cy.2);
+    wait_info(&mut c, "cy focused by a click on its spinning dot", |i| format!("focus:{}", i["focus"]) == cy.0);
+}
+
+#[test]
+fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
+    // Pass: "q quit", "R restart", "? help" and, fullscreen, "z back" are drawn where their hit areas are, and a click does what prefix + the key does;
+    // the chip does what l does. A narrow bar has only "? help". The words around them (prefix: Ctrl-]) do nothing.
+    let mut o = Outer::launch("bar_items", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("[ grid ]");
+    let items = bar_items(&mut c);
+    let by = |items: &[(String, u64, u64, u64)], act: &str| items.iter().find(|i| i.0 == act).cloned();
+    for (act, text, mode) in [("quit", "q quit", "quit"), ("restart", "R restart", "restart"), ("help", "? help", "help")] {
+        let (_, x, y, w) = by(&items, act).unwrap_or_else(|| panic!("{act} is not a bar item: {items:?}"));
+        cells_are(&o, x, y, w, text); // the hit area of each is exactly its text
+        click(&mut o, x + w - 1, y); // the last cell
+        wait_info(&mut c, &format!("{act} opened"), |i| i["mode"] == json!(mode));
+        o.send(b"n"); // any other key closes each of them
+        wait_info(&mut c, &format!("{act} closed"), |i| i["mode"] == json!("normal"));
+        click(&mut o, x, y); // the first cell
+        wait_info(&mut c, &format!("{act} opened again"), |i| i["mode"] == json!(mode));
+        o.send(b"n");
+        wait_info(&mut c, &format!("{act} closed again"), |i| i["mode"] == json!("normal"));
+        // the cell just before and just after the text is not part of it
+        for edge in [x - 1, x + w] {
+            if !items.iter().any(|i| edge >= i.1 && edge < i.1 + i.3) {
+                click(&mut o, edge, y);
+                std::thread::sleep(Duration::from_millis(150));
+                assert_eq!(mode_of(&mut c), "normal", "{act}: the cell {edge} next to it does nothing");
+            }
+        }
+    }
+    // the layout chip is the same click as l
+    let (_, x, y, w) = by(&items, "layout").unwrap();
+    cells_are(&o, x, y, w, "[ grid ]");
+    click(&mut o, x + 1, y);
+    wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+    // fullscreen: "z back" replaces quit and restart and leaves the fullscreen
+    c.call(json!({"op": "layout", "action": "zoom", "pane": ana}));
+    let items = loop {
+        let items = bar_items(&mut c);
+        if by(&items, "back").is_some() {
+            break items;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(by(&items, "quit").is_none() && by(&items, "restart").is_none(), "{items:?}");
+    let (_, x, y, w) = by(&items, "back").unwrap();
+    cells_are(&o, x, y, w, "z back");
+    click(&mut o, x + 2, y);
+    wait_info(&mut c, "back from fullscreen", |i| i["zoom"] == json!(false));
+    // the words that have no action
+    let items = bar_items(&mut c);
+    let (_, hx, y, _) = by(&items, "quit").unwrap();
+    for x in [hx - 8, hx - 3, hx + 7] {
+        click(&mut o, x, y);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let i = info(&mut c);
+    assert_eq!((i["mode"].as_str().unwrap(), i["zoom"].clone(), i["arrange"].as_str().unwrap()), ("normal", json!(false), "rail"), "the prefix hint and the gaps do nothing");
+    // a narrow bar keeps "? help" only
+    o.resize(60, 24);
+    let items = loop {
+        let items = bar_items(&mut c);
+        if items.iter().all(|i| i.2 == 23) && by(&items, "quit").is_none() && by(&items, "help").is_some() {
+            break items;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(by(&items, "restart").is_none() && by(&items, "layout").is_none(), "{items:?}");
+    let (_, x, y, w) = by(&items, "help").unwrap();
+    cells_are(&o, x, y, w, "? help");
+    click(&mut o, x, y);
+    wait_info(&mut c, "help opened in a narrow bar", |i| i["mode"] == json!("help"));
+}
+
+#[test]
+fn ui_status_bar_has_no_tab_hit_areas_while_a_banner_covers_the_tabs() {
+    let mut o = Outer::launch("bar_banner", 90, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    let tabs = bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect::<Vec<_>>();
+    assert_eq!(tabs.len(), 2);
+    o.send(PREFIX);
+    o.send(b"l"); // narrow: "layout: rail (applies at 100+ columns)" takes the bar's left part for 4 s
+    o.wait("the banner", |t| t.lines().last().unwrap_or("").contains("layout: "));
+    let items = bar_items(&mut c);
+    assert!(items.iter().all(|i| !i.0.starts_with("focus:")), "tabs are not drawn, so they are not clickable: {items:?}");
+    assert!(items.iter().any(|i| i.0 == "help"), "the right text is still there");
+    let before = info(&mut c)["focus"].clone();
+    click(&mut o, tabs[1].1 + 1, tabs[1].2);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(info(&mut c)["focus"], before, "a click on the banner focuses nothing (ana {ana})");
+    o.wait("the tabs are back", |t| !t.lines().last().unwrap_or("").contains("layout: "));
+    assert_eq!(bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect::<Vec<_>>(), tabs);
+}
+
+#[test]
+fn ui_a_click_on_the_status_bar_never_reaches_the_pane_below() {
+    // Pass: a pane that asked for mouse reports gets the click inside it (control), and not one byte for clicks, drags and wheel turns on every cell
+    // of the status bar that is not a tab (the tabs and items act, and are not forwarded either).
+    let mut o = Outer::launch("bar_sink", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let sink = o.dir.join("sink.bin");
+    let script = format!("stty raw -echo; printf '\\033[?1000h\\033[?1006h'; exec cat >> {}", sink.display());
+    let r = c.call(json!({"op": "spawn", "name": "sink", "cwd": o.dir, "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap()}, "argv": ["sh", "-c", script]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let sink_id = r["pane"].as_u64().unwrap();
+    let got = || std::fs::read(&sink).unwrap_or_default();
+    c.call(json!({"op": "layout", "action": "focus", "pane": sink_id}));
+    let i = wait_info(&mut c, "sink focused", |i| i["focus"] == json!(sink_id));
+    let content = i["panes"].as_array().unwrap().iter().find(|p| p["pane"] == json!(sink_id)).unwrap()["content"].clone();
+    let (cx, cy) = (content["x"].as_u64().unwrap() + 2, content["y"].as_u64().unwrap() + 2);
+    click(&mut o, cx, cy);
+    until("the click inside the pane is reported to it", 10, || !got().is_empty());
+    let control = got();
+    assert!(String::from_utf8_lossy(&control).contains("\x1b[<0;"), "an SGR report: {control:?}");
+    // every cell of the bar that is no item: click, drag, wheel
+    let (cols, y) = (i["cols"].as_u64().unwrap(), i["rows"].as_u64().unwrap() - 1);
+    let items = bar_items(&mut c);
+    let bare: Vec<u64> = (0..cols).filter(|x| !items.iter().any(|i| *x >= i.1 && *x < i.1 + i.3)).collect();
+    assert!(bare.len() > 20, "cells without an action: {}", bare.len());
+    for x in &bare {
+        for b in [0, 32, 64, 65] {
+            o.send(&mouse(b, *x as u16, y as u16, true));
+            if b == 0 {
+                o.send(&mouse(0, *x as u16, y as u16, false));
+            }
+            std::thread::sleep(Duration::from_millis(3)); // one event per read: a sequence cut at a read's end would be typed as keys
+        }
+    }
+    // and the tabs and items, which act themselves
+    for item in &items {
+        c.call(json!({"op": "layout", "action": "focus", "pane": sink_id}));
+        wait_info(&mut c, "sink focused again", |i| i["focus"] == json!(sink_id) && i["mode"] == json!("normal"));
+        click(&mut o, item.1 + item.3 / 2, y);
+        std::thread::sleep(Duration::from_millis(150));
+        if mode_of(&mut c) != "normal" {
+            o.send(b"n"); // closes whatever opened (a key meant for the pane would show up in the sink)
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(got(), control, "not one byte of the bar's clicks, drags and wheel turns reached the pane");
+}
+
+// ---- dot colours: readable on a dark and on a light terminal, in the bar and on the selected card, at every colour depth -------------------------
+
+/// sRGB of a colour the outer terminal was told to use; `default` is the theme's own colour for Default.
+fn rgb_of(c: vt100::Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
+    const ANSI: [(u8, u8, u8); 16] = [(0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0), (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229),
+        (127, 127, 127), (255, 0, 0), (0, 255, 0), (255, 255, 0), (92, 92, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255)];
+    match c {
+        vt100::Color::Default => default,
+        vt100::Color::Rgb(r, g, b) => (r, g, b),
+        vt100::Color::Idx(i) if i < 16 => ANSI[i as usize],
+        vt100::Color::Idx(i) if i < 232 => {
+            let f = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+            (f((i - 16) / 36), f((i - 16) / 6 % 6), f((i - 16) % 6))
+        }
+        vt100::Color::Idx(i) => (8 + 10 * (i - 232), 8 + 10 * (i - 232), 8 + 10 * (i - 232)),
+    }
+}
+
+/// WCAG 2.x contrast ratio of two sRGB colours.
+fn wcag(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let lum = |(r, g, b): (u8, u8, u8)| {
+        let lin = |c: u8| {
+            let c = c as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+#[test]
+fn ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_selected_card() {
+    // Pass: the busy, idle and asking dots as the outer terminal receives them (the status bar, a header, a plain card, the selected card) have at
+    // least 3:1 against the cell's background on a black-on-white and on a white-on-black terminal, at every colour depth. A 16-colour terminal
+    // keeps the colourless idle dot, and says which colours it was given.
+    for (profile, busy) in [("full", vt100::Color::Idx(130)), ("256color", vt100::Color::Idx(130)), ("16color", vt100::Color::Idx(5))] {
+        let mut o = Outer::launch(&format!("dots_contrast_{profile}"), 160, 40, &[("MASTER_AGENT_PROFILE", profile)]);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        busy_worker(&o, &mut c, "cy");
+        let ana = c.worker("ana", "idle", &[]);
+        let dlg = c.worker("dlg", "trust", &[]);
+        o.wait("workers up", |t| t.contains("○ ana") && t.contains("! dlg"));
+        c.call(json!({"op": "layout", "action": "arrange_rail"}));
+        wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut check = |what: &str, inverse: bool, fg: vt100::Color, bg: vt100::Color, seen: &mut std::collections::BTreeSet<String>| {
+            for (theme, (tfg, tbg)) in [("black on white", ((0, 0, 0), (255, 255, 255))), ("white on black", ((255, 255, 255), (0, 0, 0)))] {
+                let (f, b) = (rgb_of(fg, tfg), rgb_of(bg, tbg));
+                let (glyph, behind) = if inverse { (b, f) } else { (f, b) };
+                if fg == vt100::Color::Default && bg == vt100::Color::Default {
+                    continue; // the terminal's own text colour (idle at 16 colours, a dialog's dimmed blink)
+                }
+                let ratio = wcag(glyph, behind);
+                assert!(ratio >= 3.0, "{profile} {what} on a {theme} terminal: glyph {glyph:?} on {behind:?} is {ratio:.2}:1");
+                seen.insert(format!("{what} inverse={inverse} {fg:?}/{bg:?}"));
+            }
+        };
+        for focus in [1, ana, dlg, 2, ana, dlg] {
+            c.call(json!({"op": "layout", "action": "focus", "pane": focus}));
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(120));
+                for name in ["cy", "ana", "dlg(trust)"] {
+                    if let Some(d) = dot_of(&o, name) {
+                        check(&format!("status bar {name}"), d.inverse, d.fg, d.bg, &mut seen);
+                    }
+                }
+                for (name, glyph) in [("cy", &(|g: &str| g == "●" || g.chars().all(|c| SPINNER.contains(&c))) as &dyn Fn(&str) -> bool), ("ana", &|g: &str| g == "○"), ("dlg", &|g: &str| g == "!")] {
+                    for (inverse, fg, bg) in dots_before(&o, name, glyph) {
+                        check(&format!("{name} header/card"), inverse, fg, bg, &mut seen);
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().any(|s| s.starts_with("status bar cy inverse=true") && s.contains(&format!("{busy:?}"))), "{profile}: the busy dot was given {busy:?}: {seen:#?}");
+        assert!(seen.iter().any(|s| s.contains("cy header/card inverse=true")), "{profile}: a reverse-video card or header was checked: {seen:#?}");
+        assert!(seen.iter().any(|s| s.contains("cy header/card inverse=false")), "{profile}: a plain row was checked: {seen:#?}");
+        assert!(seen.iter().any(|s| s.starts_with("status bar dlg")), "{profile}: the asking dot was checked");
+    }
+}
+
+// ---- "Resume the last work" on the home screen (docs/restart/README.md) -------------------------------------------------------------------------------
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// A folder of its own that outlives every window started in it (the saved state and the notes are keyed by it), the commands file, the saved-state
+/// folder, and a stand-in $SHELL: one that only records what it is asked to run (exec: false), or records it and runs it, so the fake claude starts.
+struct Rx {
+    fx: Fx,
+    proj: PathBuf,
+}
+
+impl Rx {
+    fn new(name: &str, exec: bool) -> Rx {
+        let fx = Fx::new(&format!("rx-{name}"));
+        let proj = fx.dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&proj).status().unwrap().success()); // the notes live in the project's repository
+        let run = if exec { "[ \"$1\" = -ic ] && exec sh -c \"$2\"\n" } else { "" };
+        stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n{run}", fx.dir.display()));
+        std::fs::create_dir_all(fx.dir.join("cfg")).unwrap();
+        Rx { proj: std::fs::canonicalize(&proj).unwrap(), fx }
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.fx.dir.join("state")
+    }
+
+    /// the saved-state file of a folder: the key is "<folder name>-<fnv1a64 of the path>" (resume.rs; the first test that makes a real window write it checks this copy)
+    fn file_of(&self, folder: &Path) -> PathBuf {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in folder.to_string_lossy().bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        let name: String = folder.file_name().unwrap().to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(40).collect();
+        self.state_dir().join(format!("resume-{name}-{h:016x}.json"))
+    }
+
+    /// A saved state as an earlier window would have left it (workers only by name: the notes know nothing of them).
+    fn plant(&self, folder: &Path, at: u64, sid: Option<&str>, line: Option<&str>, workers: &[&str], owner: Option<(u32, &str)>) -> PathBuf {
+        let ws: Vec<Value> = workers.iter().enumerate().map(|(i, n)| json!({"name": n, "cwd": format!("/w/{n}"), "sid": format!("W-{n}"), "pane": i + 2, "state": "alive", "backend": "tui"})).collect();
+        let v = json!({"v": 1, "at": at, "master": {"sid": sid, "line": line, "busy": false, "draft": false}, "folder": folder, "workers": ws,
+                       "owner": owner.map(|(pid, sock)| json!({"pid": pid, "sock": sock}))});
+        let p = self.file_of(folder);
+        std::fs::create_dir_all(self.state_dir()).unwrap();
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    }
+
+    fn saved(&self) -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(self.file_of(&self.proj)).ok()?).ok()
+    }
+
+    fn launch(&self, tag: &str, cols: u16, rows: u16) -> Outer {
+        self.launch_in(&self.proj, tag, cols, rows)
+    }
+
+    fn launch_env(&self, tag: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer {
+        self.launch_full(&self.proj, tag, cols, rows, extra)
+    }
+
+    fn launch_in(&self, folder: &Path, tag: &str, cols: u16, rows: u16) -> Outer {
+        self.launch_full(folder, tag, cols, rows, &[])
+    }
+
+    fn launch_full(&self, folder: &Path, tag: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer {
+        let d = format!("/tmp/ma-ui-{}-{}-{tag}", std::process::id(), self.fx.name);
+        let path = format!("{d}:{}/bin:{}", self.fx.dir.display(), std::env::var("PATH").unwrap());
+        let (shell, cfg) = (self.fx.dir.join("myshell").display().to_string(), self.fx.cfg().display().to_string());
+        let (state, argv, sessions, cfgdir, home, bridge, cwd) = (
+            self.state_dir().display().to_string(),
+            format!("{d}/argv.log"),
+            self.fx.dir.join("sessions").display().to_string(),
+            self.fx.dir.join("cfg").display().to_string(),
+            self.fx.dir.join("home").display().to_string(),
+            format!("{d}/claude"),
+            folder.display().to_string(),
+        );
+        let mut env = vec![("PATH", path.as_str()), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_STATE_DIR", &state), ("FAKE_SOURCE", ""), ("FAKE_ARGV", &argv),
+                           ("FAKE_SESSIONS", &sessions), ("FAKE_CFG_DIR", &cfgdir), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("BRIDGE_CLAUDE", &bridge), ("MA_TEST_CWD", &cwd)];
+        env.extend_from_slice(extra);
+        let o = Outer::launch_with(&format!("{}-{tag}", self.fx.name), cols, rows, &env, false);
+        o.wait_for(HOME);
+        o
+    }
+
+    fn worker_cfg(&self, name: &str, mode: &str, work_s: u32) {
+        std::fs::write(self.fx.dir.join(format!("cfg/{name}.json")), json!({"mode": mode, "work_s": work_s}).to_string()).unwrap();
+    }
+}
+
+fn worker_names(v: &Value) -> Vec<String> {
+    v["workers"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// the saved state satisfies pred, within 30 s (the whole suite loads the machine)
+fn saved_until(rx: &Rx, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let last = rx.saved().unwrap_or(Value::Null);
+        if !last.is_null() && pred(&last) {
+            return last;
+        }
+        assert!(Instant::now() < end, "timeout waiting for {what}; the saved state is:\n{last:#}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn rx_worker(c: &mut Ctl, rx: &Rx, name: &str, brief: &str) -> String {
+    let cwd = rx.proj.join(name);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let started = tool_call(c, "worker_start", json!({"name": name, "cwd": cwd, "brief": brief}));
+    started.lines().find(|l| l.starts_with("STARTED\t")).unwrap().split('\t').nth(2).unwrap().to_string()
+}
+
+/// Pass: with saved work in the folder, "Resume the last work" is the first row and selected, with what it holds and how long ago it was saved; every
+/// choice the home screen had still works next to it (the number keys, arrows and Enter, a click, ctrl+o, ctrl+n, ctrl+e, ctrl+d, ctrl+q); choosing it runs the
+/// saved command with --resume, and the row is gone once a window has the work.
+#[test]
+fn ui_home_offers_the_last_work_first_and_every_other_choice_still_works() {
+    let rx = Rx::new("offer", false);
+    rx.fx.config(THREE);
+    rx.plant(&rx.proj, now_s() - 3 * 86_400 - 100, Some("S-ONE"), Some("claude"), &["ana", "bob"], None);
+    for (cols, rows) in [(100u16, 30u16), (60, 20), (40, 15)] {
+        let mut o = rx.launch(&format!("snap{cols}"), cols, rows);
+        let t = snap(&o);
+        assert!(t.contains("▸ Resume the last work"), "first and selected:\n{t}");
+        assert!(t.lines().position(|l| l.contains("Resume the last work")) < t.lines().position(|l| l.contains("claude-standard")), "{t}");
+        still(&o);
+        insta::assert_snapshot!(format!("home_resume_{cols}x{rows}"), snap(&o));
+        let _ = o.child.kill();
+    }
+    let mut o = rx.launch("a", 100, 30);
+    let t = o.text();
+    assert!(t.contains("saved 3 days ago · master + 2 workers"), "{t}");
+    // the number keys still mean the saved commands (not the rows below the new one)
+    o.send(b"3");
+    let runs = rx.fx.wait_runs(&o, 1);
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-sub claude | "), "{runs:?}");
+    assert!(o.text().contains("▸ Resume the last work"), "a window with no claude yet does not have the work: the row stays:\n{}", o.text());
+    // arrows and Enter: one down from the first row is the first saved command
+    o.send(DOWN);
+    o.wait_for("▸ claude  ");
+    o.send(b"\r");
+    let runs = rx.fx.wait_runs(&o, 2);
+    assert!(runs[1].starts_with("-ic claude | ") && !runs[1].contains("--resume"), "{runs:?}");
+    // a click on a row
+    let (y, x) = row_of(&o.text(), "claude-standard");
+    o.send(&mouse(0, x + 2, y, true));
+    o.send(&mouse(0, x + 2, y, false));
+    let runs = rx.fx.wait_runs(&o, 3);
+    assert!(runs[2].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-standard claude | "), "{runs:?}");
+    // ctrl+o runs a one-off
+    o.send(b"\x0f");
+    o.wait_for("Run a one-off command");
+    o.send(b"echo hi\r");
+    let runs = rx.fx.wait_runs(&o, 4);
+    assert!(runs[3].starts_with("-ic echo hi | "), "{runs:?}");
+    // ctrl+n saves a new command, the offer is still first
+    o.send(b"\x0e");
+    o.wait_for("New command");
+    o.send(b"mine\recho mine\r");
+    o.wait_for("saved mine");
+    assert!(rx.fx.cfg_text().contains("name = \"mine\"") && o.text().contains("Resume the last work"), "{}\n{}", rx.fx.cfg_text(), o.text());
+    // ctrl+e and ctrl+d act on the selected saved command, not on the row above it
+    o.send(b"\x1b[H"); // Home: the first row
+    o.send(DOWN);
+    o.send(DOWN);
+    o.wait_for("▸ claude-standard");
+    o.send(b"\x05");
+    o.wait_for("Edit command");
+    o.send(ESC);
+    o.wait("the form closed", |t| !t.contains("Edit command"));
+    o.send(b"\x04");
+    o.wait_for("Delete claude-standard?");
+    o.send(b"y");
+    o.wait_for("deleted claude-standard");
+    assert!(!rx.fx.cfg_text().contains("name = \"claude-standard\""), "{}", rx.fx.cfg_text());
+    // r (and Enter on the first row) resume: the saved command, with the session
+    o.send(b"r");
+    let runs = rx.fx.wait_runs(&o, 5);
+    assert!(runs[4].starts_with("-ic claude --resume S-ONE | "), "{runs:?}");
+    // the window has the work now (it wrote the state under its own name): no row any more
+    o.wait("no resume row", |t| t.contains(HOME) && !t.contains("Resume the last work"));
+    assert!(rx.saved().unwrap()["owner"]["pid"].as_u64() == o.child.process_id().map(u64::from), "{}", rx.saved().unwrap());
+    // ctrl+q still ends the window
+    o.send(b"\x11");
+    assert_eq!(o.exited(10), Some(0));
+}
+
+/// Pass: no row when there is nothing to resume here: no file, a state older than 14 days (13 days is still offered), one with no master session and
+/// no worker, one of another folder, garbage, one that a live window owns (its pid exists and its socket answers; a dead socket or a gone pid do not count).
+#[test]
+fn ui_home_offers_nothing_without_fresh_unowned_saved_work_of_this_folder() {
+    let rx = Rx::new("none", false);
+    let now = now_s();
+    let other = rx.fx.dir.join("other-folder");
+    std::fs::create_dir_all(&other).unwrap();
+    let live_sock = rx.fx.dir.join("live.sock");
+    let _live = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+    let live_sock = live_sock.display().to_string();
+    let me = std::process::id();
+    let proj = rx.proj.clone();
+    // (what is planted, whether the row shows)
+    let cases: Vec<(&str, Box<dyn Fn()>, bool)> = vec![
+        ("no file", Box::new(|| {}), false),
+        ("fresh, nobody owns it", Box::new(|| { rx.plant(&proj, now - 60, Some("S"), Some("claude"), &["ana"], None); }), true),
+        ("13 days old", Box::new(|| { rx.plant(&proj, now - 13 * 86_400, Some("S"), Some("claude"), &[], None); }), true),
+        ("15 days old", Box::new(|| { rx.plant(&proj, now - 15 * 86_400, Some("S"), Some("claude"), &["ana"], None); }), false),
+        ("nothing in it", Box::new(|| { rx.plant(&proj, now - 60, None, None, &[], None); }), false),
+        ("one worker and no master session", Box::new(|| { rx.plant(&proj, now - 60, None, None, &["ana"], None); }), true),
+        ("the state of another folder only", Box::new(|| { let _ = std::fs::remove_file(rx.file_of(&proj)); rx.plant(&other, now - 60, Some("S"), Some("claude"), &["ana"], None); }), false),
+        ("another folder's content under this folder's file name", Box::new(|| { std::fs::copy(rx.file_of(&other), rx.file_of(&proj)).unwrap(); }), false),
+        ("garbage", Box::new(|| { std::fs::write(rx.file_of(&proj), "{\"v\": 1, \"at\": 17").unwrap(); }), false),
+        ("a live window owns it", Box::new(|| { rx.plant(&proj, now - 60, Some("S"), Some("claude"), &["ana"], Some((me, &live_sock))); }), false),
+        ("its window's socket is gone (pid reused)", Box::new(|| { rx.plant(&proj, now - 60, Some("S"), Some("claude"), &["ana"], Some((me, "/tmp/ma-no-such.sock"))); }), true),
+        ("its window's pid is gone", Box::new(|| { rx.plant(&proj, now - 60, Some("S"), Some("claude"), &["ana"], Some((4_000_000, &live_sock))); }), true),
+    ];
+    for (i, (what, plant, shows)) in cases.iter().enumerate() {
+        plant();
+        let mut o = rx.launch(&format!("c{i}"), 100, 30);
+        let t = still(&o);
+        assert_eq!(t.contains("Resume the last work"), *shows, "{what}:\n{t}");
+        assert!(t.contains("▸ ") && t.contains("Quit"), "the home screen is the usual one: {what}\n{t}");
+        assert_eq!(t.contains("▸ Resume the last work"), *shows, "{what}: when it shows it is the selected one");
+        assert!(!rx.fx.dir.join("claude.ran").exists() && rx.fx.runs().is_empty(), "showing the row runs nothing: {what}");
+        let _ = o.child.kill();
+    }
+}
+
+/// Pass: two folders never mix. Each has its own file; a window in one sees only its own saved work, and a window that starts something in one leaves the other's
+/// file as it was.
+#[test]
+fn ui_two_folders_never_mix_their_saved_work() {
+    let rx = Rx::new("two", true);
+    let b = rx.fx.dir.join("proj-b");
+    std::fs::create_dir_all(&b).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&b).status().unwrap().success());
+    let b = std::fs::canonicalize(&b).unwrap();
+    let now = now_s();
+    let fa = rx.plant(&rx.proj, now - 600, Some("SA"), Some("claude"), &["ana"], None);
+    let fb = rx.plant(&b, now - 7200, Some("SB"), Some("claude"), &["bob", "cy"], None);
+    assert_ne!(fa, fb);
+    let a_bytes = std::fs::read(&fa).unwrap();
+    let mut o = rx.launch_in(&b, "b", 120, 30);
+    let t = o.text();
+    assert!(t.contains("saved 2 h ago · master + 2 workers") && !t.contains("10 min"), "folder B shows folder B's work:\n{t}");
+    o.send(b"1"); // a fresh claude in B instead
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let sid = wait_master_sid(&mut c);
+    let v = {
+        let mut v = Value::Null;
+        until("B's state is the new session", 15, || {
+            v = serde_json::from_str(&std::fs::read_to_string(&fb).unwrap()).unwrap_or(Value::Null);
+            v["master"]["sid"] == json!(sid)
+        });
+        v
+    };
+    assert_eq!(v["folder"].as_str().map(PathBuf::from), Some(b.clone()));
+    assert_eq!(std::fs::read(&fa).unwrap(), a_bytes, "folder A's file was not touched by a window in folder B");
+    let _ = o.child.kill();
+    let o2 = rx.launch("a", 120, 30);
+    let t = o2.text();
+    assert!(t.contains("saved 10 min ago · master + 1 worker"), "folder A shows folder A's work:\n{t}");
+}
+
+/// Pass: "Resume the last work" after a clean quit (prefix q, y): the master's session and the workers are saved while they still run, a worker in the
+/// middle of a turn is saved as cut; the next window in the folder offers it; choosing it runs the saved command with --resume, resumes the workers under
+/// their own session ids, types one "continue" into the cut one, and says so in a banner and to the master. The file is where the key says.
+#[test]
+fn ui_a_clean_quit_leaves_the_last_work_and_choosing_it_brings_everything_back() {
+    let rx = Rx::new("quit", true);
+    rx.worker_cfg("cy", "idle", 300);
+    let mut o = rx.launch("a", 160, 40);
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "quit test"}));
+    let ana = rx_worker(&mut c, &rx, "ana", "hello ana");
+    let cy = rx_worker(&mut c, &rx, "cy", "work on cy");
+    o.wait("ana idle and cy busy", |t| t.contains("○ ana") && t.contains("● cy"));
+    saved_until(&rx, "ana and cy saved, cy cut", |v| worker_names(v) == ["ana", "cy"] && v["workers"][1]["cut"].is_string());
+    assert!(rx.file_of(&rx.proj).exists(), "the file is named by the folder's key");
+    o.send(PREFIX);
+    o.send(b"q");
+    o.wait_for("quit?");
+    o.send(b"y");
+    assert_eq!(o.exited(10), Some(0));
+    let saved = rx.saved().expect("a clean quit leaves the state");
+    assert_eq!(worker_names(&saved), ["ana", "cy"]);
+    assert!(saved["workers"][1]["cut"].is_string() && saved["workers"][0]["cut"].is_null(), "cy was in the middle of a turn when the window ended: {saved}");
+    assert_eq!(saved["master"]["sid"], json!(msid));
+    assert!(saved["owner"]["pid"].is_u64() && unsafe { libc::kill(saved["owner"]["pid"].as_i64().unwrap() as i32, 0) } != 0, "its window is gone: {saved}");
+    drop(o);
+
+    let mut o2 = rx.launch("b", 200, 40);
+    let t = o2.text();
+    assert!(t.contains("▸ Resume the last work") && t.contains("saved just now · master + 2 workers"), "{t}");
+    o2.send(b"\r");
+    o2.wait_for("resumed: master, workers: ana, cy; cut turns continued: cy");
+    until("master, ana and cy started under their own sessions", 20, || {
+        let mut ids = resume_ids(&argv_starts(&o2));
+        ids.sort();
+        let mut want = vec![msid.clone(), ana.clone(), cy.clone()];
+        want.sort();
+        ids == want
+    });
+    until("the one continue was typed", 20, || typed(&o2).iter().any(|t| t.1.starts_with("The window was closed unexpectedly")));
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = typed(&o2);
+    assert_eq!(log.iter().filter(|t| t.1.starts_with("The window was closed unexpectedly")).count(), 1, "{log:?}");
+    assert!(log.iter().all(|t| t.1 != "work on cy" && t.1 != "hello ana"), "no earlier prompt is typed again: {log:?}");
+    until("the master heard it", 20, || std::fs::read_to_string(o2.dir.join("master.log")).unwrap_or_default().lines().any(|l| l.contains("RESTARTED") && l.contains("resumed: master, workers: ana, cy")));
+    let runs = rx.fx.runs();
+    assert!(runs.last().unwrap().starts_with(&format!("-ic claude --resume {msid} | ")) && !runs[0].contains("--resume"), "{runs:?}");
+    // the window has the work now: the state is its own again, and the row is gone when the master's claude ends and the home screen comes back
+    saved_until(&rx, "the new window owns the state", |v| v["owner"]["pid"] == json!(o2.child.process_id().unwrap()) && worker_names(v) == ["ana", "cy"]);
+    let mut c2 = o2.ctl();
+    let msid2 = wait_master_sid(&mut c2);
+    assert_eq!(msid2, msid, "the same master session");
+    o2.send(b"/exit\r");
+    o2.wait("the home screen is back without the row", |t| t.contains(HOME) && !t.contains("Resume the last work"));
+}
+
+/// Pass: the file follows what happens: a worker starts, is stopped, is resumed, its pane ends, the master's session changes, the master's command changes.
+#[test]
+fn ui_the_saved_state_follows_every_change_of_the_work() {
+    let rx = Rx::new("follow", true);
+    rx.fx.config("[[command]]\nname = \"claude\"\nline = \"claude\"\n\n[[command]]\nname = \"claude-b\"\nline = \"claude --model b\"\n");
+    let mut o = rx.launch("a", 160, 40);
+    assert!(rx.saved().is_none(), "the home screen alone saves nothing");
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    let v = saved_until(&rx, "the master is saved", |v| v["master"]["sid"] == json!(msid));
+    assert_eq!((v["master"]["line"].as_str(), worker_names(&v)), (Some("claude"), Vec::<String>::new()), "{v}");
+    tool_call(&mut c, "master_start", json!({"title": "follow"}));
+    rx_worker(&mut c, &rx, "ana", "hello ana");
+    saved_until(&rx, "ana started", |v| worker_names(v) == ["ana"]);
+    let bob = rx_worker(&mut c, &rx, "bob", "hello bob");
+    saved_until(&rx, "bob started", |v| worker_names(v) == ["ana", "bob"]);
+    tool_call(&mut c, "worker_stop", json!({"name": "bob"}));
+    saved_until(&rx, "bob stopped: not in the state", |v| worker_names(v) == ["ana"]);
+    let r = tool_call(&mut c, "worker_start", json!({"name": "bob", "resume": true}));
+    assert!(r.contains(&bob), "{r}");
+    saved_until(&rx, "bob resumed", |v| worker_names(v) == ["ana", "bob"]);
+    let pane = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "ana").unwrap()["pane"].as_u64().unwrap();
+    let r = c.call(json!({"op": "kill", "pane": pane, "remove": false}));
+    assert_eq!(r["ok"], true, "{r}");
+    let v = saved_until(&rx, "ana's pane ended: saved as dead", |v| v["workers"][0]["state"] == "dead");
+    assert_eq!(worker_names(&v), ["ana", "bob"], "a dead worker is still resumable");
+    // the session of the master changes (a /clear): the new id
+    let r = c.call(json!({"op": "hook", "pane": 1, "event": "SessionStart", "payload": {"session_id": "NEW-MASTER-SID", "source": "clear"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    saved_until(&rx, "the new master session", |v| v["master"]["sid"] == "NEW-MASTER-SID");
+    // the master's claude ends, the home screen is back: the session stays resumable; another command is chosen: its line is saved
+    o.send(b"/exit\r");
+    o.wait_for(HOME);
+    // the fake claude's own SessionEnd hook (its own id, not the injected one) may reach the window just before or after the injected id was saved: real claude
+    // reports one id, so either is "the session"; what matters is that the session is still saved and was not dropped at the exit
+    let kept = rx.saved().unwrap()["master"]["sid"].clone();
+    assert!(kept == json!("NEW-MASTER-SID") || kept == json!(msid), "back at the home screen, the session is still the saved one: {kept}");
+    o.send(b"2");
+    o.wait_for("Claude Code");
+    let mut sid3 = String::new();
+    until("the second claude's own session id", 20, || {
+        sid3 = master_sid(&mut c).unwrap_or_default();
+        !sid3.is_empty() && sid3 != msid && sid3 != "NEW-MASTER-SID"
+    });
+    let v = saved_until(&rx, "the other command and its session", |v| v["master"]["sid"] == json!(sid3));
+    assert_eq!(v["master"]["line"], "claude --model b");
+}
+
+/// Pass: a one-off command (typed at the home screen, maybe with a secret in it) is never written; the master's session is, so the window says it cannot start
+/// the master again, and resumes the workers; no claude is started for the master.
+#[test]
+fn ui_a_one_off_command_is_never_written_and_the_workers_still_resume() {
+    let rx = Rx::new("oneoff", true);
+    let mut o = rx.launch("a", 160, 40);
+    o.send(b"\x0f");
+    o.wait_for("Run a one-off command");
+    o.send(b"TOP_SECRET_TOKEN=abc123 claude\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "one-off"}));
+    let ana = rx_worker(&mut c, &rx, "ana", "hello ana");
+    let v = saved_until(&rx, "ana and the master saved", |v| worker_names(v) == ["ana"] && v["master"]["sid"] == json!(msid));
+    assert!(v["master"]["line"].is_null(), "{v}");
+    let text = std::fs::read_to_string(rx.file_of(&rx.proj)).unwrap();
+    assert!(!text.contains("TOP_SECRET_TOKEN") && !text.contains("abc123"), "{text}");
+    o.send(PREFIX);
+    o.send(b"q");
+    o.wait_for("quit?");
+    o.send(b"y");
+    assert_eq!(o.exited(10), Some(0));
+    let text = std::fs::read_to_string(rx.file_of(&rx.proj)).unwrap();
+    assert!(!text.contains("TOP_SECRET_TOKEN") && !text.contains("abc123"), "the final state either: {text}");
+    drop(o);
+    let mut o2 = rx.launch("b", 160, 40);
+    let t = o2.text();
+    assert!(t.contains("saved just now · master (one-off) + 1 worker"), "{t}");
+    let runs_before = rx.fx.runs().len();
+    o2.send(b"\r");
+    o2.wait_for("resumed workers: ana");
+    until("ana resumed under its own session", 20, || resume_ids(&argv_starts(&o2)) == [ana.clone()]);
+    assert_eq!(rx.fx.runs().len(), runs_before, "no command was run for the master");
+    // the row is gone and the message says why the master is not back
+    o2.wait("the home screen without the row, with the message", |t| t.contains(HOME) && !t.contains("Resume the last work") && t.contains("master: one-off, not kept"));
+}
+
+/// Pass: a restart keeps the work in the new process: no home screen in between, no "Resume" row, and the state is written by the new window.
+#[test]
+fn ui_a_restart_carries_the_saved_work_to_the_new_process() {
+    let rx = Rx::new("restart", true);
+    let mut o = rx.launch("a", 160, 40);
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "restart"}));
+    rx_worker(&mut c, &rx, "ana", "hello ana");
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    let before = saved_until(&rx, "saved", |v| worker_names(v) == ["ana"]);
+    let raw_at = o.raw.lock().unwrap().len();
+    restart_now(&mut o);
+    o.wait_for("restored 2/2");
+    let shown = String::from_utf8_lossy(&o.raw.lock().unwrap()[raw_at..]).into_owned();
+    assert!(!shown.contains("Resume the last work") && !shown.contains(HOME), "the restart does not go through the home screen");
+    let mut c2 = o.ctl();
+    assert_eq!(wait_master_sid(&mut c2), msid);
+    let after = saved_until(&rx, "the new process writes the state", |v| v["at"].as_u64() >= before["at"].as_u64() && worker_names(v) == ["ana"] && v["master"]["sid"] == json!(msid));
+    assert_eq!(after["master"]["line"], "claude", "the saved command is still the one that was chosen: {after}");
+    // a second restart still finds the master (the choice file holds the plain command again)
+    restart_now(&mut o);
+    until("the master started a third time with --resume", 40, || resume_ids(&argv_starts(&o)).iter().filter(|s| **s == msid).count() == 2);
+    // the master's claude ends: the home screen is back and the window itself has the work: no row
+    let mut c3 = o.ctl();
+    wait_master_sid(&mut c3);
+    o.send(b"/exit\r");
+    o.wait("home, no row", |t| t.contains(HOME) && !t.contains("Resume the last work"));
+}
+
+/// Pass: the quit itself writes the state, while the panes still run (the periodic look is set to ten minutes here, so only the quit can have written it).
+#[test]
+fn ui_quitting_writes_the_final_state_before_the_panes_end() {
+    let rx = Rx::new("final", true);
+    let mut o = rx.launch_env("a", 160, 40, &[("MASTER_AGENT_SAVE_EVERY_MS", "600000")]);
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "final"}));
+    let ana = rx_worker(&mut c, &rx, "ana", "hello ana");
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    assert!(rx.saved().is_none(), "nothing has been written yet: the periodic look is ten minutes away");
+    o.send(PREFIX);
+    o.send(b"q");
+    o.wait_for("quit?");
+    o.send(b"y");
+    assert_eq!(o.exited(10), Some(0));
+    let saved = rx.saved().expect("the quit wrote the state");
+    assert_eq!((saved["master"]["sid"].as_str(), saved["master"]["line"].as_str(), worker_names(&saved)), (Some(msid.as_str()), Some("claude"), vec!["ana".to_string()]));
+    assert_eq!(saved["workers"][0]["sid"], json!(ana));
+    assert_eq!(saved["workers"][0]["state"], "alive", "written before the pane was ended");
+}
+
+/// Pass: a window never overwrites the work another live window has: its own session in the same folder leaves that file as it was.
+#[test]
+fn ui_a_window_leaves_the_work_another_live_window_has_alone() {
+    let rx = Rx::new("foreign", true);
+    let sock = rx.fx.dir.join("other-window.sock");
+    let _other = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let file = rx.plant(&rx.proj, now_s() - 60, Some("THEIRS"), Some("claude"), &["ana"], Some((std::process::id(), &sock.display().to_string())));
+    let theirs = std::fs::read(&file).unwrap();
+    let mut o = rx.launch("a", 160, 40);
+    assert!(!o.text().contains("Resume the last work"), "a live window has it");
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "foreign"}));
+    rx_worker(&mut c, &rx, "bob", "hello bob");
+    o.wait("bob idle", |t| t.contains("○ bob"));
+    std::thread::sleep(Duration::from_millis(1500)); // several looks
+    assert_eq!(std::fs::read(&file).unwrap(), theirs, "the other window's state is untouched");
+    // it is the other window's no more once that is gone: the next look takes the file over
+    drop(_other);
+    std::fs::remove_file(&sock).unwrap();
+    let v = saved_until(&rx, "this window takes the file over", |v| worker_names(v) == ["bob"]);
+    assert_eq!(v["owner"]["pid"], json!(o.child.process_id().unwrap()));
 }

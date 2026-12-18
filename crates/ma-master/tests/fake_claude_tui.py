@@ -9,6 +9,7 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (asks before answering)
      FAKE_WORK_S     seconds a turn takes (default 1)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
+     FAKE_SOURCE=x   the "source" of the SessionStart hook (default startup; startup and clear make the window ask for master_start)
      FAKE_HOOKS=1    run the hooks of the --settings JSON argument like claude does (stdin JSON payload)
      FAKE_TRANSCRIPT the transcript (default ~/.claude/projects/fake/<session id>.jsonl, the id from --session-id/--resume):
                      a user record on every submit, an assistant end_turn record (FAKE_ANSWER) when the turn ends
@@ -203,7 +204,7 @@ def on_bytes(data, final=False):
                     if state["choice"] == 0:
                         sys.exit(1)
                     state["mode"] = "idle"
-                    hook("SessionStart", source="startup")
+                    hook("SessionStart", source=os.environ.get("FAKE_SOURCE", "startup"))
                 continue
             busy = time.time() < state["busy_until"]
             if ch == b"\x1b" and not pasting:
@@ -230,7 +231,7 @@ sys.stdout.write("\x1b[?2004h")
 if os.environ.get("FAKE_APPCURSOR"):
     sys.stdout.write("\x1b[?1h")
 if MODE != "trust":
-    hook("SessionStart", source="startup")
+    hook("SessionStart", source=os.environ.get("FAKE_SOURCE", "startup"))
 _until = time.time() + float(os.environ.get("FAKE_START_S", "0"))
 while time.time() < _until:  # still loading: input typed now is lost, as in the real claude
     if select.select([fd], [], [], 0.05)[0]:

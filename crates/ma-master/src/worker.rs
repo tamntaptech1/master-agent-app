@@ -40,6 +40,8 @@ pub trait WorkerEvents: Send + Sync {
     fn pane_ended(&self, _name: &str, _session: &str, _status: Option<i32>) {}
     /// A `job` worker finished its turn: its report (redacted, whole). Then its pane is stopped unless it was started with keep.
     fn job_report(&self, _name: &str, _text: &str, _interrupted: bool) {}
+    /// A tool result told the master that this worker's pane waits on a dialog (its NEEDS_USER line): the window need not say it again.
+    fn dialog_told(&self, _name: &str) {}
 }
 
 pub struct NoEvents;
@@ -157,6 +159,11 @@ impl WorkerLayer {
     /// One worker back in a pane under its own session id; does not wait for anything (see worker_restore).
     pub fn restore_worker(&self, master: u32, name: &str) -> Result<(), String> {
         self.0.restore_worker(master, name).map_err(|e| e.0)
+    }
+
+    /// The worker was stopped on purpose (`worker_stop`).
+    pub fn is_stopped(&self, name: &str) -> bool {
+        self.0.is_stopped(name)
     }
 
     pub fn worker_session(&self, name: &str) -> Option<String> {

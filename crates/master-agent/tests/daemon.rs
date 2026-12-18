@@ -2,7 +2,9 @@
 //! UI process inside its own PTY (whose output feeds a vt100 "outer terminal" the test reads).
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
+use base64::Engine;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::num::NonZeroU16;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1058,4 +1060,179 @@ fn a_daemon_of_a_dev_build_says_nothing_about_updates() {
     let mut c = w.ctl();
     let status = tool(&mut c, "master_status", json!({}));
     assert!(!status.contains("UPDATE"), "{status}");
+}
+
+// ---- "Resume the last work": what survives a SIGKILL of the window and the daemon (docs/restart/README.md) ----------------------------------------------
+
+const HOME_TEXT: &str = "Start an agent in this";
+
+/// Where the saved state of this world goes (MASTER_AGENT_STATE_DIR), and its one file.
+fn saved_dir(w: &World) -> PathBuf {
+    w.dir.join("saved")
+}
+
+fn saved_files(w: &World) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(saved_dir(w)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("resume-"))).collect();
+    v.sort();
+    v
+}
+
+fn saved_state(w: &World) -> Option<Value> {
+    let files = saved_files(w);
+    assert!(files.len() <= 1, "one folder, one state file: {files:?}");
+    serde_json::from_str(&std::fs::read_to_string(files.first()?).ok()?).ok()
+}
+
+fn saved_names(v: &Value) -> Vec<String> {
+    v["workers"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// A window with no \`-- <cmd>\`: the home screen. Its commands run through a stand-in shell that records them and then runs them (the claude
+/// behind the window's shim is the fake one), sessions and transcripts are the world's own (they outlive a SIGKILL), the state goes to saved/.
+fn attach_home(w: &World) -> Win {
+    std::fs::create_dir_all(w.dir.join("cfg")).unwrap();
+    if !w.dir.join(".git").exists() {
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&w.dir).status().unwrap().success()); // the notes live in the project's repository
+    }
+    std::fs::write(w.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {d}/runs.txt\n[ \"$1\" = -ic ] && exec sh -c \"$2\"\n", d = w.dir.display())).unwrap();
+    let mut env = restore_env(w);
+    env.push(("PATH".into(), format!("{}:{}", w.dir.display(), std::env::var("PATH").unwrap())));
+    env.push(("MASTER_AGENT_STATE_DIR".into(), saved_dir(w).display().to_string()));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    w.attach_env(200, 50, None, &env)
+}
+
+fn kill9(pid: i64) {
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+/// Pass: the window and the daemon are killed with SIGKILL while a master and three workers run (one in the middle of a turn, one at its trust dialog,
+/// a fourth was stopped on purpose). The next start shows "Resume the last work" with how long ago; choosing it runs the saved command with
+/// --resume of the master's session, resumes ana, cy and dee under their own session ids (not eve), types one "continue" into cy, says so in a
+/// banner, and goes on writing the state under the new daemon.
+#[test]
+fn after_a_sigkill_the_home_screen_resumes_the_master_and_the_workers_and_continues_the_cut_turn() {
+    let w = World::new("sigkill");
+    let mut win = attach_home(&w);
+    win.wait_for(HOME_TEXT);
+    win.wait_for("▸ claude"); // (no saved work yet: no extra row)
+    assert!(!win.text().contains("Resume the last work"), "{}", win.text());
+    win.send(b"\r");
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let mut msid = String::new();
+    c.until("the master's session id", |c| {
+        msid = c.state(1)["session_id"].as_str().unwrap_or("").to_string();
+        !msid.is_empty()
+    });
+    tool(&mut c, "master_start", json!({"title": "resume test"}));
+    std::fs::write(w.dir.join("cfg/cy.json"), json!({"mode": "idle", "work_s": 300}).to_string()).unwrap();
+    std::fs::write(w.dir.join("cfg/dee.json"), json!({"mode": "trust", "work_s": 1}).to_string()).unwrap();
+    let mut sids = std::collections::BTreeMap::new();
+    for (n, brief) in [("ana", "hello ana"), ("cy", "work on cy"), ("dee", "hello dee"), ("eve", "hello eve")] {
+        sids.insert(n, start_named(&mut c, &w, n, brief));
+    }
+    c.until("ana idle, cy busy, dee at its dialog, eve idle", |c| {
+        let mut st = |n: &str| pane_named(c, n).map(|p| p["ui"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+        st("ana") == "idle" && st("cy") == "busy" && st("dee") == "trust" && st("eve") == "idle"
+    });
+    tool(&mut c, "worker_stop", json!({"name": "eve"}));
+    // text typed into the master's input box and not sent: the state may say that there is a draft, never what it says
+    let r = c.call(json!({"op": "input", "pane": 1, "data": base64::engine::general_purpose::STANDARD.encode("SECRET-DRAFT-123")}));
+    assert_eq!(r["ok"], true, "{r}");
+    let (mut saved, daemon1) = (Value::Null, w.daemon_pid());
+    c.until("the state names the master and ana, cy (cut) and dee, not eve", |_| {
+        saved = saved_state(&w).unwrap_or(Value::Null);
+        !saved.is_null() && saved_names(&saved) == ["ana", "cy", "dee"] && saved["workers"][1]["cut"].is_string() && saved["master"]["draft"] == true
+    });
+    assert_eq!((saved["master"]["sid"].as_str(), saved["master"]["line"].as_str()), (Some(msid.as_str()), Some("claude")));
+    assert_eq!(saved["owner"]["pid"], daemon1, "the daemon owns the state");
+    assert_eq!(saved["folder"].as_str().map(|f| std::fs::canonicalize(f).unwrap()), Some(std::fs::canonicalize(&w.dir).unwrap()));
+    for (i, n) in ["ana", "cy", "dee"].iter().enumerate() {
+        let x = &saved["workers"][i];
+        assert_eq!((x["sid"].as_str(), x["backend"].as_str(), x["cwd"].as_str().map(PathBuf::from)), (Some(sids[n].as_str()), Some("tui"), Some(w.dir.join(n))), "{x}");
+        assert!(x["account"].is_null() || x["account"].is_string());
+    }
+    assert!(saved["workers"][0]["cut"].is_null() && saved["workers"][1]["cut"].is_string(), "only cy is in the middle of a turn: {saved}");
+    assert_eq!(saved["workers"][2]["dialog"], "trust");
+    // no typed text anywhere in the file, and it is private
+    let file = saved_files(&w).remove(0);
+    let text = std::fs::read_to_string(&file).unwrap();
+    for typed in ["SECRET-DRAFT-123", "hello ana", "work on cy", "hello dee", "hello eve"] {
+        assert!(!text.contains(typed), "{typed:?} is in the state file:\n{text}");
+    }
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(saved_dir(&w)).unwrap().permissions().mode() & 0o777, 0o700);
+    // the power goes: no goodbye, no manifest of a restart
+    let pids: Vec<i64> = c.list().iter().map(|p| p["pid"].as_i64().unwrap()).collect();
+    let (win_pid, starts_before) = (win.child.process_id().unwrap() as i64, started_argvs(&w).len());
+    kill9(win_pid);
+    kill9(daemon1 as i64);
+    pids.iter().for_each(|p| kill9(*p));
+    assert!(win.exited(10).is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).expect("the file survived whole");
+    assert_eq!(saved_names(&after), ["ana", "cy", "dee"]);
+    // pretend two hours went by (the age is said in words)
+    let mut aged = after.clone();
+    aged["at"] = json!(now() - 7200);
+    std::fs::write(&file, aged.to_string()).unwrap();
+
+    let mut win2 = attach_home(&w);
+    win2.wait_for(HOME_TEXT);
+    let t = win2.wait_for("Resume the last work");
+    assert!(t.contains("▸ Resume the last work") && t.contains("saved 2 h ago · master + 3 workers"), "the first row, selected, with its age:\n{t}");
+    // (the daemon of the dead window is replaced; the sock of the old one answers nobody)
+    let mut c = w.ctl();
+    c.until("a new daemon", |_| w.daemon_pid() != daemon1);
+    let daemon2 = w.daemon_pid();
+    win2.send(b"\r");
+    // from the moment this daemon has the work, the file names every worker still to come back (a crash right now loses none of them)
+    let mut first = Value::Null;
+    c.until("the new daemon owns the state", |_| {
+        first = saved_state(&w).unwrap_or(Value::Null);
+        first["owner"]["pid"] == daemon2
+    });
+    assert_eq!(saved_names(&first), ["ana", "cy", "dee"], "{first}");
+    assert!(first["workers"][1]["cut"].is_string(), "and cy is still known to be cut: {first}");
+    win2.wait_for("resumed: master, workers: ana, cy, dee");
+    let t = win2.wait_for("cut turns continued: cy");
+    assert!(t.contains("resumed: master, workers: ana, cy, dee"), "{t}");
+    let mut c = w.ctl();
+    let starts = started_argvs(&w);
+    let mut got: Vec<String> = starts[starts_before..].iter().map(|a| resumed(a).unwrap_or("").to_string()).collect();
+    got.sort();
+    let mut want: Vec<String> = [msid.clone(), sids["ana"].clone(), sids["cy"].clone(), sids["dee"].clone()].to_vec();
+    want.sort();
+    assert_eq!(got, want, "master and the three workers, each under its own session id, eve (stopped) not: {starts:?}");
+    assert!(!starts[starts_before..].iter().any(|a| resumed(a) == Some(sids["eve"].as_str())));
+    let runs = std::fs::read_to_string(w.dir.join("runs.txt")).unwrap();
+    assert_eq!(runs.lines().count(), 2, "the saved command ran once more: {runs}");
+    assert!(runs.lines().nth(1).unwrap().starts_with(&format!("-ic claude --resume {msid} | ")), "{runs}");
+    c.until("cy continued once", |_| logged(&w).iter().any(|t| t.1.starts_with("The window was closed unexpectedly")));
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = logged(&w);
+    assert_eq!(log.iter().filter(|t| t.1.starts_with("The window was closed unexpectedly")).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|t| t.1 == "work on cy").count(), 1, "the earlier prompt is not typed again: {log:?}");
+    assert!(log.iter().all(|t| !t.1.contains("The window restarted")), "{log:?}");
+    // the master hears about it, and master_status shows the workers under it
+    c.until("the RESTARTED event reached the master", |_| std::fs::read_to_string(w.dir.join("master.log")).unwrap_or_default().lines().any(|l| l.contains("RESTARTED") && l.contains("resumed: master, workers: ana, cy, dee")));
+    let mut status = String::new();
+    c.until("master_status shows the workers", |c| {
+        status = c.call(json!({"op": "tool", "name": "master_status", "args": {}}))["text"].as_str().unwrap_or("").to_string();
+        status.contains("CLI_WORKER\tana\talive") && status.contains("CLI_WORKER\tcy\t")
+    });
+    assert!(!status.contains("CLI_WORKER\teve\talive"), "{status}");
+    // the state goes on being written, now by the new daemon, with a new time
+    let mut now_saved = Value::Null;
+    c.until("the new daemon owns the state again", |_| {
+        now_saved = saved_state(&w).unwrap_or(Value::Null);
+        now_saved["owner"]["pid"] == daemon2 && saved_names(&now_saved) == ["ana", "cy", "dee"]
+    });
+    assert!(now_saved["at"].as_u64().unwrap() >= now() - 60, "{now_saved}");
+    assert!(!win2.text().contains("Resume the last work"));
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }

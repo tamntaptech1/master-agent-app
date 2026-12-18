@@ -30,6 +30,9 @@ pub type UpdateFn = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 pub type LayoutFn = Box<dyn Fn(&str, Option<u32>) -> Result<Value, String> + Send + Sync>;
 
+/// What the window does when the home screen chooses "Resume the last work": the answer says what was resumed.
+pub type ResumeFn = Box<dyn Fn() -> Result<Value, String> + Send + Sync>;
+
 pub struct Manager {
     pub cfg: Arc<Config>,
     panes: Mutex<BTreeMap<u32, Arc<Pane>>>,
@@ -61,6 +64,10 @@ pub struct Manager {
     update: Mutex<Option<Value>>,
     /// The process that owns the tool layer installs this; the UI's requests reach the updater through it.
     pub update_hook: Mutex<Option<UpdateFn>>,
+    /// The process that owns the tool layer installs this; the home screen's "Resume the last work" reaches it through the control socket.
+    pub resume_hook: Mutex<Option<ResumeFn>>,
+    /// Run once, before the panes are ended on purpose (quit, restart): the last chance to write down what is running.
+    pub quit_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// UI side: this manager mirrors a daemon
     remote: Option<Arc<dyn Remote>>,
 }
@@ -97,6 +104,8 @@ impl Manager {
             ui_state: Mutex::new(None),
             update: Mutex::new(None),
             update_hook: Mutex::new(None),
+            resume_hook: Mutex::new(None),
+            quit_hook: Mutex::new(None),
             remote,
         })
     }
@@ -222,6 +231,21 @@ impl Manager {
         match self.update_hook.lock().unwrap().as_ref() {
             Some(f) => f(action),
             None => Err("no updater in this process".into()),
+        }
+    }
+
+    /// The home screen asks this window to resume the last saved work (see master-agent's resume.rs).
+    pub fn resume_last(&self) -> Result<Value, String> {
+        match self.resume_hook.lock().unwrap().as_ref() {
+            Some(f) => f(),
+            None => Err("this window cannot resume saved work".into()),
+        }
+    }
+
+    /// The panes are about to be ended on purpose (quit, restart): runs the quit hook.
+    pub fn quitting(&self) {
+        if let Some(f) = self.quit_hook.lock().unwrap().as_ref() {
+            f();
         }
     }
 

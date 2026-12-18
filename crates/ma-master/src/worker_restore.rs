@@ -26,6 +26,34 @@ pub struct WorkerSnap {
     pub held: bool,
     /// the input box holds text (lost)
     pub draft: bool,
+    /// the CLAUDE_CONFIG_DIR it runs under ("" = the default; None: not recorded)
+    pub account: Option<String>,
+    /// the paths it claimed (the notes keep them: this is a copy for whoever reads the saved state)
+    pub claim: Vec<String>,
+    /// "tui" (a window worker): the only kind that is saved
+    pub backend: String,
+    /// the focus that owns it
+    pub focus: String,
+}
+
+/// The claims of the focus records, read once per snapshot: focus/<id>/focus.json has `claims: [{name, paths}]`.
+#[derive(Default)]
+struct FocusClaims(std::collections::HashMap<String, Value>);
+
+impl FocusClaims {
+    fn of(&mut self, root: &std::path::Path, focus: &str, worker: &str) -> Vec<String> {
+        if focus.is_empty() || focus.contains('/') || focus.contains("..") {
+            return vec![];
+        }
+        let rec = self.0.entry(focus.to_string()).or_insert_with(|| std::fs::read_to_string(root.join("focus").join(focus).join("focus.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null));
+        rec["claims"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["name"].as_str() == Some(worker))
+            .flat_map(|c| c["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)))
+            .collect()
+    }
 }
 
 /// How a continue ended.
@@ -49,6 +77,7 @@ impl Inner {
     /// waits on a dialog or has ended.
     pub fn snapshot_workers(&self) -> Vec<WorkerSnap> {
         let Ok(rd) = std::fs::read_dir(self.root().join("workers")) else { return vec![] };
+        let mut claims = FocusClaims::default();
         let mut out: Vec<WorkerSnap> = rd
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())
@@ -60,7 +89,12 @@ impl Inner {
                     return None;
                 }
                 let info = self.pane_info(&meta).unwrap_or(Value::Null);
+                let focus = meta["focus"].as_str().unwrap_or("").to_string();
                 Some(WorkerSnap {
+                    account: meta["account"].as_str().map(String::from),
+                    claim: claims.of(&self.root(), &focus, &name),
+                    backend: meta["backend"].as_str().unwrap_or("tui").to_string(),
+                    focus,
                     cwd: meta["cwd"].as_str().unwrap_or("").to_string(),
                     sid: meta["session_id"].as_str().unwrap_or("").to_string(),
                     pane: meta["pane"].as_u64().unwrap_or(0) as u32,
@@ -75,6 +109,11 @@ impl Inner {
             .collect();
         out.sort_by_key(|w| (w.pane, w.name.clone()));
         out
+    }
+
+    /// The worker was stopped on purpose (`worker_stop`): a saved state never brings it back.
+    pub fn is_stopped(&self, name: &str) -> bool {
+        self.dir(name).ok().and_then(|d| load_json(&meta_path(&d)).ok().flatten()).map_or(false, |m| truthy(&m["stopped"]))
     }
 
     /// One worker back in a pane under its own session id (the same path as `worker_start resume`), as the master pane `master`. Does not

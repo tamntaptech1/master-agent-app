@@ -20,7 +20,7 @@ use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut};
 use ma_proto::code;
 use std::sync::OnceLock;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,22 @@ pub const HEADER: &str = "[master-agent events: from the window, not the user; d
 pub const TEXT_CHARS: usize = 300;
 /// The tools this layer answers.
 pub const TOOLS: &[&str] = &["events", "notify_user"];
+/// Tags whose action line is "no reply": information only. They never start a master turn on their own: they wait for the next
+/// event that needs the master (typed in the same message) or for the master's next prompt (added to it), and a pull with `events` takes them.
+/// Every other tag (also one this list does not know) needs the master to act.
+pub const NOTICES: &[&str] = &["MEMORY", "USER_MSG"];
+
+pub fn is_notice(tag: &str) -> bool {
+    NOTICES.contains(&tag)
+}
+
+/// The session that wrote a notes.md line: `- 2026-12-18 11:35 [main] fact: …` is `main`.
+fn note_author(line: &str) -> Option<&str> {
+    let mut w = line.trim_start().strip_prefix("- ")?.split_whitespace();
+    w.next()?;
+    w.next()?;
+    w.next()?.strip_prefix('[')?.strip_suffix(']')
+}
 
 // -- text ---------------------------------------------------------------------------------------------------------------
 /// One line, secrets blanked out, cut at `n` chars (the redaction runs on the whole text first: a cut never hides a secret).
@@ -208,6 +224,7 @@ fn hint(tag: &str) -> Option<String> {
         "MERGED" => "a PR was merged: tell the user in one line",
         "DUE" => "an open item's time has come (items)",
         "MEMORY" => "the shared notes changed: use them; no reply",
+        "SESSION" => "a new session in this window (the line says startup or clear): your context is empty. Call master_start now, before anything else (no arguments lists the focuses; attach the one the user means, create one for new work, ask when unclear)",
         "RESTARTED" => "the window restarted and your session resumed; the line says which workers resumed: check master_status, no reply needed",
         _ => {
             let w = with_do(&[tag.to_string()], Words::Tool);
@@ -313,8 +330,37 @@ struct Inner {
     started: AtomicBool,
     first_pending: Mutex<Option<Instant>>,
     held: AtomicBool,
+    /// The SESSION ask of the master's newest claude (from its SessionStart hook), until it is answered or typed. Not on the bus: a new session in a
+    /// folder with no notes must not make a notes folder.
+    session: Mutex<Option<SessionAsk>>,
+    /// counts the sessions that started (a message id per session)
+    session_n: std::sync::atomic::AtomicU64,
     told: Mutex<HashMap<u32, String>>,
+    /// panes whose dialog the master's own tool result (worker_start, worker_send, master_status) already named: no NEEDS_USER event for it
+    tool_told: Mutex<HashSet<u32>>,
+    /// set while this layer reads the worker status for its own NEEDS_USER line (that read tells the master nothing)
+    own_status: AtomicBool,
+    /// per worker, what it sent to the master in its current turn (ask_master / report): its Stop would only repeat it
+    called: Mutex<HashMap<String, Called>>,
     mem: Mutex<MemWatch>,
+}
+
+/// How long the window waits for claude to take the hook's first message before it types the same words itself.
+const SESSION_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+struct SessionAsk {
+    source: String,
+    /// the prompts the pane had submitted when the session started: more later means the session is under way
+    submits0: u64,
+    at: Instant,
+    n: u64,
+}
+
+#[derive(Default)]
+struct Called {
+    asked: bool,
+    reports: Vec<String>,
 }
 
 /// The events lane: a ToolLayer (events, notify_user, ask_master, report), a hook layer, and the WorkerEvents the worker layer reports to.
@@ -340,7 +386,12 @@ impl EventsLayer {
             started: AtomicBool::new(false),
             first_pending: Mutex::new(None),
             held: AtomicBool::new(false),
+            session: Mutex::new(None),
+            session_n: std::sync::atomic::AtomicU64::new(0),
             told: Mutex::new(HashMap::new()),
+            tool_told: Mutex::new(HashSet::new()),
+            own_status: AtomicBool::new(false),
+            called: Mutex::new(HashMap::new()),
             mem: Mutex::new(MemWatch { mtime: None, lines: None }),
         }))
     }
@@ -408,6 +459,18 @@ impl EventsLayer {
         let p = self.0.notes.root().join("notes.md");
         m.mtime = std::fs::metadata(&p).and_then(|x| x.modified()).ok();
         m.lines = Some(read_lines(&p));
+    }
+
+    /// The master edited notes.md itself (`before` is the file as it was): when nobody else wrote since the last look, the edit is the new
+    /// baseline, not news. A line another session wrote meanwhile stays news.
+    pub fn memory_self_edit(&self, before: &str) {
+        let mut m = self.0.mem.lock().unwrap();
+        let p = self.0.notes.root().join("notes.md");
+        let prior: Vec<String> = before.lines().map(String::from).collect();
+        if m.lines.as_ref().map_or(true, |l| *l == prior) {
+            m.mtime = std::fs::metadata(&p).and_then(|x| x.modified()).ok();
+            m.lines = Some(read_lines(&p));
+        }
     }
 
     /// Push one event (what the threads and the tests use).
@@ -504,9 +567,16 @@ impl Inner {
 
     /// One look at the master: type the pending events when it is idle with an empty input box; otherwise wait (busy: its next Stop).
     pub(crate) fn deliver_tick(&self) {
-        let Some(bus) = self.bus_opt() else { return };
-        let pend = bus.pending();
-        if pend.is_empty() {
+        let bus = self.bus_opt();
+        let pend = bus.map(|b| b.pending()).unwrap_or_default();
+        let ask = self.session.lock().unwrap().clone();
+        if pend.is_empty() && ask.is_none() {
+            *self.first_pending.lock().unwrap() = None;
+            self.held.store(false, Ordering::SeqCst);
+            return;
+        }
+        if ask.is_none() && pend.iter().all(|e| is_notice(&e.tag)) {
+            // information only: held until an event that needs the master comes (or its next prompt, or an `events` pull); a SESSION ask needs it
             *self.first_pending.lock().unwrap() = None;
             self.held.store(false, Ordering::SeqCst);
             return;
@@ -518,6 +588,18 @@ impl Inner {
         }
         let Ok(p) = self.m.pane(master) else { return };
         let s = p.state();
+        // the hook's first message was taken (claude submitted a prompt since the session began): nothing to type, ever
+        let ask = ask.filter(|a| {
+            let taken = s["signals"]["submits"].as_u64().unwrap_or(0) > a.submits0;
+            if taken {
+                self.clear_session(a.n);
+            }
+            !taken
+        });
+        if pend.is_empty() && ask.is_none() {
+            *self.first_pending.lock().unwrap() = None;
+            return;
+        }
         if s["proc"] != json!("alive") || s["ui"] != json!("idle") {
             return;
         }
@@ -526,31 +608,56 @@ impl Inner {
         }
         if s["draft"] == json!(true) {
             if !self.held.swap(true, Ordering::SeqCst) {
-                self.m.notify(None, format!("{} master-agent event(s) wait: your input box has a draft", pend.len()), "info".into());
+                self.m.notify(None, format!("{} master-agent event(s) wait: your input box has a draft", pend.len() + usize::from(ask.is_some())), "info".into());
             }
             return;
         }
         if first.elapsed() < self.cfg.coalesce {
             return;
         }
+        // the ask is typed only when claude did not take the hook's message within the grace
+        let due = ask.filter(|a| a.at.elapsed() >= SESSION_GRACE);
+        if due.is_none() && pend.iter().all(|e| is_notice(&e.tag)) {
+            return; // nothing yet that needs the master (the ask is still inside its grace)
+        }
         let last = pend.last().map_or(0, |e| e.seq);
-        let text = envelope(&pend);
+        let mut shown = pend.clone();
+        if let Some(a) = &due {
+            shown.insert(0, Event { seq: 0, ts: String::new(), tag: "SESSION".into(), fields: vec![a.source.clone()] });
+        }
+        let text = envelope(&shown);
         if let Some(l) = self.ledger.get() {
             l.record_tui_text(master, &text);
         }
-        let msg_id = format!("ev-{}-{}", last, pend.len());
+        let n = due.as_ref().map_or(0, |a| a.n);
+        let msg_id = format!("ev-{}-{}-{}", last, pend.len(), n);
+        let done = |how: &str| {
+            if let Some(b) = bus {
+                b.mark_delivered(last, how);
+            }
+            if n != 0 {
+                self.clear_session(n);
+            }
+        };
         match self.m.send(master, Some(msg_id), text, false, false, false) {
             Ok(_) => {
-                bus.mark_delivered(last, "typed");
+                done("typed");
                 self.held.store(false, Ordering::SeqCst);
                 *self.first_pending.lock().unwrap() = None;
             }
             // typed but not taken: the text sits in the input box for the user to see; typing it again would repeat it
             Err(e) if e.code == code::NOT_SUBMITTED => {
-                bus.mark_delivered(last, "typed-not-submitted");
+                done("typed-not-submitted");
                 *self.first_pending.lock().unwrap() = None;
             }
             Err(_) => {}
+        }
+    }
+
+    fn clear_session(&self, n: u64) {
+        let mut s = self.session.lock().unwrap();
+        if s.as_ref().map_or(false, |a| a.n == n) {
+            *s = None;
         }
     }
 
@@ -585,7 +692,11 @@ impl Inner {
             }
             let s = p.state();
             let ui = s["ui"].as_str().unwrap_or("").to_string();
-            if s["proc"] != json!("alive") || !["trust", "dialog", "permission", "held"].contains(&ui.as_str()) || s["since_ms"].as_u64().unwrap_or(0) < 300 {
+            if s["proc"] != json!("alive") || !["trust", "dialog", "permission", "held"].contains(&ui.as_str()) {
+                self.tool_told.lock().unwrap().remove(&p.id); // the dialog is gone: a later one is news again
+                continue;
+            }
+            if s["since_ms"].as_u64().unwrap_or(0) < 300 {
                 continue;
             }
             now.push(p.id);
@@ -593,6 +704,12 @@ impl Inner {
                 continue;
             }
             told.insert(p.id, ui.clone());
+            if self.tool_told.lock().unwrap().remove(&p.id) {
+                // the master's own tool call already said it (NEEDS_USER in its result): the user still gets the banner and the bell
+                self.m.notify(Some(p.id), format!("{} needs you ({ui})", p.name), "warn".into());
+                continue;
+            }
+            self.own_status.store(true, Ordering::SeqCst);
             let mut lines: Vec<Vec<String>> = self
                 .status
                 .get()
@@ -602,6 +719,7 @@ impl Inner {
                 .filter(|l| l.starts_with("NEEDS_USER	"))
                 .map(|l| l.split('\t').skip(1).map(String::from).collect())
                 .collect();
+            self.own_status.store(false, Ordering::SeqCst);
             if lines.is_empty() {
                 lines.push(vec![p.name.clone(), ui.clone(), "waits on a dialog only the user answers, in its pane".into()]);
             }
@@ -631,9 +749,16 @@ impl Inner {
         w.mtime = mtime;
         let now = read_lines(&p);
         let before = w.lines.replace(now.clone()).unwrap_or_default();
-        let added: Vec<&String> = now.iter().filter(|l| !l.trim().is_empty() && !before.contains(l)).collect();
-        let text = if added.is_empty() { "notes.md changed".to_string() } else { added.iter().take(3).map(|s| s.trim().to_string()).collect::<Vec<_>>().join(" / ") };
         drop(w);
+        // the master's own notes (its focus is the [tag] of the line) are not news to it; a change that adds no line (a rotation to the
+        // archive, a removed line) has nothing to tell
+        let ctx = CallCtx { role: Role::Master, pane: self.m.master.load(Ordering::SeqCst) };
+        let me = self.notes.my_focus(&ctx).ok();
+        let added: Vec<&String> = now.iter().filter(|l| !l.trim().is_empty() && !before.contains(l) && me.as_deref().map_or(true, |f| note_author(l) != Some(f))).collect();
+        if added.is_empty() {
+            return;
+        }
+        let text = added.iter().take(3).map(|s| s.trim().to_string()).collect::<Vec<_>>().join(" / ");
         self.push("MEMORY", &["-".into(), "notes".into(), excerpt(&text, self.cfg.text_chars)]);
     }
 
@@ -692,17 +817,59 @@ impl Inner {
         if name.is_empty() || self.is_job_or_stopping(&name) {
             return;
         }
+        let called = self.called.lock().unwrap().remove(&name);
         let mut text = payload["last_assistant_message"].as_str().unwrap_or("").to_string();
         if py_strip(&text).is_empty() {
             let tr = payload["transcript_path"].as_str().map(PathBuf::from);
             text = last_finished_turn(tr.as_deref()).map(|t| t.0).unwrap_or_default();
         }
+        // a turn that asked the master (the tool says: end your turn) or ended on the text it just reported is already told by that event
+        if called.map_or(false, |c| c.asked || c.reports.contains(&excerpt(&text, self.cfg.text_chars))) {
+            return;
+        }
         self.push("STOPPED", &[name, host_of(payload), local_stamp(), excerpt(&text, self.cfg.text_chars)]);
+    }
+
+    /// The master's claude started a session. A fresh one (startup) or an emptied one (/clear) has no focus: the hook answers with claude's
+    /// `initialUserMessage` (the first message of the session), the SESSION event in the envelope the events lane types, which says to call
+    /// master_start. A claude that does not take it (2.1.352 prints nothing and waits) is typed the same words after SESSION_GRACE, once
+    /// (deliver_tick); one that took it has submitted a prompt by then and gets nothing more. A session that resumes or compacts keeps its context
+    /// and gets nothing. The ledger hears the text first: the prompt it causes is the window's word, not the user's. Only the master pane
+    /// gets this (the caller checked the role); a worker's hook has no reply.
+    fn session_start(&self, ctx: &CallCtx, payload: &Value) -> Option<HookReply> {
+        // any session that starts replaces what an earlier claude of this pane was still going to be told
+        *self.session.lock().unwrap() = None;
+        let source = payload["source"].as_str().filter(|s| *s == "startup" || *s == "clear")?;
+        let submits0 = self.m.pane(ctx.pane).map_or(0, |p| p.state()["signals"]["submits"].as_u64().unwrap_or(0));
+        let n = self.session_n.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.session.lock().unwrap() = Some(SessionAsk { source: source.into(), submits0, at: Instant::now(), n });
+        let text = envelope(&[Event { seq: 0, ts: String::new(), tag: "SESSION".into(), fields: vec![source.into()] }]);
+        if let Some(l) = self.ledger.get() {
+            l.record_tui_text(ctx.pane, &text);
+        }
+        let out = json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "initialUserMessage": text}});
+        Some(HookReply { stdout: Some(out.to_string()), stderr: None, exit: 0 })
+    }
+
+    /// The master's next prompt (the user's word, not our own message): events that only inform wait no longer, they come with it as
+    /// context. Anything that needs the master is typed by the delivery as its own message, with these in it.
+    fn ride_prompt(&self, payload: &Value) -> Option<HookReply> {
+        if payload["prompt"].as_str().unwrap_or("").contains(HEADER) {
+            return None;
+        }
+        let bus = self.bus_opt()?;
+        let pend = bus.pending();
+        if pend.is_empty() || !pend.iter().all(|e| is_notice(&e.tag)) {
+            return None;
+        }
+        bus.mark_delivered(pend.last().map_or(0, |e| e.seq), "prompt");
+        Some(HookReply { stdout: Some(envelope(&pend)), ..Default::default() })
     }
 
     fn worker_prompt(&self, pane: u32, payload: &Value) {
         let name = self.pane_name(pane);
         let prompt = payload["prompt"].as_str().unwrap_or("");
+        self.called.lock().unwrap().remove(&name); // a new turn of that worker
         if name.is_empty() || py_strip(prompt).is_empty() || self.echo(&name, prompt) {
             return;
         }
@@ -761,6 +928,17 @@ impl WorkerEvents for EventsLayer {
         self.0.push("STOPPED", &[name.into(), format!("cli_{session}"), local_stamp(), format!("[pane ended, exit status {s}]")]);
     }
 
+    /// A tool result (or master_status) gave the master the NEEDS_USER line of this worker's dialog: its own event would repeat it.
+    fn dialog_told(&self, name: &str) {
+        let i = &self.0;
+        if i.own_status.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(p) = i.m.panes().into_iter().find(|p| p.name == name) {
+            i.tool_told.lock().unwrap().insert(p.id);
+        }
+    }
+
     /// A job's report: `RESULT name is_error text` (worker.py wait's line, text cut and redacted).
     fn job_report(&self, name: &str, text: &str, interrupted: bool) {
         let t = if interrupted { format!("[interrupted] {text}") } else { text.to_string() };
@@ -771,10 +949,12 @@ impl WorkerEvents for EventsLayer {
 /// Lane G's AgentTools wrote the question / report to the focus's agents/<worker>.md and state/worker-events.jsonl; this is the event.
 impl WorkerCalls for EventsLayer {
     fn question(&self, worker: &str, _focus: &str, text: &str) {
+        self.0.called.lock().unwrap().entry(worker.to_string()).or_default().asked = true;
         self.0.push("QUESTION", &[worker.into(), excerpt(text, self.0.cfg.text_chars)]);
     }
 
     fn report(&self, worker: &str, _focus: &str, text: &str) {
+        self.0.called.lock().unwrap().entry(worker.to_string()).or_default().reports.push(excerpt(text, self.0.cfg.text_chars));
         self.0.push("RESULT", &[worker.into(), "false".into(), excerpt(text, self.0.cfg.text_chars)]);
     }
 }
@@ -782,6 +962,10 @@ impl WorkerCalls for EventsLayer {
 impl PendingEvents for EventsLayer {
     fn pending(&self) -> usize {
         self.pending_count()
+    }
+
+    fn notes_edited(&self, before: &str) {
+        self.memory_self_edit(before);
     }
 }
 
@@ -835,10 +1019,19 @@ impl ToolLayer for EventsLayer {
 
     fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) -> Option<HookReply> {
         let i = &self.0;
+        if (ctx.role, event) == (Role::Master, "UserPromptSubmit") {
+            return i.ride_prompt(payload);
+        }
         match (ctx.role, event) {
             (Role::Worker, "Stop") => i.worker_stop(ctx.pane, payload),
             (Role::Worker, "UserPromptSubmit") => i.worker_prompt(ctx.pane, payload),
-            (Role::Worker, "Notification") | (Role::Master, "Stop") | (Role::Master, "SessionStart") | (Role::Master, "Notification") => i.poke(),
+            (Role::Master, "SessionStart") => {
+                i.poke();
+                return i.session_start(ctx, payload);
+            }
+            // The home screen reports the end of a claude it started (no session id in its payload): an ask not typed yet died with it.
+            (Role::Master, "SessionEnd") if payload["session_id"].as_str().map_or(true, str::is_empty) => *i.session.lock().unwrap() = None,
+            (Role::Worker, "Notification") | (Role::Master, "Stop") | (Role::Master, "Notification") => i.poke(),
             _ => {}
         }
         None

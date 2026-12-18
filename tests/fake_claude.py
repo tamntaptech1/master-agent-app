@@ -9,6 +9,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (asks before answering)
      FAKE_WORK_S     seconds a turn takes (default 1)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
+     FAKE_SOURCE=x   the "source" of the SessionStart hook (default: resume with --resume / --continue, else startup)
+     FAKE_IGNORE_INITIAL=1  a SessionStart hook's initialUserMessage starts no turn (what the real 2.1.352 does when interactive)
      FAKE_HOOKS=1    run the hooks of the --settings JSON argument like claude does (stdin JSON payload)
      FAKE_TRANSCRIPT a file that grows on every submit (the transcript)
      FAKE_EXIT_CODE  status of /exit (default 0)
@@ -62,6 +64,8 @@ if os.environ.get("FAKE_SESSIONS"):  # a session exists once it was started; --r
         sys.exit(1)
     open(_known, "a").close()
 NBSP = " "
+# the source claude reports in its SessionStart hook: FAKE_SOURCE, else resume for --resume / --continue, else startup
+SOURCE = os.environ.get("FAKE_SOURCE") or ("resume" if "--resume" in sys.argv or "--continue" in sys.argv else "startup")
 HOOKS = {}
 if os.environ.get("FAKE_HOOKS") and "--settings" in sys.argv:
     HOOKS = json.loads(sys.argv[sys.argv.index("--settings") + 1]).get("hooks", {})
@@ -73,16 +77,36 @@ def size():
 
 
 def hook(event, **extra):
+    """Run the hooks of the --settings JSON. A SessionStart hook's stdout may carry hookSpecificOutput.initialUserMessage: like claude,
+    that is the first message of the session (submitted once the input box is up). Returns it, or None."""
+    first = None
     for group in HOOKS.get(event, []):
         for h in group.get("hooks", []):
-            p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             payload = {"session_id": SID, "transcript_path": TRANSCRIPT, "cwd": os.getcwd(),
                        "hook_event_name": event, **extra}
+            if event == "SessionStart":
+                try:
+                    out = subprocess.run(h["command"], shell=True, input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout
+                    first = first or json.loads(out.decode() or "{}").get("hookSpecificOutput", {}).get("initialUserMessage")
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+                continue
+            p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 p.stdin.write(json.dumps(payload).encode())
                 p.stdin.close()
             except OSError:
                 pass
+    return first
+
+
+def session_start():
+    """SessionStart hooks; a first message they gave is submitted like a prompt."""
+    global draft
+    msg = hook("SessionStart", source=SOURCE)
+    if msg and not os.environ.get("FAKE_IGNORE_INITIAL"):  # claude 2.1.352 reads the key and starts no turn from it (interactive)
+        draft = msg.encode()
+        submit()
 
 
 def log_raw(data):
@@ -216,7 +240,7 @@ def on_bytes(data, final=False):
                     if state["choice"] == 0:
                         sys.exit(1)
                     state["mode"] = "idle"
-                    hook("SessionStart", source="startup")
+                    session_start()
                 continue
             busy = time.time() < state["busy_until"]
             if ch == b"\x1b" and not pasting:
@@ -248,7 +272,7 @@ if os.environ.get("FAKE_QUERIES"):
     sys.stdout.write("\x1b[c\x1b[>0q\x1b[?u\x1b[6n")
 sys.stdout.write("\x1b[?2004h")
 if MODE != "trust":
-    hook("SessionStart", source="startup")
+    session_start()
 draw()
 while True:
     timeout = 0.05

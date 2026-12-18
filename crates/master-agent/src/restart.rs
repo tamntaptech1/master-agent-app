@@ -44,6 +44,17 @@ pub struct Manifest {
     pub master_draft: bool,
     /// the workers to resume, in the old pane order
     pub workers: Vec<WorkerSnap>,
+    /// the master's folder (the saved state of "Resume the last work" is keyed by it; a restart manifest leaves it out)
+    pub folder: Option<String>,
+    /// the window process that keeps this state up to date (its pid and control socket): while it runs, the work is not lost
+    pub owner: Option<Owner>,
+}
+
+/// Who writes a saved state: alive means a window still has the work.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Owner {
+    pub pid: u32,
+    pub sock: String,
 }
 
 pub fn now() -> u64 {
@@ -60,18 +71,31 @@ pub fn ui_path(pid: u32) -> PathBuf {
     ma_core::server::socket_dir().join(format!("restart-ui-{pid}.json"))
 }
 
+/// The whole file or none of it: a temp file of its own (0600), written and fsynced, then renamed over `path`; the folder is fsynced after.
+/// A crash before the rename leaves the old file untouched (and a temp file nobody reads).
 fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
     }
-    let tmp = path.with_extension("tmp");
-    {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
         f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::rename(&tmp, path)?;
+    if let Some(d) = path.parent() {
+        if let Ok(d) = std::fs::File::open(d) {
+            let _ = d.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -79,9 +103,10 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
 pub fn write_manifest(path: &Path, m: &Manifest) -> Result<()> {
     let w = |w: &WorkerSnap| {
         json!({"name": w.name, "cwd": w.cwd, "sid": w.sid, "pane": w.pane, "state": w.state, "busy": w.cut.is_some(), "cut": w.cut,
-               "dialog": w.dialog, "held": w.held, "draft": w.draft})
+               "dialog": w.dialog, "held": w.held, "draft": w.draft, "account": w.account, "claim": w.claim, "backend": w.backend, "focus": w.focus})
     };
     let v = json!({"v": 1, "at": m.at, "master": {"sid": m.sid, "line": m.line, "busy": m.master_cut, "draft": m.master_draft},
+                   "folder": m.folder, "owner": m.owner.as_ref().map(|o| json!({"pid": o.pid, "sock": o.sock})),
                    "workers": m.workers.iter().map(w).collect::<Vec<_>>()});
     write_private(path, &v.to_string())
 }
@@ -133,6 +158,10 @@ pub fn parse_manifest(text: &str, now: u64, ttl: Option<u64>) -> Option<Manifest
                 dialog: s(&w["dialog"]),
                 held: b(&w["held"]),
                 draft: b(&w["draft"]),
+                account: w["account"].as_str().map(String::from),
+                claim: w["claim"].as_array().map(|c| c.iter().filter_map(|p| p.as_str().map(String::from)).collect()).unwrap_or_default(),
+                backend: w["backend"].as_str().unwrap_or("tui").to_string(),
+                focus: w["focus"].as_str().unwrap_or("").to_string(),
             })
         })
         .collect();
@@ -140,7 +169,8 @@ pub fn parse_manifest(text: &str, now: u64, ttl: Option<u64>) -> Option<Manifest
     if workers.iter().any(|w| w.pane != 0) {
         workers.sort_by_key(|w| w.pane);
     }
-    Some(Manifest { at, sid: s(&v["master"]["sid"]), line: s(&v["master"]["line"]), master_cut: b(&v["master"]["busy"]), master_draft: b(&v["master"]["draft"]), workers })
+    let owner = v["owner"]["pid"].as_u64().map(|pid| Owner { pid: pid as u32, sock: v["owner"]["sock"].as_str().unwrap_or("").to_string() });
+    Some(Manifest { at, sid: s(&v["master"]["sid"]), line: s(&v["master"]["line"]), master_cut: b(&v["master"]["busy"]), master_draft: b(&v["master"]["draft"]), workers, folder: s(&v["folder"]), owner })
 }
 
 /// The manifest `--restore [path]` names: the path itself, else the newest restart-<pid>.json of the socket folder.
@@ -248,11 +278,12 @@ pub fn exec_again(manifest: Option<&Path>, ui: Option<&Path>) -> anyhow::Error {
 /// command that is running); None: `-- <cmd>` mode, where a live master pane is the claude.
 pub fn snapshot(m: &Manager, workers: Vec<WorkerSnap>, shim: Option<&Path>) -> Manifest {
     let st = m.pane(m.master.load(std::sync::atomic::Ordering::SeqCst)).map(|p| p.state()).unwrap_or(Value::Null);
-    let line = shim.and_then(|s| std::fs::read_to_string(s.join("home-choice")).ok()).map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    // (the home screen's choice file: the command on its first line; a "Resume the last work" adds the --resume on a second one)
+    let line = shim.and_then(|s| std::fs::read_to_string(s.join("home-choice")).ok()).and_then(|l| l.lines().next().map(|l| l.trim().to_string())).filter(|l| !l.is_empty());
     let running = if shim.is_some() { line.is_some() } else { st["proc"] == "alive" };
     let sid = st["session_id"].as_str().filter(|s| !s.is_empty() && running).map(String::from);
     let cut = sid.is_some() && st["ui"] == "busy" && ma_master::worker_transcript::cut_turn(st["transcript"].as_str().map(Path::new)).is_some();
-    Manifest { at: now(), master_cut: cut, master_draft: sid.is_some() && st["draft"] == json!(true), line: line.filter(|_| sid.is_some()), sid, workers }
+    Manifest { at: now(), master_cut: cut, master_draft: sid.is_some() && st["draft"] == json!(true), line: line.filter(|_| sid.is_some()), sid, workers, ..Default::default() }
 }
 
 /// The master pane's command for this start. Home mode (no `-- <cmd>`): the saved line goes to the pane's prompt script in ENV_RESUME_LINE
@@ -304,8 +335,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ma-restart-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p = dir.join("restart-1.json");
-        let snap = WorkerSnap { name: "ana".into(), cwd: "/w/a".into(), sid: "W1".into(), pane: 2, state: "alive".into(), cut: Some("u-9".into()), dialog: None, held: true, draft: false };
-        let m = Manifest { at: 1000, sid: Some("S".into()), line: Some("claude --model x".into()), master_cut: true, master_draft: false, workers: vec![snap] };
+        let snap = WorkerSnap { name: "ana".into(), cwd: "/w/a".into(), sid: "W1".into(), pane: 2, state: "alive".into(), cut: Some("u-9".into()), dialog: None, held: true, draft: false, account: Some("/a/.claude-sub".into()), claim: vec!["src/a".into()], backend: "tui".into(), focus: "f1".into() };
+        let m = Manifest { at: 1000, sid: Some("S".into()), line: Some("claude --model x".into()), master_cut: true, master_draft: false, workers: vec![snap], folder: Some("/p".into()), owner: Some(Owner { pid: 7, sock: "/s.sock".into() }) };
         write_manifest(&p, &m).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);

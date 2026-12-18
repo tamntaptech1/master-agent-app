@@ -56,7 +56,7 @@ window held for a dialog ("held messages lost"). No session id known (master at 
 Install with `install -m 755`, not `cp`: an in-place `cp` over the running binary makes the re-exec die with exit 137 (measured); the preflight
 turns that into "restart aborted" before anything is ended.
 
-Manifest (`v`: 1, additive; a reader ignores what it does not know, a 0.1.0 manifest loads: `fixtures/restart/manifest-0.1.0.json`):
+Manifest (also the format of the saved state of "Resume the last work", below; `v`: 1, additive; a reader ignores what it does not know, a 0.1.0 manifest loads: `fixtures/restart/manifest-0.1.0.json`):
 `master {sid, line, busy, draft}`, `workers [{name, cwd, sid, pane, state, busy, cut, dialog, held, draft}]` in pane order. The layout of the window is a file of its
 own (`restart-ui-<pid>.json`, 0600, same TTL, written by the process that owns the screen: in attach mode that is the client, not the daemon).
 After a failed exec the manifest stays: `master-agent --restore [<manifest>]` (no path: the newest one) reads it whatever its age.
@@ -100,6 +100,72 @@ Code: `crates/master-agent/src/restart.rs` (manifest, `with_resume`, preflight, 
 Regression proof (each fails when its line is removed): dropping `--resume` from `with_resume` fails the unit test, `ui_restart_re_execs...`,
 `ui_restart_resumes_the_workers...` and the daemon test; dropping it from the home line fails `ui_restart_from_a_home...`; dropping the shutdown
 flag in `wind_down` fails the wind_down test.
+
+## Resume the last work (power loss, crash, SIGKILL, clean quit)
+
+Pass condition: after the window and the daemon are killed with SIGKILL (or the machine loses power, or Ctrl-] q was used), the next
+`master-agent` started in the same folder shows **Resume the last work** as the first, selected row of the home screen, with how long ago the work
+was saved; choosing it runs the saved start command with `--resume <master session>`, resumes every worker that was alive, at a dialog or dead
+(not stopped) under its own session id, types one fixed "continue" into each worker whose turn was cut, and says so ("resumed: master, workers: a, b;
+cut turns continued: a", one RESTARTED event for the master). Never automatic, nothing starts at login.
+
+```
+while a window runs (home-screen mode; resume.rs, one thread, a look every 400 ms)
+   compose = restart::snapshot + WorkerLayer::snapshot_workers          (the restart manifest's own struct and writer)
+   changed (a worker started / ended / stopped / resumed, a session id, a turn began or ended, the start command)  or  30 s since the last write
+     -> write_manifest -> <state dir>/resume-<folder name>-<fnv1a64 of the canonical folder>.json
+        temp file of its own (.<name>.<pid>.tmp, 0600) -> fsync -> rename -> fsync of the folder
+   nothing to save (home screen, no workers): nothing is written, an older state stays
+   the file names its owner {pid, control socket}: another LIVE window (pid exists and its socket answers) owns it -> this one never writes it
+   quit (prefix q, y; home Quit; restart): m.quitting() writes the final state first, while the panes still run (cut turns are known)
+
+home screen  (master-agent home, inside the master pane)
+   row shown when: the file of THIS folder parses, holds a master session or a worker, is <= 14 days old, names this folder, no live owner
+   choose (Enter, r, click) -> {"op":"resume_last"} to the window
+      window: re-reads and re-checks the file, claims it (writes at once, the workers still to come back stay in it), then restore::after_boot(Mode::Resume):
+         workers in the old pane order, <= 4 claudes loading at once, each --resume <own sid> (worker_start resume), <= 30 s to confirm, a cut turn gets
+         the one fixed message once (CONTINUE_RESUME), a stopped worker (meta.json) never
+      home: runs <saved line> --resume <sid> (choice file: line 1 the command, line 2 the --resume; the prompt script joins them)
+```
+
+What the file holds: the restart manifest (`master {sid, line, busy, draft}`, `workers [{name, cwd, sid, pane, state, busy, cut, dialog, held, draft}]`),
+plus `folder`, `owner {pid, sock}` and per worker `account` (its CLAUDE_CONFIG_DIR), `claim` (a copy of its claimed paths), `backend`, `focus`.
+`v` stays 1 (additive). No terminal text, no scrollback, no draft text (`draft` is a boolean), nothing the user typed. A command typed as a one-off
+on the home screen is never written (it could hold a secret): the line is kept only when it is one of the saved commands; without it the master cannot be
+started again and the row says "master (one-off)": choosing it resumes the workers and leaves the master at the home screen.
+
+State dir: `MASTER_AGENT_STATE_DIR`, else `state/` next to the commands file (`~/.config/master-agent/state/`): not `/tmp`, which a reboot empties.
+`MASTER_AGENT_SAVE_EVERY_MS` changes the 400 ms look (tests). Only the home-screen mode saves: a master started with `-- <cmd>` has no saved command
+to start it again and no home screen to offer it on.
+
+A restart does not use this file: its manifest travels to the new process as before; the new process takes the file over at once (its workers stay in it
+until they are back), so the home screen never offers the work the window itself has. After a restart the home choice file holds the plain command again
+(the prompt script writes it), so a second restart, and the saved state, still know the master's command.
+
+### Tests (headless, PTY, fake claude, all green 2026-12-18)
+
+| Pass condition | Test |
+| --- | --- |
+| SIGKILL of window + daemon with master, 3 workers (one mid-turn, one at a dialog) and a stopped one: next start shows the row with the age; choosing it resumes master and the 3 under their own `--resume`, not the stopped one, one "continue" for the cut one, banner, RESTARTED, state goes on under the new daemon; no typed text in the file, 0600 | `daemon.rs::after_a_sigkill_the_home_screen_resumes_the_master_and_the_workers_and_continues_the_cut_turn` |
+| the row is first and selected; every other choice (digits, arrows, click, ctrl+o, ctrl+n, ctrl+e, ctrl+d, ctrl+q) still works; `r` runs the saved line with `--resume`; the row is gone once a window has the work; snapshots 100x30, 60x20, 40x15 | `ui.rs::ui_home_offers_the_last_work_first_and_every_other_choice_still_works` (`home_resume_*`) |
+| no row without a file, older than 14 days (13 is fine), nothing in it, another folder's, garbage, a live owner (a dead socket or a gone pid does not count) | `ui.rs::ui_home_offers_nothing_without_fresh_unowned_saved_work_of_this_folder`, `resume::tests::the_offer_needs_a_fresh_state_for_this_folder_with_something_in_it_and_no_live_window` |
+| two folders never mix | `ui.rs::ui_two_folders_never_mix_their_saved_work`, `resume::tests::two_folders_get_two_files_and_the_same_folder_always_the_same` |
+| clean quit leaves the work, cut turn known, choosing it brings master and workers back, one continue | `ui.rs::ui_a_clean_quit_leaves_the_last_work_and_choosing_it_brings_everything_back` |
+| the quit itself writes the state (the periodic look is 10 min there) | `ui.rs::ui_quitting_writes_the_final_state_before_the_panes_end` |
+| the file follows start, stop, resume, pane end, master session, master command | `ui.rs::ui_the_saved_state_follows_every_change_of_the_work` |
+| a one-off command is never written; the workers still resume | `ui.rs::ui_a_one_off_command_is_never_written_and_the_workers_still_resume` |
+| a window never overwrites what another live window has, and takes it over when that one is gone | `ui.rs::ui_a_window_leaves_the_work_another_live_window_has_alone` |
+| a restart carries the work to the new process: no home screen, no row, a second restart still finds the master | `ui.rs::ui_a_restart_carries_the_saved_work_to_the_new_process` |
+| atomic: a torn temp file never replaces or hides the good file, a reader never sees half a file in 300 rewrites, 0600 in a 0700 folder | `resume::tests::the_state_file_is_atomic_0600_and_a_torn_temp_file_never_replaces_the_good_one` |
+| written on change, on a missing file, as a 30 s heartbeat only; the age in words; the state dir | `resume::tests::a_state_is_written_on_change_on_a_missing_file_and_as_a_heartbeat_only`, `::the_age_is_said_in_words`, `::the_state_dir_follows_the_override_else_the_commands_file` |
+| the manifest round trip with the new fields; a 0.1.0 manifest still loads; the "resumed: ..." report | `restart::tests::restart_manifest_is_0600_taken_once_and_expires`, `::a_0_1_0_manifest_still_loads`, `restore::tests::the_report_names_what_came_back_and_what_did_not` |
+
+Regression proof (each mutation fails the named tests): no `--resume` on the choice line -> the daemon test, `ui_a_clean_quit...`, `ui_home_offers_the_last...`;
+stopped workers saved -> the daemon test, `ui_the_saved_state_follows...`; a write that truncates in place -> the atomic test ("half a file"); no continue ->
+the daemon test and `ui_a_clean_quit...`; owner always dead -> `ui_home_offers_nothing...`, `ui_a_window_leaves...`, the offer unit test; no 14-day limit
+-> `ui_home_offers_nothing...`; one key for every folder -> `ui_two_folders...`; one-off line written -> `ui_a_one_off...`; no quit hook ->
+`ui_quitting_writes...`; foreign owner ignored -> `ui_a_window_leaves...`; workers still to come back left out of the file -> the daemon test;
+typed text in the file, mode 0644 -> the daemon test and the unit tests.
 
 ## Deviations from the plan
 

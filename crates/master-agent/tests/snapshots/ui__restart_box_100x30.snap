@@ -13,12 +13,12 @@ expression: snap(&o)
                                                        │
                                                        │
                                                        │
-                      restart?
-                      Ends every pane, then starts master-agent again here.
-                      The master resumes its session; 1 worker(s) resume.
-
-                      y  restart   any other key  stay
-
+                     ╭─ restart? ────────────────────────────────────────────╮
+                     │ Ends every pane, then starts master-agent again here. │
+                     │ The master resumes its session; 1 worker(s) resume.   │
+                     │                                                       │
+                     │ y  restart   any other key  stay                      │
+                     ╰───────────────────────────────────────────────────────╯
                                                        │
                                                        │
                                                        │

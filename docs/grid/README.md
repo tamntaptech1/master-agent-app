@@ -13,9 +13,10 @@ Plan: PLAN-tui-worker-grid.md (revision 2, paging deleted). Decisions 1-10: the 
 | right side | master left (divider as before), workers in a grid of live panes, a dim rule between every two panes (`│` between side-by-side, `─` between stacked rows, `├ ┤ ┬ ┴ ┼` where they meet; costs 1 column / 1 row each, see docs/pane-dividers/); the workers that do not fit are cards in a strip under the grid | one large live pane (the focused worker; the last focused one while the master has the focus) and a stable list of cards under it: every worker, in worker order, the card of the one in the large pane highlighted (reverse video); a lone worker has no list; when the list is capped ("+N more") it scrolls so the highlighted card stays on screen |
 | switch | `prefix l`, a click on the chip `[ grid ]` / `[ rail ]` at the right end of the status bar, ctl `layout arrange_grid / arrange_rail / arrange_toggle`, MCP `worker_view grid / rail` | same |
 | saved | `ui.toml` next to commands.toml (`arrange = "rail"`), written only by the user's key or click; ctl / MCP change the window, never the file; missing / garbage = grid | |
-| card | row 1: icon (○ idle, ● working, ! asks you, ✓ done, ✗ dead, ◌ starting), name, state + age; row 2: the last output line of the pane, `asks you: trust folder / permission / dialog`, or `ended (status N)` | |
+| card | row 1: icon (○ idle, ● working, ! asks you, ✓ done, ✗ dead, ◌ starting; the same dot, colour and animation as the status bar and the pane headers: a working one spins as a braille dot ⠋⠙⠹… at 10 frames a second, one that asks you blinks, the rest are still; `MASTER_AGENT_REDUCE_MOTION=1` or `NO_COLOR=1` turn the motion or the colour off), name, state + age; row 2: the last output line of the pane, `asks you: trust folder / permission / dialog`, or `ended (status N)` | |
 | click | on a card: that worker takes a pane (C) or the large pane (B) | |
 | narrow (< 100 columns) | tab bar as before, now windowed around the focus (`‹` `›`) and a click on a tab focuses it | |
+| status bar clicks | every session's tab (master and workers, in every layout and width) focuses its pane; `q quit`, `R restart`, `? help` and, fullscreen, `z back` do what their keys do; the update chip and the layout chip as before. The hit areas are the drawn cells (layout `info` lists them as `bar`), the rest of the bar does nothing and no click on it reaches a pane; a banner that covers the tabs takes their hit areas away | |
 | zoom | wins over both | |
 
 Grid rule (layout.rs `shape`/`grid`): at most (width + 1) / 37 panes per row, at most height / 11 rows, tall-biased (1, 1x2, 2x2, 2x3 ...); the last row stretches
@@ -56,6 +57,12 @@ over the full width; the largest k that fits takes the panes, the rest are 2-row
 | ui_arrange_persists_only_from_the_user | key and chip write ui.toml; ctl / worker_view do not; a new window reads it; garbage = grid |
 | ui_mode_switch_resizes_each_visible_pane_once | C -> B: the large pane gets one SIGWINCH, cards none; B -> C one; focus changes in C none |
 | ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it | decision 9 |
+| ui_status_bar_tabs_focus_their_pane_on_click_in_every_layout_and_width | grid, rail, fullscreen, 90 and 60 columns: each tab's rect is exactly its drawn cells; first, dot and last cell focus it; the cell after the tabs does nothing |
+| ui_status_bar_items_with_a_key_open_the_same_action_on_click | quit, restart, help, chip, `z back`; the gaps and the prefix hint do nothing; a narrow bar has only `? help` |
+| ui_status_bar_tab_cells_do_not_move_while_a_dot_spins_and_a_click_on_the_dot_focuses | the animated dot cell shifts no hit area |
+| ui_status_bar_has_no_tab_hit_areas_while_a_banner_covers_the_tabs | no phantom tabs under a banner |
+| ui_a_click_on_the_status_bar_never_reaches_the_pane_below | a pane in mouse mode gets the click inside it and nothing from the bar |
+| ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_selected_card | real outer-screen cells, 3 colour depths, 2 themes |
 | ui_resize_fuzz_never_panics | now with 3 workers and `prefix l` (both modes), 5 seeds |
 | daemon arrange_works_through_attach | ctl / worker_view through the daemon, the user's key writes ui.toml, the next attach reads it |
 | mcp worker_view_grid_and_rail; ma-master view_goes_to_the_windows_layout_and_prints_the_viewer_lines; ma-proto tool_list_golden; ma-docs | tool enum, golden schema, docs/p6/tools.md, instructions.md |

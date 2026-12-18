@@ -88,6 +88,7 @@ impl E {
         };
         let (mut master_env, mut worker_env) = (base("master.log"), base("workers.log"));
         master_env.insert("FAKE_ANSWER".into(), "master saw it".into());
+        master_env.insert("FAKE_SOURCE".into(), "resume".into()); // a startup would make the window type its own SESSION message
         master_env.insert("FAKE_TRANSCRIPT".into(), root.join("master.jsonl").display().to_string());
         for (k, v) in master_extra {
             master_env.insert((*k).into(), (*v).into());

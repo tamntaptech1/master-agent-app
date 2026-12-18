@@ -110,6 +110,8 @@ pub enum Request {
     /// {"ev":"update",...} event (also in the attach reply as "update"): {"state": idle|checking|downloading|installed|notice|failed|disabled,
     /// "version", "cmd", "note", "error", "auto", "running", "last_check", "dismissed"}.
     Update { action: String },
+    /// Home screen: resume the last saved work of this window's folder (master session, workers, cut turns). The answer says what: {"sid","line","workers"}.
+    ResumeLast {},
     /// Who am I: the role by process ancestry of the caller (no token needed): {"role","pane"}, or unauthorized when the caller
     /// descends from no pane (a connection that said hello with the token is then the master).
     Whoami {},

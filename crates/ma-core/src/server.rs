@@ -293,6 +293,7 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             Ok(json!({}))
         }
         Request::Update { action } => m.update_action(&action).map(|()| json!({})).map_err(|e| ApiErr::new(code::BAD_REQUEST, e)),
+        Request::ResumeLast {} => m.resume_last().map_err(|e| ApiErr::new(code::BAD_REQUEST, e)),
         Request::Drain { on } => {
             m.draining.store(on, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({}))

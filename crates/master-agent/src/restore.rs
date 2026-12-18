@@ -10,6 +10,15 @@ use std::time::{Duration, Instant};
 
 /// The only text the window types for the user after a restart.
 pub const CONTINUE: &str = "The window restarted (update). Your last turn was cut. Continue it from where it stopped; do not redo steps that are already finished.";
+/// The same, after a crash, a power loss or a kill: the home screen's "Resume the last work".
+pub const CONTINUE_RESUME: &str = "The window was closed unexpectedly (crash, power loss or kill). Your last turn was cut. Continue it from where it stopped; do not redo steps that are already finished.";
+
+/// Where the sessions come back from: the manifest of a restart (the window ended them on purpose), or the saved state the home screen resumes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Restart,
+    Resume,
+}
 /// claude processes loading at the same time (a 20-worker window must not start 20 at once).
 const MAX_STARTING: usize = 4;
 const CONFIRM_S: u64 = 30;
@@ -33,9 +42,10 @@ struct Slot {
 }
 
 /// After the master pane started: bring the workers back, say so to the master (RESTARTED event) and the user (a banner that stays).
-pub fn after_boot(m: Arc<Manager>, mf: Manifest) {
+pub fn after_boot(m: Arc<Manager>, mf: Manifest, mode: Mode) {
     std::thread::spawn(move || {
-        let (full, short) = run(&m, &mf);
+        let (full, short) = run(&m, &mf, mode);
+        crate::resume::restored();
         if let Some(t) = TOOLS.get() {
             t.events.push("RESTARTED", &[full]);
         }
@@ -49,7 +59,7 @@ fn starting(m: &Manager, names: &[String], t: &ma_master::WorkerLayer) -> usize 
 }
 
 /// (the report with names, the same without the list of who came back)
-fn run(m: &Arc<Manager>, mf: &Manifest) -> (String, String) {
+fn run(m: &Arc<Manager>, mf: &Manifest, mode: Mode) -> (String, String) {
     let master = m.master.load(Ordering::SeqCst);
     let Some(tools) = TOOLS.get() else { return ("restarted".into(), "restarted".into()) };
     let w = &tools.workers;
@@ -137,16 +147,16 @@ fn run(m: &Arc<Manager>, mf: &Manifest) -> (String, String) {
         if snap.state != "alive" {
             continue;
         }
-        match w.continue_cut(&snap.name, key, CONTINUE) {
+        match w.continue_cut(&snap.name, key, if mode == Mode::Resume { CONTINUE_RESUME } else { CONTINUE }) {
             Continued::Sent => continued.push(snap.name.clone()),
             Continued::Skipped(_) => {}
             Continued::Failed(e) => not_continued.push(format!("{} ({})", snap.name, one_line(&e))),
         }
     }
-    (report(mf, &slots, &continued, &not_continued, true), report(mf, &slots, &continued, &not_continued, false))
+    (report(mode, mf, &slots, &continued, &not_continued, true), report(mode, mf, &slots, &continued, &not_continued, false))
 }
 
-fn report(mf: &Manifest, slots: &[Slot], continued: &[String], not_continued: &[String], names: bool) -> String {
+fn report(mode: Mode, mf: &Manifest, slots: &[Slot], continued: &[String], not_continued: &[String], names: bool) -> String {
     let total = slots.len();
     let ok: Vec<String> = slots
         .iter()
@@ -158,11 +168,19 @@ fn report(mf: &Manifest, slots: &[Slot], continued: &[String], not_continued: &[
         .collect();
     let bad: Vec<String> = slots.iter().filter_map(|s| if let Fate::Failed(why) = &s.fate { Some(format!("{} ({why})", s.name)) } else { None }).collect();
     let mut t = format!("restored {}/{}", ok.len(), total);
-    if names && !ok.is_empty() {
+    if mode == Mode::Resume {
+        // "resumed: master, workers: ana, bob": the master first, then the workers (a note like "(new session)" stays with its name)
+        let (master, workers): (Vec<&String>, Vec<&String>) = ok.iter().partition(|n| n.as_str() == "master" || n.starts_with("master ("));
+        let mut parts: Vec<String> = master.into_iter().cloned().collect();
+        if !workers.is_empty() {
+            parts.push(format!("workers: {}", workers.into_iter().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        t = format!("resumed: {}", if parts.is_empty() { "nothing".to_string() } else { parts.join(", ") });
+    } else if names && !ok.is_empty() {
         t.push_str(&format!(": {}", ok.join(", ")));
     }
     if mf.sid.is_none() {
-        t.push_str("; master: started at the home screen");
+        t.push_str(if mode == Mode::Resume { "; master: not resumed (it stays at the home screen)" } else { "; master: started at the home screen" });
     }
     if !bad.is_empty() {
         t.push_str(&format!("; not resumed: {}", bad.join(", ")));
@@ -222,14 +240,21 @@ mod tests {
             ..Default::default()
         };
         let slots = vec![slot("cy", Fate::Resumed(String::new())), slot("ana", Fate::Resumed("not confirmed".into())), slot("eve", Fate::Failed("No conversation found".into())), slot("master", Fate::Resumed(String::new()))];
-        let t = report(&mf, &slots, &["bob".into()], &[], true);
+        let t = report(Mode::Restart, &mf, &slots, &["bob".into()], &[], true);
         assert_eq!(
             t,
             "restored 3/4: cy, ana (not confirmed), master; not resumed: eve (No conversation found); master: your last turn was cut; cut turns continued: bob; \
              waiting for the user: cy (trust) (brief not delivered); held messages lost: cy; unsent text not kept: master, ana"
         );
-        let home = report(&Manifest::default(), &[slot("ana", Fate::Resumed(String::new()))], &[], &[], true);
-        assert_eq!(report(&Manifest::default(), &[slot("ana", Fate::Resumed(String::new()))], &[], &[], false), "restored 1/1; master: started at the home screen");
+        // a resume says it in one line: the master first, then the workers
+        assert_eq!(
+            report(Mode::Resume, &mf, &slots, &["bob".into()], &[], false),
+            "resumed: master, workers: cy, ana (not confirmed); not resumed: eve (No conversation found); master: your last turn was cut; cut turns continued: bob; \
+             waiting for the user: cy (trust) (brief not delivered); held messages lost: cy; unsent text not kept: master, ana"
+        );
+        assert_eq!(report(Mode::Resume, &Manifest::default(), &[slot("ana", Fate::Resumed(String::new()))], &[], &[], true), "resumed: workers: ana; master: not resumed (it stays at the home screen)");
+        let home = report(Mode::Restart, &Manifest::default(), &[slot("ana", Fate::Resumed(String::new()))], &[], &[], true);
+        assert_eq!(report(Mode::Restart, &Manifest::default(), &[slot("ana", Fate::Resumed(String::new()))], &[], &[], false), "restored 1/1; master: started at the home screen");
         assert_eq!(home, "restored 1/1: ana; master: started at the home screen");
     }
 }

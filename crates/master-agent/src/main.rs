@@ -2,6 +2,7 @@ mod commands;
 mod home;
 mod restart;
 mod restore;
+mod resume;
 mod update;
 
 use anyhow::{bail, Context, Result};
@@ -222,9 +223,12 @@ pub(crate) fn ui_prefs_file() -> PathBuf {
 /// The home screen's Quit: end the window (and every pane) through the control socket the pane was started with.
 fn home_cmd(out: PathBuf) -> Result<()> {
     let store = commands::Store::load(commands::config_path(&|k| std::env::var(k).ok()));
-    match home::run(store)? {
-        Some(line) => home::write_choice(&out, &line)?,
-        None => {
+    // saved work of this folder that no window has any more: offered as the first choice, never started by itself
+    let offer = resume::offer(&resume::state_dir(&resume::env_get), &resume::current_folder(), restart::now(), &store);
+    match home::run(store, offer, &mut resume_last_work)? {
+        home::Choice::Run(line) => home::write_choice(&out, &line, None)?,
+        home::Choice::Resume { line, sid } => home::write_choice(&out, &line, Some(&sid))?,
+        home::Choice::Quit => {
             let _ = std::fs::remove_file(&out);
             if std::env::var_os("MASTER_AGENT_SOCK").is_some() {
                 let _ = ctl_call(r#"{"op":"shutdown"}"#, None);
@@ -232,6 +236,17 @@ fn home_cmd(out: PathBuf) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The home screen's "Resume the last work": the window (it owns the workers and the saved state) brings the workers back and says what it did.
+fn resume_last_work() -> Result<home::Resumed, String> {
+    let reply = ctl_call(r#"{"op":"resume_last"}"#, None).map_err(|e| format!("the window did not answer: {e}"))?;
+    let v: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+    if v["ok"] != true {
+        return Err(v["error"].as_str().unwrap_or("the window refused").to_string());
+    }
+    let s = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    Ok(home::Resumed { sid: s("sid"), line: s("line"), workers: v["workers"].as_array().map(|w| w.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default() })
 }
 
 fn ctl(raw: String, sock: Option<PathBuf>) -> Result<()> {
@@ -325,9 +340,13 @@ while :; do
   if [ -n "$MASTER_AGENT_RESUME_LINE" ]; then
     # a restart: the command the old window ran (with --resume), once, without asking
     cmd=$MASTER_AGENT_RESUME_LINE; unset MASTER_AGENT_RESUME_LINE
+    # the choice file holds the plain command again: the next restart, and the saved state, read it from there
+    printf '%s\n' "${cmd% --resume *}" > "$3"
   elif "$2" home --out "$3"; then
     [ -s "$3" ] || exit 0
-    cmd=$(cat "$3")
+    # first line: the command; a second line (Resume the last work) is what is added to it: --resume <session>
+    cmd=$(sed 1q "$3"); more=$(sed -n 2p "$3")
+    [ -z "$more" ] || cmd="$cmd $more"
   else
     printf '\n  master-agent: the home screen did not start. Type the command to run, then Enter\n\n> '
     IFS= read -r cmd || { r=$?; [ "$r" -gt 128 ] && continue; exit 0; }
@@ -464,8 +483,11 @@ fn ui(cli: Cli) -> Result<()> {
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     update::start(&m, cli.no_auto_update);
+    if let Some(shim) = shim.clone() {
+        resume::start(&m, shim, restarted.as_ref());
+    }
     if let Some(mf) = restarted {
-        restore::after_boot(m.clone(), mf);
+        restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
     let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui });
     let ui_file = if matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
@@ -495,6 +517,7 @@ fn save_ui_state(m: &std::sync::Arc<Manager>) -> Option<PathBuf> {
 /// so the worker watchers stay quiet (no "pane ended" events for what we end). With `restart`, the manifest the next start needs is written
 /// before the panes end (their state is read from them); its path is returned.
 fn wind_down(m: &std::sync::Arc<Manager>, restart: bool, shim: Option<&std::path::Path>) -> Option<PathBuf> {
+    m.quitting(); // the saved state ("Resume the last work") is written while the panes still run
     m.shutdown.store(true, Ordering::SeqCst);
     let manifest = restart.then(|| {
         let workers = restart::TOOLS.get().map(|t| t.workers.snapshot_workers()).unwrap_or_default();
@@ -548,8 +571,11 @@ fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     m.ask_master.store(ask, Ordering::SeqCst);
     m.spawn_state_ticker();
     update::start(&m, no_update);
+    if let Some(shim) = shim.clone() {
+        resume::start(&m, shim, restarted.as_ref());
+    }
     if let Some(mf) = restarted {
-        restore::after_boot(m.clone(), mf);
+        restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
     while !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));

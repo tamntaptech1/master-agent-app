@@ -1,0 +1,24 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ◌ master  no claude Ns
+ ╭────────────────────────────────────────────────────────╮
+ │                                                        │
+ │                     master-agent  0.3.0                │
+ │                                                        │
+ │      ⡀⠤⠐⠂⠒⠐⠄   ⣀⠂   Start an agent in this folder.     │
+ │    ⡰⠊        ⢠⡌                                        │
+ │   ⡎  ⢠⣤⡀  ⢀⣤⡄       ▸ Resume the last work  saved 3 …  │
+ │  ⢸   ⢸⡏⠻⣄⣠⠟⢹⡇   ⡁     claude                        1  │
+ │  ⢸   ⢸⡇ ⠉⠋ ⢸⡇   ⡅     claude-standard  CLAUDE_CONFIG…  │
+ │   ⢇  ⠸⠇    ⠸⠇  ⡘      claude-sub  CLAUDE_CONFIG_DIR=…  │
+ │    ⠳⣄        ⡠⠎       New command…             ctrl+n  │
+ │      ⠑⠒⠤⠤⠤⠤⠒⠊         Run a one-off command…   ctrl+o  │
+ │                       Quit                     ctrl+q  │
+ │                                                        │
+ │                     ↑↓ select · enter run · r resume   │
+ │                                                        │
+ ╰────────────────────────────────────────────────────────╯
+
+[◌master]                            prefix: Ctrl-]  ? help

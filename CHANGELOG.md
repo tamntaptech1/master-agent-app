@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- Resume the last work after a crash, a power loss, a SIGKILL or a clean quit: while a window runs it keeps one private state file per master folder up to date (same format as the restart manifest: the master's session and saved start command, each worker's name, folder, session, account, claims and whether its turn was cut; no terminal text and nothing typed; written whole, fsynced, 0600; a one-off command is never kept). The next home screen in that folder, when no window has the work and it is at most 14 days old, shows "Resume the last work · saved 2 h ago" as its first row (never automatic): it runs the saved command with `--resume`, resumes every worker that was alive, at a dialog or dead (not stopped) under its own session id and continues each cut turn once. See docs/restart.
+- A new master session starts by calling `master_start`: when the master's `claude` starts (also one chosen on the home screen, whatever the saved command), and again after `/clear`, the window's SessionStart hook (added to that one claude with `--settings`, nothing is written to `~/.claude`) gives it a first message (SESSION, claude's `initialUserMessage`) that tells it to call `master_start` first; a claude that starts no turn from it (2.1.352 does not) is typed the same words once when its input box is idle and empty. Resume and compact keep their context and get none.
+- Clickable status bar: the tabs (in every layout), quit, restart, help and back respond to a click.
+
+### Changed
+- State dots are clean coloured glyphs on the bar's own background (no block), one shared mapping for the status bar, pane headers and cards. A working session spins and one that asks you blinks; contrast is at least 3:1 on light and dark bars. `NO_COLOR=1` turns the colour off and `MASTER_AGENT_REDUCE_MOTION=1` the motion.
+- Pop-ups have their own look: a reverse-video box with a rounded border and a bold title, cleared first.
+- Quiet events: the notes the master wrote itself are no event, and MEMORY, USER_MSG and a duplicate STOPPED or NEEDS_USER no longer start a turn (they ride with the next event or the master's next turn).
+
+### Fixed
+- A deliberate Quit reaches a slow window: the quit frame is the last frame of the attach stream and the daemon waits for it to be written before it exits.
+- Attaching in the middle of an escape sequence or a UTF-8 character no longer garbles the screen: the attach snapshot carries the unfinished end of the pane's output.
+- The restart box reads the pane state of the moment it opens.
+
 ## [0.1.0]
 
 First public release.
@@ -19,4 +36,5 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.3.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.3.0
 [0.1.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.1.0

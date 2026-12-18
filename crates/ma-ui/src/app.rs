@@ -4,7 +4,7 @@ use crate::copymode::{self, Copy};
 use crate::keys;
 use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
-use crate::{cards, clipboard, prefs, render};
+use crate::{cards, clipboard, dots, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ma_core::screen::{MouseMode, ScreenEvent};
@@ -12,7 +12,7 @@ use ma_core::{Manager, UiEvent};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::crossterm::{execute, terminal as cterm};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::HashMap;
 use std::io::Write;
@@ -75,6 +75,22 @@ struct Restore {
     since: Instant,
 }
 
+/// What a click on a status bar item does: the same as its key after the prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarAct {
+    /// a session's tab (1-9, Tab)
+    Focus(u32),
+    /// `z back`: leave the fullscreen pane (z)
+    Back,
+    Quit,
+    Restart,
+    Help,
+    /// the update chip (u)
+    Update,
+    /// the `[ grid ]` / `[ rail ]` chip (l)
+    Layout,
+}
+
 enum Drag {
     Divider,
     /// a press on the fullscreen button: the rest of that gesture (drag, release) belongs to nobody, the layout changed under the pointer
@@ -104,6 +120,8 @@ struct App {
     focus: u32,
     lopts: Opts,
     layout: Layout,
+    /// the frame of the animated state dots
+    clock: dots::Clock,
     mode: Mode,
     prefix_pending: bool,
     banner: Option<(String, Instant)>,
@@ -137,24 +155,22 @@ struct App {
     out: std::io::Stdout,
 }
 
-fn glyph(i: &Info) -> (char, Color) {
-    if i.dead {
-        return ('✗', Color::Red);
-    }
-    match i.ui.as_str() {
-        "busy" => ('●', Color::Yellow),
-        "idle" => ('○', Color::Green),
-        "trust" | "dialog" | "permission" | "held" => ('!', Color::Red),
-        _ => ('◌', Color::DarkGray),
-    }
+/// The state of a session's dot (glyph, colour and animation: dots.rs). `cards`: done (ended with status 0 or stopped on purpose) is a check
+/// mark; elsewhere every death stays a cross.
+fn dot_state(i: &Info, cards: bool) -> dots::State {
+    dots::State::of(&i.ui, i.dead, cards && (i.stopped || i.exit_status == Some(0)))
 }
 
-/// Cards only: done (ended with status 0 or stopped on purpose) is a check mark, other deaths stay a cross.
-fn card_glyph(i: &Info) -> (char, Color) {
-    if i.dead && (i.stopped || i.exit_status == Some(0)) {
-        return ('✓', Color::Green);
+fn bar_act_name(a: BarAct) -> String {
+    match a {
+        BarAct::Focus(id) => format!("focus:{id}"),
+        BarAct::Back => "back".into(),
+        BarAct::Quit => "quit".into(),
+        BarAct::Restart => "restart".into(),
+        BarAct::Help => "help".into(),
+        BarAct::Update => "update".into(),
+        BarAct::Layout => "layout".into(),
     }
-    glyph(i)
 }
 
 fn arrange_name(a: Arrange) -> &'static str {
@@ -204,6 +220,20 @@ impl App {
 
     fn workers(&self) -> Vec<u32> {
         self.m.panes().iter().map(|p| p.id).filter(|id| *id != self.master).collect()
+    }
+
+    fn anim(&self) -> dots::Anim {
+        dots::Anim { frame: self.clock.frame, motion: self.caps.motion, color: self.caps.color, depth: self.caps.depth }
+    }
+
+    fn dot(&self, i: &Info, cards: bool) -> dots::Dot {
+        dots::dot(dot_state(i, cards), self.anim())
+    }
+
+    /// A timer tick: true when the screen has to be drawn for the dots (one is animated and its frame changed).
+    fn tick_dots(&mut self, elapsed: Duration) -> bool {
+        let animated = dots::animated(self.all().iter().filter_map(|id| self.info.get(id)).map(|i| dot_state(i, true)), self.caps.motion);
+        self.clock.tick(elapsed, animated)
     }
 
     fn all(&self) -> Vec<u32> {
@@ -477,6 +507,7 @@ impl App {
             "hrules": self.layout.hrules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "chip": self.chip_rect().map(rect),
             "update_chip": self.update_chip().map(|(r, label)| serde_json::json!({"rect": rect(r), "label": label})),
+            "bar": self.bar_hits().into_iter().map(|(r, act)| serde_json::json!({"act": bar_act_name(act), "rect": rect(r)})).collect::<Vec<_>>(),
         });
         let now = Instant::now();
         for pr in self.layout.panes.clone() {
@@ -545,17 +576,19 @@ impl App {
             Mode::Transcript(o) => {
                 render::overlay_view(buf, body, o);
             }
-            Mode::Help => render::text_box(buf, body, "master-agent keys", HELP),
+            Mode::Help => {
+                render::popup(buf, body, "master-agent keys", HELP);
+            }
             Mode::Update => {
                 let l = self.update_lines();
-                render::text_box(buf, body, "update", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                render::popup(buf, body, "update", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             Mode::Quit => {
                 let n = self.workers().len();
                 let mut l = vec![format!("Ends the master and {n} worker(s) now.")];
                 l.extend(self.busy_line());
                 l.extend(["Worker sessions stay on disk: worker_start resume continues them.".into(), String::new(), "y  quit      any other key  stay".into()]);
-                render::text_box(buf, body, "quit?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                render::popup(buf, body, "quit?", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             Mode::Restart => {
                 let n = self.workers().len();
@@ -570,11 +603,11 @@ impl App {
                 }
                 l.push(String::new());
                 l.push(if busy.is_empty() { "y  restart   any other key  stay".into() } else { "y  restart   w  wait for the busy ones   any other key  stay".into() });
-                render::text_box(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             Mode::RestartWait(_) => {
                 let l = vec![format!("Waiting for {} to finish; nothing new is sent meanwhile.", self.busy_names().join(", ")), "The restart happens by itself at the first idle moment.".to_string(), String::new(), "Esc  cancel".into()];
-                render::text_box(buf, body, "restart waits", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                render::popup(buf, body, "restart waits", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             _ => {}
         }
@@ -618,9 +651,10 @@ impl App {
             let (spans, left, right) = self.tab_spans(r.width);
             for (t, x0, x1) in spans {
                 let i = self.info.get(&t).cloned().unwrap_or_default();
-                let (g, _) = glyph(&i);
                 let st = if t == self.focus { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
-                render::put(buf, r.x + x0, r.y, r.x + x1, &format!(" {g} {} ", i.name), st);
+                let mut x = render::put(buf, r.x + x0, r.y, r.x + x1, " ", st);
+                x = dots::put(buf, x, r.y, r.x + x1, st, &self.dot(&i, false));
+                render::put(buf, x, r.y, r.x + x1, &format!(" {} ", i.name), st);
             }
             if left {
                 render::put(buf, r.x, r.y, r.x + 1, "‹", base);
@@ -631,8 +665,7 @@ impl App {
             return;
         }
         let i = self.info.get(&id).cloned().unwrap_or_default();
-        let (g, _) = glyph(&i);
-        let mut t = format!(" {g} {}  {}", i.name, if i.dead { format!("ended (status {})", i.exit_status.unwrap_or(-1)) } else { format!("{} {}", i.ui, ago(i.since_ms)) });
+        let mut t = format!(" {}  {}", i.name, if i.dead { format!("ended (status {})", i.exit_status.unwrap_or(-1)) } else { format!("{} {}", i.ui, ago(i.since_ms)) });
         if let Some(off) = self.scroll.get(&id).filter(|o| **o > 0) {
             t.push_str(&format!("  [scroll +{off}]"));
         }
@@ -642,9 +675,102 @@ impl App {
             }
         }
         let btn = self.button_rect(r);
-        render::put(buf, r.x, r.y, btn.map_or(r.x + r.width, |b| b.x.saturating_sub(1)), &t, base);
+        let end = btn.map_or(r.x + r.width, |b| b.x.saturating_sub(1));
+        let x = render::put(buf, r.x, r.y, end, " ", base);
+        let x = dots::put(buf, x, r.y, end, base, &self.dot(&i, false));
+        render::put(buf, x, r.y, end, &t, base);
         if let Some(b) = btn {
             render::put(buf, b.x, b.y, b.x + b.width, button_label(self.lopts.zoom), base.add_modifier(Modifier::BOLD));
+        }
+    }
+
+    /// The right text of the status bar, in pieces: the ones that have an action are clickable (the same action as their key after the prefix).
+    fn bar_right(&self) -> Vec<(String, Option<BarAct>)> {
+        let plain = |s: &str| (s.to_string(), None);
+        if self.prefix_pending {
+            return vec![plain(" PREFIX: Tab pane · 1-9 · z fullscreen · [ copy · t log · c col · q quit · R restart · ? help ")];
+        }
+        if let Mode::Copy(c, _) = &self.mode {
+            return vec![match &c.typing {
+                Some((fwd, t)) => (format!(" {}{} ", if *fwd { "/" } else { "?" }, t), None),
+                None => plain(" COPY  j/k move · v/V select · y copy · / search · q quit "),
+            }];
+        }
+        let prefix = (format!(" prefix: {}  ", prefix_name(self.prefix)), None);
+        let help = ("? help".to_string(), Some(BarAct::Help));
+        if self.lopts.zoom {
+            vec![prefix, ("z back".to_string(), Some(BarAct::Back)), plain("  "), help, plain(" ")]
+        } else if self.layout.status.width >= 64 {
+            vec![prefix, ("q quit".to_string(), Some(BarAct::Quit)), plain("  "), ("R restart".to_string(), Some(BarAct::Restart)), plain("  "), help, plain(" ")]
+        } else {
+            vec![prefix, help, plain(" ")] // a narrow bar keeps its room for the panes
+        }
+    }
+
+    /// Where the status bar is cut: (x of the right text, end of the right text). The sessions are drawn left of the first, the chips sit right of the second.
+    fn bar_cuts(&self, right_w: u16) -> (u16, u16) {
+        let r = self.layout.status;
+        let end = (r.x + r.width).saturating_sub(self.chip_rect().map_or(0, |c| c.width) + self.update_chip().map_or(0, |(c, _)| c.width));
+        (r.x + end.saturating_sub(r.x).saturating_sub(right_w), end)
+    }
+
+    /// The sessions of the bar, left of the text (not while a banner has its place).
+    fn bar_tabs<'a>(&self, infos: &'a [Info]) -> Vec<dots::Tab<'a>> {
+        self.all()
+            .iter()
+            .zip(infos)
+            .map(|(id, i)| {
+                let extra = if i.dead { "(dead)".to_string() } else if matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held") { format!("({})", i.ui) } else { String::new() };
+                dots::Tab { name: &i.name, extra, state: dot_state(i, false), focused: *id == self.focus }
+            })
+            .collect()
+    }
+
+    fn bar_infos(&self) -> Vec<Info> {
+        self.all().iter().map(|id| self.info.get(id).cloned().unwrap_or_default()).collect()
+    }
+
+    /// Everything in the status bar that a click does something with, as drawn: each session's tab (when no banner covers them), the right text's
+    /// items, the update chip and the layout chip.
+    fn bar_hits(&self) -> Vec<(Rect, BarAct)> {
+        let r = self.layout.status;
+        if r.width == 0 || r.height == 0 {
+            return vec![];
+        }
+        let cell = |x0: u16, x1: u16, act| (x1 > x0).then_some((Rect { x: x0, width: x1 - x0, height: 1, ..r }, act));
+        let right = self.bar_right();
+        let rw: u16 = right.iter().map(|(s, _)| s.chars().count() as u16).sum();
+        let (left_max, end) = self.bar_cuts(rw);
+        let mut hits = vec![];
+        if self.banner.is_none() {
+            let infos = self.bar_infos();
+            let tabs = self.bar_tabs(&infos);
+            let ids = self.all();
+            hits.extend(dots::tab_spans(r.x, left_max, &tabs).into_iter().zip(ids).filter_map(|((x0, x1), id)| cell(x0, x1, BarAct::Focus(id))));
+        }
+        let mut x = left_max;
+        for (s, act) in &right {
+            let x1 = (x + s.chars().count() as u16).min(end);
+            if let Some(act) = act {
+                hits.extend(cell(x.min(end), x1, *act));
+            }
+            x = x1;
+        }
+        hits.extend(self.update_chip().map(|(c, _)| (c, BarAct::Update)));
+        hits.extend(self.chip_rect().map(|c| (c, BarAct::Layout)));
+        hits
+    }
+
+    /// A click on a bar item.
+    fn bar_click(&mut self, act: BarAct) {
+        match act {
+            BarAct::Focus(id) => self.focus_pane(id),
+            BarAct::Back => self.toggle_zoom(None),
+            BarAct::Quit => self.mode = Mode::Quit,
+            BarAct::Restart => self.mode = Mode::Restart,
+            BarAct::Help => self.mode = Mode::Help,
+            BarAct::Update => self.mode = Mode::Update,
+            BarAct::Layout => self.toggle_arrange(),
         }
     }
 
@@ -655,47 +781,22 @@ impl App {
         }
         let bar = Style::default().add_modifier(Modifier::REVERSED);
         render::fill(buf, r, bar);
-        let chip = self.chip_rect();
-        let uchip = self.update_chip();
-        let end = r.x + r.width - chip.map_or(0, |c| c.width) - uchip.as_ref().map_or(0, |(c, _)| c.width);
-        let mut x = r.x;
-        let right = if self.prefix_pending {
-            " PREFIX: Tab pane · 1-9 · z fullscreen · [ copy · t log · c col · q quit · R restart · ? help ".to_string()
-        } else if let Mode::Copy(c, _) = &self.mode {
-            match &c.typing {
-                Some((fwd, t)) => format!(" {}{} ", if *fwd { "/" } else { "?" }, t),
-                None => " COPY  j/k move · v/V select · y copy · / search · q quit ".to_string(),
-            }
-        } else if self.lopts.zoom {
-            format!(" prefix: {}  z back  ? help ", prefix_name(self.prefix))
-        } else {
-            if r.width >= 64 {
-                format!(" prefix: {}  q quit  R restart  ? help ", prefix_name(self.prefix))
-            } else {
-                format!(" prefix: {}  ? help ", prefix_name(self.prefix)) // a narrow bar keeps its room for the panes
-            }
-        };
-        let rw = right.chars().count() as u16;
-        let left_max = r.x + (end - r.x).saturating_sub(rw);
+        let right = self.bar_right();
+        let (left_max, end) = self.bar_cuts(right.iter().map(|(s, _)| s.chars().count() as u16).sum());
         if let Some((b, _)) = &self.banner {
-            render::put(buf, x, r.y, left_max, &format!(" {b}"), bar.add_modifier(Modifier::BOLD));
+            render::put(buf, r.x, r.y, left_max, &format!(" {b}"), bar.add_modifier(Modifier::BOLD));
         } else {
-            for id in self.all() {
-                let i = self.info.get(&id).cloned().unwrap_or_default();
-                let (g, col) = glyph(&i);
-                let extra = if i.dead { "(dead)".to_string() } else if matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held") { format!("({})", i.ui) } else { String::new() };
-                let focused = id == self.focus;
-                x = render::put(buf, x, r.y, left_max, if focused { "[" } else { " " }, bar);
-                x = render::put(buf, x, r.y, left_max, &g.to_string(), bar.fg(col).add_modifier(Modifier::BOLD));
-                x = render::put(buf, x, r.y, left_max, &format!("{}{extra}", i.name), if focused { bar.add_modifier(Modifier::BOLD) } else { bar });
-                x = render::put(buf, x, r.y, left_max, if focused { "]" } else { " " }, bar);
-            }
+            let infos = self.bar_infos();
+            dots::tabs(buf, r.x, r.y, left_max, bar, &self.bar_tabs(&infos), self.anim());
         }
-        render::put(buf, left_max, r.y, end, &right, bar);
-        if let Some((c, label)) = uchip {
+        let mut x = left_max;
+        for (s, _) in &right {
+            x = render::put(buf, x, r.y, end, s, bar);
+        }
+        if let Some((c, label)) = self.update_chip() {
             render::put(buf, c.x, c.y, c.x + c.width, &label, bar.add_modifier(Modifier::BOLD));
         }
-        if let Some(c) = chip {
+        if let Some(c) = self.chip_rect() {
             render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", arrange_name(self.lopts.arrange)), bar.add_modifier(Modifier::BOLD));
         }
     }
@@ -707,7 +808,6 @@ impl App {
             return;
         }
         let i = self.info.get(&id).cloned().unwrap_or_default();
-        let (g, col) = card_glyph(&i);
         let rv = if selected { Modifier::REVERSED } else { Modifier::empty() };
         let base = Style::default().add_modifier(rv);
         if selected {
@@ -717,7 +817,7 @@ impl App {
         let name = if id == self.focus || selected { base.add_modifier(Modifier::BOLD) } else { base };
         let state = if i.dead { "ended".to_string() } else { format!("{} {}", i.ui, ago(i.since_ms)) };
         let mut x = render::put(buf, r.x, r.y, end, " ", base);
-        x = render::put(buf, x, r.y, end, &g.to_string(), base.fg(col).add_modifier(Modifier::BOLD));
+        x = dots::put(buf, x, r.y, end, base, &self.dot(&i, true));
         x = render::put(buf, x, r.y, end, &format!(" {}", i.name), name);
         render::put(buf, x, r.y, end, &format!("  {state}"), dim);
         if r.height >= 2 {
@@ -747,7 +847,8 @@ impl App {
     /// The tab bar of a narrow window: (pane, x0, x1) of the tabs shown, windowed around the focus, and whether tabs are cut left / right.
     fn tab_spans(&self, width: u16) -> (Vec<(u32, u16, u16)>, bool, bool) {
         let tabs = self.all();
-        let w: Vec<u16> = tabs.iter().map(|t| format!(" {} {} ", glyph(&self.info.get(t).cloned().unwrap_or_default()).0, self.info.get(t).map_or("", |i| i.name.as_str())).chars().count() as u16).collect();
+        // every dot frame is one cell wide: "○" stands for any
+        let w: Vec<u16> = tabs.iter().map(|t| format!(" ○ {} ", self.info.get(t).map_or("", |i| i.name.as_str())).chars().count() as u16).collect();
         let fi = tabs.iter().position(|t| *t == self.focus).unwrap_or(0);
         let mut s = 0;
         if w.iter().sum::<u16>() > width {
@@ -1045,12 +1146,11 @@ impl App {
         }
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
             let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
-            if self.update_chip().map_or(false, |(r, _)| at(r)) {
-                self.mode = Mode::Update;
-                return;
-            }
-            if self.chip_rect().map_or(false, at) {
-                self.toggle_arrange();
+            // the status bar: an item acts, the rest of the bar does nothing, and none of it reaches a pane
+            if at(self.layout.status) {
+                if let Some((_, act)) = self.bar_hits().into_iter().find(|(r, _)| at(*r)) {
+                    self.bar_click(act);
+                }
                 return;
             }
             // a card: that worker takes a pane (C) or the large pane (B)
@@ -1309,6 +1409,7 @@ const HELP: &[&str] = &[
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
     "       click [ full ] in a pane header = fullscreen ([ back ] = restore)",
+    "       click a session in the status bar = focus it; its q / R / ? / z items = those keys",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
     "other keys go to the focused pane unchanged.",
     "Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.",
@@ -1459,6 +1560,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         focus: opts.master,
         lopts: Opts { master_pct: opts.col_pct, arrange: prefs::load(opts.arrange_file.as_deref()), ..Opts::default() },
         layout: Layout::default(),
+        clock: dots::Clock::default(),
         mode: Mode::Normal,
         prefix_pending: false,
         banner: None,
@@ -1527,6 +1629,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             }
             app.apply_restore();
             app.tick_restart_wait();
+            dirty |= app.tick_dots(started.elapsed());
             // headers and the status bar show state and age: keep them fresh (faster while a pane is not settled)
             let settled = app.info.values().all(|i| i.ui == "idle" || i.ui == "no claude" || i.dead);
             if !app.pending.is_empty() || app.info_at.elapsed() > Duration::from_millis(if settled { 1000 } else { 250 }) {
@@ -1575,6 +1678,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         };
     }
     // quit: no pane-ended events for what we end now; every pane gets SIGTERM at once (claude exits cleanly), then the process ends
+    m.quitting(); // what is running is written down first (the "Resume the last work" state)
     m.shutdown.store(true, Ordering::SeqCst);
     let handles: Vec<_> = m.panes().into_iter().map(|p| std::thread::spawn(move || p.kill(true))).collect();
     for h in handles {

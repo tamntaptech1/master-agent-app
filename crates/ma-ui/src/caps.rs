@@ -15,6 +15,10 @@ pub struct Caps {
     pub paste: bool,
     pub osc52: bool,
     pub ssh: bool,
+    /// colour on the state dots (false: NO_COLOR is set)
+    pub color: bool,
+    /// the state dots move (false: MASTER_AGENT_REDUCE_MOTION is set, or the profile says "reduce-motion")
+    pub motion: bool,
     pub tmux: bool,
     pub profile: String,
 }
@@ -42,6 +46,8 @@ pub fn detect(get: &dyn Fn(&str) -> Option<String>) -> Result<Caps, String> {
         mouse: true,
         paste: true,
         osc52: prog != "Apple_Terminal",
+        color: !get("NO_COLOR").is_some_and(|v| !v.is_empty()),
+        motion: !get("MASTER_AGENT_REDUCE_MOTION").is_some_and(|v| !v.is_empty() && v != "0"),
         ssh: get("SSH_CONNECTION").map_or(false, |v| !v.is_empty()),
         tmux: get("TMUX").map_or(false, |v| !v.is_empty()) || term.starts_with("screen") || term.starts_with("tmux"),
         profile: "auto".into(),
@@ -56,6 +62,7 @@ pub fn detect(get: &dyn Fn(&str) -> Option<String>) -> Result<Caps, String> {
                 "no-mouse" => c.mouse = false,
                 "no-paste" => c.paste = false,
                 "no-osc52" => c.osc52 = false,
+                "reduce-motion" => c.motion = false,
                 _ => {}
             }
         }
@@ -80,7 +87,7 @@ pub fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
     16 + 36 * cube(r) + 6 * cube(g) + cube(b)
 }
 
-fn idx_to_rgb(i: u8) -> (u8, u8, u8) {
+pub(crate) fn idx_to_rgb(i: u8) -> (u8, u8, u8) {
     match i {
         0..=15 => [(0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0), (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229),
                    (127, 127, 127), (255, 0, 0), (0, 255, 0), (255, 255, 0), (92, 92, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255)][i as usize],
@@ -155,6 +162,19 @@ mod tests {
         assert!(tmux.tmux);
         let forced = detect(&env(&[("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("LANG", "en_US.UTF-8"), ("MASTER_AGENT_PROFILE", "16color,no-mouse")])).unwrap();
         assert_eq!((forced.depth, forced.mouse), (Depth::C16, false));
+    }
+
+    #[test]
+    fn no_color_and_reduced_motion_are_read_from_the_environment() {
+        let base = [("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")];
+        let with = |extra: &[(&str, &str)]| detect(&env(&[&base[..], extra].concat())).unwrap();
+        let plain = with(&[]);
+        assert!(plain.color && plain.motion);
+        assert!(!with(&[("NO_COLOR", "1")]).color);
+        assert!(with(&[("NO_COLOR", "")]).color, "an empty NO_COLOR does not count");
+        assert!(!with(&[("MASTER_AGENT_REDUCE_MOTION", "1")]).motion);
+        assert!(with(&[("MASTER_AGENT_REDUCE_MOTION", "0")]).motion);
+        assert!(!with(&[("MASTER_AGENT_PROFILE", "reduce-motion")]).motion);
     }
 
     #[test]

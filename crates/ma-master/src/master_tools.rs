@@ -16,6 +16,8 @@ pub const TOOLS: &[&str] = &["master_start", "master_status", "memory", "items"]
 /// What master_status says about the events lane (lane D plugs in here: how many events wait for the master).
 pub trait PendingEvents: Send + Sync {
     fn pending(&self) -> usize;
+    /// The master changed notes.md with `memory edit` (`before`: the file as it was): that is not news to it.
+    fn notes_edited(&self, _before: &str) {}
 }
 
 pub struct MasterLayer {
@@ -238,7 +240,12 @@ impl MasterLayer {
             "add" => {
                 let Some(text) = sarg(a, "text") else { return fail("memory add needs text: the note to record (start it with decision:, fact: or rule:; default fact)") };
                 let (kind, text) = kind_prefix(text, &ma_notes::memory::KINDS, "fact");
-                done(notes.memory_add(&me, &kind, text))
+                let before = std::fs::read_to_string(&path).unwrap_or_default();
+                let out = done(notes.memory_add(&me, &kind, text));
+                if let (false, Some(e)) = (out.is_error, &self.events) {
+                    e.notes_edited(&before); // the first note also makes the file (its template lines are not news either)
+                }
+                out
             }
             "read" => match std::fs::read_to_string(&path) {
                 Ok(t) => ToolOut::ok(format!("NOTES\t{}\t{} lines\n{}", path.display(), t.lines().count(), t.trim_end_matches('\n'))),
@@ -260,8 +267,10 @@ impl MasterLayer {
             Ok(l) => l,
             Err(e) => return ToolOut::err(e.lines().join("\n")),
         };
+        let mut before = None;
         let result = (|| -> Result<(), String> {
             let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            before = Some(text.clone());
             match text.matches(old).count() {
                 0 => return Err("old is not in notes.md: read it again".into()),
                 1 => {}
@@ -275,6 +284,9 @@ impl MasterLayer {
         let unlock = notes.memory_unlock(me, result.is_ok().then_some(changed.as_str()));
         if let Err(msg) = result {
             return fail(msg);
+        }
+        if let (Some(e), Some(b)) = (&self.events, &before) {
+            e.notes_edited(b);
         }
         lines.clear();
         lines.push(format!("EDITED\t{}", path.display()));

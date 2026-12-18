@@ -87,6 +87,20 @@ fn the_daemons_real_layers_deliver_worker_events_questions_and_answer_events_and
     call(&mctx, "master_start", json!({"title": "web"}));
     call(&mctx, "worker_start", json!({"name": "api", "cwd": repo, "brief": "do it"}));
     let envelopes = || texts(&root.join("master.log")).into_iter().filter(|t| t.starts_with(HEADER)).collect::<Vec<_>>();
+    // a new session is told to call master_start through its SessionStart hook (claude's initialUserMessage), never typed: at startup and
+    // after /clear, not on resume or compact, and only for the master's pane
+    let first = |ctx: &CallCtx, source: &str| router.on_hook(ctx, "SessionStart", &json!({"source": source})).and_then(|r| r.stdout);
+    let said = first(&mctx, "startup").expect("a fresh master session gets a reply");
+    let said: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(said["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let msg = said["hookSpecificOutput"]["initialUserMessage"].as_str().unwrap();
+    assert!(msg.starts_with(HEADER) && msg.contains("SESSION\tstartup") && msg.contains("do SESSION:") && msg.contains("master_start"), "{msg}");
+    assert!(first(&mctx, "clear").unwrap().contains("SESSION\\tclear"), "/clear starts a session without a focus");
+    assert!(first(&mctx, "resume").is_none() && first(&mctx, "compact").is_none(), "a session that keeps its context is not told to start");
+    let wctx0 = CallCtx { role: Role::Worker, pane: master + 1 };
+    assert!(first(&wctx0, "startup").is_none(), "a worker's hook has no reply");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(envelopes().iter().all(|t| !t.contains("SESSION")), "nothing was typed into the pane: {:?}", envelopes());
     until("the worker's stop reached the master", || envelopes().iter().any(|t| t.contains("STOPPED\tapi\t")));
     // the real ask_master: files first, then the event
     let meta: Value = serde_json::from_str(&std::fs::read_to_string(repo.join(".claude/session-bridge-notes/workers/api/meta.json")).unwrap()).unwrap();

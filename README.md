@@ -86,7 +86,7 @@ Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 
-Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. Under 100 columns the window becomes a tab bar.
+Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. Under 100 columns the window becomes a tab bar. In the status bar a click on a session's tab focuses it, and `q quit`, `R restart`, `? help` and (fullscreen) `z back` do what their keys do.
 
 ## How it works
 

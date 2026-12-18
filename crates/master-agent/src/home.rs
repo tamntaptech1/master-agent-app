@@ -3,6 +3,7 @@
 //! runs what it chose): it writes the chosen command line to the file and exits 0, or asks the window to quit. Default and indexed
 //! colours only (dim, bold, reverse), so the user's palette applies.
 use crate::commands::{Entry, Store};
+use crate::resume::{age_text, Offer};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -32,6 +33,8 @@ const TAGLINE: &str = "Start an agent in this folder.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Item {
+    /// "Resume the last work" (only when there is saved work to resume)
+    Resume,
     Saved(usize),
     New,
     OneOff,
@@ -42,7 +45,26 @@ enum Item {
 pub enum Outcome {
     Stay,
     Run(String),
+    Resume,
     Quit,
+}
+
+/// What the home screen ends with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// run this command line
+    Run(String),
+    /// run this command line with `--resume <sid>` (the window brought the workers back already)
+    Resume { line: String, sid: String },
+    Quit,
+}
+
+/// What the window answered to "resume the last work".
+#[derive(Debug, PartialEq, Eq)]
+pub struct Resumed {
+    pub sid: Option<String>,
+    pub line: Option<String>,
+    pub workers: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,6 +169,7 @@ enum Mode {
 
 pub struct Home {
     pub store: Store,
+    offer: Option<Offer>,
     sel: usize,
     mode: Mode,
     /// first menu row shown (the menu scrolls when the pane is short)
@@ -193,14 +216,25 @@ fn clip(r: Rect, area: Rect) -> Rect {
 }
 
 impl Home {
+    #[cfg(test)]
     pub fn new(store: Store) -> Home {
-        let sel = store.preselect();
+        Home::with_offer(store, None)
+    }
+
+    /// With saved work to resume, the first row is "Resume the last work" and it is the selected one.
+    pub fn with_offer(store: Store, offer: Option<Offer>) -> Home {
+        let sel = if offer.is_some() { 0 } else { store.preselect() };
         let msg = store.notice.clone().map(|n| (n, true));
-        Home { store, sel, mode: Mode::Menu, top: 0, hits: vec![], msg }
+        Home { store, offer, sel, mode: Mode::Menu, top: 0, hits: vec![], msg }
+    }
+
+    /// rows in front of the saved commands
+    fn lead(&self) -> usize {
+        self.offer.is_some() as usize
     }
 
     fn items(&self) -> Vec<Item> {
-        (0..self.store.entries.len()).map(Item::Saved).chain([Item::New, Item::OneOff, Item::Quit]).collect()
+        self.offer.iter().map(|_| Item::Resume).chain((0..self.store.entries.len()).map(Item::Saved)).chain([Item::New, Item::OneOff, Item::Quit]).collect()
     }
 
     fn selected(&self) -> Item {
@@ -216,6 +250,7 @@ impl Home {
 
     fn activate(&mut self, it: Item) -> Outcome {
         match it {
+            Item::Resume => Outcome::Resume,
             Item::Saved(i) => {
                 let line = self.store.entries[i].line.clone();
                 self.store.used(i);
@@ -256,7 +291,7 @@ impl Home {
                         f.error = Some(e);
                     }
                     Ok((name, line)) => {
-                        self.sel = self.store.upsert(editing, name.clone(), line);
+                        self.sel = self.lead() + self.store.upsert(editing, name.clone(), line);
                         self.mode = Mode::Menu;
                         self.msg = None;
                         self.sync_msg();
@@ -311,9 +346,13 @@ impl Home {
                     KeyCode::Char(d @ '1'..='9') if !ctrl => {
                         let i = d as usize - '1' as usize;
                         if i < self.store.entries.len() {
-                            self.sel = i;
+                            self.sel = self.lead() + i;
                             return self.activate(Item::Saved(i));
                         }
+                    }
+                    KeyCode::Char('r') if !ctrl && self.offer.is_some() => {
+                        self.sel = 0;
+                        return self.activate(Item::Resume);
                     }
                     KeyCode::Char('n') if ctrl => return self.activate(Item::New),
                     KeyCode::Char('o') if ctrl => return self.activate(Item::OneOff),
@@ -370,6 +409,10 @@ impl Home {
 
     fn row(&self, it: Item, selected: bool, w: usize) -> Line<'static> {
         let (name, cmd, hints): (String, Option<String>, Vec<String>) = match it {
+            Item::Resume => {
+                let o = self.offer.as_ref();
+                ("Resume the last work".into(), o.map(|o| format!("saved {} · {}", age_text(o.age_s), o.what())), vec!["r".into()])
+            }
             Item::Saved(i) => {
                 let e = &self.store.entries[i];
                 let hints = if selected {
@@ -530,6 +573,9 @@ impl Home {
                 if hint_row {
                     // most important first; the lowest-priority items go first on a narrow pane
                     let mut items = vec!["↑↓ select", "enter run"];
+                    if self.offer.is_some() {
+                        items.push("r resume");
+                    }
                     if !self.store.entries.is_empty() {
                         items.extend(["ctrl+e edit", "ctrl+d delete"]);
                     }
@@ -578,10 +624,11 @@ impl Drop for Guard {
     }
 }
 
-/// Run the home screen on the terminal this process has. Ok(Some(line)) = run it; Ok(None) = quit.
-pub fn run(store: Store) -> anyhow::Result<Option<String>> {
+/// Run the home screen on the terminal this process has: the line to run (with --resume when the last work was resumed), or quit. `resume` asks the
+/// window to resume the saved work; with no master command to start the home screen stays, without the row.
+pub fn run(store: Store, offer: Option<Offer>, resume: &mut dyn FnMut() -> Result<Resumed, String>) -> anyhow::Result<Choice> {
     use ratatui::backend::CrosstermBackend;
-    let mut home = Home::new(store);
+    let mut home = Home::with_offer(store, offer);
     let guard = Guard::new()?;
     let mut term = ratatui::Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let out = loop {
@@ -616,8 +663,17 @@ pub fn run(store: Store) -> anyhow::Result<Option<String>> {
         }
         match oc {
             Outcome::Stay => {}
-            Outcome::Run(l) => break Some(l),
-            Outcome::Quit => break None,
+            Outcome::Run(l) => break Choice::Run(l),
+            Outcome::Quit => break Choice::Quit,
+            Outcome::Resume => {
+                home.offer = None;
+                home.sel = home.store.preselect();
+                match resume() {
+                    Ok(Resumed { sid: Some(sid), line: Some(line), .. }) => break Choice::Resume { line, sid },
+                    Ok(r) => home.msg = Some((format!("resumed workers: {} · master: one-off, not kept", r.workers.join(", ")), true)),
+                    Err(e) => home.msg = Some((format!("cannot resume: {e}"), true)),
+                }
+            }
         }
     };
     drop(term);
@@ -625,8 +681,12 @@ pub fn run(store: Store) -> anyhow::Result<Option<String>> {
     Ok(out)
 }
 
-pub fn write_choice(out: &Path, line: &str) -> std::io::Result<()> {
-    std::fs::write(out, format!("{line}\n"))
+/// The command on the first line; a resumed master adds `--resume <sid>` on a second one (the prompt script runs both, the saved state reads the first).
+pub fn write_choice(out: &Path, line: &str, resume: Option<&str>) -> std::io::Result<()> {
+    match resume {
+        Some(sid) => std::fs::write(out, format!("{line}\n--resume {sid}\n")),
+        None => std::fs::write(out, format!("{line}\n")),
+    }
 }
 
 #[cfg(test)]
