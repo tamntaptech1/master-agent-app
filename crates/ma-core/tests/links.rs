@@ -100,14 +100,17 @@ fn a_plain_url_stops_before_punctuation_quotes_and_box_borders_but_keeps_its_own
 }
 
 #[test]
-fn only_web_links_open_whatever_the_child_prints() {
-    let mut s = Vt100Screen::new(6, 60, 0);
-    s.process(b"\x1b]8;;file:///etc/passwd\x07local file\x1b]8;;\x07\r\n\x1b]8;;javascript:alert(1)\x07script\x1b]8;;\x07\r\nfile:///Applications/Calculator.app\r\n\x1b]8;;https://ok.example/a b\x07spaced\x1b]8;;\x07\r\nssh://host/x ftp://host/y");
+fn only_web_and_file_links_are_offered_to_a_click_whatever_the_child_prints() {
+    let mut s = Vt100Screen::new(8, 60, 0);
+    s.process(b"\x1b]8;;javascript:alert(1)\x07script\x1b]8;;\x07\r\nfile:///Applications/Calculator.app\r\n\x1b]8;;https://ok.example/a b\x07spaced\x1b]8;;\x07\r\nssh://host/x ftp://host/y\r\n\x1b]8;;data:text/html,x\x07data link\x1b]8;;\x07\r\n\x1b]8;;file:///etc/passwd\x07local file\x1b]8;;\x07");
     for row in 0..5 {
         for col in 0..30 {
             assert_eq!(s.link_at(row, col), None, "({row},{col}): {:?}", s.rows());
         }
     }
+    // a file: link of the child is offered (the window opens a folder and refuses the rest, saying why); plain file: text is not a link
+    assert_eq!(s.link_at(5, 3).as_deref(), Some("file:///etc/passwd"));
+    assert_eq!(s.link_at(5, 11), None);
 }
 
 fn run(row: u16, col: u16, cols: u16, uri: &str, group: &str) -> LinkRun {
@@ -125,7 +128,7 @@ fn link_runs_say_where_every_link_is_and_which_runs_are_one_link() {
         [run(0, 5, 8, "https://example.com/docs", "the docs"), run(0, 30, 4, "file://host/Users/q/proj", "proj")],
         "any scheme is passed on, the same words elsewhere are not a link, and a link without an id is grouped by its text"
     );
-    assert_eq!(s.link_at(0, 30), None, "a click still opens web links only");
+    assert_eq!(s.link_at(0, 30).as_deref(), Some("file://host/Users/q/proj"), "a click is offered a file: link too (the window decides what it opens)");
     assert!(Vt100Screen::new(3, 10, 0).link_runs().is_empty());
 }
 
@@ -162,4 +165,16 @@ fn a_target_has_its_control_characters_removed_and_is_capped() {
     assert_eq!(clean_uri("\x1b\x07", 100), None, "nothing left");
     assert_eq!(clean_uri("https://e.com/long", 10), None, "over the cap");
     assert_eq!(clean_uri("https://e.com", 13).as_deref(), Some("https://e.com"));
+}
+
+/// The bytes claude 2.1.353 writes for the folder name of a status line (captured from the real one: .local/qa-evidence/osc8-passthrough/
+/// claude-2.1.353-folder-link.txt): a file: target with an empty host, an id, BEL as the terminator.
+#[test]
+fn the_folder_link_claude_2_1_353_prints_is_offered_to_a_click_and_passed_on() {
+    let mut s = Vt100Screen::new(5, 80, 0);
+    s.process(b"  \x1b[1m\xe2\x9e\x9c  \x1b]8;id=qts44s;file:///Volumes/T7/Projects/master-agent-public\x07master-agent-public\x1b]8;;\x07  \x1b[35m\xe2\x8e\x87 main");
+    let uri = "file:///Volumes/T7/Projects/master-agent-public";
+    assert_eq!(s.link_at(0, 8).as_deref(), Some(uri));
+    assert_eq!(s.link_runs(), [run(0, 5, 19, uri, "qts44s")]);
+    assert_eq!(s.link_at(0, 30), None, "not from the text after it");
 }

@@ -589,6 +589,30 @@ fn ui_a_click_on_a_link_in_a_pane_opens_its_target_in_the_browser() {
     assert!(o.exited(0).is_none());
 }
 
+/// Pass: a click on a file: link opens it in the file manager only when it is a folder of this machine; a file is refused and the status bar says why.
+#[test]
+fn ui_a_click_on_a_folder_link_opens_the_folder_and_a_file_link_is_refused() {
+    let (bin, path) = fake_browser("links-file");
+    let mut o = Outer::launch("links-file", 160, 40, &[("FAKE_LINKS", "1"), ("PATH", &path)]);
+    o.wait_for("the folder");
+    o.settle();
+    let (x, y) = at_text(&o, "the folder");
+    click(&mut o, x as u64 + 3, y as u64);
+    let opened = wait_opened(&bin, 1);
+    assert!(opened[0].starts_with('/') && opened[0].ends_with("-links-file"), "the folder the window runs in, as a path: {opened:?}");
+    o.wait_for("opened file://");
+    let (x, y) = at_text(&o, "file link");
+    click(&mut o, x as u64 + 3, y as u64);
+    o.wait_for("not opened file:///etc/hosts: it is a file, not a folder");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(opened_len(&bin), 1, "a file is never handed to the system: {:?}", opened_len(&bin));
+    assert!(o.exited(0).is_none());
+}
+
+fn opened_len(dir: &Path) -> usize {
+    opened(dir).len()
+}
+
 /// Pass: a program that reads the mouse (claude asks for every event) keeps its clicks: a plain click on a link goes to it and opens nothing;
 /// a Shift-click (the terminal's usual "not for the program") opens the link and sends nothing.
 #[test]

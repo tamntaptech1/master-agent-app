@@ -16,6 +16,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 - Dashboard: the board is no longer drawn beside the home screen; it shows once a claude runs in the master pane and goes again when that claude exits and the home screen returns.
 - The first message of a new master session names the full tool (`mcp__master__master_start`, and `tools.mcp__master__master_start` from a REPL script) and says once that every master tool is `mcp__master__<name>`, so a claude that reaches its tools from a script no longer fails on `tools.master_start`; the instructions say the same.
+- A click (a Shift-click when the program in the pane reads the mouse) on a `file:` link opens it in the file manager when it points at a folder of this machine, such as the folder name in claude's status line (`file:///path`, no host, as claude 2.1.353 prints it): `open <folder>` on macOS, `xdg-open` elsewhere. The path is percent-decoded and must be absolute with no `..`; a link to a file, a script, a symlink to a file, an application or other bundle (`Foo.app`, `.pkg`, `.prefPane`, ...), a folder on another machine, or a missing path is refused, and the status bar says why (`not opened file:///etc/hosts: it is a file, not a folder`). Web links open as before; `javascript:`, `data:` and the rest stay refused.
 
 ## [0.5.1] - 2026-12-19
 

@@ -73,7 +73,8 @@ pub trait Screen: Send {
     /// the visible rows as plain text, trailing spaces trimmed (like tmux capture-pane -p)
     fn rows(&self) -> Vec<String>;
     fn cell(&self, row: u16, col: u16) -> Option<CellView>;
-    /// the web link (http or https) under a cell: the target of an OSC 8 link the child printed over that text, else a plain URL in the text
+    /// the link under a cell that a click may try to open: the target of an OSC 8 link the child printed over that text (a web link, or a `file:`
+    /// one: the window decides whether that is a folder it opens), else a plain http(s) URL in the text
     fn link_at(&self, row: u16, col: u16) -> Option<String>;
     /// every OSC 8 link of the child that is on the screen now (scrolled back or not), one run per row: what the outer terminal is told so
     /// that its own link handling works on it. Empty when the child printed none.
@@ -166,6 +167,11 @@ impl Cb {
             self.links.remove(0);
         }
     }
+}
+
+/// A `file:` target, for the window to resolve (it opens a folder, nothing else): no control characters, not absurdly long.
+pub fn is_file_link(url: &str) -> bool {
+    url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) && url.len() <= 4096 && !url.chars().any(|c| c.is_control())
 }
 
 /// A target a click may open: http or https, no spaces or control characters.
@@ -312,7 +318,7 @@ impl Screen for Vt100Screen {
         }
         let (g, l) = at?;
         let cb = self.p.callbacks();
-        if let Some(l) = cb.links.iter().rev().filter(|l| is_web(&l.uri)).find(|l| glued.match_indices(l.label.as_str()).any(|(i, _)| i <= g && g < i + l.label.len())) {
+        if let Some(l) = cb.links.iter().rev().filter(|l| is_web(&l.uri) || is_file_link(&l.uri)).find(|l| glued.match_indices(l.label.as_str()).any(|(i, _)| i <= g && g < i + l.label.len())) {
             return Some(l.uri.clone());
         }
         url_at(&lines, l)
