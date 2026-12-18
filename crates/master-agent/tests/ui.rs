@@ -2440,7 +2440,7 @@ fn ui_prefix_R_shows_the_restart_box_and_any_other_key_stays() {
     o.wait_for("restart?");
     o.settle();
     let t = o.text();
-    assert!(t.contains("Ends every pane, then starts master-agent again here.") && t.contains("The master resumes its session; 1 worker(s) resume."), "{t}");
+    assert!(t.contains("the panes go on in a daemon") && t.contains("e  restart everything: ends every pane; the master + 1 worker(s) resume."), "{t}");
     insta::assert_snapshot!("restart_box_100x30", snap(&o));
     o.send(b"x");
     o.wait("the box closed", |t| !t.contains("restart?"));
@@ -2460,7 +2460,7 @@ fn ui_restart_re_execs_in_place_and_resumes_the_master_session() {
     o.send(PREFIX);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
     until("the master started a second time", 30, || argv_starts(&o).len() >= 2);
     let second = argv_starts(&o)[1].clone();
     let i = second.iter().position(|a| a == "--resume").unwrap_or_else(|| panic!("no --resume in {second:?}"));
@@ -2502,7 +2502,7 @@ fn ui_restart_from_a_home_screen_choice_runs_the_same_saved_command_with_resume(
     o.send(PREFIX);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
     until("the saved command ran a second time", 30, || fx.runs().len() >= 2);
     let runs = fx.runs();
     assert!(runs[1].starts_with(&format!("-ic claude --resume {sid1} | ")), "{runs:?}");
@@ -2531,7 +2531,7 @@ fn ui_restart_aborts_when_the_new_binary_does_not_start() {
     o.send(PREFIX);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
     o.wait_for("restart aborted");
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(pane_pids(&mut c), before, "every pane is still the same process");
@@ -2544,24 +2544,26 @@ fn ui_restart_aborts_when_the_new_binary_does_not_start() {
     assert!(r["error"].as_str().unwrap().contains("restart aborted"), "{r}");
 }
 
-/// Pass: standalone keeps today's restart exactly: the box is the old one (y restarts everything, no e), and restart_window is refused
-/// ("needs attach mode") without touching a pane.
+/// Pass: the standalone box names what y keeps and what e ends; ctl restart_window is the box's y (the panes are handed to a daemon), ctl restart
+/// is e (everything ends and resumes) and is unchanged.
 #[test]
-fn ui_standalone_restart_box_is_unchanged_and_restart_window_is_refused() {
+fn ui_standalone_restart_box_names_y_and_e_and_ctl_restart_window_is_the_handoff() {
     let mut o = restartable("rwinref", 120, 30, &[]);
+    let _left = Leftovers(PathBuf::from(format!("/tmp/ma-ui-{}-rwinref", std::process::id())), vec![]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let (before, win) = (pane_pids(&mut c), o.child.process_id());
     o.send(PREFIX);
     o.send(b"R");
     let t = o.wait_for("restart?");
-    assert!(t.contains("Ends every pane, then starts master-agent again here.") && !t.contains("restart everything") && !t.contains("keep running"), "{t}");
+    assert!(t.contains("the panes go on in a daemon") && t.contains("e  restart everything") && t.contains("y  window only, panes keep running"), "{t}");
     o.send(b"x");
-    let r = c.call(json!({"op": "layout", "action": "restart_window"}));
-    assert_eq!(r["ok"], false, "{r}");
-    assert!(r["error"].as_str().unwrap().contains("attach"), "{r}");
     assert_eq!(pane_pids(&mut c), before);
-    assert!(o.exited(0).is_none() && o.child.process_id() == win);
+    let r = c.call(json!({"op": "layout", "action": "restart_window"}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait_for("handed to a daemon");
+    assert_eq!(pane_pids(&mut o.ctl()), before, "the master kept its pid");
+    assert!(o.child.process_id() == win);
 }
 
 #[test]
@@ -2624,7 +2626,7 @@ fn ui_restart_resumes_the_workers_and_leaves_no_stale_events() {
     o.send(PREFIX);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
     o.wait_for("restored 2/2");
     // (the fake claude logs its argv a moment after its pane exists)
     let resumed = |starts: &[Vec<String>], sid: &str| starts.iter().any(|a| a.iter().position(|x| x == "--resume").map_or(false, |i| a[i + 1] == sid));
@@ -2698,7 +2700,7 @@ fn real_claude_master_remembers_across_a_restart() {
     o.send(PREFIX);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
     o.wait_for("restarted: master resumed");
     let mut c2 = o.ctl();
     wait_idle(&mut o, &mut c2);
@@ -4341,7 +4343,7 @@ fn restart_now(o: &mut Outer) {
     o.send(PREFIX);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
 }
 
 fn resume_ids(starts: &[Vec<String>]) -> Vec<String> {
@@ -4648,7 +4650,7 @@ fn ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it() {
     o.send(b"R");
     let t = o.wait_for("restart?");
     assert!(t.contains("Unsent text in: ana. It is NOT kept: send or clear it first."), "{t}");
-    o.send(b"y");
+    o.send(b"e");
     o.wait_for("restored 2/2");
     // ana is named (a master mid-redraw at that instant may be listed too: the draft the test types is ana's)
     let t = o.text();
@@ -4906,7 +4908,7 @@ fn ui_update_installs_in_the_background_and_restart_applies_it() {
     open_update_overlay(&mut o);
     o.send(b"R");
     o.wait_for("restart?");
-    o.send(b"y");
+    o.send(b"e");
     until("the replacement ran (the same binary path, with the window's arguments)", 20, || std::fs::read_to_string(uw.path().join("wrapper.log")).map_or(false, |l| l.contains("--state-file")));
     o.wait_for("○ master");
     assert!(o.exited(0).is_none() && o.child.process_id() == win, "the window process is the same one");
@@ -6632,4 +6634,338 @@ fn ui_done_a_record_of_an_ended_pane_is_that_panes_card_and_full_opens_the_pane(
     wait_ended_box(&mut c);
     o.send(b"f");
     wait_info(&mut c, "f: the pane fullscreen", |i| i["zoom"] == json!(true) && i["mode"] == json!("normal"));
+}
+
+// ---- standalone prefix R, y: the panes are handed to a daemon -------------------------------------------------------------------------------
+
+/// Kills what a handoff test leaves behind when it fails or ends: the adopted daemon (from daemon.json), the panes' children, any adopt process.
+struct Leftovers(PathBuf, Vec<i64>);
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::fs::copy(self.0.join("ma/daemon.log"), "/tmp/ma-handoff-last-daemon.log");
+        }
+        if let Some(pid) = std::fs::read_to_string(self.0.join("ma/daemon.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_i64()) {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        for p in &self.1 {
+            unsafe { libc::kill(*p as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+fn children_of(pid: i64) -> Vec<i64> {
+    let out = std::process::Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
+fn proc_stat(pid: i64) -> String {
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn daemon_json(o: &Outer) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(o.dir.join("ma/daemon.json")).ok()?).ok()
+}
+
+fn screen_rows(c: &mut Ctl, pane: u64) -> String {
+    c.call(json!({"op": "screen", "pane": pane, "lines": 200, "scrollback": true}))["rows"].as_array().unwrap().iter().map(|r| r.as_str().unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+fn pane_state(c: &mut Ctl, name: &str) -> Value {
+    c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap_or(Value::Null)
+}
+
+fn type_into(c: &mut Ctl, pane: u64, s: &str) {
+    use base64::Engine;
+    let r = c.call(json!({"op": "input", "pane": pane, "data": base64::engine::general_purpose::STANDARD.encode(s)}));
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+/// Pass: standalone, prefix R then y: the window runs again (same pid) as a client of a new daemon (daemon.json, a pid that is not the window's),
+/// and every pane keeps its pid and its tool subprocess, its screen and the unsent draft; the turn that was running goes on (no "continue" is
+/// typed, nothing started again); hooks of the panes reach the daemon through the socket they were started with; a pane that ends after the
+/// handoff has its exit status read; a second R then y is the attach-mode window restart (same daemon, same panes).
+#[test]
+fn standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running() {
+    let d = format!("/tmp/ma-ui-{}-hand1", std::process::id());
+    let bridge = format!("{d}/claude");
+    let mut o = restartable("hand1", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for("○ master");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "handoff"}));
+    tool_call(&mut c, "worker_start", json!({"name": "ana", "cwd": o.dir, "brief": "hello ana"}));
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    // cy: a long turn that repaints all the time; bob: idle, for the hook after the handoff; the tool pane has a subprocess; two that end later
+    let cy = c.worker("cy", "idle", &[("FAKE_WORK_S", "300"), ("FAKE_ANIMATE", "1")]);
+    let bob = c.worker("bob", "idle", &[]);
+    let r = c.call(json!({"op": "spawn", "name": "tools", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "sleep 1000 & wait"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    for (n, code) in [("clean", 0), ("crash", 3)] {
+        let r = c.call(json!({"op": "spawn", "name": n, "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", format!("sleep 5; exit {code}")]}));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    o.wait("cy and bob idle", |t| t.contains("○ cy") && t.contains("○ bob"));
+    let r = c.call(json!({"op": "send", "pane": cy, "text": "work"}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("cy busy", |t| t.contains("● cy"));
+    let ana = pane_id_of(&mut c, "ana");
+    type_into(&mut c, ana, "unsent draft text");
+    until("the draft shows", 10, || c.call(json!({"op": "state", "pane": ana}))["draft"] == true);
+    // hooks keep coming through the restart: 150 of them, one every ~60 ms, from a pane's own process (the hook binary, as claude runs it)
+    let spam = format!("for i in $(seq 1 150); do {} hook UserPromptSubmit </dev/null; sleep 0.03; done", env!("CARGO_BIN_EXE_master-agent"));
+    let r = c.call(json!({"op": "spawn", "name": "spam", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", spam]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let tools = pane_state(&mut c, "tools")["pid"].as_i64().unwrap();
+    let mut sleeper = vec![];
+    until("the tool process runs", 10, || {
+        sleeper = children_of(tools);
+        !sleeper.is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    let (win_pid, pids1, starts1) = (o.child.process_id().unwrap() as i64, pane_pids(&mut c), argv_starts(&o).len());
+    let _left2 = Leftovers(PathBuf::from("/nonexistent"), sleeper.clone());
+    let (master_screen, ana_screen) = (screen_rows(&mut c, 1), screen_rows(&mut c, ana));
+    assert!(ana_screen.contains("unsent draft text"), "{ana_screen}");
+
+    o.send(PREFIX);
+    o.send(b"R");
+    let t = o.wait_for("restart?");
+    assert!(t.contains("panes keep running") && t.contains("e  restart everything"), "{t}");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+
+    let dj = daemon_json(&o).expect("daemon.json: the window is a client of a daemon now");
+    let daemon = dj["pid"].as_i64().unwrap();
+    assert_ne!(daemon, win_pid, "the daemon is a process of its own");
+    assert!(pid_alive(daemon) && o.child.process_id().map(i64::from) == Some(win_pid), "the window is the same process (exec in place)");
+    let mut c2 = o.ctl();
+    assert_eq!(pane_pids(&mut c2), pids1, "every pane keeps its pid");
+    assert!(sleeper.iter().all(|p| pid_alive(*p)), "the tool subprocess runs");
+    assert_eq!(argv_starts(&o).len(), starts1, "no pane was started again");
+    assert_eq!(screen_rows(&mut c2, 1), master_screen, "the master's screen is as it was");
+    let ana_now = screen_rows(&mut c2, ana);
+    assert!(ana_now.contains("unsent draft text") && c2.call(json!({"op": "state", "pane": ana}))["draft"] == true, "the draft is still there:\n{ana_now}");
+    let cy_state = c2.call(json!({"op": "state", "pane": cy}));
+    assert_eq!(cy_state["ui"], "busy", "cy's turn goes on: {cy_state}");
+    until("cy still repaints (its output reaches the daemon)", 5, || c2.call(json!({"op": "state", "pane": cy}))["signals"]["quiet_ms"].as_u64().unwrap() < 900);
+    assert!(!std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default().contains("The window restarted"), "no 'continue' was typed");
+    // hooks come through the socket the panes were started with (served by the daemon now)
+    let stops = c2.call(json!({"op": "state", "pane": bob}))["signals"]["stops"].as_u64().unwrap();
+    let r = c2.call(json!({"op": "send", "pane": bob, "text": "hi bob"}));
+    assert_eq!(r["ok"], true, "{r}");
+    until("bob's Stop hook reached the daemon", 20, || c2.call(json!({"op": "state", "pane": bob}))["signals"]["stops"].as_u64().unwrap() > stops);
+    // the tool layer (ctl, MCP) is the daemon's: the worker tools see the worker
+    let status = tool_call(&mut c2, "master_status", json!({}));
+    assert!(status.contains("CLI_WORKER\tana\talive\ttui"), "{status}");
+    // what is typed in the window reaches the pane through the daemon
+    type_into(&mut c2, ana, "!");
+    o.wait("the new window shows the pane's new output", |t| t.contains("draft text!") || t.contains("restarted: the panes were handed"));
+    // panes that end after the handoff: their status is read from the process (the window, their parent, has not waited for them yet)
+    until("clean and crash ended", 15, || pane_state(&mut c2, "clean")["proc"] == "dead" && pane_state(&mut c2, "crash")["proc"] == "dead");
+    assert_eq!((pane_state(&mut c2, "clean")["exit_status"].as_i64(), pane_state(&mut c2, "crash")["exit_status"].as_i64()), (Some(0), Some(3)));
+    let (clean_pid, crash_pid) = (pane_state(&mut c2, "clean")["pid"].as_i64().unwrap(), pane_state(&mut c2, "crash")["pid"].as_i64().unwrap());
+    until("the window (their parent) removed the ended children", 10, || !proc_stat(clean_pid).starts_with('Z') && !proc_stat(crash_pid).starts_with('Z'));
+
+    // none of the 150 hooks was lost in the gap (they wait in the socket's queue for the daemon)
+    until("the spam pane ended", 30, || pane_state(&mut c2, "spam")["proc"] == "dead");
+    let sent = pane_state(&mut c2, "spam");
+    let submits = c2.call(json!({"op": "state", "pane": sent["pane"]}))["signals"]["submits"].as_u64().unwrap();
+    assert_eq!(submits, 150, "every hook of the loop reached a pane object (before or after the handoff): {sent}");
+    // a second R, y: the window only (the attach-mode path): same daemon, same panes
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("window restarted");
+    let c3 = &mut o.ctl();
+    assert_eq!(daemon_json(&o).unwrap()["pid"].as_i64(), Some(daemon));
+    let live = |l: Vec<(String, i64)>| l.into_iter().filter(|(n, _)| !["clean", "crash", "spam"].contains(&n.as_str())).collect::<Vec<_>>();
+    assert_eq!(live(pane_pids(c3)), live(pids1.clone()));
+    assert!(sleeper.iter().all(|p| pid_alive(*p)));
+}
+
+fn pane_id_of(c: &mut Ctl, name: &str) -> u64 {
+    pane_state(c, name)["pane"].as_u64().unwrap()
+}
+
+/// Pass: when the daemon refuses (or never answers), nothing is lost silently: the panes are ended and resumed as before, the banner says why, no
+/// daemon is left (its copies of the master fds would outlive the panes), daemon.json is not there.
+#[test]
+fn a_handoff_that_fails_falls_back_to_the_restart_and_says_why() {
+    for (name, env, why) in [("handfail", ("MASTER_AGENT_TEST_ADOPT_FAIL", "1"), "TEST_ADOPT_FAIL"), ("handhang", ("MASTER_AGENT_TEST_ADOPT_HANG", "1"), "did not confirm")] {
+        let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
+        let bridge = format!("{d}/claude");
+        let mut o = restartable(name, 160, 40, &[("BRIDGE_CLAUDE", &bridge), ("MASTER_AGENT_HANDOFF_WAIT_S", "2"), env]);
+        let _left = Leftovers(PathBuf::from(&d), vec![]);
+        o.wait_for("○ master");
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+        let mut c = o.ctl();
+        let sid = wait_master_sid(&mut c);
+        tool_call(&mut c, "master_start", json!({"title": "fallback"}));
+        tool_call(&mut c, "worker_start", json!({"name": "ana", "cwd": o.dir, "brief": "hello ana"}));
+        o.wait("ana idle", |t| t.contains("○ ana"));
+        let (before, win) = (pane_pids(&mut c), o.child.process_id());
+        o.send(PREFIX);
+        o.send(b"R");
+        o.wait_for("restart?");
+        o.send(b"y");
+        let t = o.wait_for("panes not kept");
+        assert!(t.contains(why) || o.text().contains(why), "the reason is named ({why}): {t}");
+        o.wait_for("restored 2/2");
+        let mut c2 = o.ctl();
+        assert_eq!(o.child.process_id(), win, "same window process");
+        assert!(pane_pids(&mut c2).iter().all(|(_, p)| !before.iter().any(|(_, b)| b == p)), "every pane is a new process: today's restart");
+        let resumed = |s: &[Vec<String>]| s.iter().any(|a| a.iter().position(|x| x == "--resume").map_or(false, |i| a[i + 1] == sid));
+        until("the master resumed under its own session", 20, || resumed(&argv_starts(&o)));
+        assert!(daemon_json(&o).is_none(), "no daemon was left behind");
+        let adopt = std::process::Command::new("pgrep").args(["-P", &win.unwrap().to_string(), "-f", "adopt --fd"]).output().unwrap();
+        let alive: Vec<String> = String::from_utf8_lossy(&adopt.stdout).lines().filter(|p| !proc_stat(p.trim().parse().unwrap()).starts_with('Z')).map(String::from).collect();
+        assert!(alive.is_empty(), "the daemon that failed was killed: {alive:?}");
+        assert!(before.iter().all(|(_, p)| !pid_alive(*p) || proc_stat(*p).starts_with('Z')), "the old panes were ended: {before:?}");
+    }
+}
+
+/// Pass: after the handoff the panes do not depend on the window: kill -9 of the old window (the daemon's parent) leaves the daemon, every pane
+/// and the tool subprocess running, and a new window attached to the daemon sees them.
+#[test]
+fn a_kill_9_of_the_old_window_after_the_handoff_does_not_end_the_panes() {
+    let d = format!("/tmp/ma-ui-{}-handkill", std::process::id());
+    let mut o = restartable("handkill", 160, 40, &[]);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[("FAKE_WORK_S", "300")]);
+    let r = c.call(json!({"op": "spawn", "name": "tools", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "sleep 1000 & wait"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    c.call(json!({"op": "send", "pane": ana, "text": "work"}));
+    let tools = pane_state(&mut c, "tools")["pid"].as_i64().unwrap();
+    let mut sleeper = vec![];
+    until("the tool process runs", 10, || {
+        sleeper = children_of(tools);
+        !sleeper.is_empty()
+    });
+    let _left2 = Leftovers(PathBuf::from("/nonexistent"), sleeper.clone());
+    let pids1 = pane_pids(&mut c);
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+    let daemon = daemon_json(&o).unwrap()["pid"].as_i64().unwrap();
+    let win = o.child.process_id().unwrap() as i64;
+    unsafe { libc::kill(win as i32, libc::SIGKILL) };
+    until("the window is gone", 10, || o.exited(1).is_some());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(pid_alive(daemon), "the daemon lives");
+    assert!(pids1.iter().all(|(_, p)| pid_alive(*p)) && sleeper.iter().all(|p| pid_alive(*p)), "panes and tool process live: {pids1:?}");
+    let mut c2 = o.ctl();
+    assert_eq!(pane_pids(&mut c2), pids1);
+    assert_eq!(pane_state(&mut c2, "ana")["ui"], "busy", "the turn goes on");
+    // a pane that ends now has no parent to wait for it any more: its status is unknown (-1), not a guess of 0
+    let tools_id = pane_id_of(&mut c2, "tools");
+    let r = c2.call(json!({"op": "kill", "pane": tools_id, "remove": false, "drop_hold": true}));
+    assert_eq!(r["ok"], true, "{r}");
+    until("tools ended", 10, || pane_state(&mut c2, "tools")["proc"] == "dead");
+    assert_eq!(pane_state(&mut c2, "tools")["exit_status"].as_i64(), Some(-1), "no parent left to read the status from: unknown (-1), not a guess");
+}
+
+/// Pass: the default (home-screen) master survives the handoff: its pane, its PATH shim and saved choice (shim-<window pid>) stay where the pane
+/// expects them, the master's claude goes on, and when it ends the home screen comes back in the new window and runs the saved command again;
+/// quitting then ends the daemon and removes its files (socket, daemon.json, shim).
+#[test]
+fn the_home_screen_master_survives_the_handoff_and_quit_cleans_up_the_daemon() {
+    let fx = Fx::new("hhome");
+    stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {d}/runs.txt\n[ \"$1\" = -ic ] && exec /bin/sh -c \"$2\"\n", d = fx.dir.display()));
+    stub(fx.dir.join("bin/claude"), format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display()));
+    let path = format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap());
+    let (shell, cfg) = (fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string());
+    let d = format!("/tmp/ma-ui-{}-hhome-a", std::process::id());
+    let (sock_dir, argv) = (format!("{d}/ma"), format!("{d}/argv.log"));
+    let mut o = Outer::launch_with("hhome-a", 100, 30, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("FAKE_ARGV", &argv), ("FAKE_SOURCE", "")], false);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for(HOME);
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    let sid1 = wait_master_sid(&mut c);
+    let (pids1, win) = (pane_pids(&mut c), o.child.process_id().unwrap());
+    let shim = format!("{sock_dir}/shim-{win}");
+    assert!(std::path::Path::new(&shim).join("home-choice").exists(), "the shim of the window");
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+    let mut c2 = o.ctl();
+    assert_eq!((pane_pids(&mut c2), wait_master_sid(&mut c2)), (pids1.clone(), sid1.clone()), "the master's claude is the same process and session");
+    assert!(std::path::Path::new(&shim).join("home-choice").exists(), "the shim stays: the pane's shell looks there");
+    let dj = daemon_json(&o).unwrap();
+    assert!(dj["sock"].as_str().unwrap().ends_with(&format!("{win}.sock")), "the daemon answers on the socket the pane was started with: {dj}");
+    // the saved state of "Resume the last work" is the daemon's to write now (its owner is not the window process any more)
+    let owner = || {
+        let f = std::fs::read_dir(fx.cfg().with_file_name("state")).ok()?.flatten().find(|e| e.file_name().to_string_lossy().starts_with("resume-"));
+        f.and_then(|f| serde_json::from_str::<Value>(&std::fs::read_to_string(f.path()).ok()?).ok()).and_then(|v| v["owner"]["pid"].as_i64())
+    };
+    until("the daemon owns the saved state", 10, || owner() == dj["pid"].as_i64());
+    // the claude ends: the home screen (the pane's script, still the same shell) comes back, and Enter runs the saved command again
+    o.send(b"/exit\r");
+    o.wait_for(HOME);
+    o.send(b"\r");
+    until("the saved command ran again", 30, || fx.runs().len() >= 2);
+    o.wait_for("Claude Code");
+    let mut c3 = o.ctl();
+    until("the master's tools work from the new claude (whoami through the shim's hooks)", 20, || c3.call(json!({"op": "state", "pane": 1}))["session_id"].as_str().map_or(false, |s| !s.is_empty()));
+    // quit: the daemon, its panes and its files go
+    o.send(PREFIX);
+    o.send(b"q");
+    o.wait_for("quit?");
+    o.send(b"y");
+    assert_eq!(o.exited(20), Some(0), "the window exits 0");
+    until("the daemon ended and removed its files", 20, || daemon_json(&o).is_none() && !std::path::Path::new(&dj["sock"].as_str().unwrap()).exists() && !std::path::Path::new(&shim).exists());
+    assert!(!pid_alive(dj["pid"].as_i64().unwrap()), "the daemon is gone");
+}
+
+/// Pass: after a handoff, e (restart everything) still works: the daemon ends its panes, the window starts a new daemon that resumes them.
+#[test]
+fn after_a_handoff_e_restarts_everything_and_the_sessions_resume() {
+    let d = format!("/tmp/ma-ui-{}-hande", std::process::id());
+    let bridge = format!("{d}/claude");
+    let mut o = restartable("hande", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for("○ master");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    let mut c = o.ctl();
+    let sid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "handoff then e"}));
+    tool_call(&mut c, "worker_start", json!({"name": "ana", "cwd": o.dir, "brief": "hello ana"}));
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+    let (daemon1, handed) = (daemon_json(&o).unwrap()["pid"].as_i64().unwrap(), pane_pids(&mut o.ctl()));
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"e");
+    o.wait_for("restored 2/2");
+    let dj = daemon_json(&o).unwrap();
+    assert_ne!(dj["pid"].as_i64().unwrap(), daemon1, "a new daemon");
+    assert!(handed.iter().all(|(_, p)| !pid_alive(*p) || proc_stat(*p).starts_with('Z')), "the handed panes ended: {handed:?}");
+    let resumed = |s: &[Vec<String>]| s.iter().any(|a| a.iter().position(|x| x == "--resume").map_or(false, |i| a[i + 1] == sid));
+    until("the master resumed under its own session", 20, || resumed(&argv_starts(&o)));
+    // (the state file of a standalone start names the daemon of the handoff only: a later daemon is found by daemon.json)
+    let s = UnixStream::connect(dj["sock"].as_str().unwrap()).unwrap();
+    let mut c4 = Ctl { r: BufReader::new(s.try_clone().unwrap()), w: s, hook_settings: String::new(), dir: o.dir.clone() };
+    assert_eq!(c4.call(json!({"op": "hello", "proto": 1, "token": dj["token"]}))["ok"], true);
+    let status = tool_call(&mut c4, "master_status", json!({}));
+    assert!(status.contains("CLI_WORKER\tana\talive\ttui"), "{status}");
+    // (the ended children of the first daemon were waited for by this window: no zombie is left of them)
+    until("no zombie of the handed panes", 10, || handed.iter().all(|(_, p)| !proc_stat(*p).starts_with('Z')));
 }

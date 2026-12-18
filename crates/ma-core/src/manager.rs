@@ -162,6 +162,16 @@ impl Manager {
         ReqGuard(self)
     }
 
+    /// Like `enter`, but None while frozen: the caller answers "send it again" (code `handoff`) instead of waiting for a process that is about to be replaced.
+    pub fn try_enter(&self) -> Option<ReqGuard<'_>> {
+        let mut g = self.reqs.lock().unwrap();
+        if g.0 {
+            return None;
+        }
+        g.1 += 1;
+        Some(ReqGuard(self))
+    }
+
     /// New connections and requests wait (a handoff is under way).
     pub fn frozen(&self) -> bool {
         self.reqs.lock().unwrap().0

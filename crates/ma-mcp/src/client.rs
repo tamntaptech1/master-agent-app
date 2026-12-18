@@ -78,7 +78,16 @@ impl Client {
         self.next += 1;
         fields["id"] = json!(id);
         fields["op"] = json!(op);
-        match self.once(&fields) {
+        // the window answered "send it again" (it is handing its panes to a daemon, the request was not looked at): the new owner of the socket takes it
+        let mut again = 0;
+        let mut r = self.once(&fields);
+        while matches!(&r, Ok(v) if v["code"] == "handoff") && again < 100 {
+            again += 1;
+            self.conn = None;
+            std::thread::sleep(Duration::from_millis(100));
+            r = self.once(&fields);
+        }
+        match r {
             Ok(v) => Ok(v),
             Err(first) => {
                 self.conn = None;

@@ -166,7 +166,13 @@ fn client(m: Arc<Manager>, tools: Arc<dyn ToolLayer>, conn: UnixStream) {
                     attach_session(&m, &env.id, &mut out);
                     return;
                 }
-                let _answering = m.enter();
+                // frozen (the panes are being handed to another process): the request was not looked at; the client sends it again to the new owner
+                let Some(_answering) = m.try_enter() else {
+                    if writeln!(out, "{}", err(&env.id, ma_proto::code::HANDOFF, "the window is handing its panes to a daemon: send it again")).is_err() {
+                        break;
+                    }
+                    continue;
+                };
                 handle(&m, &*tools, peer, &env.id, env.req, &mut authed)
             }
         };

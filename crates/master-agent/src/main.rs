@@ -1,5 +1,7 @@
 mod commands;
+mod handoff;
 mod home;
+mod reap;
 mod restart;
 mod restore;
 mod resume;
@@ -60,6 +62,12 @@ enum Cmd {
         #[arg(last = true)]
         claude: Vec<String>,
     },
+    /// Started by a standalone window's restart (never by hand): takes over its panes, whose master fds come over the descriptor FD
+    #[command(hide = true)]
+    Adopt {
+        #[arg(long)]
+        fd: i32,
+    },
     /// Open the window on the daemon (started if it is not running): detach with prefix d, the panes keep running
     Attach {
         #[arg(long, env = "MASTER_AGENT_PREFIX", default_value = "ctrl-]")]
@@ -105,8 +113,8 @@ enum Cmd {
     },
 }
 
-static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn on_term(_: libc::c_int) {
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) extern "C" fn on_term(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
@@ -124,7 +132,7 @@ fn boot(sock: Option<PathBuf>, state_file: &Option<PathBuf>, truecolor: bool) ->
 /// The tools the control socket answers: the master tools (ma-notes), the worker tools, ask_master / report, behind ma-guard's redaction
 /// and user_quote gate (`ma_master::assemble`), with the events lane (lane D) in its slots: events, notify_user, the bus, delivery to the master pane,
 /// the PR lane and the timers. What nobody routed is answered by the stub.
-fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool::ToolLayer> {
+pub(crate) fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool::ToolLayer> {
     let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let stub = std::sync::Arc::new(ma_mcp::stub::StubTools::new(m.clone()));
     let events = ma_master::EventsLayer::for_daemon(m.clone(), project.clone());
@@ -195,12 +203,21 @@ fn hook(event: String) -> i32 {
         let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         // the socket may be absent for a moment (its daemon between two lives of it): wait for it, inside the 2 s the hook has in all
         let began = std::time::Instant::now();
-        let mut s = ma_mcp::client::connect_retry(std::path::Path::new(&sock), ma_mcp::client::CONNECT_BUDGET)?;
-        s.set_read_timeout(Some(Duration::from_secs(2).saturating_sub(began.elapsed()).max(Duration::from_millis(800))))?;
-        s.set_write_timeout(Some(Duration::from_millis(500)))?;
-        writeln!(s, "{}", json!({"id": 0, "op": "hook", "pane": pane, "event": event, "payload": payload}))?;
         let mut line = String::new();
-        BufReader::new(s).read_line(&mut line).ok();
+        loop {
+            let mut s = ma_mcp::client::connect_retry(std::path::Path::new(&sock), ma_mcp::client::CONNECT_BUDGET)?;
+            s.set_read_timeout(Some(Duration::from_secs(2).saturating_sub(began.elapsed()).max(Duration::from_millis(800))))?;
+            s.set_write_timeout(Some(Duration::from_millis(500)))?;
+            writeln!(s, "{}", json!({"id": 0, "op": "hook", "pane": pane, "event": event, "payload": payload}))?;
+            line.clear();
+            BufReader::new(s).read_line(&mut line).ok();
+            // "send it again": the window was handing its panes to a daemon and did not look at it (code handoff); the daemon takes it
+            let again = serde_json::from_str::<Value>(&line).map_or(false, |v| v["code"] == "handoff");
+            if !again || began.elapsed() > Duration::from_millis(1800) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let reply = serde_json::from_str::<Value>(&line).ok().and_then(|v| serde_json::from_value::<ma_proto::tool::HookReply>(v["reply"].clone()).ok());
         Ok(match reply {
             Some(r) => {
@@ -281,6 +298,7 @@ fn main() -> Result<()> {
         claude_shim(&raw[2], &raw[3..]);
     }
     let cli = Cli::parse();
+    reap::start_from_env();
     if cli.guard_master {
         // the shim and spawn_master read the variable, and the daemon and the master pane inherit it
         std::env::set_var(ma_guard::master_guard::ENV_VAR, "1");
@@ -305,6 +323,7 @@ fn main() -> Result<()> {
                 daemon(claude, cli.no_auto_update)
             }
         }
+        Some(Cmd::Adopt { fd }) => handoff::adopt_cmd(fd),
         Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude, cli.no_auto_update),
         Some(Cmd::Hook { event }) => std::process::exit(hook(event)),
         Some(Cmd::Update { check, rollback, args }) => std::process::exit(update::run(cli.no_auto_update, check, rollback, &args)),
@@ -457,7 +476,7 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     Ok((pane.id, ask.then_some(shim), ask))
 }
 
-fn shared_colors(c: ma_core::palette::TermColors) -> std::sync::Arc<std::sync::RwLock<ma_core::palette::TermColors>> {
+pub(crate) fn shared_colors(c: ma_core::palette::TermColors) -> std::sync::Arc<std::sync::RwLock<ma_core::palette::TermColors>> {
     std::sync::Arc::new(std::sync::RwLock::new(c))
 }
 
@@ -485,21 +504,50 @@ fn ui(cli: Cli) -> Result<()> {
     let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
     let restarted = restart::take_from_env();
     let restore_ui = restart::take_ui_from_env();
+    let notice = restart::take_note();
+    if let Some(n) = &notice {
+        let _ = restore::NOTE.set(n.clone());
+    }
     let claude = restart::master_argv(&cli.claude, restarted.as_ref());
     let (master, shim, ask) = spawn_master(&m, &token, &claude, size)?;
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     update::start(&m, cli.no_auto_update);
     if let Some(shim) = shim.clone() {
-        resume::start(&m, shim, restarted.as_ref());
+        resume::start(&m, shim, restarted.as_ref(), None);
     }
     if let Some(mf) = restarted {
         restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
-    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice: None });
-    let ui_file = if matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
+    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice });
+    let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
+    let ui_file = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
+    if window {
+        // prefix R, y: the panes are not ended. They go to a daemon (own process), this process becomes its window
+        let w = handoff::Window { sock: sock.clone(), token: token.clone(), shim: shim.clone(), state_file: cli.state_file.clone(), no_update: cli.no_auto_update };
+        match handoff::hand_over(&m, &w) {
+            Ok((daemon_pid, children)) => {
+                let mut args: Vec<std::ffi::OsString> = vec!["attach".into(), "--prefix".into(), cli.prefix.clone().into(), "--master-pct".into(), cli.master_pct.to_string().into()];
+                if cli.no_auto_update {
+                    args.push("--no-auto-update".into());
+                }
+                if !cli.claude.is_empty() {
+                    args.push("--".into());
+                    args.extend(cli.claude.iter().map(Into::into));
+                }
+                let note = format!("restarted: the panes were handed to a daemon (pid {daemon_pid}) and keep running; closing this terminal no longer ends them (master-agent attach)");
+                let reap = children.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+                return Err(restart::exec_attach(ui_file.as_deref(), args, &note, &reap));
+            }
+            Err(why) => {
+                eprintln!("handoff: {why}");
+                // never silently: the panes are restarted the way they always were, and the new window says why
+                std::env::set_var(restart::ENV_NOTE, format!("panes not kept: {}", why.chars().take(70).collect::<String>()));
+            }
+        }
+    }
     // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
-    let manifest = if matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
+    let manifest = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
     let _ = std::fs::remove_file(&sock);
     if let Some(s) = shim {
         let _ = std::fs::remove_dir_all(s);
@@ -546,7 +594,7 @@ fn wind_down(m: &std::sync::Arc<Manager>, restart: bool, shim: Option<&std::path
 
 // ---- the daemon: panes live here, the window is a client ---------------------------------------------------------
 
-fn daemon_files() -> (PathBuf, PathBuf) {
+pub(crate) fn daemon_files() -> (PathBuf, PathBuf) {
     let d = server::socket_dir();
     (d.join("daemon.sock"), d.join("daemon.json"))
 }
@@ -576,22 +624,33 @@ fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     m.ask_master.store(ask, Ordering::SeqCst);
+    daemon_loop(&m, &sock, &state, None, shim, no_update, restarted, None, true);
+    Ok(())
+}
+
+/// What a daemon does once its panes exist (started by `daemon`, or taken over from a window by `handoff::adopt_cmd`): the updater, the saved state,
+/// the restore of a restart (`restore`), then wait for the end, end every pane, remove its files. `seed`: the manifest of the restart this daemon
+/// came from, or what the window that handed its panes over still owed; `takeover`: that window's pid.
+pub(crate) fn daemon_loop(m: &std::sync::Arc<Manager>, sock: &std::path::Path, state: &std::path::Path, extra_state: Option<&std::path::Path>, shim: Option<PathBuf>, no_update: bool, seed: Option<restart::Manifest>, takeover: Option<u32>, restore: bool) {
     m.is_daemon.store(true, Ordering::SeqCst);
     m.spawn_state_ticker();
-    update::start(&m, no_update);
+    update::start(m, no_update);
     if let Some(shim) = shim.clone() {
-        resume::start(&m, shim, restarted.as_ref());
+        resume::start(m, shim, seed.as_ref(), takeover);
     }
-    if let Some(mf) = restarted {
+    if let (true, Some(mf)) = (restore, seed) {
         restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
     while !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
     // every pane gets SIGTERM at once (claude exits cleanly), then the daemon ends (a restart: the window starts everything again)
-    wind_down(&m, m.restart.load(Ordering::SeqCst), shim.as_deref());
-    let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_file(&state);
+    wind_down(m, m.restart.load(Ordering::SeqCst), shim.as_deref());
+    let _ = std::fs::remove_file(sock);
+    let _ = std::fs::remove_file(state);
+    if let Some(f) = extra_state {
+        let _ = std::fs::remove_file(f);
+    }
     if let Some(s) = shim {
         let _ = std::fs::remove_dir_all(s);
     }
@@ -601,7 +660,6 @@ fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     while m.attached() && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(())
 }
 
 /// The daemon's socket and token if one answers; otherwise start one (detached, its own session) and wait for it.
@@ -672,7 +730,9 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: b
     let daemon_pid = std::fs::read_to_string(daemon_files().1).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_u64()).unwrap_or(0) as u32;
     let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, colors: shared_colors(colors), ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
     // what the window says first: a daemon of another version matters more than a window restart that went as it should
+    let handed = restart::take_note();
     let notice = ma_core::mirror::version_skew(a.daemon_version.as_deref(), ma_core::mirror::VERSION)
+        .or(handed)
         .or_else(|| window_restarted.then(|| format!("window restarted; the daemon and every pane kept running (daemon {})", a.daemon_version.as_deref().unwrap_or("?"))));
     let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice };
     let mgr = a.manager.clone();
