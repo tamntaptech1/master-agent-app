@@ -147,14 +147,14 @@ fn args_of(tail: &str) -> Vec<String> {
                     i += 1;
                 }
             }
-            '\'' | '"' => match cs[i + 1..].iter().position(|&x| x == c) {
-                Some(p) => {
+            // an unpaired quote is the closing one of a `sh -c '…'` around the command: dropped
+            '\'' | '"' => {
+                if let Some(p) = cs[i + 1..].iter().position(|&x| x == c) {
                     cur.extend(&cs[i + 1..i + 1 + p]);
                     have = true;
                     i += p + 1;
                 }
-                None => {} // the closing quote of a `sh -c '…'` around the command
-            },
+            }
             _ => {
                 cur.push(c);
                 have = true;
@@ -342,7 +342,7 @@ pub fn seen(command: &str, output: &str, cwd: &str) -> Vec<Seen> {
     let names = named(output, asked);
     let mut out: Vec<Seen> = vec![];
     for c in &cmds {
-        let mine: Vec<&Named> = names.iter().filter(|n| n.provider.map_or(true, |p| p == c.provider)).collect();
+        let mine: Vec<&Named> = names.iter().filter(|n| n.provider.is_none_or(|p| p == c.provider)).collect();
         let target = target_of(&c.args);
         let picked: Vec<&Named> = if target.is_empty() {
             mine.last().copied().into_iter().collect()
@@ -411,7 +411,7 @@ pub fn merge_entry(list: &mut Vec<Value>, new: &Value) {
     match list.iter_mut().find(|e| e["provider"] == new["provider"] && e["number"] == new["number"]) {
         Some(e) => {
             for k in ["url", "state"] {
-                if new[k].as_str().map_or(false, |s| !s.is_empty()) {
+                if new[k].as_str().is_some_and(|s| !s.is_empty()) {
                     e[k] = new[k].clone();
                 }
             }
