@@ -1675,6 +1675,17 @@ fn session_msgs(o: &Outer) -> Vec<(String, String)> {
     typed(o).into_iter().filter(|t| t.1.contains("do SESSION:")).collect()
 }
 
+/// Pass: the home screen writes nothing while nothing changes. (Its redraw wrote the cursor again every 0.5 s; the window reads a pane that keeps writing as one
+/// that repaints and kept calling the pane "idle" after claude had exited: ui_home_claude_gets_hooks_then_home_is_no_claude_again under load.)
+#[test]
+fn ui_home_screen_is_quiet_while_nothing_changes() {
+    let o = home_window("homequiet", &[("plain", "claude")], &[]);
+    let mut c = o.ctl();
+    std::thread::sleep(Duration::from_millis(2500));
+    let q = c.call(json!({"op": "state", "pane": 1}))["signals"]["quiet_ms"].as_u64().unwrap();
+    assert!(q >= 2000, "the home screen wrote {q} ms ago, with nothing to say:\n{}", o.text());
+}
+
 /// Pass: whatever saved command the user picks (plain, another CLAUDE_CONFIG_DIR, a shell function), the claude it starts gets ONE message from the
 /// window, once it shows its input box, that tells it to call master_start; nothing is typed again later, and a second claude (home screen
 /// again, another choice) is a new master session with its own message.
