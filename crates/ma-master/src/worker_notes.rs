@@ -56,6 +56,7 @@ struct Fake {
     /// (worker, PR number), (worker, docs PR number)
     prs: Vec<(String, i64)>,
     docs_prs: Vec<(String, i64)>,
+    rules: Vec<String>,
 }
 
 fn overlaps(one: &str, other: &str) -> bool {
@@ -82,6 +83,11 @@ impl FakeNotes {
         self.add_focus(focus);
         let mut s = self.st.lock().unwrap();
         s.workers.iter_mut().find(|(f, _)| f == focus).unwrap().1.push(worker.into());
+    }
+
+    /// The rules the master holds (what `rules` answers).
+    pub fn set_rules(&self, rules: &[&str]) {
+        self.st.lock().unwrap().rules = rules.iter().map(|r| r.to_string()).collect();
     }
 
     pub fn workers_of(&self, focus: &str) -> Vec<String> {
@@ -117,6 +123,10 @@ impl FakeNotes {
 impl WorkerNotes for FakeNotes {
     fn root(&self) -> PathBuf {
         self.root.clone()
+    }
+
+    fn rules(&self, _: &CallCtx) -> Vec<String> {
+        self.st.lock().unwrap().rules.clone()
     }
 
     fn my_focus(&self, _: &CallCtx) -> Result<String, String> {

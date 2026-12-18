@@ -275,6 +275,10 @@
             "description": "the user's own words agreeing that a rule line may change or go (edit)",
             "type": "string"
           },
+          "meaning": {
+            "description": "what the rule means, in your words (add rule, optional)",
+            "type": "string"
+          },
           "new": {
             "description": "replacement (edit)",
             "type": "string"
@@ -285,6 +289,10 @@
           },
           "text": {
             "description": "the note to add",
+            "type": "string"
+          },
+          "user_quote": {
+            "description": "a rule (add) or a new rule line (edit): the user's own words, copied from a prompt they typed to you",
             "type": "string"
           }
         },

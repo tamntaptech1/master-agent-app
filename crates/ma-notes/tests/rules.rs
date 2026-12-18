@@ -388,3 +388,17 @@ fn unlock_refuses_a_rewrite_that_removes_or_changes_a_rule_unless_the_user_agree
     );
     assert!(!s.store.join("state/memory-lease.json").exists());
 }
+
+/// Protects: only a master holds rules: a session with no focus (a worker has none) cannot record one.
+#[test]
+fn a_session_without_a_focus_cannot_record_a_rule() {
+    let s = sb();
+    let n = s.notes();
+    master(&n, &me(1), "Alpha");
+    let e = n
+        .memory_add(&me(9), "rule", "ship on fridays")
+        .unwrap_err()
+        .message;
+    assert!(e.starts_with("NOT_ATTACHED"), "{e}");
+    assert!(!s.md().contains("ship on fridays"));
+}

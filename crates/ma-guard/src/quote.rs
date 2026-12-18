@@ -9,6 +9,8 @@
 //!   [`PromptLedger::record_tui_text`] BEFORE typing it, so the hook that follows finds it there and drops it;
 //! * anything from the first line of an event envelope on (`[master-agent events`): a user prompt that quotes an envelope keeps only
 //!   what was typed before it;
+//! * the blocks of a prompt that are not the user's typing (`<cross-session-message>`, `<side-sessions-event>`, `<ci-monitor-event>`,
+//!   `<task-notification>`, `<pasted_content>`, see [`strip_foreign_blocks`]): the ledger keeps what is left;
 //! * text of a worker pane, a tool result, or anything else: only the master pane's UserPromptSubmit feeds the ledger.
 //!
 //! Normalization (both sides): lower case, curly quotes and dashes made plain, zero-width characters dropped, whitespace runs one
@@ -37,6 +39,26 @@ pub trait PromptLedger: Send + Sync {
     fn record_tui_text(&self, pane: u32, text: &str);
     /// What the user typed, normalized, oldest first.
     fn user_prompts(&self, pane: u32) -> Vec<String>;
+}
+
+/// The blocks the harness puts into a prompt that are not the user's typing: another session's message, a side-sessions or CI event, a
+/// background task's notification, text the user pasted. The tags may carry attributes; a block that is never closed runs to the end.
+pub const FOREIGN_BLOCKS: [&str; 5] = ["cross-session-message", "side-sessions-event", "ci-monitor-event", "task-notification", "pasted_content"];
+
+/// `text` without those blocks (tags included): what is left is what the user typed.
+pub fn strip_foreign_blocks(text: &str) -> String {
+    static RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let res = RES.get_or_init(|| {
+        FOREIGN_BLOCKS
+            .iter()
+            .map(|t| regex::Regex::new(&format!(r"(?is)<{t}(?:\s[^>]*)?>.*?(?:</{t}\s*>|\z)")).unwrap())
+            .collect()
+    });
+    let mut out = text.to_string();
+    for re in res {
+        out = re.replace_all(&out, " ").into_owned();
+    }
+    out
 }
 
 pub fn normalize(s: &str) -> String {
@@ -80,7 +102,7 @@ fn push_capped(q: &mut VecDeque<String>, s: String, cap: usize) {
 
 impl PromptLedger for MemLedger {
     fn record_prompt(&self, pane: u32, text: &str) {
-        let mut p = normalize(text);
+        let mut p = normalize(&strip_foreign_blocks(text));
         if let Some(at) = p.find(ENVELOPE_HEADER) {
             p.truncate(at);
         }
