@@ -193,8 +193,10 @@ fn hook(event: String) -> i32 {
         let mut raw = String::new();
         std::io::stdin().read_to_string(&mut raw).ok();
         let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        let mut s = UnixStream::connect(sock)?;
-        s.set_read_timeout(Some(Duration::from_secs(2)))?;
+        // the socket may be absent for a moment (its daemon between two lives of it): wait for it, inside the 2 s the hook has in all
+        let began = std::time::Instant::now();
+        let mut s = ma_mcp::client::connect_retry(std::path::Path::new(&sock), ma_mcp::client::CONNECT_BUDGET)?;
+        s.set_read_timeout(Some(Duration::from_secs(2).saturating_sub(began.elapsed()).max(Duration::from_millis(800))))?;
         s.set_write_timeout(Some(Duration::from_millis(500)))?;
         writeln!(s, "{}", json!({"id": 0, "op": "hook", "pane": pane, "event": event, "payload": payload}))?;
         let mut line = String::new();
@@ -260,7 +262,7 @@ fn ctl_call(raw: &str, sock: Option<PathBuf>) -> Result<String> {
     let sock = sock.map(|p| p.display().to_string()).or_else(|| std::env::var("MASTER_AGENT_SOCK").ok()).context("no --sock and no MASTER_AGENT_SOCK")?;
     let mut s = UnixStream::connect(&sock)?;
     let mut r = BufReader::new(s.try_clone()?);
-    writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": ma_proto::PROTO, "token": std::env::var("MASTER_AGENT_TOKEN").ok()}))?;
+    writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": ma_proto::PROTO, "token": std::env::var("MASTER_AGENT_TOKEN").ok(), "version": env!("CARGO_PKG_VERSION")}))?;
     let mut line = String::new();
     r.read_line(&mut line)?;
     if !serde_json::from_str::<Value>(&line)?["ok"].as_bool().unwrap_or(false) {
@@ -491,7 +493,7 @@ fn ui(cli: Cli) -> Result<()> {
     if let Some(mf) = restarted {
         restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
-    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui });
+    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice: None });
     let ui_file = if matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
     // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
     let manifest = if matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
@@ -571,6 +573,7 @@ fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     m.ask_master.store(ask, Ordering::SeqCst);
+    m.is_daemon.store(true, Ordering::SeqCst);
     m.spawn_state_ticker();
     update::start(&m, no_update);
     if let Some(shim) = shim.clone() {
@@ -606,7 +609,7 @@ fn ensure_daemon(claude: &[String], truecolor: bool, colors: &ma_core::palette::
         let (sock, token) = (PathBuf::from(v["sock"].as_str()?), v["token"].as_str()?.to_string());
         let mut s = UnixStream::connect(&sock).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": ma_proto::PROTO, "token": token})).ok()?;
+        writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": ma_proto::PROTO, "token": token, "version": env!("CARGO_PKG_VERSION")})).ok()?;
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line).ok()?;
         (serde_json::from_str::<Value>(&line).ok()?["ok"] == true).then_some((sock, token))
@@ -659,14 +662,24 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: b
     };
     let prefix = parse_prefix(&prefix)?;
     let restore_ui = restart::take_ui_from_env(); // before the daemon starts: it inherits the environment
+    let window_restarted = restart::take_window_restart();
     let truecolor = caps.depth == ma_ui::caps::Depth::True;
     let colors = ma_ui::termprobe::probe();
     let (sock, token) = ensure_daemon(&claude, truecolor, &colors)?;
     let daemon_pid = std::fs::read_to_string(daemon_files().1).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_u64()).unwrap_or(0) as u32;
     let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, colors: shared_colors(colors), ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui };
+    // what the window says first: a daemon of another version matters more than a window restart that went as it should
+    let notice = ma_core::mirror::version_skew(a.daemon_version.as_deref(), ma_core::mirror::VERSION)
+        .or_else(|| window_restarted.then(|| format!("window restarted; the daemon and every pane kept running (daemon {})", a.daemon_version.as_deref().unwrap_or("?"))));
+    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice };
     let mgr = a.manager.clone();
-    if ma_ui::run(a.manager, opts)? == ma_ui::Exit::Restart {
+    let exit = ma_ui::run(a.manager, opts)?;
+    if exit == ma_ui::Exit::RestartWindow {
+        // prefix R: the daemon keeps every pane; this process becomes the new binary (same pid, same terminal) and attaches to it again
+        let ui_file = save_ui_state(&mgr);
+        return Err(restart::exec_window(ui_file.as_deref()));
+    }
+    if exit == ma_ui::Exit::Restart {
         let ui_file = save_ui_state(&mgr);
         // the daemon ends the panes and writes the manifest (named by its pid); when its files are gone, the same binary starts again here
         let end = std::time::Instant::now() + Duration::from_secs(15);

@@ -13,6 +13,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The binary version the daemon reports in its hello reply. MASTER_AGENT_TEST_DAEMON_VERSION overrides it (tests: a daemon of another version).
+pub fn daemon_version() -> String {
+    std::env::var("MASTER_AGENT_TEST_DAEMON_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
 /// Where sockets and the daemon's files live (MASTER_AGENT_DIR overrides: tests, a second daemon).
 pub fn socket_dir() -> PathBuf {
     match std::env::var("MASTER_AGENT_DIR") {
@@ -163,9 +168,10 @@ fn client(m: Arc<Manager>, tools: Arc<dyn ToolLayer>, conn: UnixStream) {
 
 fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value, req: Request, authed: &mut bool) -> Value {
     match req {
-        Request::Hello { proto, token } => {
+        Request::Hello { proto, token, version } => {
             if proto != PROTO {
-                return err(id, code::PROTO_MISMATCH, format!("server speaks proto {PROTO}, client {proto}"));
+                let theirs = version.map_or(String::new(), |v| format!(" (v{v})"));
+                return err(id, code::PROTO_MISMATCH, format!("server speaks proto {PROTO} (v{}), client {proto}{theirs}: quit the daemon (prefix q) and start again", daemon_version()));
             }
             if let Some(want) = &m.cfg.token {
                 if token.as_deref() != Some(want.as_str()) {
@@ -173,7 +179,7 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
                 }
             }
             *authed = true;
-            return ok(id, json!({"proto": PROTO, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "hook_settings": m.hook_settings()}));
+            return ok(id, json!({"proto": PROTO, "version": daemon_version(), "pid": std::process::id(), "hook_settings": m.hook_settings()}));
         }
         Request::Hook { pane, event, payload } => {
             // the hook process descends from its pane: one that descends from another pane is a forgery (a worker posing as the master)

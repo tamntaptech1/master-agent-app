@@ -1041,7 +1041,8 @@ fn update_status_reaches_the_master_status_and_an_attached_client() {
     let mut c = w.ctl();
     let status = tool(&mut c, "master_status", json!({}));
     let line = status.lines().find(|l| l.starts_with("UPDATE\t")).unwrap_or_else(|| panic!("no UPDATE line in:\n{status}"));
-    assert_eq!(line, "UPDATE\tinstalled 99.0.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.");
+    // attach mode: Ctrl-] R restarts the window only, the daemon (older binary) needs Ctrl-] R then e
+    assert_eq!(line, "UPDATE\tinstalled 99.0.0; Ctrl-] R restarts the window only (the daemon runs the older binary and keeps its code); its own code needs Ctrl-] R then e (restart everything). Do not restart it yourself.");
     // a UI that attaches (here: a bare protocol client, which takes the window's place) gets the status in the attach reply
     let st = w.state();
     let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
@@ -1371,4 +1372,282 @@ fn open_items_reach_an_attached_window_in_the_reply_and_as_events() {
     }
     assert_eq!(texts(&m), ["second", "third"], "from the items event");
     assert!(m.items_generation() > gen);
+}
+
+// ---- R in attach mode restarts the window only: the daemon, its panes, their tool processes, screens and drafts stay -----------------------
+
+fn children_of(pid: i64) -> Vec<i64> {
+    let out = std::process::Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
+    let mut v: Vec<i64> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
+    v.sort();
+    v
+}
+
+fn pid_alive(pid: i64) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// name -> (pane pid, its child pids), as the daemon lists them
+fn pane_pids(c: &mut Ctl) -> std::collections::BTreeMap<String, (i64, Vec<i64>)> {
+    c.list().iter().map(|p| (p["name"].as_str().unwrap().to_string(), (p["pid"].as_i64().unwrap(), children_of(p["pid"].as_i64().unwrap())))).collect()
+}
+
+fn screen_of(c: &mut Ctl, pane: u64) -> String {
+    let r = c.call(json!({"op": "screen", "pane": pane, "lines": 400, "scrollback": true}));
+    r["rows"].to_string()
+}
+
+fn pane_id(c: &mut Ctl, name: &str) -> u64 {
+    let p = pane_named(c, name).unwrap();
+    p["pane"].as_u64().or(p["id"].as_u64()).unwrap()
+}
+
+/// prefix R, then y: the window restarts (the box says what it keeps)
+fn restart_window_by_keys(win: &mut Win) {
+    win.prefixed(b"R");
+    win.wait_for("restart?");
+    win.send(b"y");
+}
+
+/// Pass: in attach mode prefix R, y re-executes only the window: the daemon pid, every pane's pid and each pane's child (a tool subprocess)
+/// are the ones they were, a busy turn goes on and is not "continued", a draft and the scrollback are still there, nothing is started again
+/// (argv.log has no new line), and the window comes back with the layout it had (focus, zoom, column by name). Three in a row.
+#[test]
+fn r_in_attach_mode_restarts_only_the_window_and_keeps_the_daemon_its_panes_and_their_children() {
+    let w = World::new("keepdaemon");
+    let mut win = attach_restorable(&w);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    c.until("the master's session id", |c| c.state(1)["session_id"].as_str().map_or(false, |s| !s.is_empty()));
+    tool(&mut c, "master_start", json!({"title": "keep daemon"}));
+    std::fs::write(w.dir.join("cfg/cy.json"), json!({"mode": "idle", "work_s": 300}).to_string()).unwrap();
+    for (n, brief) in [("ana", "hello ana"), ("cy", "work on cy")] {
+        start_named(&mut c, &w, n, brief);
+    }
+    c.log_pane();
+    // a pane with a tool subprocess of its own
+    let r = c.call(json!({"op": "spawn", "name": "tools", "cwd": w.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "sleep 1000 & wait"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    c.until("ana idle, cy busy", |c| pane_named(c, "ana").map_or(false, |p| p["ui"] == "idle") && pane_named(c, "cy").map_or(false, |p| p["ui"] == "busy"));
+    // an unsent draft in ana's input box
+    let ana = pane_id(&mut c, "ana");
+    let r = c.call(json!({"op": "input", "pane": ana, "data": base64::engine::general_purpose::STANDARD.encode("unsent draft text")}));
+    assert_eq!(r["ok"], true, "{r}");
+    c.until("the draft shows", |c| c.state(ana)["draft"] == true);
+    c.until("the tool process runs", |c| !pane_pids(c)["tools"].1.is_empty());
+    c.until("three starts logged", |_| started_argvs(&w).len() == 3);
+    let (win_pid, daemon1) = (win.child.process_id().unwrap(), w.daemon_pid());
+    let (pids1, starts1) = (pane_pids(&mut c), started_argvs(&w).len());
+    let (log_id, cy) = (pane_id(&mut c, "log"), pane_id(&mut c, "cy"));
+    let screens1 = (screen_of(&mut c, log_id), screen_of(&mut c, ana));
+    assert!(screens1.1.contains("unsent draft text"), "{}", screens1.1);
+    let tool_child = pids1["tools"].1[0];
+
+    // the divider dragged to the left
+    let master_w = |i: &Value| i["panes"].as_array().unwrap().iter().min_by_key(|p| p["pane"].as_u64().unwrap()).unwrap()["content"]["w"].as_u64().unwrap();
+    let i0 = c.call(json!({"op": "layout", "action": "info"}));
+    let (w0, mouse) = (master_w(&i0), |b: u16, col: u16, row: u16, press: bool| format!("\x1b[<{};{};{}{}", b, col + 1, row + 1, if press { 'M' } else { 'm' }).into_bytes());
+    win.send(&mouse(0, w0 as u16, 5, true));
+    win.send(&mouse(32, 70, 5, true));
+    win.send(&mouse(0, 70, 5, false));
+    let mut w1 = w0;
+    c.until("the divider moved", |c| {
+        w1 = master_w(&c.call(json!({"op": "layout", "action": "info"})));
+        w1 != w0
+    });
+    for round in 1..=3 {
+        // round 1: focus on cy; round 2: ana fullscreen; round 3: back from fullscreen, the worker column hidden
+        let info = |c: &mut Ctl| c.call(json!({"op": "layout", "action": "info"}));
+        match round {
+            1 => {
+                assert_eq!(c.call(json!({"op": "layout", "action": "focus", "pane": cy}))["ok"], true);
+                c.until("cy focused", |c| info(c)["focus"].as_u64() == Some(cy));
+            }
+            2 => {
+                assert_eq!(c.call(json!({"op": "layout", "action": "zoom", "pane": ana}))["ok"], true);
+                c.until("ana fullscreen", |c| info(c)["zoom"] == true);
+            }
+            _ => {
+                assert_eq!(c.call(json!({"op": "layout", "action": "zoom", "pane": ana}))["ok"], true);
+                c.until("back from fullscreen", |c| info(c)["zoom"] == false);
+                assert_eq!(c.call(json!({"op": "layout", "action": "column_hide"}))["ok"], true);
+                c.until("column hidden", |c| info(c)["column"] == false);
+            }
+        }
+        restart_window_by_keys(&mut win);
+        win.wait_for("window restarted"); // the banner of the new window: it is attached again
+        let mut c2 = w.ctl();
+        // the layout is put back by name as the panes appear (not before the first frame)
+        let mut i = json!(null);
+        c2.until("the layout of the old window is back", |c| {
+            i = c.call(json!({"op": "layout", "action": "info"}));
+            match round {
+                1 => i["focus"].as_u64() == Some(cy) && master_w(&i) == w1,
+                2 => i["zoom"] == true && i["focus"].as_u64() == Some(ana),
+                _ => i["column"] == false && i["zoom"] == false,
+            }
+        });
+        match round {
+            1 => assert_eq!((i["focus"].as_u64(), i["column"].clone(), i["zoom"].clone(), master_w(&i)), (Some(cy), json!(true), json!(false), w1), "{i}"),
+            2 => assert_eq!((i["focus"].as_u64(), i["zoom"].clone()), (Some(ana), json!(true)), "{i}"),
+            _ => assert_eq!((i["column"].clone(), i["zoom"].clone()), (json!(false), json!(false)), "{i}"),
+        }
+        assert_eq!(win.child.process_id(), Some(win_pid), "the window is the same process (exec in place)");
+        assert_eq!(w.daemon_pid() as i64, daemon1 as i64, "the daemon is the same process");
+        assert_eq!(pane_pids(&mut c2), pids1, "every pane keeps its pid and its children");
+        assert!(pid_alive(tool_child), "the tool subprocess is alive");
+        assert_eq!(started_argvs(&w).len(), starts1, "no pane was started again");
+        assert_eq!(screen_of(&mut c2, log_id), screens1.0, "the scrollback is the one it was");
+        assert!(c2.state(ana)["draft"] == true && screen_of(&mut c2, ana).contains("unsent draft text"), "the unsent draft is still in ana's box");
+        assert_eq!(pane_named(&mut c2, "cy").unwrap()["ui"], "busy", "cy's turn goes on");
+        // the new window gets the output of its panes (the old window's connection ending must not cut it off)
+        std::thread::sleep(Duration::from_millis(1500));
+        c2.call(json!({"op": "input", "pane": ana, "data": base64::engine::general_purpose::STANDARD.encode("!")}));
+        if round < 3 {
+            // (round 3 hides the worker column: ana is not on screen)
+            win.wait("the new window shows what is typed into ana now", |t| t.contains("draft text!"));
+        }
+        c2.call(json!({"op": "input", "pane": ana, "data": base64::engine::general_purpose::STANDARD.encode("\x7f")}));
+        c = c2;
+    }
+    let log = logged(&w);
+    assert!(!log.iter().any(|t| t.1.starts_with("The window restarted")), "nothing is 'continued': no turn was cut: {log:?}");
+    assert!(w.daemon_alive());
+}
+
+/// Pass: the restart box of an attach window says what is kept, offers "restart everything" under e, and e still ends and restores everything
+/// (new daemon pid, every session resumed); the ctl action restart_window is the box's y without the box.
+#[test]
+fn the_attach_restart_box_names_what_it_keeps_and_e_restarts_everything() {
+    let w = World::new("restartbox");
+    let mut win = attach_restorable(&w);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    c.until("the master's session id", |c| c.state(1)["session_id"].as_str().map_or(false, |s| !s.is_empty()));
+    tool(&mut c, "master_start", json!({"title": "box"}));
+    start_named(&mut c, &w, "ana", "hello ana");
+    c.until("ana idle", |c| pane_named(c, "ana").map_or(false, |p| p["ui"] == "idle"));
+    win.prefixed(b"R");
+    let t = win.wait_for("restart?");
+    assert!(t.contains("panes keep running") && t.contains("restart everything"), "{t}");
+    win.send(b"x"); // any other key stays
+    win.wait("the box is gone", |t| !t.contains("restart?"));
+    let (daemon1, pids1) = (w.daemon_pid(), pane_pids(&mut c));
+    // ctl: restart_window = the box's y
+    let r = c.call(json!({"op": "layout", "action": "restart_window"}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait_for("window restarted");
+    let mut c = w.ctl();
+    assert_eq!((w.daemon_pid(), pane_pids(&mut c)), (daemon1, pids1));
+    // e: everything, daemon included
+    win.prefixed(b"R");
+    win.wait_for("restart?");
+    win.send(b"e");
+    win.wait_for("restored 2/2");
+    assert_ne!(w.daemon_pid(), daemon1, "the daemon is a new one after 'restart everything'");
+    let mut c = w.ctl();
+    c.until("ana runs again", |c| pane_named(c, "ana").map_or(false, |p| p["proc"] == "alive"));
+}
+
+/// Pass: a window that is newer or older than its daemon says so plainly and still works (the protocol is the same).
+#[test]
+fn a_window_of_another_version_than_its_daemon_says_so_and_still_works() {
+    let w = World::new("versionskew");
+    // the daemon this window starts says it is 0.0.1 (a test-only override of what it reports in hello)
+    let mut win = w.attach_env(160, 40, Some(w.wrapper.clone()), &[("MASTER_AGENT_TEST_DAEMON_VERSION", "0.0.1")]);
+    let t = win.wait_for("daemon is 0.0.1, window is ");
+    assert!(t.contains("restart everything to update the daemon"), "{t}");
+    win.wait_for("Claude Code");
+    win.send(b"hello after the notice");
+    win.wait_for("hello after the notice");
+    // the same versions: nothing is said
+    let w2 = World::new("versionsame");
+    let win2 = w2.attach(160, 40, true);
+    win2.wait_for("Claude Code");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!win2.text().contains("daemon is "), "{}", win2.text());
+    drop(win);
+}
+
+/// Pass: a hook sent while the socket is absent for ~300 ms still lands (the daemon may be between two lives of its socket).
+#[test]
+fn a_hook_sent_while_the_socket_is_briefly_absent_still_lands() {
+    let dir = PathBuf::from(format!("/tmp/ma-hook-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("late.sock");
+    // a cold start of the binary can take longer than the gap: warm it up first, so the hook's first connect comes well inside the 300 ms
+    assert!(std::process::Command::new(BIN).arg("--version").output().unwrap().status.success());
+    let got = Arc::new(Mutex::new(String::new()));
+    let (g2, s2) = (got.clone(), sock.clone());
+    let server = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300)); // the socket does not exist yet
+        let l = std::os::unix::net::UnixListener::bind(&s2).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(4);
+        let conn = loop {
+            match l.accept() {
+                Ok((c, _)) => break c,
+                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => return, // nobody came: the hook gave up before the socket was back
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
+        let mut r = BufReader::new(conn.try_clone().unwrap());
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        *g2.lock().unwrap() = line;
+        let mut w = conn;
+        writeln!(w, "{}", json!({"id": 0, "ok": true})).unwrap();
+    });
+    let mut child = std::process::Command::new(BIN)
+        .args(["hook", "Stop"])
+        .env("MASTER_AGENT_SOCK", &sock)
+        .env("MASTER_AGENT_PANE", "7")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"session_id":"s1"}"#).unwrap();
+    let started = Instant::now();
+    let st = child.wait().unwrap();
+    assert!(st.success() && started.elapsed() < Duration::from_millis(2500), "never fails, within the hook budget: {st:?} {:?}", started.elapsed());
+    server.join().unwrap();
+    let v: Value = serde_json::from_str(&got.lock().unwrap()).expect("the hook line reached the socket");
+    assert_eq!((v["op"].as_str(), v["event"].as_str(), v["pane"].as_u64()), (Some("hook"), Some("Stop"), Some(7)), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pass: a hook with no socket at all still ends within its 2 s budget and exits 0 (a retry is bounded).
+#[test]
+fn a_hook_with_no_socket_gives_up_within_its_budget_and_exits_0() {
+    let started = Instant::now();
+    let mut child = std::process::Command::new(BIN)
+        .args(["hook", "Stop"])
+        .env("MASTER_AGENT_SOCK", "/tmp/ma-no-such-socket-xyz")
+        .env("MASTER_AGENT_PANE", "7")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let st = child.wait().unwrap();
+    assert!(st.success() && started.elapsed() < Duration::from_millis(2500), "{st:?} {:?}", started.elapsed());
+}
+
+/// Pass: the home-screen master keeps its shim dir (PATH shim for claude, the choice file) across the window-only restart: it belongs to the
+/// daemon (named by its pid), which is still the same one, and the home screen is still the master's.
+#[test]
+fn the_window_only_restart_keeps_the_home_screen_masters_shim_dir() {
+    let w = World::new("keepshim");
+    let mut win = w.attach_cmd(160, 40, None); // no -- <cmd>: the home screen, with its shim dir
+    win.wait_for("Start an agent in this folder.");
+    let daemon1 = w.daemon_pid();
+    let shim = w.dir.join(format!("shim-{daemon1}"));
+    assert!(shim.join("claude").exists(), "the shim of the home-screen master: {}", shim.display());
+    let master_pid = pane_pids(&mut w.ctl())["master"].0;
+    restart_window_by_keys(&mut win);
+    win.wait_for("window restarted");
+    win.wait_for("Start an agent in this folder.");
+    assert_eq!(w.daemon_pid(), daemon1);
+    assert!(shim.join("claude").exists(), "the shim dir is still there");
+    assert_eq!(pane_pids(&mut w.ctl())["master"].0, master_pid, "the master pane is the same process");
 }

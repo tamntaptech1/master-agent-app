@@ -119,7 +119,7 @@ The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), the
 | `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
 | `t` | clean transcript of the focused session |
 | `d` | detach (attach mode) |
-| `R`, then `y` | restart the app: same binary again, master and workers resume their sessions |
+| `R`, then `y` | restart the app: same binary again, master and workers resume their sessions. In attach mode only the window restarts and the panes keep running; `e` in the box restarts everything (daemon too) |
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 

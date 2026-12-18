@@ -56,6 +56,8 @@ pub struct Manager {
     pub shutdown: AtomicBool,
     /// daemon: the shutdown is a restart (the manifest is written before the panes end)
     pub restart: AtomicBool,
+    /// This process is a daemon (attach mode): its windows restart without it, so what a window restart applies differs (master_status's UPDATE line)
+    pub is_daemon: AtomicBool,
     /// A restart waits for the busy panes (restart box, `w`): tools and events start no new turn until it happens or is cancelled.
     pub draining: AtomicBool,
     /// The window's own layout (names, not pane ids), left here by the UI when it ends for a restart: focus, zoom, column, divider, last worker.
@@ -104,6 +106,7 @@ impl Manager {
             master_account: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            is_daemon: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             ui_state: Mutex::new(None),
             update: Mutex::new(None),

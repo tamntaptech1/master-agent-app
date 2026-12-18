@@ -2461,6 +2461,26 @@ fn ui_restart_aborts_when_the_new_binary_does_not_start() {
     assert!(r["error"].as_str().unwrap().contains("restart aborted"), "{r}");
 }
 
+/// Pass: standalone keeps today's restart exactly: the box is the old one (y restarts everything, no e), and restart_window is refused
+/// ("needs attach mode") without touching a pane.
+#[test]
+fn ui_standalone_restart_box_is_unchanged_and_restart_window_is_refused() {
+    let mut o = restartable("rwinref", 120, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let (before, win) = (pane_pids(&mut c), o.child.process_id());
+    o.send(PREFIX);
+    o.send(b"R");
+    let t = o.wait_for("restart?");
+    assert!(t.contains("Ends every pane, then starts master-agent again here.") && !t.contains("restart everything") && !t.contains("keep running"), "{t}");
+    o.send(b"x");
+    let r = c.call(json!({"op": "layout", "action": "restart_window"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("attach"), "{r}");
+    assert_eq!(pane_pids(&mut c), before);
+    assert!(o.exited(0).is_none() && o.child.process_id() == win);
+}
+
 #[test]
 fn ui_quit_box_names_what_ends_and_y_exits_0() {
     let mut o = restartable("qbox", 120, 30, &[]);

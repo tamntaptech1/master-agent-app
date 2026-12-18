@@ -35,6 +35,8 @@ pub struct UiOpts {
     pub arrange_file: Option<std::path::PathBuf>,
     /// The layout the window had before a restart (by names, see App::ui_state): applied as the panes appear. None: a plain start.
     pub restore_ui: Option<serde_json::Value>,
+    /// a line that stays on the status bar until the first key (attach: the window restarted and the panes kept running; the daemon is of another version)
+    pub notice: Option<String>,
 }
 
 /// How `run` ended. Restart: the panes are still running (standalone) or the daemon was told to restart (attach); the caller winds
@@ -43,6 +45,9 @@ pub struct UiOpts {
 pub enum Exit {
     Quit,
     Restart,
+    /// attach mode, prefix R then y: only the window is run again (the daemon, its panes and what runs in them are not touched); the caller
+    /// saves the layout and execs itself, then attaches to the same daemon
+    RestartWindow,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -190,6 +195,8 @@ struct App {
     quit_all: bool,
     /// leaving is a restart: nothing is ended here, the caller does it and starts the program again
     restart: bool,
+    /// leaving is a window-only restart (attach mode): the daemon is not told anything
+    restart_window: bool,
     can_restart: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// the daemon went away, or another UI attached: why
     lost: Option<String>,
@@ -612,7 +619,13 @@ impl App {
         }
         // the first event is the state the window started with (an update an earlier window installed is not news): only a change is
         if state == "installed" && prev.as_ref().map_or(false, |p| *p != (state.clone(), version.clone())) {
-            self.banner_long(format!("Updated to v{}. Restart to apply ({} R).", version.unwrap_or_default(), prefix_name(self.prefix)));
+            let (v, p) = (version.unwrap_or_default(), prefix_name(self.prefix));
+            if self.m.remote().is_some() {
+                // attach mode: the window restarts alone, the daemon keeps the old binary until e
+                self.banner_long(format!("Updated to v{v}. Restart to apply: {p} R, y = the window; {p} R, e = the daemon too."));
+            } else {
+                self.banner_long(format!("Updated to v{v}. Restart to apply ({p} R)."));
+            }
         }
     }
 
@@ -622,6 +635,8 @@ impl App {
         let ver = u.version.as_deref().unwrap_or("?");
         let mut l = vec![format!("master-agent {} (running)", u.running)];
         l.push(match u.state.as_str() {
+            // attach mode: y in the box restarts the window only; the daemon keeps its old code until e
+            "installed" if self.m.remote().is_some() => format!("installed: v{ver}, restart to apply (R then y: the window; R then e: the daemon too)"),
             "installed" => format!("installed: v{ver}, restart to apply"),
             "notice" => match (&u.cmd, &u.note) {
                 (Some(_), _) => format!("v{ver} is out; this install cannot take it by itself"),
@@ -1092,6 +1107,29 @@ impl App {
                 l.extend(self.busy_line());
                 l.extend(["Worker sessions stay on disk: worker_start resume continues them.".into(), String::new(), "y  quit      any other key  stay".into()]);
                 render::popup(buf, body, "quit?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+            Mode::Restart if self.m.remote().is_some() => {
+                // attach mode: R restarts the window, the daemon owns the panes and keeps them
+                let n = self.workers().len();
+                let mut l = vec![
+                    "The new binary runs here; panes keep running: the daemon, turns, unsent text, tool processes.".to_string(),
+                    String::new(),
+                    format!("e  restart everything (daemon too): ends every pane; the master + {n} worker(s) resume."),
+                ];
+                let busy = self.busy_names();
+                if !busy.is_empty() {
+                    l.push(format!("   Busy: {} (their turn is cut, then continued once with a fixed message).", busy.join(", ")));
+                }
+                let drafts = self.draft_names();
+                if !drafts.is_empty() {
+                    l.push(format!("   Unsent text in: {}. It is NOT kept: send or clear it first.", drafts.join(", ")));
+                }
+                l.push(String::new());
+                l.push("y  restart the window   e  restart everything   any other key  stay".into());
+                if !busy.is_empty() {
+                    l.push("w  wait for the busy ones, then restart everything".into());
+                }
+                render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             Mode::Restart => {
                 let n = self.workers().len();
@@ -1622,7 +1660,10 @@ impl App {
             Mode::Restart => {
                 self.mode = Mode::Normal;
                 match k.code {
+                    // attach mode: y restarts the window only, e everything (the daemon too); standalone: y restarts the one process
+                    KeyCode::Char('y') | KeyCode::Char('Y') if self.m.remote().is_some() => self.begin_restart_window(),
                     KeyCode::Char('y') | KeyCode::Char('Y') => self.begin_restart(),
+                    KeyCode::Char('e') | KeyCode::Char('E') if self.m.remote().is_some() => self.begin_restart(),
                     KeyCode::Char('w') | KeyCode::Char('W') if !self.busy_names().is_empty() => match self.can_restart.as_ref().map_or(Ok(()), |f| f()) {
                         Ok(()) => {
                             self.set_drain(true);
@@ -1795,6 +1836,17 @@ impl App {
             }
             KeyCode::Esc => {}
             _ => self.banner(format!("unknown prefix key (? for help)")),
+        }
+    }
+
+    /// Attach mode: leave to run the window again, nothing else (same preflight: the new binary must start).
+    fn begin_restart_window(&mut self) {
+        match self.can_restart.as_ref().map_or(Ok(()), |f| f()) {
+            Ok(()) => {
+                self.restart_window = true;
+                self.quit = true;
+            }
+            Err(e) => self.banner(format!("restart aborted: {e}")),
         }
     }
 
@@ -2215,6 +2267,10 @@ impl App {
                     self.restart = true;
                     self.quit = true;
                 }
+                "restart_window" => {
+                    self.restart_window = true;
+                    self.quit = true;
+                }
                 // from a master (worker_view): changes the window now, never the user's saved choice
                 "arrange_grid" => self.set_arrange(Arrange::Grid),
                 // `arrange_rail`: what a master's saved prompt may still send; it means the dashboard
@@ -2239,7 +2295,7 @@ const HELP: &[&str] = &[
     "  p           paste the in-app register (last copy)",
     "  r           restart the master pane when it has ended",
     "  q           quit: ends the master and every worker (asks first)",
-    "  R           restart the app: same binary again, master + workers resume (asks first)",
+    "  R           restart the app, asks first: master + workers resume. Attach: window only (e: all)",
     "  u           update: what is installed, check now, restart to apply, auto-update on / off",
     "  d           detach (attach mode): panes keep running     ?  this help",
     "",
@@ -2378,11 +2434,15 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         let cv = column_visible.clone();
         let ij = info_json.clone();
         let can_restart = opts.can_restart.clone();
+        let attached = m.remote().is_some();
         *m.layout.lock().unwrap() = Some(Box::new(move |action, pane| {
             if action == "info" {
                 return Ok(ij.lock().unwrap().clone());
             }
-            if action == "restart" {
+            if action == "restart_window" && !attached {
+                return Err("restart_window needs attach mode (master-agent attach): this window owns the panes, restart restarts them all".into());
+            }
+            if action == "restart" || action == "restart_window" {
                 can_restart.as_ref().map_or(Ok(()), |f| f()).map_err(|e| format!("restart aborted: {e}"))?;
             }
             let was = cv.load(Ordering::SeqCst);
@@ -2429,6 +2489,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         quit: false,
         quit_all: true,
         restart: false,
+        restart_window: false,
         can_restart: opts.can_restart,
         lost: None,
         info: HashMap::new(),
@@ -2469,6 +2530,10 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             board_focus: st["board"]["focus"].as_bool().unwrap_or(false),
             since: Instant::now(),
         });
+    }
+    if let Some(n) = opts.notice {
+        app.banner = Some((n, Instant::now()));
+        app.sticky = true;
     }
     let started = Instant::now();
     let test_panic = std::env::var_os("MASTER_AGENT_TEST_PANIC").is_some(); // test hook: proves the terminal is restored after a panic
@@ -2560,6 +2625,13 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
     }
     app.close_popup(); // a quick look still open: its worker gets its own size back before the window lets go of it
+    if app.restart_window && app.lost.is_none() {
+        app.info_at = Instant::now() - Duration::from_secs(10);
+        app.refresh_info();
+        *m.ui_state.lock().unwrap() = Some(app.ui_state());
+        // the daemon is not told: it keeps every pane; the caller runs this binary again and attaches to it
+        return Ok(Exit::RestartWindow);
+    }
     if app.restart && app.lost.is_none() {
         app.info_at = Instant::now() - Duration::from_secs(10);
         app.refresh_info();

@@ -77,7 +77,7 @@ pub fn run(flag_off: bool, check_only: bool, rollback: bool, args: &[String]) ->
     if rollback {
         return match u.rollback() {
             Ok(()) => {
-                println!("rolled back: the previous binary is in place. Restart the window to use it (Ctrl-] R).");
+                println!("rolled back: the previous binary is in place. Restart the window to use it ({}).", restart_hint(daemon_running()));
                 0
             }
             Err(e) => {
@@ -99,7 +99,7 @@ pub fn run(flag_off: bool, check_only: bool, rollback: bool, args: &[String]) ->
             2
         }
         Phase::Installed => {
-            println!("updated: v{v} is installed. Restart the window to use it (Ctrl-] R); running work is not touched.");
+            println!("updated: v{v} is installed. Restart the window to use it ({}); running work is not touched.", restart_hint(daemon_running()));
             0
         }
         Phase::Notice if s.note.as_deref() == Some("available") => {
@@ -121,5 +121,31 @@ pub fn run(flag_off: bool, check_only: bool, rollback: bool, args: &[String]) ->
             println!("up to date");
             0
         }
+    }
+}
+
+/// The key to name after an install. With a daemon running (attach mode) Ctrl-] R restarts the window only: the daemon needs `e` too.
+fn restart_hint(daemon: bool) -> &'static str {
+    if daemon {
+        "Ctrl-] R, y: the window only; Ctrl-] R, e: the running daemon too"
+    } else {
+        "Ctrl-] R"
+    }
+}
+
+/// A daemon of this user answers to daemon.json and its pid is alive.
+fn daemon_running() -> bool {
+    let f = ma_core::server::socket_dir().join("daemon.json");
+    std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_i64()).map_or(false, |pid| unsafe { libc::kill(pid as i32, 0) } == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_restart_hint_names_the_daemon_only_when_one_runs() {
+        assert_eq!(restart_hint(false), "Ctrl-] R", "standalone text unchanged");
+        assert!(restart_hint(true).contains("the window only") && restart_hint(true).contains("Ctrl-] R, e"));
     }
 }
