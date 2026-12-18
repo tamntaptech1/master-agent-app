@@ -3796,7 +3796,13 @@ fn ui_popup_mouse_drag_selects_and_copies_like_in_a_pane() {
     let (mut o, mut c, pane) = peek_scene("popupdrag");
     let i = open_popup(&mut o, &mut c, "ana");
     let (x, y) = (i["popup"]["inner"]["x"].as_u64().unwrap() as u16, i["popup"]["inner"]["y"].as_u64().unwrap() as u16);
-    o.wait("claude drawn in the popup", |t| t.contains("Claude Code") && t.matches("Claude Code").count() >= 2);
+    let inner = i["popup"]["inner"].clone();
+    let end = Instant::now() + Duration::from_secs(15);
+    while !screen_in(&o, &inner).contains("⏵⏵ bypass") {
+        assert!(Instant::now() < end, "the pane never redrew at the popup's size:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    o.settle();
     o.send(&mouse(0, x + 10, y, true));
     o.send(&mouse(32, x + 20, y, true));
     o.send(&mouse(0, x + 20, y, false));
@@ -3912,8 +3918,14 @@ fn ui_popup_snapshots_80x24_120x40_200x50() {
         let (fx, fy, fw, fh) = (r["x"].as_u64().unwrap(), r["y"].as_u64().unwrap(), r["w"].as_u64().unwrap(), r["h"].as_u64().unwrap());
         assert!(fx + fw <= cols as u64 && fy + fh < rows as u64, "{cols}x{rows}: the box is inside the body: {r}");
         // (the pane's resize makes it flicker for a moment, and the master answers that: wait until nobody is busy)
-        o.wait("the pane redrawn at the box's size, the master idle", |t| t.contains("⏵⏵ bypass") && !t.contains("● master") && !t.contains("●master"));
-        o.settle();
+        std::thread::sleep(Duration::from_millis(1500));
+        let idle = |t: &str| t.contains("⏵⏵ bypass") && !t.contains("● master") && !t.contains("●master") && t.lines().last().is_some_and(|l| l.contains("prefix:"));
+        for _ in 0..5 {
+            o.wait("the pane redrawn at the box's size, the master idle", idle);
+            if idle(&o.settle()) {
+                break;
+            }
+        }
         insta::assert_snapshot!(format!("popup_{cols}x{rows}"), snap_dash(&o));
         o.send(PREFIX);
         o.send(b"x");
@@ -3940,7 +3952,7 @@ fn ui_popup_16color_draws_only_the_16_theme_colours() {
     o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
     wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
     let i = open_popup(&mut o, &mut c, "ana");
-    o.wait("the pane redrawn at the box's size", |t| t.contains("⏵⏵ bypass"));
+    o.wait("the pane redrawn at the box's size, the status bar and not a notice", |t| t.contains("⏵⏵ bypass") && t.lines().last().is_some_and(|l| l.contains("✗bad(dead)") && l.contains("prefix:")));
     o.settle();
     let r = i["popup"]["rect"].clone();
     let (y0, y1) = (r["y"].as_u64().unwrap(), r["y"].as_u64().unwrap() + r["h"].as_u64().unwrap());
