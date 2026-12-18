@@ -270,3 +270,46 @@ fn the_update_line_says_only_what_the_master_may_know_and_never_tells_it_to_act(
         assert_eq!(st(quiet.clone()), None, "{quiet}");
     }
 }
+
+fn focus_worker(g: &G) -> Value {
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(g.notes_dir().join("focus/probe-work-sido/focus.json")).unwrap()).unwrap();
+    rec["workers"][0].clone()
+}
+
+#[test]
+fn focus_own_takes_pr_and_docs_pr_by_hand_and_master_status_shows_them_in_prs() {
+    let g = G::new();
+    g.ok("master_start", json!({"title": "Probe work"}));
+    g.ok("worker_start", json!({"name": "api", "cwd": g.repo, "brief": "say hi"}));
+    let l = g.ok("master_status", json!({}));
+    assert!(tabs(&l, "WORKER").is_empty(), "no PRs on record: no WORKER line: {l:?}");
+    let l = g.ok("focus", json!({"action": "own", "name": "api", "pr": ["12", "#7", "!9"], "docs_pr": [3]}));
+    assert!(l[0].starts_with("OWNED\t"), "{l:?}");
+    let w = focus_worker(&g);
+    assert_eq!((w["prs"].clone(), w["docs_prs"].clone()), (json!([7, 9, 12]), json!([3])));
+    g.ok("focus", json!({"action": "own", "name": "api", "pr": [12, 30]}));
+    assert_eq!(focus_worker(&g)["prs"], json!([7, 9, 12, 30]), "added once, numbers or strings");
+    let l = g.ok("master_status", json!({}));
+    let w = &tabs(&l, "WORKER")[0];
+    assert_eq!((w[2].as_str(), w[4].as_str()), ("api", "prs=7,9,12,30"), "{w:?}");
+    let e = g.refused("focus", json!({"action": "own", "name": "api", "pr": ["twelve"]}));
+    assert!(e.contains("not a PR number"), "{e}");
+    assert_eq!(focus_worker(&g)["prs"], json!([7, 9, 12, 30]));
+}
+
+#[test]
+fn a_workers_own_gh_command_is_recorded_through_the_real_notes_and_shown_by_master_status() {
+    let g = G::new();
+    g.ok("master_start", json!({"title": "Probe work"}));
+    g.ok("worker_start", json!({"name": "api", "cwd": g.repo, "brief": "say hi"}));
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&g.repo).args(["-c", "user.email=a@b.c", "-c", "user.name=n"]).args(args).status().unwrap().success());
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&["checkout", "-q", "-b", "feat-g"]);
+    let w = g.worker_ctx("api");
+    let p = json!({"cwd": g.repo, "tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"}, "tool_response": {"stdout": "https://github.com/o/r/pull/5\n", "stderr": ""}});
+    g.a.router.on_hook(&w, "PostToolUse", &p);
+    let rec = focus_worker(&g);
+    assert_eq!((rec["prs"].clone(), rec["branch"].as_str(), rec["worktree"].as_str()), (json!([5]), Some("feat-g"), Some(std::fs::canonicalize(&g.repo).unwrap().to_str().unwrap())));
+    let l = g.ok("master_status", json!({}));
+    assert_eq!(tabs(&l, "WORKER")[0][4], "prs=5");
+}

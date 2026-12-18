@@ -4,6 +4,7 @@
 //! typed into its pane as ONE message through the window's own send path (msg_id, ack, draft refusal). Busy: it waits for the
 //! next Stop. A draft: it is held. Text of workers is cut to 300 chars and redacted. Tools: events{since?} and notify_user. A worker's
 //! ask_master / report are written to files by lane G's AgentTools, which tells this layer (WorkerCalls) at once.
+use crate::pr_seen;
 use crate::sweep::{Line, PrCfg, PrLane};
 use crate::master_agents::WorkerCalls;
 use crate::master_notes::NotesAdapter;
@@ -812,6 +813,22 @@ impl Inner {
         t("stopped") || (t("job") && !t("job_done"))
     }
 
+    /// The text of a worker's RESULT: the PRs it opened first (PR #N url (draft|ready), MR !N for GitLab; its hooks told us, see worker_prs.rs),
+    /// then its text cut to what is left of the limit, so the cut never drops a PR.
+    fn result_text(&self, name: &str, text: &str) -> String {
+        let n = self.cfg.text_chars;
+        let opened = folder(&self.notes.root(), name).ok().and_then(|d| load_json(&meta_path(&d)).ok().flatten()).and_then(|m| m["prs_opened"].as_array().cloned()).unwrap_or_default();
+        let Some(prs) = pr_seen::result_prefix(&opened, n * 2 / 3) else { return excerpt(text, n) };
+        let prs = excerpt(&prs, n);
+        let left = n.saturating_sub(prs.chars().count() + 3);
+        let body = if left > 0 { excerpt(text, left) } else { String::new() };
+        if body.is_empty() {
+            prs
+        } else {
+            format!("{prs} | {body}")
+        }
+    }
+
     fn worker_stop(&self, pane: u32, payload: &Value) {
         let name = self.pane_name(pane);
         if name.is_empty() || self.is_job_or_stopping(&name) {
@@ -942,7 +959,7 @@ impl WorkerEvents for EventsLayer {
     /// A job's report: `RESULT name is_error text` (worker.py wait's line, text cut and redacted).
     fn job_report(&self, name: &str, text: &str, interrupted: bool) {
         let t = if interrupted { format!("[interrupted] {text}") } else { text.to_string() };
-        self.0.push("RESULT", &[name.into(), "false".into(), excerpt(&t, self.0.cfg.text_chars)]);
+        self.0.push("RESULT", &[name.into(), "false".into(), self.0.result_text(name, &t)]);
     }
 }
 
@@ -954,8 +971,9 @@ impl WorkerCalls for EventsLayer {
     }
 
     fn report(&self, worker: &str, _focus: &str, text: &str) {
+        // what Stop compares with stays the plain excerpt of the text: the PR line is only in front of the event's own field
         self.0.called.lock().unwrap().entry(worker.to_string()).or_default().reports.push(excerpt(text, self.0.cfg.text_chars));
-        self.0.push("RESULT", &[worker.into(), "false".into(), excerpt(text, self.0.cfg.text_chars)]);
+        self.0.push("RESULT", &[worker.into(), "false".into(), self.0.result_text(worker, text)]);
     }
 }
 

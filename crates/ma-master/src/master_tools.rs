@@ -212,12 +212,20 @@ impl MasterLayer {
             .map_or("-".to_string(), |a| format!("{}m", (a / 60.0).floor() as i64));
         let n = |k: &str| rec.get(k).and_then(|v| v.as_array()).map_or(0, |a| a.len());
         let id = gs(rec, "id");
-        vec![format!(
+        let mut lines = vec![format!(
             "FOCUS\t{id}\tlive\t{}\titems={}\tworkers={}\theartbeat={ago}",
             gs(rec, "title"),
             notes.open_items(id).unwrap_or(0),
             n("workers")
-        )]
+        )];
+        // the workers that have PRs on record (their own gh / glab command or `focus own pr`), as attach prints them
+        for w in rec.get("workers").and_then(|w| w.as_array()).into_iter().flatten() {
+            let prs: Vec<String> = w.get("prs").and_then(|p| p.as_array()).into_iter().flatten().map(|p| p.as_i64().map_or_else(|| p.as_str().unwrap_or("").to_string(), |n| n.to_string())).collect();
+            if !prs.is_empty() {
+                lines.push(format!("WORKER\t{}\t{}\t{}\tprs={}\t{}", gs(w, "id"), gs(w, "name"), gs(w, "branch"), prs.join(","), gs(w, "worktree")));
+            }
+        }
+        lines
     }
 
     fn claim_lines(&self, rec: &ma_notes::json::Value) -> Vec<String> {
