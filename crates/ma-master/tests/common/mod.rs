@@ -172,7 +172,8 @@ impl H {
     pub fn settle(&self, name: &str) {
         self.until("idle", || {
             let s = self.state(name);
-            s["ui"] == "idle" && s["since_ms"].as_u64().unwrap_or(0) > 600
+            // (the fake claude logs a submitted message before it redraws: until then its box still shows the message as a draft)
+            s["ui"] == "idle" && s["since_ms"].as_u64().unwrap_or(0) > 600 && s["draft"] != json!(true)
         });
     }
 

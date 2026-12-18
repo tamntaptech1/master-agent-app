@@ -115,16 +115,16 @@ fn send_refusals_never_type_and_queue_and_force_are_the_ways_through() {
     assert!(h.refused("worker_send", json!({"name": "api", "text": "/clear"})).contains("would run a slash command"));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "!ls"})).contains("ERROR\t"));
     assert!(h.ok("worker_send", json!({"name": "api", "text": "see /etc/hosts"})).contains(&"SENT\tapi".to_string()), "a slash inside is just text");
-    h.until("typed", || h.typed().last().map_or(false, |t| t == "see /etc/hosts"));
+    h.until("typed", || h.typed().last().map_or(false, |t| t == "see /etc/hosts") && h.state("api")["draft"] != json!(true));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "z"})).contains("busy"));
     h.ok("worker_send", json!({"name": "api", "text": "queued", "queue": true}));
-    h.until("queued was submitted", || h.typed().last().map_or(false, |t| t == "queued"));
+    h.until("queued was submitted", || h.typed().last().map_or(false, |t| t == "queued") && h.state("api")["draft"] != json!(true));
     // force needs the user's words, and the gate decides whether they are
     h.settle("api");
     assert!(h.refused("worker_send", json!({"name": "api", "text": "/compact", "force": true})).contains("force needs user_quote"));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "/compact", "force": true, "user_quote": "nope"})).contains("user_quote refused"));
     assert!(h.ok("worker_send", json!({"name": "api", "text": "/compact", "force": true, "user_quote": "GO: send /compact"})).contains(&"SENT\tapi".to_string()));
-    h.until("/compact was submitted", || h.typed().last().map_or(false, |t| t == "/compact"));
+    h.until("/compact was submitted", || h.typed().last().map_or(false, |t| t == "/compact") && h.state("api")["draft"] != json!(true));
     assert!(h.refused("worker_send", json!({"name": "api", "text": "  "})).contains("empty message"));
 }
 
