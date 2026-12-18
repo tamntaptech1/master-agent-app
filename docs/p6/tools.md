@@ -135,6 +135,7 @@ Callable by: master.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `action` | one of `add`, `read`, `edit` | yes | what to do |
+| `agreed` | string | no | the user's own words agreeing that a rule line may change or go (edit) |
 | `new` | string | no | replacement (edit) |
 | `old` | string | no | text to replace (edit) |
 | `text` | string | no | the note to add |

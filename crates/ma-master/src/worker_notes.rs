@@ -31,6 +31,11 @@ pub trait WorkerNotes: Send + Sync {
     fn prune(&self, ctx: &CallCtx) -> NotesResult;
     /// One record appended to <focus>/state/inbox.jsonl (a pane that ended on its own is told to its owner as a stop).
     fn append_inbox(&self, focus: &str, record: &Value);
+    /// The rules the master of pane `ctx.pane` holds (notes.md: the hand-written ones and those its focus recorded), as written, newest last.
+    /// Brings archived rules back into notes.md once. None without a notes folder; the default has none.
+    fn rules(&self, _ctx: &CallCtx) -> Vec<String> {
+        vec![]
+    }
 }
 
 /// In-memory notes: one master (any pane), its focus, the other focuses' workers and claims. For tests and until ma-notes lands.

@@ -271,6 +271,10 @@
             ],
             "type": "string"
           },
+          "agreed": {
+            "description": "the user's own words agreeing that a rule line may change or go (edit)",
+            "type": "string"
+          },
           "new": {
             "description": "replacement (edit)",
             "type": "string"

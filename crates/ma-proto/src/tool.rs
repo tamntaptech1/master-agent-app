@@ -316,6 +316,7 @@ pub fn defs() -> &'static [ToolDef] {
                         ("text", s("the note to add")),
                         ("old", s("text to replace (edit)")),
                         ("new", s("replacement (edit)")),
+                        ("agreed", s("the user's own words agreeing that a rule line may change or go (edit)")),
                     ],
                     &["action"],
                 )
