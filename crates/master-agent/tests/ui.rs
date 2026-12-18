@@ -5862,9 +5862,13 @@ fn ui_the_saved_state_follows_every_change_of_the_work() {
     wait_master_quiet(&mut c);
     let r = c.call(json!({"op": "hook", "pane": 1, "event": "SessionStart", "payload": {"session_id": "NEW-MASTER-SID", "source": "clear"}}));
     assert_eq!(r["ok"], true, "{r}");
+    let submits = c.call(json!({"op": "state", "pane": 1}))["signals"]["submits"].as_u64().unwrap();
     saved_until(&rx, "the new master session", |v| v["master"]["sid"] == "NEW-MASTER-SID");
     // the master's claude ends, the home screen is back: the session stays resumable; another command is chosen: its line is saved
-    // (typed into a master that is writing the window's events, "/exit" would not be a line of its own)
+    // (typed into a master that is writing the window's events, "/exit" would not be a line of its own; and an event typed after the exit would be typed
+    // into the home screen and choose a command). The new session is an event of its own: the window gathers it for 1.5 s, then types it as a turn. The
+    // master is quiet from before the hook, so wait_master_quiet alone returns before that turn has even started: wait for the turn, then for its end.
+    until("the window typed the new session to the master", 30, || c.call(json!({"op": "state", "pane": 1}))["signals"]["submits"].as_u64().unwrap() > submits);
     wait_master_quiet(&mut c);
     o.send(b"/exit\r");
     o.wait_for(HOME);
