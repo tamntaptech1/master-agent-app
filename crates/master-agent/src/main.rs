@@ -2,6 +2,7 @@ mod commands;
 mod home;
 mod restart;
 mod restore;
+mod update;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,6 +35,9 @@ struct Cli {
     /// start from a restart manifest the last restart left behind (after a failed exec); no path: the newest one. Its age does not matter.
     #[arg(long, value_name = "MANIFEST", num_args = 0..=1, default_missing_value = "")]
     restore: Option<String>,
+    /// no update check, download or install in this run (the same as MASTER_AGENT_NO_UPDATE=1)
+    #[arg(long, global = true)]
+    no_auto_update: bool,
     /// the master pane's command (default: the home screen, where you pick a saved start command); everything after --
     #[arg(last = true)]
     claude: Vec<String>,
@@ -64,6 +68,17 @@ enum Cmd {
         /// only used when this call starts the daemon: the master pane's command
         #[arg(last = true)]
         claude: Vec<String>,
+    },
+    /// Check for a newer release and install it (the running window is not touched: restart it, Ctrl-] R, to use it). `auto on|off` sets the automatic check.
+    Update {
+        /// only look: say whether a newer release exists
+        #[arg(long)]
+        check: bool,
+        /// put the binary the last update replaced back
+        #[arg(long)]
+        rollback: bool,
+        /// `auto on` / `auto off`
+        args: Vec<String>,
     },
     /// PreToolUse hook of --guard-master: reads the tool call on stdin, exit 2 denies a Bash command that writes files or git
     GuardBash,
@@ -200,7 +215,7 @@ fn hook(event: String) -> i32 {
 }
 
 /// ui.toml next to commands.toml: the window's one saved choice (grid / rail).
-fn ui_prefs_file() -> PathBuf {
+pub(crate) fn ui_prefs_file() -> PathBuf {
     commands::config_path(&|k| std::env::var(k).ok()).with_file_name("ui.toml")
 }
 
@@ -268,11 +283,12 @@ fn main() -> Result<()> {
             if headless {
                 serve(sock, state_file)
             } else {
-                daemon(claude)
+                daemon(claude, cli.no_auto_update)
             }
         }
-        Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude),
+        Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude, cli.no_auto_update),
         Some(Cmd::Hook { event }) => std::process::exit(hook(event)),
+        Some(Cmd::Update { check, rollback, args }) => std::process::exit(update::run(cli.no_auto_update, check, rollback, &args)),
         Some(Cmd::Home { out }) => home_cmd(out),
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
         Some(Cmd::Mcp) => std::process::exit(ma_mcp::stdio::run()),
@@ -447,6 +463,7 @@ fn ui(cli: Cli) -> Result<()> {
     let (master, shim, ask) = spawn_master(&m, &token, &claude, size)?;
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
+    update::start(&m, cli.no_auto_update);
     if let Some(mf) = restarted {
         restore::after_boot(m.clone(), mf);
     }
@@ -504,7 +521,7 @@ fn daemon_files() -> (PathBuf, PathBuf) {
     (d.join("daemon.sock"), d.join("daemon.json"))
 }
 
-fn daemon(claude: Vec<String>) -> Result<()> {
+fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN); // a closed window or a dropped ssh must not end the panes
         libc::signal(libc::SIGTERM, on_term as *const () as usize);
@@ -530,6 +547,7 @@ fn daemon(claude: Vec<String>) -> Result<()> {
     m.master.store(master, Ordering::SeqCst);
     m.ask_master.store(ask, Ordering::SeqCst);
     m.spawn_state_ticker();
+    update::start(&m, no_update);
     if let Some(mf) = restarted {
         restore::after_boot(m.clone(), mf);
     }
@@ -593,7 +611,11 @@ fn ensure_daemon(claude: &[String], truecolor: bool, colors: &ma_core::palette::
     bail!("the daemon did not come up (see {})", dir.join("daemon.log").display())
 }
 
-fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()> {
+fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: bool) -> Result<()> {
+    if no_update {
+        // the daemon this call may start inherits it (the flag is for this run, and so is the daemon it starts)
+        std::env::set_var("MASTER_AGENT_NO_UPDATE", "1");
+    }
     let caps = match ma_ui::caps::from_env() {
         Ok(c) => c,
         Err(e) => {

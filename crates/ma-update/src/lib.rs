@@ -117,7 +117,7 @@ impl Config {
             env_off: settings::env_says_no(env("MASTER_AGENT_NO_UPDATE").as_deref()),
             flag_off,
             test_api,
-            first_delay: Duration::from_secs(20),
+            first_delay: if test_api { env("MASTER_AGENT_UPDATE_FIRST_DELAY_MS").and_then(|s| s.parse().ok()).map_or(Duration::from_secs(20), Duration::from_millis) } else { Duration::from_secs(20) },
             interval: Duration::from_secs(6 * 3600),
             jitter: Duration::from_secs(600),
             hooks: Arc::new(NoHooks),
@@ -230,8 +230,21 @@ impl Updater {
     }
 
     /// `update --rollback`.
+    /// The version that was rolled back from is not installed any more and is not tried again until a newer one is out.
     pub fn rollback(&self) -> Result<(), String> {
-        install::rollback(&self.cfg.exe, &install::backup_path(&self.cfg.state_dir))
+        install::rollback(&self.cfg.exe, &install::backup_path(&self.cfg.state_dir))?;
+        let mut st = State::load(&self.cfg.state_dir);
+        if let Some(v) = st.installed.take() {
+            st.bad = Some(v);
+        }
+        let _ = st.save(&self.cfg.state_dir);
+        self.set(|s| {
+            if s.phase == Phase::Installed {
+                s.phase = Phase::Idle;
+                s.version = None;
+            }
+        });
+        Ok(())
     }
 
     pub fn decision(&self, manual: bool) -> Decision {

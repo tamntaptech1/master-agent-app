@@ -292,6 +292,7 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             *m.cfg.colors.write().unwrap() = c;
             Ok(json!({}))
         }
+        Request::Update { action } => m.update_action(&action).map(|()| json!({})).map_err(|e| ApiErr::new(code::BAD_REQUEST, e)),
         Request::Drain { on } => {
             m.draining.store(on, std::sync::atomic::Ordering::SeqCst);
             Ok(json!({}))
@@ -331,7 +332,7 @@ fn attach_session(m: &Arc<Manager>, id: &Value, out: &mut UnixStream) {
             i
         })
         .collect();
-    let reply = ok(id, json!({"proto": PROTO, "panes": panes, "master": m.master.load(std::sync::atomic::Ordering::SeqCst), "ask_master": m.ask_master.load(std::sync::atomic::Ordering::SeqCst)}));
+    let reply = ok(id, json!({"proto": PROTO, "panes": panes, "master": m.master.load(std::sync::atomic::Ordering::SeqCst), "ask_master": m.ask_master.load(std::sync::atomic::Ordering::SeqCst), "update": m.update_status()}));
     if writeln!(out, "{reply}").is_err() {
         m.detach(&tap);
         return;

@@ -28,6 +28,22 @@ pub struct MasterLayer {
     layers: Vec<(String, String)>,
     /// LANE E: the prompts the user typed in this master pane (the gate reads them)
     ledger: Option<Arc<dyn ma_guard::PromptLedger>>,
+    /// extra `TAG\t...` lines of master_status (the window's updater: UPDATE), empty when there is nothing to say
+    status_extra: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+}
+
+/// The `UPDATE` line of master_status for the updater's status (the `update` event's fields): only while a new binary waits for a restart
+/// or a newer version is on offer that this build cannot install itself. The master only reads it: there is no tool that updates or restarts.
+pub fn update_line(u: &Value) -> Option<String> {
+    let v = u.get("version").and_then(Value::as_str)?;
+    match u.get("state").and_then(Value::as_str)? {
+        "installed" => Some(format!("UPDATE\tinstalled {v}; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.")),
+        "notice" if u.get("dismissed").and_then(Value::as_bool) != Some(true) => {
+            let how = u.get("cmd").and_then(Value::as_str).map(|c| format!("by hand: {c}")).or_else(|| u.get("note").and_then(Value::as_str).map(String::from)).unwrap_or_default();
+            Some(format!("UPDATE\t{v} is out ({how}); the user decides. Do not update or restart the window yourself."))
+        }
+        _ => None,
+    }
 }
 
 fn sarg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -72,11 +88,16 @@ impl MasterLayer {
     pub const TOOLS: &'static [&'static str] = TOOLS;
 
     pub fn new(ad: Arc<NotesAdapter>, workers: WorkerLayer, gate: Arc<dyn QuoteGate>) -> MasterLayer {
-        MasterLayer { ad, workers, gate, events: None, layers: vec![], ledger: None }
+        MasterLayer { ad, workers, gate, events: None, layers: vec![], ledger: None, status_extra: None }
     }
 
     pub fn with_events(mut self, e: Arc<dyn PendingEvents>) -> MasterLayer {
         self.events = Some(e);
+        self
+    }
+
+    pub fn with_status_extra(mut self, f: Arc<dyn Fn() -> Vec<String> + Send + Sync>) -> MasterLayer {
+        self.status_extra = Some(f);
         self
     }
 
@@ -156,6 +177,9 @@ impl MasterLayer {
         }
         if let Some(e) = &self.events {
             out.push(format!("EVENTS\t{}", e.pending()));
+        }
+        if let Some(f) = &self.status_extra {
+            out.extend(f());
         }
         out.push(self.layers_line());
         ToolOut::ok(out.join("\n"))

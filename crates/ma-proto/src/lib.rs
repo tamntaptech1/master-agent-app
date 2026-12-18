@@ -106,6 +106,10 @@ pub enum Request {
     },
     /// UI: a restart waits for the busy panes (`on`), or no longer does. While on, nothing new is sent to a pane (tools and events).
     Drain { on: bool },
+    /// UI: ask the window's updater for something: "check" (now), "auto_on", "auto_off", "dismiss" (the version on offer). The answer is the
+    /// {"ev":"update",...} event (also in the attach reply as "update"): {"state": idle|checking|downloading|installed|notice|failed|disabled,
+    /// "version", "cmd", "note", "error", "auto", "running", "last_check", "dismissed"}.
+    Update { action: String },
     /// Who am I: the role by process ancestry of the caller (no token needed): {"role","pane"}, or unauthorized when the caller
     /// descends from no pane (a connection that said hello with the token is then the master).
     Whoami {},

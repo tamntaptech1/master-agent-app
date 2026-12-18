@@ -312,6 +312,12 @@ fn manual_rollback_swaps_the_backup_in_and_back() {
     assert_eq!(e.exe_bytes(), old);
     u.rollback().unwrap();
     assert_eq!(e.exe_bytes(), new, "the binary rolled back from is the new backup");
+    // the version that was rolled back from is not pending and not offered again
+    assert_eq!(e.st().installed, None);
+    assert_eq!(e.st().bad.as_deref(), Some("0.2.0"));
+    assert_eq!(u.status().phase, Phase::Idle);
+    assert_ne!(u.check(true, true).phase, Phase::Installed);
+    assert_eq!(e.server.downloads(".tar.gz"), 1);
     let fresh = Env::new();
     assert!(fresh.updater().rollback().unwrap_err().contains("no backup"));
 }

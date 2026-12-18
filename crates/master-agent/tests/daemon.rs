@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../../ma-update/tests/common/mod.rs"]
+mod fake;
+
 const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
 const PREFIX: &[u8] = b"\x1d";
 
@@ -945,4 +948,65 @@ fn restart_restores_twenty_workers_in_order() {
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), n, "21 different sessions");
+}
+
+// ---- the updater's status (docs/update/README.md) -----------------------------------------------------------------------------------------
+
+#[test]
+fn update_status_reaches_the_master_status_and_an_attached_client() {
+    let w = World::new("update");
+    let srv = fake::Server::start();
+    // 0.1.0 runs, 99.0.0 is on disk and waits for a restart (nothing is fetched: the first check is ten minutes away)
+    let state = w.dir.join("state");
+    ma_update::state::State { installed: Some("99.0.0".into()), ..Default::default() }.save(&state.join("master-agent")).unwrap();
+    let _win = w.attach_env(160, 40, Some(w.wrapper.clone()), &[("MASTER_AGENT_UPDATE_API", &srv.base), ("XDG_STATE_HOME", state.to_str().unwrap()), ("MASTER_AGENT_UPDATE_FIRST_DELAY_MS", "600000")]);
+    _win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let status = tool(&mut c, "master_status", json!({}));
+    let line = status.lines().find(|l| l.starts_with("UPDATE\t")).unwrap_or_else(|| panic!("no UPDATE line in:\n{status}"));
+    assert_eq!(line, "UPDATE\tinstalled 99.0.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.");
+    // a UI that attaches (here: a bare protocol client, which takes the window's place) gets the status in the attach reply
+    let st = w.state();
+    let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut ws = s;
+    let mut line = String::new();
+    writeln!(ws, "{}", json!({"id": 0, "op": "hello", "proto": 1, "token": st["token"]})).unwrap();
+    r.read_line(&mut line).unwrap();
+    writeln!(ws, "{}", json!({"id": 1, "op": "attach"})).unwrap();
+    line.clear();
+    r.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let u = &reply["update"];
+    assert_eq!((u["state"].as_str(), u["version"].as_str(), u["running"].as_str(), u["auto"].as_bool()), (Some("installed"), Some("99.0.0"), Some(env!("CARGO_PKG_VERSION")), Some(true)), "{reply}");
+    // the UI's requests reach the updater and the change streams back
+    ws.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let r1 = c.call(json!({"op": "update", "action": "auto_off"}));
+    assert_eq!(r1["ok"], true, "{r1}");
+    let ev = loop {
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["ev"] == "update" {
+            break v;
+        }
+    };
+    assert_eq!((ev["auto"].as_bool(), ev["state"].as_str(), ev["version"].as_str()), (Some(false), Some("installed"), Some("99.0.0")), "{ev}");
+    assert!(std::fs::read_to_string(w.dir.join("ui.toml")).unwrap().contains("auto_update = false"), "written key-preserving next to commands.toml");
+    // dismissing an installed version keeps the master's line (a restart is still pending), a bad action is refused
+    assert_eq!(c.call(json!({"op": "update", "action": "dismiss"}))["ok"], true);
+    assert!(tool(&mut c, "master_status", json!({})).contains("UPDATE\tinstalled 99.0.0"));
+    let bad = c.call(json!({"op": "update", "action": "explode"}));
+    assert_eq!((bad["ok"].as_bool(), bad["code"].as_str()), (Some(false), Some("bad_request")), "{bad}");
+    assert!(srv.requests().is_empty(), "the daemon asked nobody");
+}
+
+#[test]
+fn a_daemon_of_a_dev_build_says_nothing_about_updates() {
+    let w = World::new("noupdate");
+    let _win = w.attach(160, 40, true);
+    _win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let status = tool(&mut c, "master_status", json!({}));
+    assert!(!status.contains("UPDATE"), "{status}");
 }

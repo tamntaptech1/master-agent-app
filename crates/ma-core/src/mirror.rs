@@ -44,6 +44,9 @@ impl Remote for Conn {
     fn drain(&self, on: bool) {
         let _ = self.tx.send(json!({"id": 0, "op": "drain", "on": on}));
     }
+    fn update(&self, action: &str) {
+        let _ = self.tx.send(json!({"id": 0, "op": "update", "action": action}));
+    }
     fn layout_reply(&self, rid: u64, r: Result<Value, String>) {
         let v = match r {
             Ok(result) => json!({"id": 0, "op": "layout_reply", "rid": rid, "result": result}),
@@ -126,6 +129,9 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
         let pane = make_pane(&m, &remote, &p);
         m.mirror_add(pane);
     }
+    if reply["update"].is_object() {
+        m.mirror_update(reply["update"].clone());
+    }
     let master = reply["master"].as_u64().unwrap_or(0) as u32;
     let ask_master = reply["ask_master"].as_bool().unwrap_or(false);
     let m2 = m.clone();
@@ -171,6 +177,7 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
                 "notify" => {
                     let _ = tx.try_send(UiEvent::Notify { pane: v["pane"].as_u64().map(|x| x as u32), text: v["text"].as_str().unwrap_or("").into(), level: v["level"].as_str().unwrap_or("").into() });
                 }
+                "update" => m2.mirror_update(v.clone()),
                 "layout" => {
                     let rid = v["rid"].as_u64().unwrap_or(0);
                     let r = match m2.layout.lock().unwrap().as_ref() {

@@ -1046,6 +1046,8 @@ impl App {
     fn on_ui(&mut self, e: UiEvent) -> bool {
         match e {
             UiEvent::Dirty(_) | UiEvent::Added(_) => true,
+            // the updater's status is read from the manager when it is drawn
+            UiEvent::Update(_) => true,
             UiEvent::Removed(id) => {
                 self.scroll.remove(&id);
                 self.pending.remove(&id);

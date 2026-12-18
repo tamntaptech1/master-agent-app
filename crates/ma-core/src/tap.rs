@@ -52,5 +52,7 @@ pub trait Remote: Send + Sync {
     fn restart(&self);
     /// a restart waits for the busy panes: the daemon sends nothing new while it is on
     fn drain(&self, on: bool);
+    /// ask the daemon's updater for something (check, auto_on, auto_off, dismiss)
+    fn update(&self, action: &str);
     fn layout_reply(&self, rid: u64, r: Result<serde_json::Value, String>);
 }

@@ -19,9 +19,14 @@ pub enum UiEvent {
     Removed(u32),
     Screen(u32, ScreenEvent),
     Notify { pane: Option<u32>, text: String, level: String },
+    /// The updater's status changed (see `Manager::set_update`)
+    Update(Value),
     /// UI side of an attach: the daemon is gone, or another UI took over (the reason)
     Detached(String),
 }
+
+/// What the window's updater does when the UI asks (`check`, `auto_on`, `auto_off`, `dismiss`).
+pub type UpdateFn = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 pub type LayoutFn = Box<dyn Fn(&str, Option<u32>) -> Result<Value, String> + Send + Sync>;
 
@@ -52,6 +57,10 @@ pub struct Manager {
     pub draining: AtomicBool,
     /// The window's own layout (names, not pane ids), left here by the UI when it ends for a restart: focus, zoom, column, divider, rail.
     pub ui_state: Mutex<Option<Value>>,
+    /// The updater's last status (the `update` event's fields), None before the first one.
+    update: Mutex<Option<Value>>,
+    /// The process that owns the tool layer installs this; the UI's requests reach the updater through it.
+    pub update_hook: Mutex<Option<UpdateFn>>,
     /// UI side: this manager mirrors a daemon
     remote: Option<Arc<dyn Remote>>,
 }
@@ -86,6 +95,8 @@ impl Manager {
             restart: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             ui_state: Mutex::new(None),
+            update: Mutex::new(None),
+            update_hook: Mutex::new(None),
             remote,
         })
     }
@@ -179,6 +190,39 @@ impl Manager {
     pub fn notify(&self, pane: Option<u32>, text: String, level: String) {
         self.broadcast(json!({"ev": "notify", "pane": pane, "text": text, "level": level}));
         let _ = self.tx.try_send(UiEvent::Notify { pane, text, level });
+    }
+
+    /// The updater's status changed: remember it (a UI that attaches later gets it in the attach reply), tell the attached UI, and the in-process one.
+    pub fn set_update(&self, v: Value) {
+        *self.update.lock().unwrap() = Some(v.clone());
+        let mut ev = v.clone();
+        if let Value::Object(o) = &mut ev {
+            o.insert("ev".into(), "update".into());
+        }
+        self.broadcast(ev);
+        let _ = self.tx.try_send(UiEvent::Update(v));
+    }
+
+    /// UI side of an attach: the daemon's status arrived (no broadcast, there is nobody behind us).
+    pub fn mirror_update(&self, v: Value) {
+        *self.update.lock().unwrap() = Some(v.clone());
+        let _ = self.tx.try_send(UiEvent::Update(v));
+    }
+
+    pub fn update_status(&self) -> Option<Value> {
+        self.update.lock().unwrap().clone()
+    }
+
+    /// The UI asks the updater for something: through the daemon when this window is attached to one, else to the hook of this process.
+    pub fn update_action(&self, action: &str) -> Result<(), String> {
+        if let Some(r) = &self.remote {
+            r.update(action);
+            return Ok(());
+        }
+        match self.update_hook.lock().unwrap().as_ref() {
+            Some(f) => f(action),
+            None => Err("no updater in this process".into()),
+        }
     }
 
     /// The single event stream for the UI; None after the first call.

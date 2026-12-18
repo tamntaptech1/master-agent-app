@@ -253,3 +253,17 @@ fn a_project_with_no_git_runs_the_whole_master_flow() {
     assert!(lane.poll().is_empty());
     assert!(!g.repo.join(".git").exists(), "nothing created a .git");
 }
+
+#[test]
+fn the_update_line_says_only_what_the_master_may_know_and_never_tells_it_to_act() {
+    use ma_master::master_tools::update_line;
+    let st = |v: Value| update_line(&v);
+    assert_eq!(st(json!({"state": "installed", "version": "0.2.0"})).unwrap(), "UPDATE\tinstalled 0.2.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.");
+    assert_eq!(st(json!({"state": "installed", "version": "0.2.0", "dismissed": true})).as_deref().map(|l| l.starts_with("UPDATE\tinstalled")), Some(true), "a restart is still pending after the chip is dismissed");
+    assert_eq!(st(json!({"state": "notice", "version": "0.3.0", "cmd": "brew upgrade master-agent"})).unwrap(), "UPDATE\t0.3.0 is out (by hand: brew upgrade master-agent); the user decides. Do not update or restart the window yourself.");
+    assert!(st(json!({"state": "notice", "version": "0.3.0", "note": "no build for this platform"})).unwrap().contains("no build for this platform"));
+    assert_eq!(st(json!({"state": "notice", "version": "0.3.0", "dismissed": true})), None, "a dismissed notice is not repeated to the master");
+    for quiet in [json!({"state": "idle"}), json!({"state": "checking", "version": null}), json!({"state": "downloading", "version": "0.2.0"}), json!({"state": "failed", "error": "HTTP 500"}), json!({"state": "disabled", "note": "dev"}), json!({})] {
+        assert_eq!(st(quiet.clone()), None, "{quiet}");
+    }
+}
