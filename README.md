@@ -128,20 +128,12 @@ The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), the
 ## How it works
 
 ```mermaid
-flowchart LR
-    You([You]) <--> M
-    subgraph W["master-agent window"]
-        M["Master<br/>claude session"]
-        D[["Daemon<br/>panes + control socket"]]
-        A["Worker<br/>claude session"]
-        B["Worker<br/>claude session"]
-    end
-    M -- "MCP tools: start, send, read, stop" --> D
-    D --> A
-    D --> B
-    A -- "report, ask_master, hooks" --> D
-    B -- "report, ask_master, hooks" --> D
+flowchart TB
+    You([You]) <--> M["Master<br/>claude session"]
+    M -- "MCP tools:<br/>start, send, read, stop" --> D[["Daemon<br/>panes + control socket"]]
     D -- "events" --> M
+    D <-- "report, ask_master,<br/>hooks" --> A["Worker<br/>claude session"]
+    D <--> B["Worker<br/>claude session"]
     D <--> N[("Notes<br/>in your project")]
 ```
 
