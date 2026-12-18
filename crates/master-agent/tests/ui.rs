@@ -263,7 +263,8 @@ fn norm(t: &str) -> String {
     let chars: Vec<char> = t.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i].is_ascii_digit() && (i == 0 || chars[i - 1] == ' ') {
+        // ("(9s ago)": the age line of an ended worker's box)
+        if chars[i].is_ascii_digit() && (i == 0 || matches!(chars[i - 1], ' ' | '(')) {
             let mut j = i;
             while j < chars.len() && chars[j].is_ascii_digit() {
                 j += 1;
@@ -6225,7 +6226,7 @@ fn ui_done_the_column_shows_the_ten_newest_ended_workers_records_included() {
     // (the focus of the master exists after master_start; the file is the truth, as items.json is)
     write_items(&done_json(&o), &json!({"done": recs}).to_string());
     let pane = c.worker("fin", "idle", &[]);
-    wait_info(&mut c, "the records shown", |i| lane_cards(i, "Done").len() == 10);
+    wait_info(&mut c, "the records shown and fin idle", |i| lane_cards(i, "Done").len() == 10 && lane_cards(i, "Idle") == ["fin"]);
     assert_eq!(c.call(json!({"op": "send", "pane": pane, "text": "/exit"}))["ok"], true);
     let i = wait_info(&mut c, "fin ended: the newest of 11", |i| lane_cards(i, "Done").first() == Some(&"fin".to_string()));
     let want: Vec<String> = ["fin"].into_iter().map(String::from).chain((0..9).map(|n| format!("r{n:02}"))).collect();
@@ -6302,6 +6303,28 @@ fn calm_box(o: &Outer) -> String {
         }
         assert!(Instant::now() < end, "the master was never idle on a still screen:\n{s}");
     }
+}
+
+#[test]
+fn ui_done_a_summary_opens_the_box_and_a_live_worker_or_a_pane_without_one_opens_the_quick_look() {
+    // Pass: one board, three clicks: ana (live) and fin (ended by itself, no record) open the quick look (a popup, no box); api (stopped, a record)
+    // opens the box (no popup). Each closes on its own and leaves the other mode untouched.
+    let mut o = restorable("donetwo", 120, 40, &[]);
+    let mut c = o.ctl();
+    done_scene(&o, &mut c);
+    for name in ["ana", "fin"] {
+        let i = open_popup(&mut o, &mut c, name);
+        assert_eq!((i["mode"].clone(), i["ended_box"].clone()), (json!("normal"), json!(null)), "{name}: the quick look, no box: {i}");
+        o.send(PREFIX);
+        o.send(b"x");
+        wait_info(&mut c, "prefix x closes it", |i| i["popup"].is_null());
+    }
+    let (x, y) = card_rect(&info(&mut c), "api");
+    click(&mut o, x, y);
+    let i = wait_ended_box(&mut c);
+    assert_eq!(i["popup"], json!(null), "the box, no quick look: {i}");
+    o.send(b"\x1b");
+    wait_info(&mut c, "the box closes", |i| i["mode"] == json!("normal"));
 }
 
 #[test]

@@ -73,6 +73,7 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | --- | --- |
 | ma-ui board::*, dashboard::* | column mapping is total, item links and sort, Done keeps 10, density ladder, scroll, cursor moves, split rule |
 | ui_dashboard_columns_by_state_120x40 | each state lands in its column (info and snapshot) |
+| ui_done_a_summary_opens_the_box_and_a_live_worker_or_a_pane_without_one_opens_the_quick_look | one board: a live card and an ended pane without a record open the quick look, a stopped worker's card opens the box |
 | ui_dashboard_click_opens_fullscreen_and_back | click (quick look), `[ full ]`, `[ back ]`, `prefix z` |
 | ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane | a click on a card of each lane opens the quick look; the pty is the box's size; dismissing puts it back |
 | ui_popup_click_full_screen_zooms_the_pane_as_the_click_did_before | `[ full ]` in the box: the fullscreen, for a live and an ended pane |
