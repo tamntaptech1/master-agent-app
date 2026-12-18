@@ -73,6 +73,10 @@ pub struct Pane {
     cached: Mutex<(Value, Instant)>,
     /// the pane's claude has an MCP connection to this window (set by the first whoami / tool call from a process of this pane)
     pub mcp: AtomicBool,
+    /// parks the reader (a handoff of the master fd to another process)
+    gate: Mutex<Option<Arc<crate::pty::Gate>>>,
+    /// the pane was handed to another process: nothing is written to it from here any more
+    handed: AtomicBool,
 }
 
 /// What an attach needs of one pane.
@@ -149,6 +153,8 @@ impl Pane {
             remote,
             cached: Mutex::new((json!({}), Instant::now())),
             mcp: AtomicBool::new(false),
+            gate: Mutex::new(None),
+            handed: AtomicBool::new(false),
         })
     }
 
@@ -172,6 +178,110 @@ impl Pane {
 
     pub fn untap(&self) {
         *self.tap.lock().unwrap() = None;
+    }
+
+    // ---- handoff to another process -----------------------------------------------------------------------------
+
+    /// A message is being typed into the pane (a send is in flight).
+    pub fn is_sending(&self) -> bool {
+        self.input.lock().unwrap().sending
+    }
+
+    /// Park the reader and stop writing: from here on the master fd has no user in this process. False: the reader did not park in time.
+    pub fn freeze(&self, timeout: Duration) -> bool {
+        let gate = self.gate.lock().unwrap().clone();
+        let parked = gate.map_or(true, |g| g.pause(timeout));
+        if parked {
+            self.handed.store(true, Ordering::SeqCst);
+        }
+        parked
+    }
+
+    /// Undo `freeze` (the handoff failed): the reader goes on where it stopped.
+    pub fn thaw(&self) {
+        self.handed.store(false, Ordering::SeqCst);
+        if let Some(g) = self.gate.lock().unwrap().as_ref() {
+            g.resume();
+        }
+    }
+
+    /// The master fd of a running child (ours: a receiver gets its own copy).
+    pub fn master_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.ctl.lock().unwrap().as_ref().and_then(|c| c.master_fd())
+    }
+
+    /// Everything another process needs to carry on with this pane. Call it after `freeze`.
+    pub fn snapshot(&self, fd: Option<usize>) -> crate::handoff::PaneSnap {
+        use crate::handoff::{b64, PaneSnap, S1Snap};
+        let mut st = self.st.lock().unwrap();
+        let (rows, cols) = st.screen.size();
+        let mut ansi = st.screen.scrollback_ansi();
+        ansi.extend(st.screen.state_ansi());
+        ansi.extend_from_slice(&st.partial);
+        let ms = |t: Instant| t.elapsed().as_millis() as u64;
+        PaneSnap {
+            id: self.id,
+            spec: st.spec.clone(),
+            pid: st.pid,
+            alive: st.proc == Proc::Alive,
+            exit_status: st.exit_status,
+            ended_ms: st.ended_at.map(ms),
+            rows,
+            cols,
+            ansi: b64(&ansi),
+            partial: b64(&st.partial),
+            carry: b64(&st.carry),
+            quiet_ms: ms(st.last_output),
+            since_send_ms: st.last_send.map(ms),
+            ui: st.ui_last.0,
+            ui_since_ms: ms(st.ui_last.1),
+            s1: S1Snap::of(&st.s1),
+            hold: st.hold.clone(),
+            title: st.title.clone(),
+            stopped: st.stopped,
+            bell: st.bell,
+            mcp: self.mcp.load(Ordering::SeqCst),
+            fd,
+        }
+    }
+
+    /// The other side of `snapshot`: this pane carries on with a child that runs already, behind `master`.
+    pub fn adopt(snap: crate::handoff::PaneSnap, master: Option<std::os::fd::OwnedFd>, cfg: Arc<Config>, tx: Sender<UiEvent>) -> Result<Arc<Pane>, ApiErr> {
+        use crate::handoff::{ago, unb64};
+        let mut spec = snap.spec.clone();
+        spec.rows = Some(snap.rows);
+        spec.cols = Some(snap.cols);
+        let pane = Pane::build(snap.id, spec, cfg.clone(), tx, None, None);
+        {
+            let mut st = pane.st.lock().unwrap();
+            st.screen = Box::new(Vt100Screen::new(snap.rows, snap.cols, cfg.scrollback));
+            st.screen.process(&unb64(&snap.ansi));
+            st.screen.take_events();
+            st.pid = snap.pid;
+            st.gen = 1;
+            st.proc = if snap.alive { Proc::Alive } else { Proc::Dead };
+            st.exit_status = snap.exit_status;
+            st.ended_at = snap.ended_ms.map(ago);
+            st.last_output = ago(snap.quiet_ms);
+            st.last_send = snap.since_send_ms.map(ago);
+            st.ui_last = (snap.ui, ago(snap.ui_since_ms));
+            st.s1 = snap.s1.clone().into_s1();
+            st.hold = snap.hold.clone();
+            st.title = snap.title.clone();
+            st.carry = unb64(&snap.carry);
+            st.partial = unb64(&snap.partial);
+            st.stopped = snap.stopped;
+            st.bell = snap.bell;
+        }
+        pane.mcp.store(snap.mcp, Ordering::SeqCst);
+        if snap.alive {
+            let fd = master.ok_or_else(|| ApiErr::new(code::SPAWN_FAILED, format!("pane {}: no master fd came with it", snap.id)))?;
+            let sp = pty::adopt(fd, snap.pid).map_err(|e| ApiErr::new(code::SPAWN_FAILED, e))?;
+            *pane.writer.lock().unwrap() = Some(sp.writer);
+            *pane.ctl.lock().unwrap() = Some(sp.ctl);
+            pane.run(sp.reader, sp.waiter, sp.gate, 1);
+        }
+        Ok(pane)
     }
 
     // ---- UI side (mirror) --------------------------------------------------------------------------------------
@@ -258,9 +368,16 @@ impl Pane {
             i.sending = false;
             i.pending.clear();
         }
+        self.run(sp.reader, sp.waiter, sp.gate, gen);
+        Ok(())
+    }
+
+    /// The threads of a running child: its output into the screen, its end into the pane's state.
+    fn run(self: &Arc<Self>, reader: Box<dyn Read + Send>, waiter: Box<dyn FnOnce() -> i32 + Send>, gate: Arc<crate::pty::Gate>, gen: u64) {
+        *self.gate.lock().unwrap() = Some(gate);
         let reader_done = Arc::new(AtomicBool::new(false));
         let (me, rd_done) = (self.clone(), reader_done.clone());
-        let mut reader = sp.reader;
+        let mut reader = reader;
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16384];
             loop {
@@ -275,7 +392,6 @@ impl Pane {
             rd_done.store(true, Ordering::SeqCst);
         });
         let me = self.clone();
-        let waiter = sp.waiter;
         std::thread::spawn(move || {
             let status = waiter();
             let t = Instant::now();
@@ -284,7 +400,6 @@ impl Pane {
             }
             me.on_exit(gen, status);
         });
-        Ok(())
     }
 
     fn on_output(&self, gen: u64, data: &[u8]) -> bool {
@@ -370,6 +485,9 @@ impl Pane {
     // ---- input -----------------------------------------------------------------------------------------------
 
     fn write_raw(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.handed.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the pane was handed to another process"));
+        }
         let mut w = self.writer.lock().unwrap();
         match w.as_mut() {
             Some(w) => {
