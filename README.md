@@ -77,6 +77,7 @@ Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 | `Tab` / `o` | next pane |
 | `1`-`9` | pane by number (1 = master) |
 | `z` | fullscreen the focused pane (again: back); a click on `[ full ]` in a pane header does the same |
+| `x` | dismiss the dashboard's quick look (Enter, Space or a click on a card opens it; its keys go to the session) |
 | `l` | switch grid / dashboard (or click the `[ grid ]` / `[ dash ]` chip, bottom right) |
 | `c` | show / hide the worker column |
 | `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
@@ -86,7 +87,7 @@ Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 
-Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. Under 100 columns the window becomes a tab bar. In the status bar a click on a session's tab focuses it, and `q quit`, `R restart`, `? help` and (fullscreen) `z back` do what their keys do.
+Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. In the dashboard a click on a worker's card opens a small live pane over the board (the quick look): `[ full ]` makes it fullscreen, `[ x ]` or a click outside dismisses it. Under 100 columns the window becomes a tab bar. In the status bar a click on a session's tab focuses it, and `q quit`, `R restart`, `? help` and (fullscreen) `z back` do what their keys do.
 
 ## How it works
 

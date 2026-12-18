@@ -1,0 +1,28 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap_dash(&o)
+---
+ ○ master  ▦ board
+╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
+│● Open ╭─ ana  idle Ns ────────────────────────────── [ full ] [ x ] ─╮      1│
+│╭──────│ ▐▛███▛█   Claude Code v2.1.348 (fake)                        │──────╮│
+││? i3  │▝▜██████▀  Sonnet 5.5 with high effort                        │    Ns││
+││reply │ ▝▝   ▝▝   <dir>                                              │ (sta…││
+│╰──────│                                                              │──────╯│
+│╭──────│                                                              │       │
+││? i1  │                                                              │       │
+││ship 0│                                                              │       │
+│╰──────│                                                              │       │
+│╭──────│                                                              │       │
+││~ i2  │───────────────────────────────────────────────────────────── │       │
+││CI fix│❯ Try "edit <filepath> to…"                                   │       │
+│╰──────│───────────────────────────────────────────────────────────── │       │
+│       │  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                       │       │
+│       │  v2.1.348  ◇ Concise                                         │       │
+│       │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agent │       │
+│       │                                                              │       │
+│       ╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────╯       │
+│              │ │             │ │             │ │             │ │             │
+│              │ │             │ │             │ │             │ │             │
+╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
+ ○master  ●api  !dlg(trust)   prefix: Ctrl-]  q quit  R restart  ? help [ dash ]

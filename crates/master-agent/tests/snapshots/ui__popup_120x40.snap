@@ -1,0 +1,44 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap_dash(&o)
+---
+ ○ master  idle Ns              [ full ]│╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
+ ▐▛███▛█   Claude Code v2.1.348 (fake)  ││● Items     3│ │● Working   1│ │● Needs you 2│ │● Idle      1│ │● Done      1│
+▝▜██████▀  Sonnet 5.5 with high effort  ││╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │┏━━━━━━━━━━━┓│ │╭───────────╮│
+ ▝▝   ▝▝   /private<dir>                │││? i3  01-01││ ││● api    Ns││ ││! dlg    Ns││ │┃○ ana    Ns┃│ ││✓ fin    Ns││
+            ╭─ ana  idle Ns ────────────────────────────────────────────────────────────── [ full ] [ x ] ─╮nded (sta…││
+❯ [master-ag│ ▐▛███▛█   Claude Code v2.1.348 (fake)                                                        │──────────╯│
+⏺ answered 5│▝▜██████▀  Sonnet 5.5 with high effort                                                        │           │
+            │ ▝▝   ▝▝   <dir>                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │                                                                                              │           │
+            │───────────────────────────────────────────────────────────────────────────────────────────── │           │
+            │❯ Try "edit <filepath> to…"                                                                   │           │
+            │───────────────────────────────────────────────────────────────────────────────────────────── │           │
+            │  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                                       │           │
+            │  v2.1.348  ◇ Concise                                                                         │           │
+────────────│  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                                │           │
+❯ Try "edit │                                                                                              │           │
+────────────╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────────────────────╯           │
+  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high ││             │ │             │ │             │ │             │ │             │
+  v2.1.348  ◇ Concise                   ││             │ │             │ │             │ │             │ │             │
+  ⏵⏵ bypass permissions on (shift+tab t ││             │ │             │ │             │ │             │ │             │
+                                        │╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
+ ○master  ●api  !dlg(trust)  ✗fin(dead)  ✗bad(dead) [○ana]            prefix: Ctrl-]  q quit  R restart  ? help [ dash ]

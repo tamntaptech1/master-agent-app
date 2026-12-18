@@ -175,6 +175,23 @@ pub fn popup(buf: &mut Buffer, r: Rect, title: &str, lines: &[&str]) -> Rect {
     if box_.is_empty() {
         return box_;
     }
+    popup_frame(buf, box_, title);
+    let st = popup_style();
+    let right = box_.right();
+    // a space between the border and the text, unless the window is so narrow that the text would be cut for it
+    let pad = if text_w + 4 <= r.width as usize { 2 } else { 1 };
+    for (i, l) in lines.iter().enumerate().take(box_.height.saturating_sub(2) as usize) {
+        put(buf, box_.x + pad, box_.y + 1 + i as u16, right.saturating_sub(pad).max(box_.x + pad), l, st);
+    }
+    box_
+}
+
+/// The box of a pop-up: cleared, filled with the pop-up look, a rounded border and a bold title in the top edge. The text (or, for the quick look,
+/// a pane) goes inside it.
+pub fn popup_frame(buf: &mut Buffer, box_: Rect, title: &str) {
+    if box_.is_empty() {
+        return;
+    }
     clear(buf, box_);
     let st = popup_style();
     for y in box_.y..box_.bottom() {
@@ -182,10 +199,8 @@ pub fn popup(buf: &mut Buffer, r: Rect, title: &str, lines: &[&str]) -> Rect {
             buf[(x, y)].set_style(st);
         }
     }
-    let right = box_.right();
-    // a space between the border and the text, unless the window is so narrow that the text would be cut for it
-    let pad = if text_w + 4 <= r.width as usize { 2 } else { 1 };
-    if w >= 2 && h >= 2 {
+    let (right, w) = (box_.right(), box_.width);
+    if w >= 2 && box_.height >= 2 {
         let edge = |l: &str, m: &str, rr: &str| format!("{l}{}{rr}", m.repeat(w as usize - 2));
         put(buf, box_.x, box_.y, right, &edge("╭", "─", "╮"), st);
         put(buf, box_.x, box_.bottom() - 1, right, &edge("╰", "─", "╯"), st);
@@ -195,10 +210,6 @@ pub fn popup(buf: &mut Buffer, r: Rect, title: &str, lines: &[&str]) -> Rect {
         }
         put(buf, box_.x + 2, box_.y, right - 1, &format!(" {title} "), st.add_modifier(Modifier::BOLD));
     }
-    for (i, l) in lines.iter().enumerate().take(h.saturating_sub(2) as usize) {
-        put(buf, box_.x + pad, box_.y + 1 + i as u16, right.saturating_sub(pad).max(box_.x + pad), l, st);
-    }
-    box_
 }
 
 #[cfg(test)]

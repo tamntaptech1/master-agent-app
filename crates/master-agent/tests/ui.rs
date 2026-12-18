@@ -2813,8 +2813,12 @@ fn ui_dashboard_click_opens_fullscreen_and_back() {
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
     let i = wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard") && lane_cards(i, "Idle").len() == 3);
     assert_eq!((i["zoom"].clone(), i["focus"].clone(), i["board_focus"].clone()), (json!(false), json!(1), json!(false)), "the master has the keyboard: {i}");
-    // click the card of bob: fullscreen on bob, exactly the state `[ full ]` / prefix z gives
+    // click the card of bob: a popup over the board (not fullscreen); its [ full ] button is exactly the state `[ full ]` / prefix z gives
     let (x, y) = card_rect(&i, "bob");
+    click(&mut o, x, y);
+    let i = wait_info(&mut c, "bob's popup", |i| i["popup"]["pane"] == json!(pane[1]));
+    assert_eq!(i["zoom"], json!(false), "{i}");
+    let (x, y) = mid(&i["popup"]["full"]);
     click(&mut o, x, y);
     let i = wait_info(&mut c, "bob fullscreen", |i| i["zoom"] == json!(true));
     assert_eq!((i["focus"].clone(), i["cursor"].clone(), ids(&i["panes"], "pane")), (json!(pane[1]), json!({"kind": "worker", "id": pane[1]}), vec![pane[1]]), "{i}");
@@ -3041,14 +3045,21 @@ fn ui_dashboard_zero_sigwinch() {
     std::thread::sleep(Duration::from_millis(600));
     let now: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
     assert_eq!(now.iter().zip(&base).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 0, 0, 0], "dashboard: no worker is resized");
-    // opening a card: that one worker is resized once (to the fullscreen), no other; back to the board: nobody
+    // opening a card: that one worker is resized once (to the popup), no other; [ full ] resizes it once more (the fullscreen); back to the board: nobody
     let (x, y) = card_rect(&i, "x02");
+    click(&mut o, x, y);
+    let j = wait_info(&mut c, "x02 popup", |i| i["popup"]["pane"].is_u64());
+    sizes_match(&mut c);
+    std::thread::sleep(Duration::from_millis(600));
+    let pop: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
+    assert_eq!(pop.iter().zip(&now).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 1, 0, 0], "opening a card resizes that worker once");
+    let (x, y) = mid(&j["popup"]["full"]);
     click(&mut o, x, y);
     wait_info(&mut c, "x02 fullscreen", |i| i["zoom"] == json!(true));
     sizes_match(&mut c);
     std::thread::sleep(Duration::from_millis(600));
     let open: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
-    assert_eq!(open.iter().zip(&now).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 1, 0, 0], "opening a card resizes that worker once");
+    assert_eq!(open.iter().zip(&pop).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 1, 0, 0], "the fullscreen of the popup's pane is one more resize of that worker");
     o.send(PREFIX);
     o.send(b"z");
     wait_info(&mut c, "back to the board", |i| i["zoom"] == json!(false));
@@ -3191,7 +3202,10 @@ fn ui_dashboard_keyboard_only() {
         o.send(b"\t");
         wait_info(&mut c, &format!("Tab to worker {n}"), |i| i["cursor"] == cur("worker", json!(p)));
         o.send(b"\r");
-        let i = wait_info(&mut c, &format!("Enter opens worker {n}"), |i| i["zoom"] == json!(true));
+        wait_info(&mut c, &format!("Enter opens the popup of worker {n}"), |i| i["popup"]["pane"] == json!(p));
+        o.send(PREFIX);
+        o.send(b"z"); // fullscreen from the popup
+        let i = wait_info(&mut c, &format!("worker {n} fullscreen"), |i| i["zoom"] == json!(true));
         assert_eq!(i["focus"], json!(p), "{i}");
         o.send(PREFIX);
         o.send(b"z");
@@ -3390,6 +3404,9 @@ fn ui_dashboard_draws_and_takes_keys_in_every_terminal() {
         o.send(b"\x1b[C");
         o.send(b"\x1b[D");
         o.send(b"\r");
+        wait_info(&mut c, tag, |i| i["popup"]["pane"] == json!(pane[0]));
+        o.send(PREFIX);
+        o.send(b"z");
         let i = wait_info(&mut c, tag, |i| i["zoom"] == json!(true));
         assert_eq!(i["focus"], json!(pane[0]), "{tag}: {i}");
         o.send(PREFIX);
@@ -3591,6 +3608,349 @@ fn ui_dashboard_snapshot_16color() {
     assert!(line("api").contains("inverse"), "the card under the cursor is reversed");
     assert!(styles.lines().filter(|l| l.contains("inverse") && !l.starts_with("29 ") && !l.starts_with(" 0 ")).all(|l| l.contains("bg=5") || l.contains("api")), "only the cursor card is reversed:\n{styles}");
     insta::assert_snapshot!("dashboard_16color", format!("{}\n--- styles (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, styles)));
+}
+
+// ---- the card popup: a click on a session card opens a small pane over the board; [ full ] in it is the fullscreen -----------------------------
+
+/// The middle of a rect of the layout info ({x, y, w, h}).
+fn mid(r: &Value) -> (u64, u64) {
+    (r["x"].as_u64().unwrap() + r["w"].as_u64().unwrap() / 2, r["y"].as_u64().unwrap() + r["h"].as_u64().unwrap() / 2)
+}
+
+/// (rows, cols) of a rect of the layout info.
+fn rows_cols(r: &Value) -> (u64, u64) {
+    (r["h"].as_u64().unwrap(), r["w"].as_u64().unwrap())
+}
+
+/// The pane id of the worker card called name.
+fn card_pane(i: &Value, name: &str) -> u64 {
+    for l in i["lanes"].as_array().unwrap() {
+        for c in l["cards"].as_array().unwrap() {
+            if c["name"] == json!(name) {
+                return c["id"].as_u64().unwrap();
+            }
+        }
+    }
+    panic!("no worker card {name}: {i}")
+}
+
+/// Wait until the pty of a pane has this (rows, cols): the layout debounces its resizes.
+fn wait_pty(c: &mut Ctl, pane: u64, want: (u64, u64)) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let got = pane_size(c, pane);
+        if got == want {
+            return;
+        }
+        assert!(Instant::now() < end, "pane {pane}: pty is {got:?}, wanted {want:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Click the card of a worker and wait for its popup, with the pty at the size of the popup's content.
+fn open_popup(o: &mut Outer, c: &mut Ctl, name: &str) -> Value {
+    let i = info(c);
+    let (x, y) = card_rect(&i, name);
+    let pane = card_pane(&i, name);
+    click(o, x, y);
+    let i = wait_info(c, &format!("the popup of {name}"), |i| i["popup"]["pane"] == json!(pane));
+    wait_pty(c, pane, rows_cols(&i["popup"]["inner"]));
+    i
+}
+
+/// The cells of the outer screen inside a rect of the layout info, one string per row.
+fn screen_in(o: &Outer, r: &Value) -> String {
+    let (x, y, w, h) = (r["x"].as_u64().unwrap() as usize, r["y"].as_u64().unwrap() as usize, r["w"].as_u64().unwrap() as usize, r["h"].as_u64().unwrap() as usize);
+    o.text().lines().skip(y).take(h).map(|l| l.chars().skip(x).take(w).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+/// 120x40, the dashboard, three idle workers (ana, bob, cy) that log their SIGWINCHes.
+fn peek_scene(name: &str) -> (Outer, Ctl, Vec<u64>) {
+    let o = Outer::launch(name, 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all: Vec<String> = ["ana", "bob", "cy"].iter().map(|s| s.to_string()).collect();
+    let pane: Vec<u64> = all.iter().map(|n| c.worker(n, "idle", &[("FAKE_WINCH", &o.dir.join(format!("{n}.winch")).display().to_string())])).collect();
+    wait_idle(&o, &all);
+    sizes_match(&mut c);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard") && lane_cards(i, "Idle").len() == 3);
+    std::thread::sleep(Duration::from_millis(400));
+    (o, c, pane)
+}
+
+#[test]
+fn ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane() {
+    // Pass: a click on a card of each lane (working, needs you x2, idle, done) opens a popup over the board on that session's pane: its name, [ full ]
+    // and [ x ] in the top edge, the pty resized to the popup's content; the window is not fullscreen. Dismissing puts the pty size back.
+    let mut o = restorable("popuplanes", 120, 40, &[]);
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    for (lane, name) in [("Working", "api"), ("Needs you", "dlg"), ("Needs you", "bad"), ("Idle", "ana"), ("Done", "fin")] {
+        let before = info(&mut c);
+        assert!(lane_cards(&before, lane).contains(&name.to_string()), "{name} is a card of {lane}: {before}");
+        let pane = card_pane(&before, name);
+        let was = pane_size(&mut c, pane);
+        let i = open_popup(&mut o, &mut c, name);
+        assert_eq!((i["zoom"].clone(), i["focus"].clone()), (json!(false), json!(pane)), "{lane}/{name}: {i}");
+        let frame = screen_in(&o, &i["popup"]["rect"]);
+        let top = frame.lines().next().unwrap();
+        assert!(top.contains(name) && top.contains("[ full ]") && top.contains("[ x ]"), "{lane}/{name}: the frame says whose pane it is and has both buttons:\n{frame}");
+        assert_eq!(ids(&i["panes"], "pane")[0], pane, "{lane}/{name}: the popup is a pane of the layout, the first: {i}");
+        sizes_match(&mut c);
+        o.send(PREFIX);
+        o.send(b"x");
+        wait_info(&mut c, "prefix x closes it", |i| i["popup"].is_null());
+        wait_pty(&mut c, pane, was);
+    }
+}
+
+#[test]
+fn ui_popup_click_full_screen_zooms_the_pane_as_the_click_did_before() {
+    // Pass: [ full ] in the popup is the fullscreen the card click used to give (focus, cursor, [ back ], the board on return), for a live pane and for
+    // one that has ended (Done lane); the pty is the fullscreen size (not the popup's).
+    let mut o = restorable("popupfull", 120, 40, &[]);
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    for name in ["ana", "fin"] {
+        let i = open_popup(&mut o, &mut c, name);
+        let pane = card_pane(&info(&mut c), name);
+        let (x, y) = mid(&i["popup"]["full"]);
+        click(&mut o, x, y);
+        let i = wait_info(&mut c, "fullscreen", |i| i["zoom"] == json!(true));
+        assert_eq!((i["focus"].clone(), i["cursor"].clone(), i["popup"].clone()), (json!(pane), json!({"kind": "worker", "id": pane}), json!(null)), "{name}: {i}");
+        assert_eq!(ids(&i["panes"], "pane"), vec![pane], "{name}: that pane alone: {i}");
+        wait_pty(&mut c, pane, rows_cols(&i["panes"][0]["content"]));
+        let t = o.wait_for("[ back ]");
+        assert!(!t.contains("[ x ]"), "{name}: the popup is gone:\n{t}");
+        // the rest of the click (its release) goes nowhere: still fullscreen after a moment
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(info(&mut c)["zoom"], json!(true), "{name}");
+        let b = i["panes"][0]["button"].clone();
+        click(&mut o, b["x"].as_u64().unwrap() + 2, b["y"].as_u64().unwrap());
+        let i = wait_info(&mut c, "back to the board", |i| i["zoom"] == json!(false));
+        assert_eq!((i["arrange"].clone(), i["cursor"].clone(), i["popup"].clone()), (json!("dashboard"), json!({"kind": "worker", "id": pane}), json!(null)), "{name}: {i}");
+    }
+}
+
+#[test]
+fn ui_popup_click_dismiss_button_closes_it_and_restores_the_size() {
+    // Pass: [ x ] closes the popup; the pty has the size it had before it opened (one SIGWINCH on open, one on close); the board is as before.
+    let (mut o, mut c, pane) = peek_scene("popupx");
+    let was = pane_size(&mut c, pane[1]);
+    let winch = |o: &Outer| std::fs::read_to_string(o.dir.join("bob.winch")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+    let base = winch(&o).len();
+    let others: Vec<usize> = ["ana", "cy"].iter().map(|n| winches(&o, n)).collect();
+    let i = open_popup(&mut o, &mut c, "bob");
+    let inner = rows_cols(&i["popup"]["inner"]);
+    assert_ne!(inner, was, "the popup is not the size the pane had: {i}");
+    std::thread::sleep(Duration::from_millis(300));
+    let w = winch(&o);
+    assert_eq!((w.len() - base, w.last().cloned()), (1, Some(format!("{} {}", inner.0, inner.1))), "one resize, to the popup's content: {w:?}");
+    let (x, y) = mid(&i["popup"]["close"]);
+    click(&mut o, x, y);
+    let i = wait_info(&mut c, "closed", |i| i["popup"].is_null());
+    assert_eq!((i["zoom"].clone(), i["cursor"].clone(), i["board_focus"].clone()), (json!(false), json!({"kind": "worker", "id": pane[1]}), json!(true)), "{i}");
+    wait_pty(&mut c, pane[1], was);
+    std::thread::sleep(Duration::from_millis(300));
+    let w = winch(&o);
+    assert_eq!((w.len() - base, w.last().cloned()), (2, Some(format!("{} {}", was.0, was.1))), "the second resize puts the size back: {w:?}");
+    let t = o.text();
+    assert!(!t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Idle"), "the board is back, no popup:\n{t}");
+    // the other two panes were never resized
+    assert_eq!(["ana", "cy"].iter().map(|n| winches(&o, n)).collect::<Vec<_>>(), others, "ana and cy were not touched");
+}
+
+#[test]
+fn ui_popup_click_outside_closes_it_and_a_click_inside_does_not() {
+    // Pass: a click anywhere outside the box (the master's pane, the status bar) closes it and goes no further (no fullscreen, no other card opened,
+    // the master does not take the focus); clicks inside the box (on cells that lie over other cards) change nothing.
+    let (mut o, mut c, pane) = peek_scene("popupout");
+    let i = open_popup(&mut o, &mut c, "bob");
+    let inside = mid(&i["popup"]["inner"]);
+    click(&mut o, inside.0, inside.1);
+    let frame = i["popup"]["rect"].clone();
+    click(&mut o, frame["x"].as_u64().unwrap() + 3, frame["y"].as_u64().unwrap() + 2); // its first columns: over the master's pane and the board's cards
+    std::thread::sleep(Duration::from_millis(400));
+    let j = info(&mut c);
+    assert_eq!((j["popup"]["pane"].clone(), j["zoom"].clone(), j["focus"].clone()), (json!(pane[1]), json!(false), json!(pane[1])), "clicks inside leave it open: {j}");
+    // outside: left of the box, in the master's pane
+    let (fx, fy) = (frame["x"].as_u64().unwrap(), frame["y"].as_u64().unwrap());
+    assert!(fx > 2, "the box leaves the master's first columns free: {frame}");
+    click(&mut o, 1, fy + 3);
+    let j = wait_info(&mut c, "outside closes it", |i| i["popup"].is_null());
+    assert_eq!((j["zoom"].clone(), j["cursor"].clone(), j["focus"].clone(), j["board_focus"].clone()), (json!(false), json!({"kind": "worker", "id": pane[1]}), json!(pane[1]), json!(true)), "{j}");
+    // above the box (the window's first row), and the status bar
+    for (tag, y) in [("above", 0), ("the status bar", 39)] {
+        let i = open_popup(&mut o, &mut c, "cy");
+        assert!(i["popup"]["rect"]["y"].as_u64().unwrap() >= 1, "{i}");
+        click(&mut o, fx + 1, y);
+        let j = wait_info(&mut c, tag, |i| i["popup"].is_null());
+        assert_eq!((j["zoom"].clone(), j["cursor"].clone()), (json!(false), json!({"kind": "worker", "id": pane[2]})), "{tag}: {j}");
+    }
+}
+
+#[test]
+fn ui_popup_mouse_drag_selects_and_copies_like_in_a_pane() {
+    // Pass: a drag over the popup's cells selects them and copies the text (the banner of any pane), and the popup stays open.
+    let (mut o, mut c, pane) = peek_scene("popupdrag");
+    let i = open_popup(&mut o, &mut c, "ana");
+    let (x, y) = (i["popup"]["inner"]["x"].as_u64().unwrap() as u16, i["popup"]["inner"]["y"].as_u64().unwrap() as u16);
+    o.wait("claude drawn in the popup", |t| t.contains("Claude Code") && t.matches("Claude Code").count() >= 2);
+    o.send(&mouse(0, x + 10, y, true));
+    o.send(&mouse(32, x + 20, y, true));
+    o.send(&mouse(0, x + 20, y, false));
+    o.wait_for("copied 11 chars");
+    assert_eq!(info(&mut c)["popup"]["pane"], json!(pane[0]));
+}
+
+#[test]
+fn ui_popup_typing_reaches_the_session_and_prefix_x_leaves() {
+    // Pass: with the popup open the keys go to its session as in any focused pane (text, Enter, Esc: Esc does not close it); the prefix key still is
+    // the window's: prefix x closes, prefix z is fullscreen, prefix Tab moves on. Other sessions get nothing.
+    let (mut o, mut c, pane) = peek_scene("popuptype");
+    o.send(PREFIX);
+    o.send(b"\t");
+    wait_info(&mut c, "the board has the keys, on ana", |i| i["board_focus"] == json!(true) && i["cursor"] == json!({"kind": "worker", "id": pane[0]}));
+    o.send(b"\r");
+    let i = wait_info(&mut c, "Enter opens the popup", |i| i["popup"]["pane"] == json!(pane[0]));
+    wait_pty(&mut c, pane[0], rows_cols(&i["popup"]["inner"]));
+    assert!(raw_of(&o, "ana").is_empty(), "the Enter that opened it was not typed into the session: {:?}", String::from_utf8_lossy(&raw_of(&o, "ana")));
+    o.send(b"hello popup");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !screen_in(&o, &i["popup"]["inner"]).contains("❯ hello popup") {
+        assert!(Instant::now() < end, "typed text never showed in the popup:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    o.send(b"\x1b");
+    std::thread::sleep(Duration::from_millis(300));
+    let j = info(&mut c);
+    assert_eq!(j["popup"]["pane"], json!(pane[0]), "Esc is the session's: the popup stays: {j}");
+    assert!(contains(&raw_of(&o, "ana"), b"hello popup\x1b"), "{:?}", String::from_utf8_lossy(&raw_of(&o, "ana")));
+    o.send(b"\r");
+    let log = o.dir.join("ana.log");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log).unwrap_or_default().contains("hello popup") {
+        assert!(Instant::now() < end, "the session never got the message");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // the prefix key is not sent: prefix x closes, and the board has the keys again (Enter reopens it)
+    o.send(PREFIX);
+    o.send(b"x");
+    let j = wait_info(&mut c, "prefix x", |i| i["popup"].is_null());
+    assert_eq!((j["board_focus"].clone(), j["zoom"].clone()), (json!(true), json!(false)), "{j}");
+    o.send(b"\r");
+    wait_info(&mut c, "reopened", |i| i["popup"]["pane"] == json!(pane[0]));
+    o.send(PREFIX);
+    o.send(b"z");
+    let j = wait_info(&mut c, "prefix z: fullscreen", |i| i["zoom"] == json!(true));
+    assert_eq!((j["popup"].clone(), j["focus"].clone()), (json!(null), json!(pane[0])), "{j}");
+    o.send(PREFIX);
+    o.send(b"z");
+    wait_info(&mut c, "back", |i| i["zoom"] == json!(false));
+    o.send(b"\r");
+    wait_info(&mut c, "reopened again", |i| i["popup"]["pane"] == json!(pane[0]));
+    o.send(PREFIX);
+    o.send(b"\t");
+    let j = wait_info(&mut c, "prefix Tab leaves it and moves on", |i| i["popup"].is_null() && i["cursor"]["id"] == json!(pane[1]));
+    assert_eq!(j["board_focus"], json!(true), "{j}");
+    std::thread::sleep(Duration::from_millis(300));
+    for n in ["bob", "cy"] {
+        assert!(raw_of(&o, n).is_empty(), "{n} was typed into: {:?}", String::from_utf8_lossy(&raw_of(&o, n)));
+    }
+    let raw = raw_of(&o, "ana");
+    assert!(!contains(&raw, PREFIX), "the prefix key never reached the session: {:?}", String::from_utf8_lossy(&raw));
+}
+
+#[test]
+fn ui_popup_shows_the_live_output_of_the_pane_while_it_is_open() {
+    // Pass: with the popup open and no key or click, what the worker draws shows in it: its "Working…" line comes when a turn starts and goes when it ends.
+    let o = Outer::launch("popuplive", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut o = o;
+    let mut c = o.ctl();
+    let pane = c.worker("ana", "idle", &[("FAKE_WORK_S", "3")]);
+    wait_idle(&o, &["ana".to_string()]);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard") && lane_cards(i, "Idle").len() == 1);
+    let i = open_popup(&mut o, &mut c, "ana");
+    let rect = i["popup"]["inner"].clone();
+    let t = o.settle();
+    assert!(!screen_in(&o, &rect).contains("Working"), "idle: nothing is working yet:\n{t}");
+    assert_eq!(c.call(json!({"op": "send", "pane": pane, "text": "hello"}))["ok"], true);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !screen_in(&o, &rect).contains("Working…") {
+        assert!(Instant::now() < end, "the turn never showed in the popup:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let end = Instant::now() + Duration::from_secs(15);
+    while screen_in(&o, &rect).contains("Working…") {
+        assert!(Instant::now() < end, "the end of the turn never showed in the popup:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(info(&mut c)["popup"]["pane"], json!(pane), "still open, nobody touched it");
+}
+
+#[test]
+fn ui_popup_snapshots_80x24_120x40_200x50() {
+    // The popup over the board of the dashboard scene, at three sizes: ana's pane (idle) in the box at the size of the box (the pty is resized to it),
+    // her age masked.
+    let mut o = restorable("popupsnap", 120, 40, &[]);
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    for (cols, rows) in [(120, 40), (80, 24), (200, 50)] {
+        o.resize(cols, rows);
+        wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
+        if cols < 120 {
+            o.send(PREFIX);
+            o.send(b"\t");
+            o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+        }
+        o.settle();
+        let i = open_popup(&mut o, &mut c, "ana");
+        let r = i["popup"]["rect"].clone();
+        let (fx, fy, fw, fh) = (r["x"].as_u64().unwrap(), r["y"].as_u64().unwrap(), r["w"].as_u64().unwrap(), r["h"].as_u64().unwrap());
+        assert!(fx + fw <= cols as u64 && fy + fh < rows as u64, "{cols}x{rows}: the box is inside the body: {r}");
+        // (the pane's resize makes it flicker for a moment, and the master answers that: wait until nobody is busy)
+        o.wait("the pane redrawn at the box's size, the master idle", |t| t.contains("⏵⏵ bypass") && !t.contains("● master") && !t.contains("●master"));
+        o.settle();
+        insta::assert_snapshot!(format!("popup_{cols}x{rows}"), snap_dash(&o));
+        o.send(PREFIX);
+        o.send(b"x");
+        wait_info(&mut c, "closed", |i| i["popup"].is_null());
+        if cols < 120 {
+            o.send(PREFIX);
+            o.send(b"1");
+            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
+        }
+    }
+}
+
+#[test]
+fn ui_popup_16color_draws_only_the_16_theme_colours() {
+    // Pass: on a 16-colour terminal the popup (frame, buttons and the pane's cells) has no RGB and no 256-colour index; the snapshot has the text and
+    // the style of every run of cells inside the box.
+    let mut o = restorable("popup16", 120, 40, &[("MASTER_AGENT_PROFILE", "16color"), ("MASTER_AGENT_REDUCE_MOTION", "1")]);
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    o.resize(110, 30);
+    wait_info(&mut c, "resized", |i| i["cols"] == json!(110) && i["rows"] == json!(30));
+    o.send(PREFIX);
+    o.send(b"\t");
+    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
+    let i = open_popup(&mut o, &mut c, "ana");
+    o.wait("the pane redrawn at the box's size", |t| t.contains("⏵⏵ bypass"));
+    o.settle();
+    let r = i["popup"]["rect"].clone();
+    let (y0, y1) = (r["y"].as_u64().unwrap(), r["y"].as_u64().unwrap() + r["h"].as_u64().unwrap());
+    let styles = style_runs(&o);
+    assert!(!styles.contains("rgb(") && !styles.contains("idx"), "only the 16 theme colours:\n{styles}");
+    let raw = String::from_utf8_lossy(&o.raw.lock().unwrap()).to_string();
+    assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
+    let inside: Vec<&str> = styles.lines().filter(|l| l[..2].trim().parse::<u64>().is_ok_and(|row| row >= y0 && row < y1)).collect();
+    assert!(inside.iter().any(|l| l.contains("bold inverse") && l.contains("\"full\"")), "the frame is reverse video, its buttons bold:\n{styles}");
+    insta::assert_snapshot!("popup_16color", format!("{}\n--- styles inside the box (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, inside.join("\n"))));
 }
 
 #[test]
