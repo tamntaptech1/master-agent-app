@@ -16,7 +16,7 @@ through `$SHELL -ic <line>` in the folder master-agent was started from, and the
 After a choice the master starts by itself, with no word from the user: the claude it started has the window's SessionStart hook (added to that one
 claude with `--settings` by the `claude` shim, together with the `master` MCP server: nothing is written to `~/.claude`, and an alias, a function or another
 `CLAUDE_CONFIG_DIR` changes nothing). On `source` startup (and `clear`: a new session has no focus) the hook (`master-agent hook SessionStart`, exit 0 and
-silent without a window) answers with claude's `initialUserMessage`: the SESSION event, "call `master_start` now" (attach the focus or create one).
+silent without a window) answers with claude's `initialUserMessage`: the SESSION event, "call `master_start` now" with its full name `mcp__master__master_start` and the REPL form `tools.mcp__master__master_start` (attach the focus or create one).
 Claude 2.1.352 reads the key but starts no turn from it in the interactive screen (measured), so when no prompt was submitted 3 s later the window
 types the same words once through its normal event delivery: only into an idle, empty input box, never over a draft, never into a dialog (folder trust,
 permission: only the user answers those; claude runs the hook after the trust answer). Once per session started, so the home screen again and another choice is

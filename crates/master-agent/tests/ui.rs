@@ -1703,7 +1703,7 @@ fn ui_home_choice_starts_the_master_by_itself_once_per_session() {
         assert_eq!(msgs.len(), n, "one message per claude started from the home screen: {msgs:?}");
         let text = &msgs[n - 1].1;
         assert!(text.starts_with("[master-agent events: from the window, not the user"), "{text}");
-        assert!(text.contains("SESSION\tstartup") && text.contains("master_start"), "{text}");
+        assert!(text.contains("SESSION\tstartup") && text.contains("master_start") && text.contains("tools.mcp__master__master_start"), "{text}");
         o.send(b"/exit\r");
         o.wait_for(HOME);
     }

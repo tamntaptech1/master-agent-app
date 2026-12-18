@@ -224,7 +224,7 @@ fn hint(tag: &str) -> Option<String> {
         "MERGED" => "a PR was merged: tell the user in one line",
         "DUE" => "an open item's time has come (items)",
         "MEMORY" => "the shared notes changed: use them; no reply",
-        "SESSION" => "a new session in this window (the line says startup or clear): your context is empty. Call master_start now, before anything else (no arguments lists the focuses; attach the one the user means, create one for new work, ask when unclear)",
+        "SESSION" => "a new session in this window (the line says startup or clear): your context is empty. Call master_start now (the tool is mcp__master__master_start; from a REPL script call it as tools.mcp__master__master_start), before anything else (no arguments lists the focuses; attach the one the user means, create one for new work, ask when unclear). All master tools are mcp__master__<name>; in a REPL script tools.mcp__master__<name>",
         "RESTARTED" => "the window restarted and your session resumed; the line says which workers resumed: check master_status, no reply needed",
         _ => {
             let w = with_do(&[tag.to_string()], Words::Tool);
