@@ -6330,6 +6330,26 @@ fn ui_done_a_summary_opens_the_box_and_a_live_worker_or_a_pane_without_one_opens
 }
 
 #[test]
+fn ui_dashboard_board_is_there_with_no_worker_no_item_and_no_ended_worker() {
+    // Pass: the dashboard arrangement of a window with only the master shows the board (five empty lanes) beside it, and a worker started
+    // afterwards lands in Idle on that same board.
+    let mut o = restorable("boardalways", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let i = wait_info(&mut c, "the empty board", |i| !i["board"].is_null());
+    assert_eq!((i["arrange"].clone(), i["cards"].clone()), (json!("dashboard"), json!([])), "{i}");
+    let t = o.wait_for("Done");
+    for lane in ["Working", "Needs you", "Idle"] {
+        assert!(t.contains(lane), "{lane} lane header on the empty board:\n{t}");
+    }
+    tool_call(&mut c, "master_start", json!({"title": "empty board"}));
+    start_worker(&mut c, &o, "ana", "hello ana");
+    wait_info(&mut c, "ana on the board", |i| lane_cards(i, "Idle") == ["ana"]);
+}
+
+#[test]
 fn ui_done_snapshots_80x24_120x40_200x50() {
     // Pass: the Done column with a card of a stopped worker (its summary's first line), a card of one that ended by itself, and the box of the stopped
     // one open over the board, at three sizes. Ages and the clock line of the box are masked.
