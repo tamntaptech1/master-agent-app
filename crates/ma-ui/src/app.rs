@@ -1810,6 +1810,14 @@ impl App {
                 return;
             }
         }
+        // the frame's own cells (border, title, hint) belong to nobody: they lie over the master's pane and the board, which must not see them
+        if let Some(g) = self.popup_geom() {
+            let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+            let press_or_wheel = matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight);
+            if press_or_wheel && at(g.frame) && !at(g.content) {
+                return;
+            }
+        }
         // divider drag
         if let Some(Drag::Divider) = self.drag {
             match m.kind {
@@ -1875,7 +1883,8 @@ impl App {
         }
         let hit = self.pane_at(m.column, m.row);
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-            if self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
+            let under_popup = self.popup_geom().is_some_and(|g| m.column >= g.frame.x && m.column < g.frame.right() && m.row >= g.frame.y && m.row < g.frame.bottom());
+            if !under_popup && self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
                 self.drag = Some(Drag::Divider);
                 return;
             }
@@ -2442,6 +2451,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             dirty = false;
         }
     }
+    app.close_popup(); // a quick look still open: its worker gets its own size back before the window lets go of it
     if app.restart && app.lost.is_none() {
         app.info_at = Instant::now() - Duration::from_secs(10);
         app.refresh_info();

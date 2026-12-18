@@ -3811,6 +3811,41 @@ fn ui_popup_mouse_drag_selects_and_copies_like_in_a_pane() {
 }
 
 #[test]
+fn ui_popup_clicks_on_the_divider_and_on_its_frame_do_not_reach_what_is_under_it() {
+    // Pass: with the popup over the master's pane and the divider, a press-drag-release on the divider's column inside the box does not move the
+    // divider, and a click on the box's border or its hint row does not give the focus to the master: the popup stays open on its pane.
+    let (mut o, mut c, pane) = peek_scene("popupleak");
+    let i = open_popup(&mut o, &mut c, "bob");
+    let master_w = |i: &Value| i["panes"].as_array().unwrap().iter().find(|p| p["pane"] == json!(1)).map(|p| p["content"]["w"].clone());
+    let before = master_w(&i);
+    let divider = i["board"]["x"].as_u64().unwrap() - 1;
+    let (inner, frame) = (i["popup"]["inner"].clone(), i["popup"]["rect"].clone());
+    assert!(divider > inner["x"].as_u64().unwrap() + 2 && divider < inner["x"].as_u64().unwrap() + inner["w"].as_u64().unwrap(), "the divider's column lies under the box's content: {i}");
+    // (the first row of the pane has text under the divider's column: a selection over it is copied; a divider drag copies nothing)
+    let y = inner["y"].as_u64().unwrap() as u16;
+    let end = Instant::now() + Duration::from_secs(15);
+    while !screen_in(&o, &inner).contains("⏵⏵ bypass") {
+        assert!(Instant::now() < end, "the pane never redrew at the popup's size:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    o.send(&mouse(0, divider as u16, y, true));
+    o.send(&mouse(32, divider as u16 + 8, y, true));
+    o.send(&mouse(0, divider as u16 + 8, y, false));
+    o.wait_for("copied");
+    std::thread::sleep(Duration::from_millis(400));
+    let j = info(&mut c);
+    assert_eq!((master_w(&j), j["popup"]["pane"].clone(), j["focus"].clone()), (before.clone(), json!(pane[1]), json!(pane[1])), "the divider did not move, the popup is open on bob: {j}");
+    // the border, the title edge between the title and the buttons, and the hint row: all over the master's pane
+    let (fx, fy, fh) = (frame["x"].as_u64().unwrap(), frame["y"].as_u64().unwrap(), frame["h"].as_u64().unwrap());
+    for (tag, x, y) in [("left border", fx, fy + 6), ("hint row", fx + 5, fy + fh - 1), ("top edge", fx + 2, fy)] {
+        click(&mut o, x, y);
+        std::thread::sleep(Duration::from_millis(300));
+        let j = info(&mut c);
+        assert_eq!((j["popup"]["pane"].clone(), j["focus"].clone(), j["zoom"].clone(), master_w(&j)), (json!(pane[1]), json!(pane[1]), json!(false), before.clone()), "{tag}: {j}");
+    }
+}
+
+#[test]
 fn ui_popup_typing_reaches_the_session_and_prefix_x_leaves() {
     // Pass: with the popup open the keys go to its session as in any focused pane (text, Enter, Esc: Esc does not close it); the prefix key still is
     // the window's: prefix x closes, prefix z is fullscreen, prefix Tab moves on. Other sessions get nothing.
