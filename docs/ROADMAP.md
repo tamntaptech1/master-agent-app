@@ -30,7 +30,7 @@ Where macOS and Linux differ in the code. Linux branches (`#[cfg(not(target_os =
 | `master-agent/src/restart.rs` | re-exec of `current_exe` | same (`exec`) | test |
 | `scripts/ship-check.sh` | links the macOS Keychain into a fresh HOME | none | a Linux variant (claude's login file instead of the Keychain) |
 | socket directory | `/tmp/master-agent-<uid>` | same | prefer `$XDG_RUNTIME_DIR` |
-| CI | `macos-latest` | none | add `ubuntu-latest` |
+| CI | `macos-latest`, only on a release tag (and by hand: `gh workflow run CI`) | none | add `ubuntu-latest` |
 
 ## Other coding agents
 

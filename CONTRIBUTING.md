@@ -8,7 +8,7 @@ Thanks for helping. Master Agent is a Rust workspace (`crates/*`); the binary is
 git clone https://github.com/trmquang93/master-agent-app
 cd master-agent-app
 cargo build
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
 Needs macOS, a Rust toolchain and, for the opt-in end-to-end tests only, a logged-in `claude` CLI. Everything else runs against the fake claude in `tests/` and `crates/*/tests/`.
@@ -19,7 +19,7 @@ Some tests compare against the original Python implementation and skip themselve
 
 ## Before you open a PR
 
-- `cargo build --workspace` and `cargo test --workspace` pass.
+- `cargo build --workspace` and `cargo test --workspace --locked` pass **on your machine**. GitHub Actions does not test pull requests or pushes to `main` (the suite is slow on a macOS runner); it runs the full suite only when a `v*` tag is pushed, before anything is published. A maintainer can run it on a branch by hand: `gh workflow run CI --ref <branch>`.
 - A bug fix comes with a test that fails without the fix. A UI change comes with a snapshot test (`crates/master-agent/tests/snapshots/`).
 - Keep the change small and in the style of the code around it. No drive-by refactors.
 - `instructions.md` is the text the master receives and has a size limit (3 KB); `docs/p6/tools.md` is generated from the code, `ma-docs` tests check both.
