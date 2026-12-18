@@ -1,0 +1,1 @@
+{"v":1,"at":1000,"master":{"sid":"11111111-1111-4111-8111-111111111111","line":"claude --model opus"},"workers":[{"name":"ana","cwd":"/w/a"},{"name":"bob","cwd":"/w/b"}]}

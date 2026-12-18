@@ -11,7 +11,10 @@ own `--resume`) and the same notes / focus. `Ctrl-] q` then `y` ends everything 
 | `d` | detach (attach mode): the panes keep running |
 | ctl | `{"op":"shutdown"}` quits (both modes); `{"op":"layout","action":"restart"}` restarts without the box |
 
-The boxes name what happens (`ui__restart_box_100x30.snap`) and the busy panes ("Busy: ana (their turn is cut)."). The status bar says
+The boxes name what happens (`ui__restart_box_100x30.snap`), the busy panes ("Busy: ana (their turn is cut, then continued once with a fixed message).") and
+unsent text ("Unsent text in: ana. It is NOT kept: send or clear it first."). With busy panes the restart box also offers `w`: wait. Nothing new is
+started or sent (tools say "window restarting after current turns"; the daemon holds the same flag in attach mode) and the restart runs by itself at
+the first moment no pane is busy; Esc cancels; after 10 minutes (`MASTER_AGENT_RESTART_WAIT_S` for tests) it gives up and says so. The status bar says
 `prefix: Ctrl-]  q quit  R restart  ? help` (the old `prefix: Ctrl-]  ? help` under 64 columns).
 
 ## Restart flow
@@ -27,19 +30,41 @@ prefix R -> box "restart?" -> y
    exec current_exe + the same argv, env MASTER_AGENT_RESTART=<manifest>          (pid and tty stay)
    new process: take the manifest (deleted at once, TTL 120 s, variable removed before any pane starts)
      master: `-- <cmd>` gets `--resume <sid>`; the home screen's saved line runs once as `<line> --resume <sid>` (no home screen first)
-     resume thread: master session id == sid (<= 90 s) -> worker_start {resume:true} per worker, as the master
-     -> banner "restarted: master resumed, workers resumed: ana, bob" and one RESTARTED event for the master
+     workers: restore.rs starts each one under its own session id (`--resume`), in the OLD PANE ORDER (so grid slots and the rail keep their order),
+       at most 4 claudes loading at once; nobody waits for the master's session, and a master at the home screen or one that cannot resume does not
+       hold the workers back
+     per session, <= 30 s for its SessionStart (same id) -> resumed | dead card with the reason ("No conversation found ...": never replaced by a
+       fresh session, `worker_start resume` works later) ; a start that failed for another reason is tried once more after 5 s
+     one action per resumed session: a CUT turn (the transcript ends in the prompt or a tool call, no end_turn) gets the one fixed message
+       "The window restarted (update). Your last turn was cut. Continue it ..." exactly once (never the earlier prompt: meta.json "continued" holds the
+       cut turn's key, written before it is typed; a second cut of the continued turn is a new key); a worker at a dialog gets nothing
+     the old window's layout (focus, zoom, hidden column, divider, rail selection; by pane NAME) is applied as each pane appears; the first key or
+       click, or 30 s, ends it
+     -> banner "restored 5/6; not resumed: eve (No conversation found...); cut turns continued: bob" (stays until a key) and one RESTARTED event
+       with the same report plus the names, for the master
 ```
+
+Pass condition: with N sessions (master + N-1 workers, any mix of idle / mid-turn / dialog / dead), the new binary starts N claudes with `--resume` of
+their own session ids, under the same names, in the same pane order, with the same focus / zoom / column / divider, no prompt typed twice and no
+turn silently lost, and one line says which (if any) did not come back and why.
 
 Kept: the binary (re-exec of `current_exe`: a rebuilt binary at the same path is picked up), the command line, the master claude session, the
 saved start command, the workers (those with `backend=tui`, not stopped, whose pane is alive, in a dialog or dead: `WorkerLayer::taken_along`),
-notes and focus (on disk). Not kept: pane focus, zoom, column, divider. No session id known (master still at the home screen): a plain start.
+notes and focus (on disk), pane focus / zoom / column / divider (by name), the order of the panes. Not kept, and said so in the report ("unsent text not
+kept: ana"): text typed into an input box and not sent (never written to a file: the manifest only says that there was some), a brief or message the
+window held for a dialog ("held messages lost"). No session id known (master at the home screen): a plain start, the workers still come back.
 Install with `install -m 755`, not `cp`: an in-place `cp` over the running binary makes the re-exec die with exit 137 (measured); the preflight
 turns that into "restart aborted" before anything is ended.
 
-Code: `crates/master-agent/src/restart.rs` (manifest, `with_resume`, preflight, exec, resume thread), `wind_down` / `ui` / `daemon` /
+Manifest (`v`: 1, additive; a reader ignores what it does not know, a 0.1.0 manifest loads: `fixtures/restart/manifest-0.1.0.json`):
+`master {sid, line, busy, draft}`, `workers [{name, cwd, sid, pane, state, busy, cut, dialog, held, draft}]` in pane order. The layout of the window is a file of its
+own (`restart-ui-<pid>.json`, 0600, same TTL, written by the process that owns the screen: in attach mode that is the client, not the daemon).
+After a failed exec the manifest stays: `master-agent --restore [<manifest>]` (no path: the newest one) reads it whatever its age.
+
+Code: `crates/master-agent/src/restart.rs` (manifest, `with_resume`, preflight, exec), `restore.rs` (the restore, the report),
+`ma-master/src/worker_restore.rs` (snapshot, one worker back, the continue message), `worker_transcript::cut_turn`, `wind_down` / `ui` / `daemon` /
 `attach_cmd` in `main.rs`, `Mode::Restart` and `ma_ui::Exit` in `ma-ui/src/app.rs`, `Request::Shutdown { restart }` in ma-proto,
-`WorkerLayer::taken_along` in ma-master.
+`Request::Drain` (wait mode) in ma-proto / ma-core.
 
 ## Tests (headless; all green 2026-12-17)
 
@@ -49,6 +74,18 @@ Code: `crates/master-agent/src/restart.rs` (manifest, `with_resume`, preflight, 
 | manifest 0600, taken once, expires after 120 s | `restart::tests::restart_manifest_is_0600_taken_once_and_expires` |
 | shutdown flag up and manifest written before the first pane ends | `tests::wind_down_raises_the_shutdown_flag_and_writes_the_manifest_before_the_panes_end` |
 | the prompt script runs the saved line first, once | `tests::default_master_shows_the_home_screen_first_and_never_starts_claude_itself` |
+| every session back: 6 mixed (idle, cut, dialog, dead), own `--resume`, same names and pane order, one continue, RESTARTED names them | `ui.rs::ui_restart_restores_every_session_with_the_same_names_and_order` (attach twin: `daemon.rs::restart_in_attach_mode_restores_every_session_and_the_layout`) |
+| focus / zoom / hidden column / dragged divider by name | `ui.rs::ui_restart_restores_focus_zoom_column_and_divider` |
+| a cut turn is continued once per cut, the prompt never again; a finished turn gets nothing | `ui.rs::ui_restart_continues_a_cut_turn_once_per_cut`, `ui_restart_a_finished_turn_gets_no_continue`, `ma-master/tests/workers.rs::a_cut_turn_is_continued_once_and_asking_again_does_nothing`, `::a_finished_turn_has_no_cut_key_and_a_stale_one_is_skipped`, `worker_transcript::tests::a_turn_the_transcript_stops_in_the_middle_of_is_cut_and_keyed_by_its_prompt` |
+| `w`: waits, refuses new work, restarts by itself, Esc cancels, the cap gives up | `ui.rs::ui_restart_wait_for_idle_waits_refuses_new_work_and_restarts_by_itself`, `::ui_restart_wait_for_idle_gives_up_at_the_cap` |
+| an unsent draft is warned about before `y`, reported after, and in no file | `ui.rs::ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it` |
+| one session cannot resume: dead card with the reason, the rest back, no fresh session, later resume works | `ui.rs::ui_restart_reports_a_session_that_cannot_resume` |
+| master at the home screen: the workers still come back | `ui.rs::ui_restart_from_the_home_screen_still_resumes_the_workers` |
+| a master that cannot resume does not hold the workers back | `ui.rs::ui_restart_workers_do_not_wait_for_a_master_that_cannot_resume` |
+| 20 workers: all back, in order, bounded time | `daemon.rs::restart_restores_twenty_workers_in_order` |
+| a worker of another window is not taken along; pane order, not name order | `workers.rs::taken_along_ignores_workers_of_another_window`, `::the_snapshot_lists_workers_in_pane_order_with_their_session_ids` |
+| a 0.1.0 manifest, unknown fields, a newer `v`, garbage: read as far as readable, never a panic; the layout file 0600, once, expires; the report text | `restart::tests::a_0_1_0_manifest_still_loads`, `::unknown_future_fields_and_a_newer_version_are_read_as_far_as_they_go`, `::the_layout_file_is_0600_taken_once_and_expires`, `restore::tests::the_report_names_what_came_back_and_what_did_not` |
+| `--restore` without a manifest says so, exit 2 | `ui.rs::restore_flag_without_a_manifest_says_so_and_exits_2` |
 | exact workers taken along | `ma-master/tests/workers.rs::taken_along_lists_alive_dialog_dead_workers_not_stopped_or_gone` |
 | box text, any other key stays, no pane touched | `ui.rs::ui_prefix_R_shows_the_restart_box_and_any_other_key_stays` (snapshots `prefix_hint_100x30`, `restart_box_100x30`, `help`) |
 | same pid, master `--resume <sid>` with the hooks flags, banner, alternate screen | `ui.rs::ui_restart_re_execs_in_place_and_resumes_the_master_session` |
@@ -65,6 +102,15 @@ Regression proof (each fails when its line is removed): dropping `--resume` from
 flag in `wind_down` fails the wind_down test.
 
 ## Deviations from the plan
+
+- Drafts are NOT restored (the user's decision): no draft text is ever written; the box warns, the report says what was lost.
+- The layout of the window is its own file (`restart-ui-<pid>.json`) in both modes instead of a `ui` object in the manifest and in `shutdown`: the
+  daemon does not own the screen, and one mechanism serves both.
+- The report on the banner leaves the list of names out (it must fit one line and stays until a key); the RESTARTED event has the names.
+- `master_status` has no `RESTORE` line yet (the report reaches the master as the RESTARTED event).
+- A worker waiting at a dialog is "resumed" as soon as its pane runs: it has no session id to report before the user answers.
+- The fake claudes got `FAKE_SESSIONS` / `FAKE_CFG_DIR` / `FAKE_BUSY_FOOTER` and a uuid on every transcript record; `--restore` is checked for
+  its refusal only (a failed exec cannot be staged without a second binary).
 
 - The code lives in `restart.rs` (a new module) instead of `main.rs`, to keep `main.rs` hunks small; the manifest has no `argv` field (the
   new process has the same argv: it re-applies `with_resume` to it).

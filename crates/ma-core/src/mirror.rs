@@ -41,6 +41,9 @@ impl Remote for Conn {
         let _ = self.tx.send(json!({"id": 0, "op": "shutdown", "restart": true}));
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    fn drain(&self, on: bool) {
+        let _ = self.tx.send(json!({"id": 0, "op": "drain", "on": on}));
+    }
     fn layout_reply(&self, rid: u64, r: Result<Value, String>) {
         let v = match r {
             Ok(result) => json!({"id": 0, "op": "layout_reply", "rid": rid, "result": result}),

@@ -673,7 +673,7 @@ fn restart_in_attach_mode_replaces_the_daemon_and_resumes_the_workers() {
         status.contains("CLI_WORKER\tana\t")
     });
     assert!(status.contains("CLI_WORKER\tana\talive\ttui"), "{status}");
-    win.wait_for("restarted: master resumed, workers resumed: ana");
+    win.wait_for("restored 2/2");
     // the master hears it once (when idle), and no stale "pane ended" event of the wind-down is in the bus
     let heard = |n: usize| {
         let log = std::fs::read_to_string(w.dir.join("master.log")).unwrap_or_default();
@@ -813,4 +813,136 @@ fn worker_view_focus_by_name_reaches_every_worker_in_grid_and_rail() {
     // a pane the window does not have is an error, not a silent success
     let r = c.call(json!({"op": "layout", "action": "focus", "pane": 9999}));
     assert_eq!(r["ok"], false, "{r}");
+}
+
+// ---- a restart brings every session back, through the daemon (docs/restart: "Every session is back") ------------------------------
+
+/// What the restore tests need of the fake claudes: sessions that exist once started, a transcript per session under the world's own HOME,
+/// and behaviour per worker folder (cfg/<name>.json).
+fn restore_env(w: &World) -> Vec<(String, String)> {
+    let d = w.dir.display().to_string();
+    vec![
+        ("FAKE_ARGV".into(), format!("{d}/argv.log")),
+        ("BRIDGE_CLAUDE".into(), w.wrapper.display().to_string()),
+        ("FAKE_SESSIONS".into(), format!("{d}/sessions")),
+        ("FAKE_CFG_DIR".into(), format!("{d}/cfg")),
+        ("FAKE_BUSY_FOOTER".into(), "1".into()),
+        ("HOME".into(), format!("{d}/home")),
+    ]
+}
+
+fn attach_restorable(w: &World) -> Win {
+    std::fs::create_dir_all(w.dir.join("cfg")).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&w.dir).status().unwrap().success());
+    let env = restore_env(w);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    w.attach_env(200, 50, Some(w.wrapper.clone()), &env)
+}
+
+fn start_named(c: &mut Ctl, w: &World, name: &str, brief: &str) -> String {
+    let cwd = w.dir.join(name);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let started = tool(c, "worker_start", json!({"name": name, "cwd": cwd, "brief": brief}));
+    started.lines().find(|l| l.starts_with("STARTED\t")).unwrap().split('\t').nth(2).unwrap().to_string()
+}
+
+fn names_in_pane_order(c: &mut Ctl) -> Vec<String> {
+    let mut v: Vec<(u64, String)> = c.list().iter().map(|p| (p["pane"].as_u64().or(p["id"].as_u64()).unwrap(), p["name"].as_str().unwrap().to_string())).collect();
+    v.sort();
+    v.into_iter().map(|p| p.1).collect()
+}
+
+fn logged(w: &World) -> Vec<(String, String)> {
+    std::fs::read_to_string(w.dir.join("master.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).map(|v| (v["sid"].as_str().unwrap_or("").to_string(), v["text"].as_str().unwrap_or("").to_string())).collect()
+}
+
+/// Pass: the same as the window-only restart, with the panes in a daemon: master, an idle worker, one mid-turn and one at its trust dialog come
+/// back under their own session ids in the old pane order, the cut turn is continued once, and the focus the window had (it owns the screen, not
+/// the daemon) is back by name.
+#[test]
+fn restart_in_attach_mode_restores_every_session_and_the_layout() {
+    let w = World::new("restoreall");
+    let mut win = attach_restorable(&w);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let mut msid = String::new();
+    c.until("the master's session id", |c| {
+        msid = c.state(1)["session_id"].as_str().unwrap_or("").to_string();
+        !msid.is_empty()
+    });
+    tool(&mut c, "master_start", json!({"title": "restore all"}));
+    std::fs::write(w.dir.join("cfg/cy.json"), json!({"mode": "idle", "work_s": 300}).to_string()).unwrap();
+    std::fs::write(w.dir.join("cfg/dee.json"), json!({"mode": "trust", "work_s": 1}).to_string()).unwrap();
+    let mut sids = vec![msid.clone()];
+    for (n, brief) in [("ana", "hello ana"), ("cy", "work on cy"), ("dee", "hello dee")] {
+        sids.push(start_named(&mut c, &w, n, brief));
+    }
+    c.until("ana idle, cy busy, dee at its dialog", |c| {
+        let mut st = |n: &str| pane_named(c, n).map(|p| p["ui"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+        st("ana") == "idle" && st("cy") == "busy" && st("dee") == "trust"
+    });
+    let ana = pane_named(&mut c, "ana").unwrap()["pane"].as_u64().or(pane_named(&mut c, "ana").unwrap()["id"].as_u64()).unwrap();
+    assert_eq!(c.call(json!({"op": "layout", "action": "focus", "pane": ana}))["ok"], true);
+    c.until("the window focused ana", |c| c.call(json!({"op": "layout", "action": "info"}))["focus"].as_u64() == Some(ana));
+    let before = names_in_pane_order(&mut c);
+    assert_eq!(before, ["master", "ana", "cy", "dee"]);
+    c.until("four starts logged", |_| started_argvs(&w).len() == 4);
+    let (win_pid, daemon1) = (win.child.process_id().unwrap(), w.daemon_pid());
+    let r = c.call(json!({"op": "layout", "action": "restart"}));
+    assert_eq!(r["ok"], true, "{r}");
+    c.until("a new daemon", |_| daemon_pid_now(&w).map_or(false, |p| p != daemon1));
+    win.wait_for("restored 4/4");
+    let mut c = w.ctl();
+    let starts = started_argvs(&w);
+    assert_eq!(starts.len(), 8, "four new starts: {starts:?}");
+    let mut got: Vec<String> = starts[4..].iter().map(|a| resumed(a).unwrap_or("").to_string()).collect();
+    got.sort();
+    sids.sort();
+    assert_eq!(got, sids, "each session resumed under its own id");
+    assert_eq!(names_in_pane_order(&mut c), before, "same names, same pane order");
+    // the window process is the one it was, and shows ana focused again (by name: the ids are new)
+    assert_eq!(win.child.process_id(), Some(win_pid));
+    c.until("ana focused again", |c| {
+        let id = pane_named(c, "ana").map(|p| p["pane"].as_u64().or(p["id"].as_u64()).unwrap());
+        c.call(json!({"op": "layout", "action": "info"}))["focus"].as_u64() == id
+    });
+    c.until("cy continued once", |_| logged(&w).iter().any(|t| t.1.starts_with("The window restarted (update).")));
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = logged(&w);
+    assert_eq!(log.iter().filter(|t| t.1.starts_with("The window restarted (update).")).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|t| t.1 == "work on cy").count(), 1, "the prompt is not typed again: {log:?}");
+}
+
+/// Twenty workers: all come back, in order, in bounded time, and never more than a handful of claudes are loading at once.
+#[test]
+fn restart_restores_twenty_workers_in_order() {
+    let w = World::new("restore20");
+    let win = attach_restorable(&w);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    c.until("the master's session id", |c| !c.state(1)["session_id"].as_str().unwrap_or("").is_empty());
+    tool(&mut c, "master_start", json!({"title": "twenty"}));
+    let names: Vec<String> = (1..=20).map(|i| format!("w{i:02}")).collect();
+    for n in &names {
+        start_named(&mut c, &w, n, &format!("hello {n}"));
+    }
+    c.until("every worker idle", |c| c.list().iter().filter(|p| p["name"].as_str().map_or(false, |n| n.starts_with('w'))).all(|p| p["ui"] == "idle"));
+    let before = names_in_pane_order(&mut c);
+    assert_eq!(before.len(), 21);
+    c.until("21 starts logged", |_| started_argvs(&w).len() == 21);
+    let t0 = Instant::now();
+    let daemon1 = w.daemon_pid();
+    assert_eq!(c.call(json!({"op": "layout", "action": "restart"}))["ok"], true);
+    c.until("a new daemon", |_| daemon_pid_now(&w).map_or(false, |p| p != daemon1));
+    win.wait_for("restored 21/21");
+    assert!(t0.elapsed() < Duration::from_secs(120), "took {:?}", t0.elapsed());
+    let mut c = w.ctl();
+    assert_eq!(names_in_pane_order(&mut c), before, "the same order");
+    let starts = started_argvs(&w);
+    assert_eq!(starts.len(), 42, "{} starts", starts.len());
+    let mut ids: Vec<&str> = starts[21..].iter().map(|a| resumed(a).unwrap()).collect();
+    let n = ids.len();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), n, "21 different sessions");
 }

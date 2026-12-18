@@ -1949,7 +1949,7 @@ fn ui_restart_re_execs_in_place_and_resumes_the_master_session() {
     let i = second.iter().position(|a| a == "--resume").unwrap_or_else(|| panic!("no --resume in {second:?}"));
     assert_eq!(second[i + 1], sid1, "the same session: {second:?}");
     assert!(second.iter().any(|a| a == "--settings"), "the window's hooks flags came along: {second:?}");
-    o.wait_for("restarted: master resumed");
+    o.wait_for("restored 1/1");
     o.wait("the master is idle again", |t| t.contains("○ master"));
     assert_eq!(o.child.process_id().unwrap(), win, "the window process was re-exec'd in place (same pid)");
     assert!(o.exited(0).is_none(), "and is still running");
@@ -2085,7 +2085,7 @@ fn ui_restart_resumes_the_workers_and_leaves_no_stale_events() {
     o.send(b"R");
     o.wait_for("restart?");
     o.send(b"y");
-    o.wait_for("restarted: master resumed, workers resumed: ana");
+    o.wait_for("restored 2/2");
     // (the fake claude logs its argv a moment after its pane exists)
     let resumed = |starts: &[Vec<String>], sid: &str| starts.iter().any(|a| a.iter().position(|x| x == "--resume").map_or(false, |i| a[i + 1] == sid));
     until("master and ana started with their own --resume", 20, || {
@@ -2555,4 +2555,443 @@ fn ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it() {
     let x = line.find("tw11").map(|b| line[..b].chars().count()).unwrap() as u64;
     click(&mut o, x, 0);
     wait_info(&mut c, "tw11 focused", |i| i["focus"] == json!(pane[10]));
+}
+
+// ---- a restart brings every session back (docs/restart: "Every session is back") --------------------------------------------------
+
+/// What the window types for a turn the restart cut (restore.rs CONTINUE): the one message that is not the user's or the master's.
+const CONTINUE: &str = "The window restarted (update). Your last turn was cut. Continue it from where it stopped; do not redo steps that are already finished.";
+
+/// A window whose fake claudes keep sessions (FAKE_SESSIONS: --resume of an unknown one fails), keep a transcript per session under its own HOME,
+/// and behave per worker folder (cfg/<name>.json: mode, work_s). Workers are started through the tools, so they have the meta a restart needs.
+fn restorable(name: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer {
+    let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
+    let (bridge, sock, argv, sess, cfg, home) = (format!("{d}/claude"), format!("{d}/ma"), format!("{d}/argv.log"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"));
+    let mut env = vec![("BRIDGE_CLAUDE", bridge.as_str()), ("MASTER_AGENT_DIR", sock.as_str()), ("FAKE_ARGV", argv.as_str()), ("FAKE_SESSIONS", sess.as_str()), ("FAKE_CFG_DIR", cfg.as_str()), ("FAKE_BUSY_FOOTER", "1"), ("HOME", home.as_str())];
+    env.extend_from_slice(extra);
+    let o = Outer::launch(name, cols, rows, &env);
+    std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    o
+}
+
+fn worker_cfg(o: &Outer, name: &str, mode: &str, work_s: u32) {
+    std::fs::write(o.dir.join("cfg").join(format!("{name}.json")), json!({"mode": mode, "work_s": work_s}).to_string()).unwrap();
+}
+
+/// worker_start through the tool: its own folder (the fake reads its behaviour from it), the session id back.
+fn start_worker(c: &mut Ctl, o: &Outer, name: &str, brief: &str) -> String {
+    let cwd = o.dir.join(name);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let r = c.call(json!({"op": "tool", "name": "worker_start", "args": {"name": name, "cwd": cwd, "brief": brief}}));
+    assert!(r["ok"] == true && r["is_error"] == false, "worker_start {name}: {r}");
+    r["text"].as_str().unwrap().lines().find(|l| l.starts_with("STARTED\t")).unwrap().split('\t').nth(2).unwrap().to_string()
+}
+
+/// (name, pane id) of every pane, in pane order
+fn pane_order(c: &mut Ctl) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["pane"].as_u64().or(p["id"].as_u64()).unwrap())).collect();
+    v.sort_by_key(|p| p.1);
+    v
+}
+
+/// every line the fake claudes logged: (session id, text)
+fn typed(o: &Outer) -> Vec<(String, String)> {
+    std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).map(|v| (v["sid"].as_str().unwrap_or("").to_string(), v["text"].as_str().unwrap_or("").to_string())).collect()
+}
+
+fn restart_now(o: &mut Outer) {
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+}
+
+fn resume_ids(starts: &[Vec<String>]) -> Vec<String> {
+    let mut v: Vec<String> = starts.iter().filter_map(|a| a.iter().position(|x| x == "--resume").map(|i| a[i + 1].clone())).collect();
+    v.sort();
+    v
+}
+
+/// Pass: master + five workers (two idle, one mid-turn, one at the trust dialog, one dead) come back as six claudes started with their OWN
+/// --resume, under the same names, in the same pane order; the cut turn is continued with the fixed message exactly once and its original
+/// prompt is never typed again; the finished ones get nothing; the master hears one RESTARTED event naming them.
+#[test]
+fn ui_restart_restores_every_session_with_the_same_names_and_order() {
+    let mut o = restorable("rall", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "restore all"}));
+    worker_cfg(&o, "cy", "idle", 300);
+    worker_cfg(&o, "dee", "trust", 1);
+    let mut sids = vec![("master".to_string(), msid.clone())];
+    for (n, brief) in [("ana", "hello ana"), ("bob", "hello bob"), ("cy", "work on cy"), ("dee", "hello dee"), ("eve", "hello eve")] {
+        sids.push((n.to_string(), start_worker(&mut c, &o, n, brief)));
+    }
+    o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
+    let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
+    assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
+    o.wait("eve dead", |t| t.contains("eve(dead)"));
+    let before = pane_order(&mut c);
+    assert_eq!(before.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["master", "ana", "bob", "cy", "dee", "eve"]);
+    until("six starts logged", 10, || argv_starts(&o).len() == 6);
+    restart_now(&mut o);
+    o.wait_for("restored 6/6");
+    until("six claudes started again", 20, || argv_starts(&o).len() >= 12);
+    std::thread::sleep(Duration::from_millis(500));
+    let starts = argv_starts(&o);
+    assert_eq!(starts.len(), 12, "exactly six new starts: {starts:?}");
+    let new = &starts[6..];
+    assert!(new.iter().all(|a| a.iter().any(|x| x == "--resume") && !a.iter().any(|x| x == "--session-id")), "every restart is a --resume: {new:?}");
+    let mut want: Vec<String> = sids.iter().map(|s| s.1.clone()).collect();
+    want.sort();
+    assert_eq!(resume_ids(new), want, "each session resumed under its own id");
+    let mut c2 = o.ctl();
+    let after = pane_order(&mut c2);
+    assert_eq!(after.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["master", "ana", "bob", "cy", "dee", "eve"], "same names in the same pane order (ids ascend with it)");
+    let status = tool_call(&mut c2, "master_status", json!({}));
+    for n in ["ana", "bob", "cy", "dee", "eve"] {
+        assert!(status.contains(&format!("CLI_WORKER\t{n}\t")), "{n} missing:\n{status}");
+    }
+    // the cut turn: continued once, the prompt not again; nothing for the others
+    let sid_of = |n: &str| sids.iter().find(|s| s.0 == n).unwrap().1.clone();
+    until("cy was continued", 30, || typed(&o).iter().any(|t| t.1 == CONTINUE));
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = typed(&o);
+    assert_eq!(log.iter().filter(|t| t.1 == CONTINUE).collect::<Vec<_>>(), vec![&(sid_of("cy"), CONTINUE.to_string())], "{log:?}");
+    for (n, brief) in [("ana", "hello ana"), ("bob", "hello bob"), ("cy", "work on cy"), ("dee", "hello dee"), ("eve", "hello eve")] {
+        assert_eq!(log.iter().filter(|t| t.1 == brief).count(), if n == "dee" { 0 } else { 1 }, "{n}'s brief is typed once and never again: {log:?}");
+    }
+    until("the RESTARTED event reached the master", 30, || std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default().lines().filter(|l| l.contains("RESTARTED")).count() == 1);
+    let ev = std::fs::read_to_string(o.dir.join("master.log")).unwrap().lines().find(|l| l.contains("RESTARTED")).unwrap().to_string();
+    for want in ["restored 6/6", "ana", "bob", "cy", "dee", "eve", "cut turns continued: cy", "waiting for the user: dee (trust)"] {
+        assert!(ev.contains(want), "{want:?} missing from the event: {ev}");
+    }
+}
+
+/// Two restarts inside one cut turn: two continues, never more, and the original prompt is still typed exactly once.
+#[test]
+fn ui_restart_continues_a_cut_turn_once_per_cut() {
+    let mut o = restorable("rcut", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "cut turns"}));
+    worker_cfg(&o, "cy", "idle", 300);
+    let sid = start_worker(&mut c, &o, "cy", "long job");
+    o.wait("cy busy", |t| t.contains("● cy"));
+    restart_now(&mut o);
+    o.wait_for("cut turns continued: cy");
+    assert_eq!(typed(&o).iter().filter(|t| t.1 == CONTINUE).count(), 1);
+    // cut again, now inside the continued turn: a new cut, one more continue
+    o.wait("cy busy again", |t| t.contains("● cy"));
+    restart_now(&mut o);
+    until("the second continue", 40, || typed(&o).iter().filter(|t| t.1 == CONTINUE).count() == 2);
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = typed(&o);
+    assert_eq!(log.iter().filter(|t| t.1 == CONTINUE).count(), 2, "{log:?}");
+    assert_eq!(log.iter().filter(|t| t.1 == "long job").count(), 1, "the prompt is never typed again: {log:?}");
+    assert!(log.iter().all(|t| t.0 == sid || t.1 != CONTINUE), "{log:?}");
+    assert_eq!(resume_ids(&argv_starts(&o)).iter().filter(|s| **s == sid).count(), 2);
+}
+
+/// A turn that ended before the restart is not cut: no continue message.
+#[test]
+fn ui_restart_a_finished_turn_gets_no_continue() {
+    let mut o = restorable("rfin", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "finished"}));
+    let sid = start_worker(&mut c, &o, "ana", "quick one");
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    std::thread::sleep(Duration::from_millis(2500)); // past the transcript's busy window
+    restart_now(&mut o);
+    o.wait_for("restored 2/2");
+    std::thread::sleep(Duration::from_millis(2500));
+    let log = typed(&o);
+    assert!(!log.iter().any(|t| t.1 == CONTINUE), "{log:?}");
+    assert_eq!(log.iter().filter(|t| t.1 == "quick one").count(), 1);
+    assert!(resume_ids(&argv_starts(&o)).contains(&sid));
+}
+
+/// One session cannot resume: it is a dead card with the reason, the others come back, no fresh session is started under its name, and a
+/// later worker_start resume works once the session exists again.
+#[test]
+fn ui_restart_reports_a_session_that_cannot_resume() {
+    let mut o = restorable("rfail", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "one fails"}));
+    let mut sids = vec![];
+    for n in ["ana", "bob", "eve"] {
+        sids.push(start_worker(&mut c, &o, n, &format!("hello {n}")));
+    }
+    o.wait("all idle", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve"));
+    let gone = o.dir.join("sessions").join(&sids[2]);
+    let kept = std::fs::read(&gone).unwrap();
+    std::fs::remove_file(&gone).unwrap(); // what claude says when the conversation is not on disk
+    until("four starts logged", 10, || argv_starts(&o).len() == 4);
+    restart_now(&mut o);
+    o.wait_for("restored 3/4");
+    let t = o.text();
+    assert!(t.contains("not resumed: eve (No conversation found"), "{t}");
+    let starts = argv_starts(&o);
+    assert!(!starts[4..].iter().any(|a| a.iter().any(|x| x == "--session-id")), "no fresh session under eve's name: {starts:?}");
+    assert_eq!(resume_ids(&starts[4..]).len(), 4, "{starts:?}");
+    let mut c2 = o.ctl();
+    let status = tool_call(&mut c2, "master_status", json!({}));
+    assert!(status.contains("CLI_WORKER\teve\tdead"), "eve stays a dead card:\n{status}");
+    for n in ["ana", "bob"] {
+        assert!(status.contains(&format!("CLI_WORKER\t{n}\talive")), "{status}");
+    }
+    until("the RESTARTED event names eve", 30, || std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default().lines().any(|l| l.contains("RESTARTED") && l.contains("not resumed: eve")));
+    // the session is back: the master can resume it by hand
+    std::fs::write(&gone, kept).unwrap();
+    let out = tool_call(&mut c2, "worker_start", json!({"name": "eve", "cwd": o.dir.join("eve"), "brief": "", "resume": true}));
+    assert!(out.contains("STARTED\teve\t"), "{out}");
+    o.wait("eve alive again", |t| t.contains("○ eve"));
+}
+
+fn focus_name(c: &mut Ctl, i: &Value) -> String {
+    let id = i["focus"].as_u64().unwrap();
+    pane_order(c).into_iter().find(|p| p.1 == id).map(|p| p.0).unwrap_or_default()
+}
+
+fn master_width(i: &Value) -> u64 {
+    i["panes"].as_array().unwrap().iter().min_by_key(|p| p["pane"].as_u64().unwrap()).unwrap()["content"]["w"].as_u64().unwrap()
+}
+
+/// Pass: focus, zoom, the hidden column and a dragged divider are the same before and after a restart, by pane NAME (every pane has a new id).
+#[test]
+fn ui_restart_restores_focus_zoom_column_and_divider() {
+    let mut o = restorable("rlay", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "layout"}));
+    for n in ["ana", "bob", "cy"] {
+        start_worker(&mut c, &o, n, &format!("hello {n}"));
+    }
+    o.wait("workers idle", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ cy"));
+    let id = |c: &mut Ctl, n: &str| pane_order(c).into_iter().find(|p| p.0 == n).unwrap().1;
+    let (bob, cy) = (id(&mut c, "bob"), id(&mut c, "cy"));
+    // 1: focus on bob, the divider dragged to the left
+    assert_eq!(c.call(json!({"op": "layout", "action": "focus", "pane": bob}))["ok"], true);
+    let i0 = wait_info(&mut c, "bob focused", |i| i["focus"].as_u64() == Some(bob));
+    let x = master_width(&i0); // the divider is the column right of the master's content
+    o.send(&mouse(0, x as u16, 5, true));
+    o.send(&mouse(32, 70, 5, true));
+    o.send(&mouse(0, 70, 5, false));
+    let w0 = master_width(&i0);
+    let dragged = wait_info(&mut c, "the divider moved", |i| master_width(i) != w0);
+    let w1 = master_width(&dragged);
+    restart_now(&mut o);
+    o.wait_for("restored 4/4");
+    let mut c2 = o.ctl();
+    let i1 = wait_info(&mut c2, "bob focused again", |i| focus_name_is(i, &pane_order(&mut o.ctl()), "bob"));
+    assert_eq!((master_width(&i1), i1["column"].as_bool(), i1["zoom"].as_bool()), (w1, Some(true), Some(false)), "{i1}");
+    // 2: ana zoomed
+    let ana = id(&mut c2, "ana");
+    assert_eq!(c2.call(json!({"op": "layout", "action": "zoom", "pane": ana}))["ok"], true);
+    wait_info(&mut c2, "ana zoomed", |i| i["zoom"] == true && i["focus"].as_u64() == Some(ana));
+    restart_now(&mut o);
+    o.wait_for("restored 4/4");
+    let mut c3 = o.ctl();
+    let i2 = wait_info(&mut c3, "ana zoomed again", |i| i["zoom"] == true);
+    assert_eq!(focus_name(&mut c3, &i2), "ana");
+    // 3: the column hidden
+    let ana = id(&mut c3, "ana");
+    assert_eq!(c3.call(json!({"op": "layout", "action": "zoom", "pane": ana}))["ok"], true);
+    wait_info(&mut c3, "back from fullscreen", |i| i["zoom"] == false);
+    assert_eq!(c3.call(json!({"op": "layout", "action": "column_hide"}))["ok"], true);
+    wait_info(&mut c3, "column hidden", |i| i["column"] == false);
+    restart_now(&mut o);
+    o.wait_for("restored 4/4");
+    let mut c4 = o.ctl();
+    let i3 = wait_info(&mut c4, "column hidden again", |i| i["column"] == false);
+    assert_eq!((focus_name(&mut c4, &i3), master_width(&i3) > w1), ("master".to_string(), true), "{i3}");
+    let _ = cy;
+}
+
+fn focus_name_is(i: &Value, panes: &[(String, u64)], want: &str) -> bool {
+    panes.iter().any(|p| p.0 == want && Some(p.1) == i["focus"].as_u64())
+}
+
+/// Pass: with a busy worker, the box offers w; nothing new is sent while it waits (tools say so); the restart happens by itself when the last
+/// turn ends; Esc cancels the wait and lifts the hold; the cap (10 min, here 3 s) gives up with a word.
+#[test]
+fn ui_restart_wait_for_idle_waits_refuses_new_work_and_restarts_by_itself() {
+    let mut o = restorable("rwait", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "wait"}));
+    worker_cfg(&o, "ana", "idle", 6);
+    start_worker(&mut c, &o, "ana", "a six second job");
+    o.wait("ana busy", |t| t.contains("● ana"));
+    o.send(PREFIX);
+    o.send(b"R");
+    let t = o.wait_for("restart?");
+    assert!(t.contains("Busy: ana") && t.contains("w  wait for the busy ones"), "{t}");
+    o.send(b"w");
+    o.wait_for("restart waits");
+    // nothing new is sent or started while it waits
+    let r = c.call(json!({"op": "tool", "name": "worker_send", "args": {"name": "ana", "text": "more", "queue": true}}));
+    assert!(r["text"].as_str().unwrap().contains("window restarting after current turns"), "{r}");
+    let r = c.call(json!({"op": "tool", "name": "worker_start", "args": {"name": "late", "cwd": o.dir, "brief": "x"}}));
+    assert!(r["text"].as_str().unwrap().contains("window restarting after current turns"), "{r}");
+    assert_eq!(argv_starts(&o).len(), 2, "no restart while ana works");
+    // the turn ends: the restart follows without another key
+    o.wait_for("restored 2/2");
+    assert_eq!(argv_starts(&o).len(), 4);
+    assert!(!typed(&o).iter().any(|t| t.1 == CONTINUE), "ana finished its turn first: nothing was cut");
+    // Esc cancels
+    let mut c2 = o.ctl();
+    worker_cfg(&o, "ana", "idle", 60);
+    tool_call(&mut c2, "worker_send", json!({"name": "ana", "text": "a long one", "queue": true}));
+    o.wait("ana busy", |t| t.contains("● ana"));
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"w");
+    o.wait_for("restart waits");
+    o.send(ESC);
+    o.wait("the box closed", |t| !t.contains("restart waits"));
+    let out = tool_call(&mut c2, "worker_send", json!({"name": "ana", "text": "queued after cancel", "queue": true}));
+    assert!(out.contains("SENT"), "the hold is lifted: {out}");
+    assert_eq!(argv_starts(&o).len(), 4, "cancelled: nothing restarted");
+}
+
+#[test]
+fn ui_restart_wait_for_idle_gives_up_at_the_cap() {
+    let mut o = restorable("rcap", 160, 40, &[("MASTER_AGENT_RESTART_WAIT_S", "3")]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "cap"}));
+    worker_cfg(&o, "ana", "idle", 300);
+    start_worker(&mut c, &o, "ana", "forever");
+    o.wait("ana busy", |t| t.contains("● ana"));
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"w");
+    o.wait_for("restart waits");
+    o.wait_for("gave up waiting");
+    assert_eq!(argv_starts(&o).len(), 2, "no restart");
+    let out = tool_call(&mut c, "worker_send", json!({"name": "ana", "text": "after the cap", "queue": true}));
+    assert!(out.contains("SENT"), "{out}");
+}
+
+/// The box warns about unsent text before the user confirms: it is not kept anywhere.
+#[test]
+fn ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it() {
+    let mut o = restorable("rdraft", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "draft"}));
+    start_worker(&mut c, &o, "ana", "hello ana");
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    // the user types in ana's pane (focus it, type, no Enter)
+    let ana = pane_order(&mut c).into_iter().find(|p| p.0 == "ana").unwrap().1;
+    assert_eq!(c.call(json!({"op": "layout", "action": "focus", "pane": ana}))["ok"], true);
+    o.send("SECRET-DRAFT-123".as_bytes());
+    o.wait_for("SECRET-DRAFT-123");
+    o.send(PREFIX);
+    o.send(b"R");
+    let t = o.wait_for("restart?");
+    assert!(t.contains("Unsent text in: ana. It is NOT kept: send or clear it first."), "{t}");
+    o.send(b"y");
+    o.wait_for("restored 2/2");
+    assert!(o.text().contains("unsent text not kept: ana"), "{}", o.text());
+    // nothing the user typed went to a file: not in the manifest, the notes, the window's folder
+    let hit = std::process::Command::new("grep").args(["-rl", "SECRET-DRAFT-123"]).arg(&o.dir).output().unwrap();
+    let hits: Vec<String> = String::from_utf8_lossy(&hit.stdout).lines().filter(|l| !l.ends_with(".raw") && !l.ends_with("master.log")).map(String::from).collect();
+    assert!(hits.is_empty(), "the draft is in files: {hits:?}");
+    assert!(!typed(&o).iter().any(|t| t.1.contains("SECRET-DRAFT-123")), "and it was not typed back");
+}
+
+/// Pass: the master's claude ended and the window shows the home screen; the restart still brings every worker back (it used to resume none:
+/// no master session, no workers) and the home screen is back, with nothing started for the master.
+#[test]
+fn ui_restart_from_the_home_screen_still_resumes_the_workers() {
+    let fx = Fx::new("rhs");
+    stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {d}/runs.txt\n[ \"$1\" = -ic ] && exec /bin/sh -c \"$2\"\n", d = fx.dir.display()));
+    stub(fx.dir.join("bin/claude"), format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display()));
+    let path = format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap());
+    let (shell, cfg) = (fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string());
+    let d = format!("/tmp/ma-ui-{}-rhs-a", std::process::id());
+    let (sock, argv, sess, cfgd, home, bridge) = (format!("{d}/ma"), format!("{d}/argv.log"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"), fx.dir.join("bin/claude").display().to_string());
+    let mut o = Outer::launch_with("rhs-a", 160, 40, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock), ("FAKE_ARGV", &argv), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfgd), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("BRIDGE_CLAUDE", &bridge)], false);
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    o.wait_for(HOME);
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "home restart"}));
+    let sids: Vec<String> = ["ana", "bob", "cy"].iter().map(|n| start_worker(&mut c, &o, n, &format!("hello {n}"))).collect();
+    o.wait("workers idle", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ cy"));
+    // the master's claude ends: the home screen is back, the workers keep running
+    o.send(b"/exit\r");
+    o.wait_for(HOME);
+    until("four starts logged", 10, || argv_starts(&o).len() == 4);
+    restart_now(&mut o);
+    o.wait_for("restored 3/3");
+    assert!(o.text().contains("master: started at the home screen"), "{}", o.text());
+    o.wait_for(HOME);
+    until("the workers started again", 20, || argv_starts(&o).len() >= 7);
+    std::thread::sleep(Duration::from_millis(800));
+    let starts = argv_starts(&o);
+    assert_eq!(starts.len(), 7, "three workers, no master claude: {starts:?}");
+    let mut want = sids.clone();
+    want.sort();
+    assert_eq!(resume_ids(&starts[4..]), want);
+    assert_eq!(fx.runs().len(), 1, "the home screen's command did not run again: {:?}", fx.runs());
+    let mut c2 = o.ctl();
+    let names: Vec<String> = pane_order(&mut c2).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["master", "ana", "bob", "cy"]);
+}
+
+/// Pass: the master's session cannot resume (its conversation is gone): the workers are not held up behind it and still come back; the report
+/// says the master did not.
+#[test]
+fn ui_restart_workers_do_not_wait_for_a_master_that_cannot_resume() {
+    let mut o = restorable("rmaster", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "no master"}));
+    let sids: Vec<String> = ["ana", "bob"].iter().map(|n| start_worker(&mut c, &o, n, &format!("hello {n}"))).collect();
+    o.wait("workers idle", |t| t.contains("○ ana") && t.contains("○ bob"));
+    std::fs::remove_file(o.dir.join("sessions").join(&msid)).unwrap();
+    until("three starts logged", 10, || argv_starts(&o).len() == 3);
+    let t0 = Instant::now();
+    restart_now(&mut o);
+    o.wait_for("restored 2/3");
+    assert!(t0.elapsed() < Duration::from_secs(25), "the workers did not wait 90 s for the master: {:?}", t0.elapsed());
+    assert!(o.text().contains("not resumed: master (No conversation found"), "{}", o.text());
+    let mut want = sids.clone();
+    want.sort();
+    let starts = argv_starts(&o);
+    let mut got = resume_ids(&starts[3..]);
+    got.retain(|s| *s != msid);
+    assert_eq!(got, want, "both workers resumed");
+}
+
+#[test]
+fn restore_flag_without_a_manifest_says_so_and_exits_2() {
+    let d = std::env::temp_dir().join(format!("ma-restore-flag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let out = std::process::Command::new(BIN).arg("--restore").env_clear().env("PATH", std::env::var("PATH").unwrap()).env("MASTER_AGENT_DIR", &d).env("TERM", "xterm-256color").env("LANG", "en_US.UTF-8").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no restart manifest found"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new(BIN).args(["--restore", "/nonexistent/restart-1.json"]).env_clear().env("PATH", std::env::var("PATH").unwrap()).env("MASTER_AGENT_DIR", &d).env("TERM", "xterm-256color").env("LANG", "en_US.UTF-8").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let _ = std::fs::remove_dir_all(&d);
 }

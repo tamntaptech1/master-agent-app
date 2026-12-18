@@ -493,3 +493,64 @@ fn focused_says_which_pane_the_window_has_focused() {
     focus.store(api, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(h.ok("worker_view", json!({"action": "focused"})), [format!("FOCUSED\tapi\t{api}")]);
 }
+
+// ---- a window restart: the snapshot, one worker back, the continue message (restore.rs of master-agent drives them) -----------------------------
+
+/// A worker of another window in the same notes folder names a pane of THAT window: the number may collide with one here, and it is not taken along.
+#[test]
+fn taken_along_ignores_workers_of_another_window() {
+    let h = H::new();
+    h.start("api", "mine");
+    h.start("theirs", "another window's");
+    let d = h.notes_dir().join("workers/theirs");
+    ma_master::worker_files::update_meta(&d, &[("sock", json!("/tmp/another-window/1.sock"))]).unwrap();
+    let names: Vec<String> = h.layer.taken_along().into_iter().map(|w| w.0).collect();
+    assert_eq!(names, ["api"], "the other window's worker has a pane number that means nothing here");
+    assert_eq!(fields(&h.layer.status_lines(Some("theirs")), "CLI_WORKER")[0][2], "gone");
+}
+
+/// The snapshot lists the workers in pane order (not name order): that is the order the new panes are numbered in.
+#[test]
+fn the_snapshot_lists_workers_in_pane_order_with_their_session_ids() {
+    let h = H::new();
+    let zed = sid_of(&h.start("zed", "first"));
+    let amy = sid_of(&h.start("amy", "second"));
+    let snap = h.layer.snapshot_workers();
+    assert_eq!(snap.iter().map(|w| (w.name.as_str(), w.sid.as_str())).collect::<Vec<_>>(), [("zed", zed.as_str()), ("amy", amy.as_str())]);
+    assert!(snap[0].pane < snap[1].pane);
+    assert_eq!(h.layer.taken_along().iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["amy", "zed"], "taken_along keeps its name order");
+}
+
+/// A turn the restart cut (process ended, no end_turn) is continued with the fixed message exactly once; asking again does nothing.
+#[test]
+fn a_cut_turn_is_continued_once_and_asking_again_does_nothing() {
+    let mut h = H::new();
+    h.set_env(&[("FAKE_WORK_S", "300")]);
+    let sid = sid_of(&h.start("api", "long job"));
+    h.until("the turn runs", || h.state("api")["ui"] == "busy");
+    let snap = h.layer.snapshot_workers();
+    let key = snap[0].cut.clone().expect("a busy worker with an unfinished turn is cut");
+    h.m.kill(h.pane("api"), false, true).unwrap(); // the restart's SIGTERM: the process ends mid-turn
+    h.until("the pane is dead", || h.state("api")["proc"] == "dead");
+    h.layer.restore_worker(h.ctx.pane, "api").unwrap();
+    h.until("the resumed claude reports its session", || h.layer.worker_session("api").as_deref() == Some(sid.as_str()));
+    assert_eq!(h.layer.continue_cut("api", &key, "CONTINUE-NOW"), ma_master::Continued::Sent);
+    assert_eq!(h.layer.continue_cut("api", &key, "CONTINUE-NOW"), ma_master::Continued::Skipped("already continued".into()));
+    h.until("typed", || h.typed().iter().any(|t| t == "CONTINUE-NOW"));
+    std::thread::sleep(Duration::from_millis(700));
+    let typed = h.typed();
+    assert_eq!(typed.iter().filter(|t| *t == "CONTINUE-NOW").count(), 1, "{typed:?}");
+    assert_eq!(typed.iter().filter(|t| *t == "long job").count(), 1, "the prompt is not typed again: {typed:?}");
+    assert_eq!(h.meta("api")["continued"], json!(key), "logged for the guard");
+}
+
+/// A turn that ended is not cut: no key, and a stale key (the turn finished meanwhile) is skipped, not typed.
+#[test]
+fn a_finished_turn_has_no_cut_key_and_a_stale_one_is_skipped() {
+    let h = H::new();
+    h.start("api", "quick");
+    h.settle("api");
+    assert_eq!(h.layer.snapshot_workers()[0].cut, None);
+    assert_eq!(h.layer.continue_cut("api", "line0", "CONTINUE-NOW"), ma_master::Continued::Skipped("the turn is not cut any more".into()));
+    assert!(!h.typed().iter().any(|t| t == "CONTINUE-NOW"));
+}

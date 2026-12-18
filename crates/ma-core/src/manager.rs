@@ -48,6 +48,10 @@ pub struct Manager {
     pub shutdown: AtomicBool,
     /// daemon: the shutdown is a restart (the manifest is written before the panes end)
     pub restart: AtomicBool,
+    /// A restart waits for the busy panes (restart box, `w`): tools and events start no new turn until it happens or is cancelled.
+    pub draining: AtomicBool,
+    /// The window's own layout (names, not pane ids), left here by the UI when it ends for a restart: focus, zoom, column, divider, rail.
+    pub ui_state: Mutex<Option<Value>>,
     /// UI side: this manager mirrors a daemon
     remote: Option<Arc<dyn Remote>>,
 }
@@ -80,6 +84,8 @@ impl Manager {
             master_account: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            ui_state: Mutex::new(None),
             remote,
         })
     }
@@ -239,6 +245,9 @@ impl Manager {
     /// One message, once: a repeat of the same msg_id (a retry after a socket error) returns the first result.
     pub fn send(&self, id: u32, msg_id: Option<String>, text: String, queue: bool, force: bool, buffered: bool) -> Result<Value, ApiErr> {
         let pane = self.pane(id)?;
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(ApiErr::new(code::BUSY, "the window is restarting after the current turns: nothing new is sent"));
+        }
         let slot = msg_id.as_ref().map(|m| {
             let mut sent = self.sent.lock().unwrap();
             if sent.len() > 512 {

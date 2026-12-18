@@ -102,6 +102,17 @@ fn starts_turn(r: &Value) -> bool {
     }
 }
 
+/// The turn the transcript stops in the middle of: a key for its prompt (the record's uuid, else its line number). None: the last turn
+/// ended (end_turn, or Esc) or nothing was asked yet. A restart that cuts a turn leaves exactly this behind.
+pub fn cut_turn(path: Option<&Path>) -> Option<String> {
+    let (records, _) = new_records(path, 0);
+    let i = records.iter().rposition(|(_, r)| starts_turn(r))?;
+    if scan_turn(records[i..].iter().map(|(_, r)| r), 0).is_some() {
+        return None;
+    }
+    Some(records[i].1["uuid"].as_str().map(String::from).unwrap_or_else(|| format!("line{i}")))
+}
+
 /// The last turn that finished (whatever `wait_off` says): its final answer text and whether Esc cut it.
 pub fn last_finished_turn(path: Option<&Path>) -> Option<(String, bool)> {
     let (records, _) = new_records(path, 0);
@@ -204,6 +215,27 @@ mod tests {
         let p = d.path().join("s.jsonl");
         std::fs::write(&p, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn a_turn_the_transcript_stops_in_the_middle_of_is_cut_and_keyed_by_its_prompt() {
+        let user = |u: &str, t: &str| json!({"type": "user", "uuid": u, "message": {"content": t}});
+        let tool_result = json!({"type": "user", "uuid": "tr", "message": {"content": [{"type": "tool_result", "content": "ok"}]}});
+        // a prompt, a tool call, its result: no end_turn yet
+        let (_d, p) = file(&[user("u1", "do it"), say("calling", "tool_use"), tool_result.clone()]);
+        assert_eq!(cut_turn(Some(&p)).as_deref(), Some("u1"), "a tool result is not a new prompt");
+        // the turn ended: nothing is cut; a new prompt after it, unanswered, is the cut one
+        let (_d, p) = file(&[user("u1", "do it"), say("done", "end_turn")]);
+        assert_eq!(cut_turn(Some(&p)), None);
+        let (_d, p) = file(&[user("u1", "do it"), say("done", "end_turn"), user("u2", "and then"), say("working", "tool_use")]);
+        assert_eq!(cut_turn(Some(&p)).as_deref(), Some("u2"));
+        // Esc ended it: not cut; no uuid: the line number keys it; no transcript, no prompt: None
+        let (_d, p) = file(&[user("u1", "x"), json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})]);
+        assert_eq!(cut_turn(Some(&p)), None);
+        let (_d, p) = file(&[say("old", "end_turn"), json!({"type": "user", "message": {"content": "no uuid"}})]);
+        assert_eq!(cut_turn(Some(&p)).as_deref(), Some("line1"));
+        assert_eq!(cut_turn(None), None);
+        assert_eq!(cut_turn(Some(Path::new("/nonexistent/s.jsonl"))), None);
     }
 
     #[test]

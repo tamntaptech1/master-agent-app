@@ -113,7 +113,7 @@ fn flag(a: &Value, k: &str) -> bool {
 fn list(a: &Value, k: &str) -> Vec<String> {
     a.get(k).and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
 }
-fn truthy(v: &Value) -> bool {
+pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -128,16 +128,16 @@ fn ms(n: u64) -> Duration {
 }
 
 impl Inner {
-    fn root(&self) -> PathBuf {
+    pub(crate) fn root(&self) -> PathBuf {
         self.notes.root()
     }
 
-    fn dir(&self, name: &str) -> R<PathBuf> {
+    pub(crate) fn dir(&self, name: &str) -> R<PathBuf> {
         folder(&self.root(), name)
     }
 
     /// One start, send, stop or resume of a worker at a time (two masters, two calls): they wait for each other.
-    fn worker_lock(&self, name: &str) -> R<FileLock> {
+    pub(crate) fn worker_lock(&self, name: &str) -> R<FileLock> {
         self.dir(name)?;
         FileLock::acquire(&self.root().join("state").join(format!("worker-{name}.lock")))
     }
@@ -239,6 +239,12 @@ impl Inner {
     /// The pane's state, or None when the worker has none (never started, removed, or a restarted window that numbers another
     /// pane the same: the name must match).
     pub(crate) fn pane_info(&self, meta: &Value) -> Option<Value> {
+        // a worker of another window (same notes folder) names a pane of that window: the number means nothing here
+        if let (Some(mine), Some(theirs)) = (self.m.cfg.sock.as_ref(), meta["sock"].as_str().filter(|s| !s.is_empty())) {
+            if mine.display().to_string() != theirs {
+                return None;
+            }
+        }
         let p = self.m.pane(meta["pane"].as_u64()? as u32).ok()?;
         let st = p.state();
         (st["name"] == meta["name"]).then_some(st)
@@ -417,7 +423,7 @@ impl Inner {
     }
 
     /// Type one message through the window (once: the msg_id makes a retry a repeat).
-    fn send_to(&self, o: &mut Out, meta: &Value, d: &Path, text: &str, queue: bool, force: bool, buffered: bool) -> R<()> {
+    pub(crate) fn send_to(&self, o: &mut Out, meta: &Value, d: &Path, text: &str, queue: bool, force: bool, buffered: bool) -> R<()> {
         update_meta(d, &[("last_send", json!(unix_now()))])?;
         let pane = meta["pane"].as_u64().unwrap_or(0) as u32;
         match self.m.send(pane, Some(hex_id()), text.to_string(), queue, force, buffered) {
@@ -429,7 +435,7 @@ impl Inner {
         }
     }
 
-    fn check_send(&self, o: &mut Out, a: &Value, name: &str, meta: &Value) -> R<()> {
+    pub(crate) fn check_send(&self, o: &mut Out, a: &Value, name: &str, meta: &Value) -> R<()> {
         let (queue, force, buffered) = (flag(a, "queue"), flag(a, "force"), flag(a, "buffered"));
         let (state, busy) = self.state_and_busy(meta);
         let mut info = if state == "alive" || state == "dialog" { self.pane_info(meta) } else { None };
@@ -479,6 +485,7 @@ impl Inner {
     // -- worker_send -------------------------------------------------------------------------------------------------------
     pub(crate) fn send(&self, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
         let name = req(a, "name")?;
+        self.refuse_while_draining()?;
         let _lock = self.worker_lock(name)?;
         let d = self.dir(name)?;
         let meta = load_meta(&d)?;
@@ -574,6 +581,7 @@ impl Inner {
 
     pub(crate) fn start(self: &Arc<Self>, ctx: &CallCtx, a: &Value, o: &mut Out) -> R<()> {
         let name = req(a, "name")?;
+        self.refuse_while_draining()?;
         let _lock = self.worker_lock(name)?;
         let d = self.dir(name)?;
         let old = if d.is_dir() { load_json(&meta_path(&d))?.unwrap_or_else(|| json!({})) } else { json!({}) };
@@ -582,7 +590,7 @@ impl Inner {
         }
         let focus = self.my_focus(ctx)?;
         if flag(a, "resume") {
-            return self.resume(ctx, a, o, name, &d, &focus);
+            return self.resume(ctx, a, o, name, &d, &focus, false);
         }
         // validate --cwd first, then the brief (a wrong call must not eat the brief)
         let cwd = sarg(a, "cwd").unwrap_or("");
@@ -690,7 +698,9 @@ impl Inner {
     }
 
     /// The same session id in a pane again: a dead pane is restarted in place, a gone one gets a new pane.
-    fn resume(self: &Arc<Self>, ctx: &CallCtx, a: &Value, o: &mut Out, name: &str, d: &Path, focus: &str) -> R<()> {
+    /// `restoring`: a window restart brings it back: the master's identity may be missing (home screen, session not reported yet), so a
+    /// focus that cannot be told is a notice, not a refusal.
+    pub(crate) fn resume(self: &Arc<Self>, ctx: &CallCtx, a: &Value, o: &mut Out, name: &str, d: &Path, focus: &str, restoring: bool) -> R<()> {
         let meta = load_meta(d)?;
         if meta["backend"] != "tui" {
             return Err(BErr(format!("worker {name} is not a window worker (backend {})", meta["backend"].as_str().unwrap_or("headless"))));
@@ -733,7 +743,11 @@ impl Inner {
             &[("pane", json!(pane)), ("sock", json!(sock)), ("focus", json!(focus)), ("stopped", json!(false)), ("buffered", json!(false)), ("account", json!(acct))],
         )?;
         o.out(&["STARTED", name, meta["session_id"].as_str().unwrap_or(""), "tui", &pane.to_string()]);
-        self.register(ctx, o, meta["session_id"].as_str().unwrap_or(""), name)?; // `stop` took the worker out of its focus: a resumed one is owned again
+        // `stop` took the worker out of its focus: a resumed one is owned again
+        match self.register(ctx, o, meta["session_id"].as_str().unwrap_or(""), name) {
+            Err(e) if restoring => o.out(&["NOTICE", &e.0]),
+            r => r?,
+        }
         if !brief.is_empty() {
             self.first_message(o, name, d, &meta, &brief)?;
         }
@@ -826,19 +840,9 @@ impl Inner {
     /// The window workers a restart takes along (what the skill's `resume --all` took): started by this window (a pane of that name exists)
     /// and not stopped, whether the claude in it is running, waits on a dialog or has ended. Not the stopped ones, not the gone ones.
     pub fn taken_along(&self) -> Vec<(String, String)> {
-        let Ok(rd) = std::fs::read_dir(self.root().join("workers")) else { return vec![] };
-        let mut names: Vec<String> = rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        names
-            .into_iter()
-            .filter_map(|n| {
-                let meta = load_json(&meta_path(&self.dir(&n).ok()?)).ok()??;
-                if meta["backend"] != "tui" || !matches!(self.state_and_busy(&meta).0, "alive" | "dialog" | "dead") {
-                    return None;
-                }
-                Some((n, meta["cwd"].as_str().unwrap_or("").to_string()))
-            })
-            .collect()
+        let mut v: Vec<_> = self.snapshot_workers().into_iter().map(|w| (w.name, w.cwd)).collect();
+        v.sort();
+        v
     }
 
     /// `CLI_WORKER` lines (and `PANE_GONE` / `NEEDS_USER` after one that needs it) of every window worker of the notes folder.

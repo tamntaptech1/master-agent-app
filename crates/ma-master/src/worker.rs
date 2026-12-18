@@ -149,6 +149,30 @@ impl WorkerLayer {
         self.0.status_lines(only)
     }
 
+    /// The workers a restart takes along, in pane order (before the panes end).
+    pub fn snapshot_workers(&self) -> Vec<crate::WorkerSnap> {
+        self.0.snapshot_workers()
+    }
+
+    /// One worker back in a pane under its own session id; does not wait for anything (see worker_restore).
+    pub fn restore_worker(&self, master: u32, name: &str) -> Result<(), String> {
+        self.0.restore_worker(master, name).map_err(|e| e.0)
+    }
+
+    pub fn worker_session(&self, name: &str) -> Option<String> {
+        self.0.worker_session(name)
+    }
+
+    /// (the pane runs, else the last words on its screen)
+    pub fn worker_alive(&self, name: &str) -> (bool, String) {
+        self.0.worker_alive(name)
+    }
+
+    /// The fixed message that continues a turn the restart cut, once per cut turn.
+    pub fn continue_cut(&self, name: &str, key: &str, text: &str) -> crate::Continued {
+        self.0.continue_cut(name, key, text)
+    }
+
     /// The same lines with their `do <TAG>:` hints, as the skill's `status` prints them.
     pub fn status_text(&self, only: Option<&str>) -> String {
         self.0.status_text(only)

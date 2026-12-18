@@ -104,6 +104,8 @@ pub enum Request {
         #[serde(default)]
         restart: bool,
     },
+    /// UI: a restart waits for the busy panes (`on`), or no longer does. While on, nothing new is sent to a pane (tools and events).
+    Drain { on: bool },
     /// Who am I: the role by process ancestry of the caller (no token needed): {"role","pane"}, or unauthorized when the caller
     /// descends from no pane (a connection that said hello with the token is then the master).
     Whoami {},

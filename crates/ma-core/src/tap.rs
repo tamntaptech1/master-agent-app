@@ -50,5 +50,7 @@ pub trait Remote: Send + Sync {
     fn shutdown(&self);
     /// end the daemon and every pane in it, and tell it that this window starts master-agent again
     fn restart(&self);
+    /// a restart waits for the busy panes: the daemon sends nothing new while it is on
+    fn drain(&self, on: bool);
     fn layout_reply(&self, rid: u64, r: Result<serde_json::Value, String>);
 }

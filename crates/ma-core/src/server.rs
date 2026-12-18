@@ -292,6 +292,10 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             *m.cfg.colors.write().unwrap() = c;
             Ok(json!({}))
         }
+        Request::Drain { on } => {
+            m.draining.store(on, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({}))
+        }
         Request::Shutdown { restart } => {
             if restart {
                 m.restart.store(true, std::sync::atomic::Ordering::SeqCst);

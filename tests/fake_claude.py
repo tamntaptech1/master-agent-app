@@ -13,7 +13,12 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_TRANSCRIPT a file that grows on every submit (the transcript)
      FAKE_EXIT_CODE  status of /exit (default 0)
      FAKE_ARGV       a file that gets the argument list (json, one line) of every start; --resume / --session-id X sets the session id
-     FAKE_WINCH      a file that gets one line (rows cols) per SIGWINCH"""
+     FAKE_WINCH      a file that gets one line (rows cols) per SIGWINCH
+     FAKE_SESSIONS   a folder of started sessions: `--resume X` of an unknown X prints "No conversation found with session ID" and exits 1. Also switches
+                     the transcript on (~/.claude/projects/fake/<session id>.jsonl unless FAKE_TRANSCRIPT): a user record with a uuid per submit, an
+                     assistant end_turn record when the turn ends (a turn cut by SIGTERM has none)
+     FAKE_BUSY_FOOTER=1 while a turn runs, "esc to interrupt" opens the footer line (a narrow pane would cut it off and read as idle)
+     FAKE_CFG_DIR    a folder with <basename of the cwd>.json = {"mode": ..., "work_s": ...}: one fake claude per folder behaves differently"""
 import fcntl
 import json
 import os
@@ -25,18 +30,37 @@ import sys
 import termios
 import time
 import tty
+import uuid
 
 fd = sys.stdin.fileno()
 tty.setraw(fd)
 MODE = os.environ.get("FAKE_MODE", "idle")
 WORK = float(os.environ.get("FAKE_WORK_S", "1"))
+if os.environ.get("FAKE_CFG_DIR"):
+    try:
+        with open(os.path.join(os.environ["FAKE_CFG_DIR"], os.path.basename(os.getcwd()) + ".json")) as _f:
+            _cfg = json.load(_f)
+        MODE, WORK = _cfg.get("mode", MODE), float(_cfg.get("work_s", WORK))
+    except OSError:
+        pass
 SID = "00000000-0000-4000-8000-%012d" % os.getpid()
 for _flag in ("--resume", "--session-id"):  # like claude: the session id it was told to use (a restart resumes the same one)
     if _flag in sys.argv[:-1]:
         SID = sys.argv[sys.argv.index(_flag) + 1]
+TRANSCRIPT = os.environ.get("FAKE_TRANSCRIPT") or (os.path.join(os.path.expanduser("~"), ".claude", "projects", "fake", SID + ".jsonl") if os.environ.get("FAKE_SESSIONS") else "")
+if TRANSCRIPT:
+    os.makedirs(os.path.dirname(TRANSCRIPT), exist_ok=True)
 if os.environ.get("FAKE_ARGV"):  # one json line per start: what the window launched this claude with
     with open(os.environ["FAKE_ARGV"], "a") as _f:
         _f.write(json.dumps(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_SESSIONS"):  # a session exists once it was started; --resume of one that does not is what claude refuses
+    os.makedirs(os.environ["FAKE_SESSIONS"], exist_ok=True)
+    _known = os.path.join(os.environ["FAKE_SESSIONS"], SID)
+    if "--resume" in sys.argv[:-1] and not os.path.exists(_known):
+        sys.stdout.write("No conversation found with session ID: %s\r\n" % SID)
+        sys.stdout.flush()
+        sys.exit(1)
+    open(_known, "a").close()
 NBSP = " "
 HOOKS = {}
 if os.environ.get("FAKE_HOOKS") and "--settings" in sys.argv:
@@ -52,7 +76,7 @@ def hook(event, **extra):
     for group in HOOKS.get(event, []):
         for h in group.get("hooks", []):
             p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            payload = {"session_id": SID, "transcript_path": os.environ.get("FAKE_TRANSCRIPT", ""), "cwd": os.getcwd(),
+            payload = {"session_id": SID, "transcript_path": TRANSCRIPT, "cwd": os.getcwd(),
                        "hook_event_name": event, **extra}
             try:
                 p.stdin.write(json.dumps(payload).encode())
@@ -121,7 +145,10 @@ def draw():
     put(top + n + 1, "─" * cols)
     put(top + n + 2, "  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high")
     put(top + n + 3, "  v2.1.348  ◇ Concise")
-    put(top + n + 4, "  ⏵⏵ bypass permissions on (shift+tab to cycle)" + (" · esc to interrupt" if busy else "") + " · ← for agents")
+    if busy and os.environ.get("FAKE_BUSY_FOOTER"):  # a narrow pane cuts the end of the line: say it first
+        put(top + n + 4, "  ⏵⏵ esc to interrupt · bypass permissions on (shift+tab to cycle) · ← for agents")
+    else:
+        put(top + n + 4, "  ⏵⏵ bypass permissions on (shift+tab to cycle)" + (" · esc to interrupt" if busy else "") + " · ← for agents")
     if draft:
         out.append("\x1b[%d;%dH" % (top + n, 3 + len(shown[-1])))
     else:
@@ -137,10 +164,10 @@ def submit():
     draft = b""
     text = raw.decode("utf-8", "replace").replace("\r", "\n")
     with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
-        f.write(json.dumps({"text": text, "nbytes": len(raw)}, ensure_ascii=False) + "\n")
-    if os.environ.get("FAKE_TRANSCRIPT"):
-        with open(os.environ["FAKE_TRANSCRIPT"], "a") as f:
-            f.write(json.dumps({"type": "user", "len": len(raw)}) + "\n")
+        f.write(json.dumps({"text": text, "nbytes": len(raw), "sid": SID}, ensure_ascii=False) + "\n")
+    if TRANSCRIPT:
+        with open(TRANSCRIPT, "a") as f:
+            f.write(json.dumps({"type": "user", "uuid": str(uuid.uuid4()), "len": len(raw), "message": {"role": "user", "content": text}}) + "\n")
     if text.strip() == "/exit":
         hook("SessionEnd")
         sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))
@@ -154,6 +181,9 @@ def submit():
 def finish_turn():
     state["busy_until"] = 0.0
     state["last"].append("⏺ answered %d lines" % state.pop("pending_answer", 1))
+    if TRANSCRIPT and os.environ.get("FAKE_SESSIONS"):
+        with open(TRANSCRIPT, "a") as f:
+            f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}) + "\n")
     hook("Stop")
 
 

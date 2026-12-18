@@ -1,6 +1,7 @@
 mod commands;
 mod home;
 mod restart;
+mod restore;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -30,6 +31,9 @@ struct Cli {
     /// opt-in master guard: the master may not edit files (Edit/Write/NotebookEdit denied, Bash writes outside /tmp and git writes blocked)
     #[arg(long, global = true, env = "MASTER_AGENT_GUARD_MASTER")]
     guard_master: bool,
+    /// start from a restart manifest the last restart left behind (after a failed exec); no path: the newest one. Its age does not matter.
+    #[arg(long, value_name = "MANIFEST", num_args = 0..=1, default_missing_value = "")]
+    restore: Option<String>,
     /// the master pane's command (default: the home screen, where you pick a saved start command); everything after --
     #[arg(last = true)]
     claude: Vec<String>,
@@ -113,7 +117,7 @@ fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_proto::tool:
     events.start();
     let workers = assembled.workers.clone();
     let router: std::sync::Arc<dyn ma_proto::tool::ToolLayer> = std::sync::Arc::new(assembled.router);
-    let _ = restart::TOOLS.set(restart::Tools { router: router.clone(), workers, events });
+    let _ = restart::TOOLS.set(restart::Tools { workers, events });
     router
 }
 
@@ -246,6 +250,18 @@ fn main() -> Result<()> {
     if cli.guard_master {
         // the shim and spawn_master read the variable, and the daemon and the master pane inherit it
         std::env::set_var(ma_guard::master_guard::ENV_VAR, "1");
+    }
+    if let Some(p) = &cli.restore {
+        match restart::restore_flag_path(p) {
+            Some(path) => {
+                std::env::set_var(restart::ENV_MANIFEST, path);
+                std::env::set_var(restart::ENV_NO_TTL, "1");
+            }
+            None => {
+                eprintln!("--restore: no restart manifest found in {}", ma_core::server::socket_dir().display());
+                std::process::exit(2);
+            }
+        }
     }
     match cli.cmd {
         Some(Cmd::Serve { headless, sock, state_file, claude }) => {
@@ -426,14 +442,16 @@ fn ui(cli: Cli) -> Result<()> {
     let (m, sock, token) = boot_with(None, &cli.state_file, Config { colors: shared_colors(ma_ui::termprobe::probe()), ..base })?;
     let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
     let restarted = restart::take_from_env();
+    let restore_ui = restart::take_ui_from_env();
     let claude = restart::master_argv(&cli.claude, restarted.as_ref());
     let (master, shim, ask) = spawn_master(&m, &token, &claude, size)?;
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     if let Some(mf) = restarted {
-        restart::after_boot(m.clone(), mf);
+        restore::after_boot(m.clone(), mf);
     }
-    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()) });
+    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui });
+    let ui_file = if matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
     // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
     let manifest = if matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
     let _ = std::fs::remove_file(&sock);
@@ -444,9 +462,16 @@ fn ui(cli: Cli) -> Result<()> {
         let _ = std::fs::remove_file(f);
     }
     if let Some(path) = manifest {
-        return Err(restart::exec_again(path.as_deref()));
+        return Err(restart::exec_again(path.as_deref(), ui_file.as_deref()));
     }
     r.map(|_| ())
+}
+
+/// The layout the UI left in the manager when it ended for a restart, in a file of its own (0600) for the next start of this process.
+fn save_ui_state(m: &std::sync::Arc<Manager>) -> Option<PathBuf> {
+    let st = m.ui_state.lock().unwrap().take()?;
+    let path = restart::ui_path(std::process::id());
+    restart::write_ui(&path, &st).ok().map(|_| path)
 }
 
 /// End every pane at once (SIGTERM, claude exits cleanly): quit and restart of the daemon, and the standalone restart. The shutdown flag goes up first,
@@ -455,7 +480,7 @@ fn ui(cli: Cli) -> Result<()> {
 fn wind_down(m: &std::sync::Arc<Manager>, restart: bool, shim: Option<&std::path::Path>) -> Option<PathBuf> {
     m.shutdown.store(true, Ordering::SeqCst);
     let manifest = restart.then(|| {
-        let workers = restart::TOOLS.get().map(|t| t.workers.taken_along()).unwrap_or_default();
+        let workers = restart::TOOLS.get().map(|t| t.workers.snapshot_workers()).unwrap_or_default();
         let path = restart::manifest_path(std::process::id());
         match restart::write_manifest(&path, &restart::snapshot(m, workers, shim)) {
             Ok(()) => Some(path),
@@ -506,7 +531,7 @@ fn daemon(claude: Vec<String>) -> Result<()> {
     m.ask_master.store(ask, Ordering::SeqCst);
     m.spawn_state_ticker();
     if let Some(mf) = restarted {
-        restart::after_boot(m.clone(), mf);
+        restore::after_boot(m.clone(), mf);
     }
     while !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
@@ -577,13 +602,16 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()
         }
     };
     let prefix = parse_prefix(&prefix)?;
+    let restore_ui = restart::take_ui_from_env(); // before the daemon starts: it inherits the environment
     let truecolor = caps.depth == ma_ui::caps::Depth::True;
     let colors = ma_ui::termprobe::probe();
     let (sock, token) = ensure_daemon(&claude, truecolor, &colors)?;
     let daemon_pid = std::fs::read_to_string(daemon_files().1).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["pid"].as_u64()).unwrap_or(0) as u32;
     let a = ma_core::mirror::attach(&sock, &token, Config { truecolor, colors: shared_colors(colors), ..Config::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()) };
+    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui };
+    let mgr = a.manager.clone();
     if ma_ui::run(a.manager, opts)? == ma_ui::Exit::Restart {
+        let ui_file = save_ui_state(&mgr);
         // the daemon ends the panes and writes the manifest (named by its pid); when its files are gone, the same binary starts again here
         let end = std::time::Instant::now() + Duration::from_secs(15);
         while daemon_files().1.exists() {
@@ -597,7 +625,7 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>) -> Result<()
         while daemon_pid != 0 && unsafe { libc::waitpid(daemon_pid as i32, std::ptr::null_mut(), libc::WNOHANG) } == 0 && std::time::Instant::now() < reap {
             std::thread::sleep(Duration::from_millis(20));
         }
-        return Err(restart::exec_again(Some(&restart::manifest_path(daemon_pid))));
+        return Err(restart::exec_again(Some(&restart::manifest_path(daemon_pid)), ui_file.as_deref()));
     }
     Ok(())
 }

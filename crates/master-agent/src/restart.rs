@@ -3,30 +3,34 @@
 //! session (--resume), runs the home screen's saved command again, and resumes the workers the old window took along. See docs/restart.
 use anyhow::Result;
 use ma_core::Manager;
-use ma_master::{EventsLayer, WorkerLayer};
-use ma_proto::tool::{CallCtx, Role, ToolLayer};
+use ma_master::{EventsLayer, WorkerLayer, WorkerSnap};
 use serde_json::{json, Value};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Set by the old process for the exec: the manifest to take. Removed by the new one before any pane starts (children copy the environment).
 pub const ENV_MANIFEST: &str = "MASTER_AGENT_RESTART";
 /// The home screen's saved command line (plus --resume), for the master pane's prompt script to run first. Set only around spawn_master.
 pub const ENV_RESUME_LINE: &str = "MASTER_AGENT_RESUME_LINE";
+/// Set along with ENV_MANIFEST: the window's layout of the old window (restart-ui-<pid>.json).
+pub const ENV_UI: &str = "MASTER_AGENT_RESTART_UI";
+/// `master-agent --restore <manifest>`: the manifest is taken whatever its age.
+pub const ENV_NO_TTL: &str = "MASTER_AGENT_RESTART_ANY_AGE";
 /// A manifest older than this is not ours any more (a crash between the write and the exec).
 const TTL_S: u64 = 120;
 
-/// What the tool layer of this process is made of: the router the control socket answers with, and the two layers a restart reads / writes.
+/// What the tool layer of this process is made of: the two layers a restart reads (workers) and writes to (events).
 pub struct Tools {
-    pub router: Arc<dyn ToolLayer>,
     pub workers: WorkerLayer,
     pub events: EventsLayer,
 }
 
 pub static TOOLS: OnceLock<Tools> = OnceLock::new();
 
+/// What the old window knew before it ended its panes. Additive on top of 0.1.0's v1 (sid, line, workers' name and cwd): a reader ignores
+/// fields it does not know and treats missing ones as "not known". Nothing the user typed is in it: `draft` only says there was some.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Manifest {
     pub at: u64,
@@ -34,8 +38,12 @@ pub struct Manifest {
     pub sid: Option<String>,
     /// the command line the home screen chose (home mode only)
     pub line: Option<String>,
-    /// the workers to resume: (name, cwd)
-    pub workers: Vec<(String, String)>,
+    /// the master was in the middle of a turn
+    pub master_cut: bool,
+    /// the master's input box held text (lost)
+    pub master_draft: bool,
+    /// the workers to resume, in the old pane order
+    pub workers: Vec<WorkerSnap>,
 }
 
 pub fn now() -> u64 {
@@ -46,46 +54,127 @@ pub fn manifest_path(pid: u32) -> PathBuf {
     ma_core::server::socket_dir().join(format!("restart-{pid}.json"))
 }
 
-/// Written 0600 (the folder is 0700), whole or not at all.
-pub fn write_manifest(path: &Path, m: &Manifest) -> Result<()> {
+/// The layout of the old window (by names) travels in its own file: the process that owns the screen writes it, which is not the daemon that
+/// writes the manifest in attach mode.
+pub fn ui_path(pid: u32) -> PathBuf {
+    ma_core::server::socket_dir().join(format!("restart-ui-{pid}.json"))
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
     }
-    let v = json!({"v": 1, "at": m.at, "master": {"sid": m.sid, "line": m.line}, "workers": m.workers.iter().map(|(n, c)| json!({"name": n, "cwd": c})).collect::<Vec<_>>()});
     let tmp = path.with_extension("tmp");
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
-        f.write_all(v.to_string().as_bytes())?;
+        f.write_all(text.as_bytes())?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
-/// The manifest at `path`, once: the file is deleted whatever it holds. None when it is missing, unreadable or older than TTL_S at `now`.
-pub fn take_manifest(path: &Path, now: u64) -> Option<Manifest> {
+/// Written 0600 (the folder is 0700), whole or not at all.
+pub fn write_manifest(path: &Path, m: &Manifest) -> Result<()> {
+    let w = |w: &WorkerSnap| {
+        json!({"name": w.name, "cwd": w.cwd, "sid": w.sid, "pane": w.pane, "state": w.state, "busy": w.cut.is_some(), "cut": w.cut,
+               "dialog": w.dialog, "held": w.held, "draft": w.draft})
+    };
+    let v = json!({"v": 1, "at": m.at, "master": {"sid": m.sid, "line": m.line, "busy": m.master_cut, "draft": m.master_draft},
+                   "workers": m.workers.iter().map(w).collect::<Vec<_>>()});
+    write_private(path, &v.to_string())
+}
+
+pub fn write_ui(path: &Path, ui: &Value) -> Result<()> {
+    write_private(path, &json!({"at": now(), "ui": ui}).to_string())
+}
+
+/// The layout file at `path`, once (deleted whatever it holds); None when missing, unreadable or older than the manifest's TTL.
+pub fn take_ui(path: &Path, now: u64) -> Option<Value> {
     let text = std::fs::read_to_string(path);
     let _ = std::fs::remove_file(path);
     let v: Value = serde_json::from_str(&text.ok()?).ok()?;
+    (now.saturating_sub(v["at"].as_u64()?) <= TTL_S && v["ui"].is_object()).then(|| v["ui"].clone())
+}
+
+/// The manifest at `path`, once: the file is deleted whatever it holds. None when it is missing, unreadable or older than TTL_S at `now`.
+#[cfg(test)]
+pub fn take_manifest(path: &Path, now: u64) -> Option<Manifest> {
+    take_manifest_ttl(path, now, Some(TTL_S))
+}
+
+/// `ttl` None: any age (`--restore` with an explicit path, after a failed exec). A `v` newer than this binary knows is read as far as it is readable.
+pub fn take_manifest_ttl(path: &Path, now: u64, ttl: Option<u64>) -> Option<Manifest> {
+    let text = std::fs::read_to_string(path);
+    let _ = std::fs::remove_file(path);
+    parse_manifest(&text.ok()?, now, ttl)
+}
+
+pub fn parse_manifest(text: &str, now: u64, ttl: Option<u64>) -> Option<Manifest> {
+    let v: Value = serde_json::from_str(text).ok()?;
     let at = v["at"].as_u64()?;
-    if v["v"] != 1 || now.saturating_sub(at) > TTL_S {
+    if v["v"].as_u64().map_or(true, |n| n < 1) || ttl.map_or(false, |t| now.saturating_sub(at) > t) {
         return None;
     }
     let s = |x: &Value| x.as_str().filter(|s| !s.is_empty()).map(String::from);
-    Some(Manifest {
-        at,
-        sid: s(&v["master"]["sid"]),
-        line: s(&v["master"]["line"]),
-        workers: v["workers"].as_array()?.iter().filter_map(|w| Some((w["name"].as_str()?.to_string(), w["cwd"].as_str()?.to_string()))).collect(),
-    })
+    let b = |x: &Value| x.as_bool().unwrap_or(false);
+    let mut workers: Vec<WorkerSnap> = v["workers"]
+        .as_array()?
+        .iter()
+        .filter_map(|w| {
+            Some(WorkerSnap {
+                name: w["name"].as_str()?.to_string(),
+                cwd: w["cwd"].as_str()?.to_string(),
+                sid: w["sid"].as_str().unwrap_or("").to_string(),
+                pane: w["pane"].as_u64().unwrap_or(0) as u32,
+                state: w["state"].as_str().unwrap_or("alive").to_string(),
+                cut: s(&w["cut"]).or_else(|| b(&w["busy"]).then(|| "unknown".to_string())),
+                dialog: s(&w["dialog"]),
+                held: b(&w["held"]),
+                draft: b(&w["draft"]),
+            })
+        })
+        .collect();
+    // pane order when it is known (a 0.1.0 manifest has none: its order, sorted by name, stays)
+    if workers.iter().any(|w| w.pane != 0) {
+        workers.sort_by_key(|w| w.pane);
+    }
+    Some(Manifest { at, sid: s(&v["master"]["sid"]), line: s(&v["master"]["line"]), master_cut: b(&v["master"]["busy"]), master_draft: b(&v["master"]["draft"]), workers })
+}
+
+/// The manifest `--restore [path]` names: the path itself, else the newest restart-<pid>.json of the socket folder.
+pub fn restore_flag_path(arg: &str) -> Option<PathBuf> {
+    if !arg.is_empty() {
+        return Some(PathBuf::from(arg)).filter(|p| p.is_file());
+    }
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(ma_core::server::socket_dir())
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("restart-") && !n.starts_with("restart-ui-") && n.ends_with(".json")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    found.sort();
+    found.pop().map(|(_, p)| p)
 }
 
 /// This process was started by a restart: its manifest (taken, and the variable removed so no pane inherits it).
 pub fn take_from_env() -> Option<Manifest> {
     let p = std::env::var_os(ENV_MANIFEST)?;
     std::env::remove_var(ENV_MANIFEST);
-    take_manifest(Path::new(&p), now())
+    let any_age = std::env::var_os(ENV_NO_TTL).is_some();
+    std::env::remove_var(ENV_NO_TTL);
+    take_manifest_ttl(Path::new(&p), now(), if any_age { None } else { Some(TTL_S) })
+}
+
+/// The old window's layout, when this process was started by a restart that left one (the screen's owner takes it, not the daemon).
+pub fn take_ui_from_env() -> Option<Value> {
+    let p = std::env::var_os(ENV_UI)?;
+    std::env::remove_var(ENV_UI);
+    take_ui(Path::new(&p), now())
 }
 
 /// A claude command line with its own session flags replaced by `--resume <sid>`. Only for a `claude` (by file name); anything else, and no sid, is
@@ -138,7 +227,7 @@ pub fn preflight() -> Result<(), String> {
 }
 
 /// Run this binary again with the same arguments, in this process. Returns only when that failed.
-pub fn exec_again(manifest: Option<&Path>) -> anyhow::Error {
+pub fn exec_again(manifest: Option<&Path>, ui: Option<&Path>) -> anyhow::Error {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return anyhow::anyhow!("restart failed: cannot find the executable: {e}"),
@@ -148,18 +237,22 @@ pub fn exec_again(manifest: Option<&Path>) -> anyhow::Error {
     if let Some(m) = manifest {
         c.env(ENV_MANIFEST, m);
     }
+    if let Some(u) = ui {
+        c.env(ENV_UI, u);
+    }
     let e = std::os::unix::process::CommandExt::exec(&mut c);
     anyhow::anyhow!("restart failed: cannot run {}: {e}{}", exe.display(), manifest.map_or(String::new(), |m| format!(" (restart manifest: {})", m.display())))
 }
 
 /// At wind-down, before the panes end: what the next start needs. `shim`: the home-screen mode's shim dir (its home-choice file holds the
 /// command that is running); None: `-- <cmd>` mode, where a live master pane is the claude.
-pub fn snapshot(m: &Manager, workers: Vec<(String, String)>, shim: Option<&Path>) -> Manifest {
+pub fn snapshot(m: &Manager, workers: Vec<WorkerSnap>, shim: Option<&Path>) -> Manifest {
     let st = m.pane(m.master.load(std::sync::atomic::Ordering::SeqCst)).map(|p| p.state()).unwrap_or(Value::Null);
     let line = shim.and_then(|s| std::fs::read_to_string(s.join("home-choice")).ok()).map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
     let running = if shim.is_some() { line.is_some() } else { st["proc"] == "alive" };
     let sid = st["session_id"].as_str().filter(|s| !s.is_empty() && running).map(String::from);
-    Manifest { at: now(), line: line.filter(|_| sid.is_some()), sid, workers }
+    let cut = sid.is_some() && st["ui"] == "busy" && ma_master::worker_transcript::cut_turn(st["transcript"].as_str().map(Path::new)).is_some();
+    Manifest { at: now(), master_cut: cut, master_draft: sid.is_some() && st["draft"] == json!(true), line: line.filter(|_| sid.is_some()), sid, workers }
 }
 
 /// The master pane's command for this start. Home mode (no `-- <cmd>`): the saved line goes to the pane's prompt script in ENV_RESUME_LINE
@@ -177,48 +270,6 @@ pub fn master_argv(claude: &[String], mf: Option<&Manifest>) -> Vec<String> {
 
 pub fn spawn_done() {
     std::env::remove_var(ENV_RESUME_LINE);
-}
-
-/// After the master pane started: wait for its claude to report the session it resumed, then resume the workers the way the master would
-/// (worker_start resume), tell the master (RESTARTED event) and the user (banner).
-pub fn after_boot(m: Arc<Manager>, mf: Manifest) {
-    std::thread::spawn(move || {
-        let text = resume_all(&m, &mf);
-        if let Some(t) = TOOLS.get() {
-            t.events.push("RESTARTED", &[text.clone()]);
-        }
-        m.notify(None, text, "info".into());
-    });
-}
-
-fn resume_all(m: &Arc<Manager>, mf: &Manifest) -> String {
-    let master = m.master.load(std::sync::atomic::Ordering::SeqCst);
-    let Some(sid) = &mf.sid else { return "restarted: master started fresh (no session known)".into() };
-    let end = Instant::now() + Duration::from_secs(90);
-    loop {
-        let seen = m.pane(master).ok().and_then(|p| p.state()["session_id"].as_str().filter(|s| !s.is_empty()).map(String::from));
-        match seen {
-            Some(s) if &s == sid => break,
-            Some(_) => return "restarted: master has a new session, workers not resumed (master_status)".into(),
-            None if Instant::now() > end => return "restarted: master session not confirmed in 90 s, workers not resumed (master_status)".into(),
-            None => std::thread::sleep(Duration::from_millis(200)),
-        }
-    }
-    let Some(t) = TOOLS.get() else { return "restarted: master resumed".into() };
-    let ctx = CallCtx { role: Role::Master, pane: master };
-    let (mut ok, mut failed) = (vec![], vec![]);
-    for (name, cwd) in &mf.workers {
-        let out = t.router.call(&ctx, "worker_start", &json!({"name": name, "cwd": cwd, "brief": "", "resume": true}));
-        if out.is_error { failed.push(name.clone()) } else { ok.push(name.clone()) }
-    }
-    let mut s = "restarted: master resumed".to_string();
-    if !ok.is_empty() {
-        s.push_str(&format!(", workers resumed: {}", ok.join(", ")));
-    }
-    if !failed.is_empty() {
-        s.push_str(&format!("; not resumed: {} (master_status)", failed.join(", ")));
-    }
-    s
 }
 
 #[cfg(test)]
@@ -253,7 +304,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ma-restart-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p = dir.join("restart-1.json");
-        let m = Manifest { at: 1000, sid: Some("S".into()), line: Some("claude --model x".into()), workers: vec![("ana".into(), "/w/a".into())] };
+        let snap = WorkerSnap { name: "ana".into(), cwd: "/w/a".into(), sid: "W1".into(), pane: 2, state: "alive".into(), cut: Some("u-9".into()), dialog: None, held: true, draft: false };
+        let m = Manifest { at: 1000, sid: Some("S".into()), line: Some("claude --model x".into()), master_cut: true, master_draft: false, workers: vec![snap] };
         write_manifest(&p, &m).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
@@ -268,6 +320,51 @@ mod tests {
         std::fs::write(&p, "not json").unwrap();
         assert_eq!(take_manifest(&p, 1000), None);
         assert!(!p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest 0.1.0 wrote (fixtures/restart/): sid, line, workers with name and cwd only. It restores as far as it goes.
+    #[test]
+    fn a_0_1_0_manifest_still_loads() {
+        let m = parse_manifest(include_str!("../../../fixtures/restart/manifest-0.1.0.json"), 1005, Some(TTL_S)).unwrap();
+        assert_eq!((m.sid.as_deref(), m.line.as_deref()), (Some("11111111-1111-4111-8111-111111111111"), Some("claude --model opus")));
+        let names: Vec<_> = m.workers.iter().map(|w| (w.name.as_str(), w.cwd.as_str(), w.sid.as_str(), w.cut.is_some())).collect();
+        assert_eq!(names, vec![("ana", "/w/a", "", false), ("bob", "/w/b", "", false)], "name order stays when no pane is known");
+        assert!(!m.master_cut && !m.master_draft);
+    }
+
+    #[test]
+    fn unknown_future_fields_and_a_newer_version_are_read_as_far_as_they_go() {
+        let text = r#"{"v": 7, "at": 1000, "future": {"x": 1}, "master": {"sid": "S", "line": null, "busy": true, "colour": "red"},
+            "workers": [{"name": "b", "cwd": "/b", "pane": 3, "sid": "B", "busy": true, "cut": "u1", "ghost": []}, {"name": "a", "cwd": "/a", "pane": 2, "dialog": "trust"}, {"cwd": "/no-name"}]}"#;
+        let m = parse_manifest(text, 1001, Some(TTL_S)).unwrap();
+        assert_eq!(m.sid.as_deref(), Some("S"));
+        assert!(m.master_cut);
+        assert_eq!(m.workers.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["a", "b"], "pane order, the one without a name dropped");
+        assert_eq!(m.workers[1].cut.as_deref(), Some("u1"));
+        assert_eq!(m.workers[0].dialog.as_deref(), Some("trust"));
+        // not a manifest at all: nothing, never a panic
+        for bad in ["", "[]", "{}", "{\"v\": 0, \"at\": 1000, \"workers\": []}", "{\"v\": 1, \"at\": 1000}", "\u{0}garbage"] {
+            assert!(parse_manifest(bad, 1001, Some(TTL_S)).is_none(), "{bad:?}");
+        }
+        // an explicit --restore ignores the age
+        assert!(parse_manifest(text, 1000 + 86_400, Some(TTL_S)).is_none());
+        assert!(parse_manifest(text, 1000 + 86_400, None).is_some());
+    }
+
+    #[test]
+    fn the_layout_file_is_0600_taken_once_and_expires() {
+        let dir = std::env::temp_dir().join(format!("ma-restart-ui-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = dir.join("restart-ui-1.json");
+        write_ui(&p, &json!({"focus": "ana", "zoom": null, "column": true, "master_pct": 40, "rail": "bob"})).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let ui = take_ui(&p, now()).unwrap();
+        assert_eq!((ui["focus"].as_str(), ui["master_pct"].as_u64()), (Some("ana"), Some(40)));
+        assert!(!p.exists() && take_ui(&p, now()).is_none(), "taken once");
+        write_ui(&p, &json!({"focus": "ana"})).unwrap();
+        assert!(take_ui(&p, now() + TTL_S + 5).is_none(), "expired");
+        assert!(!p.exists(), "and deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

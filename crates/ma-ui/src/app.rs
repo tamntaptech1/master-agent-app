@@ -31,6 +31,8 @@ pub struct UiOpts {
     pub can_restart: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// where the grid / rail choice is kept (ui.toml); None = not kept
     pub arrange_file: Option<std::path::PathBuf>,
+    /// The layout the window had before a restart (by names, see App::ui_state): applied as the panes appear. None: a plain start.
+    pub restore_ui: Option<serde_json::Value>,
 }
 
 /// How `run` ended. Restart: the panes are still running (standalone) or the daemon was told to restart (attach); the caller winds
@@ -59,6 +61,16 @@ enum Mode {
     Help,
     Quit,
     Restart,
+    /// `w` in the restart box: the restart happens when no pane is busy any more (Esc cancels)
+    RestartWait(Instant),
+}
+
+/// What a restart's layout still has to put back, by pane name (the ids are new).
+struct Restore {
+    focus: Option<String>,
+    zoom: Option<String>,
+    rail: Option<String>,
+    since: Instant,
 }
 
 enum Drag {
@@ -76,6 +88,8 @@ struct Info {
     since_ms: u64,
     exit_status: Option<i64>,
     stopped: bool,
+    /// the input box holds text the user typed
+    draft: bool,
 }
 
 struct App {
@@ -91,6 +105,9 @@ struct App {
     mode: Mode,
     prefix_pending: bool,
     banner: Option<(String, Instant)>,
+    /// the banner stays until a key (the restart report: a failure must not scroll away in 4 s)
+    sticky: bool,
+    restore: Option<Restore>,
     register: String,
     scroll: HashMap<u32, usize>,
     pending: HashMap<u32, ((u16, u16), Instant)>,
@@ -191,6 +208,79 @@ impl App {
 
     fn banner(&mut self, s: impl Into<String>) {
         self.banner = Some((s.into(), Instant::now()));
+        self.sticky = false;
+    }
+
+    fn pane_named(&self, name: &str) -> Option<u32> {
+        self.info.iter().find(|(_, i)| i.name == name).map(|(id, _)| *id)
+    }
+
+    /// The layout by names, for the next start (a restart gives every pane a new id).
+    fn ui_state(&self) -> serde_json::Value {
+        let name = |id: u32| self.info.get(&id).map(|i| i.name.clone());
+        serde_json::json!({
+            "focus": name(self.focus),
+            "zoom": if self.lopts.zoom { name(self.focus) } else { None },
+            "column": self.lopts.column,
+            "master_pct": self.lopts.master_pct,
+            "rail": if self.lopts.rail != 0 { name(self.lopts.rail) } else { None },
+        })
+    }
+
+    /// Put back what the old window had, as each named pane appears; the user's first key or click ends it, and so do 30 s.
+    fn apply_restore(&mut self) {
+        let Some(mut r) = self.restore.take() else { return };
+        if r.since.elapsed() > Duration::from_secs(30) {
+            return;
+        }
+        if let Some(id) = r.rail.as_deref().and_then(|n| self.pane_named(n)) {
+            self.lopts.rail = id;
+            r.rail = None;
+        }
+        if let Some(id) = r.focus.as_deref().and_then(|n| self.pane_named(n)) {
+            self.focus_pane(id);
+            r.focus = None;
+        }
+        if let Some(id) = r.zoom.as_deref().and_then(|n| self.pane_named(n)) {
+            self.focus_pane(id);
+            self.lopts.zoom = true;
+            r.zoom = None;
+        }
+        if r.focus.is_some() || r.zoom.is_some() || r.rail.is_some() {
+            self.restore = Some(r);
+        }
+    }
+
+    fn set_drain(&self, on: bool) {
+        self.m.draining.store(on, Ordering::SeqCst);
+        if let Some(r) = self.m.remote() {
+            r.drain(on);
+        }
+    }
+
+    fn busy_names(&self) -> Vec<String> {
+        self.all().iter().filter_map(|id| self.info.get(id)).filter(|i| i.ui == "busy").map(|i| i.name.clone()).collect()
+    }
+
+    fn draft_names(&self) -> Vec<String> {
+        self.all().iter().filter_map(|id| self.info.get(id)).filter(|i| i.draft && !i.dead).map(|i| i.name.clone()).collect()
+    }
+
+    /// While the restart waits: go when nothing is busy, give up after the cap (MASTER_AGENT_RESTART_WAIT_S, default 600 s).
+    fn tick_restart_wait(&mut self) {
+        let Mode::RestartWait(since) = self.mode else { return };
+        let cap = std::env::var("MASTER_AGENT_RESTART_WAIT_S").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(600.0);
+        if self.busy_names().is_empty() {
+            self.mode = Mode::Normal;
+            self.begin_restart();
+            if !self.restart {
+                self.set_drain(false);
+            }
+        } else if since.elapsed().as_secs_f64() >= cap {
+            self.mode = Mode::Normal;
+            self.set_drain(false);
+            self.banner("gave up waiting for the busy panes: R asks again");
+        }
     }
 
     fn refresh_info(&mut self) {
@@ -212,6 +302,7 @@ impl App {
                     since_ms: s["since_ms"].as_u64().unwrap_or(0),
                     exit_status: s["exit_status"].as_i64(),
                     stopped: s["stopped"].as_bool().unwrap_or(false),
+                    draft: s["draft"] == serde_json::json!(true),
                 },
             );
         }
@@ -251,7 +342,7 @@ impl App {
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart" },
+            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::RestartWait(_) => "restart_wait" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect), "selected": c.selected})).collect::<Vec<_>>(),
@@ -337,9 +428,21 @@ impl App {
             Mode::Restart => {
                 let n = self.workers().len();
                 let mut l = vec!["Ends every pane, then starts master-agent again here.".to_string(), format!("The master resumes its session; {n} worker(s) resume.")];
-                l.extend(self.busy_line());
-                l.extend([String::new(), "y  restart   any other key  stay".into()]);
+                let busy = self.busy_names();
+                if !busy.is_empty() {
+                    l.push(format!("Busy: {} (their turn is cut, then continued once with a fixed message).", busy.join(", ")));
+                }
+                let drafts = self.draft_names();
+                if !drafts.is_empty() {
+                    l.push(format!("Unsent text in: {}. It is NOT kept: send or clear it first.", drafts.join(", ")));
+                }
+                l.push(String::new());
+                l.push(if busy.is_empty() { "y  restart   any other key  stay".into() } else { "y  restart   w  wait for the busy ones   any other key  stay".into() });
                 render::text_box(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+            }
+            Mode::RestartWait(_) => {
+                let l = vec![format!("Waiting for {} to finish; nothing new is sent meanwhile.", self.busy_names().join(", ")), "The restart happens by itself at the first idle moment.".to_string(), String::new(), "Esc  cancel".into()];
+                render::text_box(buf, body, "restart waits", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             _ => {}
         }
@@ -550,9 +653,19 @@ impl App {
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if self.sticky {
+                    self.banner = None;
+                    self.sticky = false;
+                }
+                self.restore = None;
+                self.on_key(k)
+            }
             Event::Paste(s) => self.on_paste(s),
-            Event::Mouse(m) => self.on_mouse(m),
+            Event::Mouse(m) => {
+                self.restore = None;
+                self.on_mouse(m)
+            }
             _ => {}
         }
     }
@@ -613,8 +726,24 @@ impl App {
             }
             Mode::Restart => {
                 self.mode = Mode::Normal;
-                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                    self.begin_restart();
+                match k.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => self.begin_restart(),
+                    KeyCode::Char('w') | KeyCode::Char('W') if !self.busy_names().is_empty() => match self.can_restart.as_ref().map_or(Ok(()), |f| f()) {
+                        Ok(()) => {
+                            self.set_drain(true);
+                            self.mode = Mode::RestartWait(Instant::now());
+                        }
+                        Err(e) => self.banner(format!("restart aborted: {e}")),
+                    },
+                    _ => {}
+                }
+                return;
+            }
+            Mode::RestartWait(_) => {
+                if k.code == KeyCode::Esc {
+                    self.mode = Mode::Normal;
+                    self.set_drain(false);
+                    self.banner("restart cancelled");
                 }
                 return;
             }
@@ -939,9 +1068,10 @@ impl App {
                 self.quit_all = false;
                 true
             }
-            UiEvent::Notify { text, .. } => {
+            UiEvent::Notify { text, level, .. } => {
                 let _ = self.out.write_all(b"\x07");
                 self.banner(text);
+                self.sticky = level == "report";
                 true
             }
             UiEvent::Screen(id, ev) => {
@@ -1138,6 +1268,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             Ok(serde_json::json!({"was_visible": was}))
         }));
     }
+    let opts_restore = opts.restore_ui.clone();
     let mut app = App {
         m: m.clone(),
         caps: opts.caps,
@@ -1151,6 +1282,8 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         mode: Mode::Normal,
         prefix_pending: false,
         banner: None,
+        sticky: false,
+        restore: None,
         register: String::new(),
         scroll: HashMap::new(),
         pending: HashMap::new(),
@@ -1169,6 +1302,16 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         info_json,
         out: std::io::stdout(),
     };
+    if let Some(st) = &opts_restore {
+        if let Some(c) = st["column"].as_bool() {
+            app.lopts.column = c;
+        }
+        if let Some(p) = st["master_pct"].as_u64() {
+            app.lopts.master_pct = (p as u16).clamp(20, 80);
+        }
+        let s = |k: &str| st[k].as_str().map(String::from);
+        app.restore = Some(Restore { focus: s("focus").filter(|n| n != "master"), zoom: s("zoom"), rail: s("rail"), since: Instant::now() });
+    }
     let started = Instant::now();
     let test_panic = std::env::var_os("MASTER_AGENT_TEST_PANIC").is_some(); // test hook: proves the terminal is restored after a panic
     let frame_gap = Duration::from_millis(16);
@@ -1196,10 +1339,12 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
         if last_tick.elapsed() >= Duration::from_millis(100) {
             last_tick = Instant::now();
-            if app.banner.as_ref().map_or(false, |(_, t)| t.elapsed() > Duration::from_secs(4)) {
+            if !app.sticky && app.banner.as_ref().map_or(false, |(_, t)| t.elapsed() > Duration::from_secs(4)) {
                 app.banner = None;
                 dirty = true;
             }
+            app.apply_restore();
+            app.tick_restart_wait();
             // headers and the status bar show state and age: keep them fresh (faster while a pane is not settled)
             let settled = app.info.values().all(|i| i.ui == "idle" || i.ui == "no claude" || i.dead);
             if !app.pending.is_empty() || app.info_at.elapsed() > Duration::from_millis(if settled { 1000 } else { 250 }) {
@@ -1228,6 +1373,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
     }
     if app.restart && app.lost.is_none() {
+        app.info_at = Instant::now() - Duration::from_secs(10);
+        app.refresh_info();
+        *m.ui_state.lock().unwrap() = Some(app.ui_state());
         // restart: the daemon is told (attach), or the caller ends the panes itself (standalone); nothing is ended here
         if let Some(remote) = m.remote() {
             remote.restart();

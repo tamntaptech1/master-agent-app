@@ -16,7 +16,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_DRAFT_FILE when this file exists its content is typed into the input box (no Enter) and the file removed
      FAKE_EXIT_CODE  status of /exit (default 0)
      FAKE_APPCURSOR=1 ask for application cursor keys (DECCKM) at start, as claude does: arrows then arrive as ESC O A/B
-     FAKE_START_S    seconds the screen stays blank before the first draw and typed input is dropped (a resumed session loading)"""
+     FAKE_START_S    seconds the screen stays blank before the first draw and typed input is dropped (a resumed session loading)
+     FAKE_SESSIONS   a folder of started sessions: `--resume X` of an unknown X prints "No conversation found with session ID" and exits 1"""
 import fcntl
 import json
 import os
@@ -28,6 +29,7 @@ import sys
 import termios
 import time
 import tty
+import uuid
 
 fd = sys.stdin.fileno()
 tty.setraw(fd)
@@ -37,6 +39,15 @@ SID = "00000000-0000-4000-8000-%012d" % os.getpid()
 for _flag in ("--session-id", "--resume"):  # like claude: the session id is the one the skill passed
     if _flag in sys.argv:
         SID = sys.argv[sys.argv.index(_flag) + 1]
+if os.environ.get("FAKE_SESSIONS"):  # a session exists once it was started; --resume of one that does not is what claude refuses
+    os.makedirs(os.environ["FAKE_SESSIONS"], exist_ok=True)
+    _known = os.path.join(os.environ["FAKE_SESSIONS"], SID)
+    if "--resume" in sys.argv[:-1] and not os.path.exists(_known):
+        sys.stdout.write("No conversation found with session ID: %s\r\n" % SID)
+        sys.stdout.flush()
+        sys.exit(1)
+    open(_known, "a").close()
+
 TRANSCRIPT = os.environ.get("FAKE_TRANSCRIPT") or os.path.join(os.path.expanduser("~"), ".claude", "projects", "fake", SID + ".jsonl")
 os.makedirs(os.path.dirname(TRANSCRIPT), exist_ok=True)
 if os.environ.get("FAKE_ENV_DUMP"):
@@ -142,9 +153,9 @@ def submit():
     draft = b""
     text = raw.decode("utf-8", "replace").replace("\r", "\n")
     with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
-        f.write(json.dumps({"text": text, "nbytes": len(raw)}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"text": text, "nbytes": len(raw), "sid": SID}, ensure_ascii=False) + "\n")
     with open(TRANSCRIPT, "a") as f:
-        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+        f.write(json.dumps({"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": text}}) + "\n")
     state["text"] = text
     if text.strip() == "/exit":
         hook("SessionEnd")
