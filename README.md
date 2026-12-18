@@ -1,57 +1,69 @@
+<div align="center">
+
 # Master Agent
 
-**One Claude Code session that starts, steers and stops a team of other Claude Code sessions, all live in one terminal window.**
+**You talk to one Claude Code session. It starts, steers and stops a team of others, all live in one terminal window.**
 
-![Master Agent: a master session and its workers in a grid of live panes](docs/assets/demo.gif)
+[![Release](https://img.shields.io/github/v/release/trmquang93/master-agent-app?color=5cc3d1&label=release)](https://github.com/trmquang93/master-agent-app/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-83cf7c)](LICENSE)
+![Platform: macOS](https://img.shields.io/badge/platform-macOS-8d93a3)
+![Made with Rust](https://img.shields.io/badge/made_with-Rust-e08f5e)
 
-*The demo and screenshots use a scripted mock of `claude` in a throwaway folder, so no real session or account data is shown. The app hosts real Claude Code sessions.*
+[Install](#install) · [Quick start](#quick-start) · [Dashboard](#the-dashboard) · [Keys](#keys) · [How it works](#how-it-works) · [FAQ](#faq) · [Roadmap](docs/ROADMAP.md)
 
-<p align="center"><img src="docs/assets/social-preview.png" alt="Master Agent" width="640"></p>
+<img src="docs/assets/demo.webp" alt="Animation: six workers start on the board, the one that needs an answer moves to the Needs you column, and all six finish" width="900">
 
-## What it is
+<sub>Animated illustration. The screenshots below are the real window, running a scripted mock of <code>claude</code>, so no real session or account data is shown.</sub>
 
-Master Agent is a terminal app (Rust, one binary named `master-agent`). It hosts:
+</div>
 
-- **one master** `claude` session: the one you talk to;
-- **worker** `claude` sessions, each in its own pane and folder, started by the master with a brief;
-- a **grid / dashboard TUI** that shows every worker live (a grid of panes, or a board with a column per state: open items, working, needs you, idle, done);
-- **MCP tools** the window gives the master (`worker_start`, `worker_send`, `worker_read`, `worker_stop`, `worker_view`, `memory`, `items`, `focus`, `events`, `notify_user`, ...) and two tools it gives workers (`report`, `ask_master`). Reference: [docs/p6/tools.md](docs/p6/tools.md).
+## Why
 
-Workers are ordinary Claude Code sessions: you can click into any pane and type. The app only manages sessions; how you plan, approve or verify work stays in your own `CLAUDE.md` and skills.
+Running several agents is easy. Knowing which one is waiting for you is not.
 
-## Requirements
+| What you get | |
+| --- | --- |
+| 🧭 **One place to talk** | Tell the master what you need. It starts each worker in its own pane and folder, with a brief. |
+| 🚦 **One column to watch** | A worker that stops at a question moves to **Needs you**. Open it, answer, go back. |
+| 🖥️ **Real sessions, not a wrapper** | Every worker is an ordinary Claude Code session. Click into any pane and type. |
+| 🔁 **Survives a restart** | Detach, restart or update: the master and its workers come back with their sessions. |
+| 🔒 **Hands off your config** | Nothing is written to `~/.claude`. Secrets are redacted in what workers send to the master. |
 
-- macOS (Linux and Windows: see the [roadmap](docs/ROADMAP.md))
-- the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI (`claude`), logged in; developed against 2.1.x
-- a [Rust toolchain](https://rustup.rs) to build
-- any terminal; no tmux, no Python. Developed and used daily in iTerm2; other terminals are verified headless only.
+Master Agent only manages sessions. How you plan, approve and verify work stays in your own `CLAUDE.md` and skills.
 
 ## Install
 
-From Git:
+You need macOS and the [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI (`claude`), logged in. Any terminal works, without tmux or Python. It is developed against Claude Code 2.1.x and used daily in iTerm2; other terminals are verified headless only.
+
+**Prebuilt binary** (Apple silicon and Intel; it [updates itself](#updating) from then on):
+
+```sh
+V=v0.4.0; A=$(uname -m | sed s/arm64/aarch64/); N=master-agent-$V-$A-apple-darwin
+curl -fsSL https://github.com/trmquang93/master-agent-app/releases/download/$V/$N.tar.gz | tar xz
+mkdir -p ~/.local/bin && install -m 755 $N/master-agent ~/.local/bin/   # any directory on PATH
+```
+
+**With Cargo** (needs a [Rust toolchain](https://rustup.rs)):
 
 ```sh
 cargo install --git https://github.com/trmquang93/master-agent-app master-agent
 ```
 
-From source:
+<details>
+<summary><b>From source</b></summary>
 
 ```sh
 git clone https://github.com/trmquang93/master-agent-app
 cd master-agent-app
 cargo build --release
-install -m 755 target/release/master-agent ~/.local/bin/   # any directory on PATH
+install -m 755 target/release/master-agent ~/.local/bin/
 ```
 
 Use `install`, not `cp`: a `cp` over the running binary kills the re-exec of Restart.
 
+</details>
+
 Homebrew: `brew install trmquang93/tap/master-agent` (coming soon).
-
-### Updating
-
-Release builds update themselves: 20 seconds after the window starts, and every 6 hours, the window looks for a newer release on GitHub, checks it (sha256, archive, CPU, signature, `--version`) and puts it next to the old one. Nothing running is touched: a chip `↻ v0.2.0` in the status bar says it is ready, and `Ctrl-] R` applies it (the master and every worker come back). `Ctrl-] u` opens the update panel; `master-agent update` checks by hand, `master-agent update --rollback` goes back one version. Turn it off with `MASTER_AGENT_NO_UPDATE=1`, `--no-auto-update`, or `master-agent update auto off`. A binary you built yourself, or installed by Homebrew, never replaces itself (it tells you the command). See [docs/update](docs/update/README.md).
-
-The first release with the updater has to be installed by hand once (0.1.0 cannot update itself).
 
 ## Quick start
 
@@ -60,17 +72,41 @@ cd your-project
 master-agent                  # opens the window, starts the daemon if needed
 ```
 
-1. Pick a saved start command on the home screen (for example `claude`, or `CLAUDE_CONFIG_DIR=~/.claude-work claude`), or pass one: `master-agent -- claude --model opus`.
-2. Ask the master for work: *"start two workers: one writes the parser tests in `./parser`, one reviews `./cli`"*.
-3. Watch the workers in the grid. Results come back to the master as events; you stay in one place.
+1. **Pick a start command** on the home screen (for example `claude`, or `CLAUDE_CONFIG_DIR=~/.claude-work claude`), or pass one: `master-agent -- claude --model opus`.
+2. **Ask the master for work:**
+   > start two workers: one writes the parser tests in `./parser`, one reviews `./cli`
+3. **Watch the board.** Press `Ctrl-]` then `l` to switch between grid and dashboard. Results come back to the master as events, so you stay in one place.
 
 Detach with `Ctrl-] d` (the panes keep running) and come back with `master-agent attach`.
 
-If the master shows no tools (status bar `MCP ✗`), run `master-agent doctor`: it says why.
+> [!TIP]
+> The master shows no tools (status bar `MCP ✗`)? Run `master-agent doctor`: it says why.
 
-## Key bindings
+## The dashboard
 
-Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
+<p align="center"><img src="docs/assets/dashboard.png" alt="The dashboard: the master on the left, five columns of cards on the right" width="900"></p>
+
+Every worker is a card, and its column is its state. A card shows the time since the last output and the last line, or the question it asks.
+
+| Column | Holds |
+| --- | --- |
+| 🔵 **Open items** | what is still open in this piece of work: waiting on you, waiting on something else, or for later |
+| 🟠 **Working** | busy workers, and workers still starting |
+| 🔴 **Needs you** | a trust or permission dialog, or a crash |
+| 🟢 **Idle** | alive and waiting for a brief |
+| ⚪ **Done** | the 10 workers that ended last |
+
+Click a card, or move with the arrow keys and press `Enter`, to open that worker in a **quick look**: a small live pane over the board. Type your answer there. `[ full ]` makes it fullscreen, `[ x ]` or a click outside closes it. More in [docs/dashboard](docs/dashboard/README.md).
+
+### Or the grid
+
+<p align="center"><img src="docs/assets/grid.png" alt="The grid: the master and four workers in live panes" width="900"></p>
+
+Every worker live, side by side. More in [docs/grid](docs/grid/README.md).
+
+## Keys
+
+The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 
 | Key | Does |
 | --- | --- |
@@ -87,9 +123,27 @@ Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 
-Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. In the dashboard a click on a worker's card opens a small live pane over the board (the quick look): `[ full ]` makes it fullscreen, `[ x ]` or a click outside dismisses it. Under 100 columns the window becomes a tab bar. In the status bar a click on a session's tab focuses it, and `q quit`, `R restart`, `? help` and (fullscreen) `z back` do what their keys do.
+**Mouse:** click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. In the status bar, the session tabs and `q quit`, `R restart`, `? help` and (fullscreen) `z back` are clickable. Under 100 columns the window becomes a tab bar.
 
 ## How it works
+
+```mermaid
+flowchart LR
+    You([You]) <--> M
+    subgraph W["master-agent window"]
+        M["Master<br/>claude session"]
+        D[["Daemon<br/>panes + control socket"]]
+        A["Worker<br/>claude session"]
+        B["Worker<br/>claude session"]
+    end
+    M -- "MCP tools: start, send, read, stop" --> D
+    D --> A
+    D --> B
+    A -- "report, ask_master, hooks" --> D
+    B -- "report, ask_master, hooks" --> D
+    D -- "events" --> M
+    D <--> N[("Notes<br/>in your project")]
+```
 
 1. `master-agent` runs a daemon that owns the pseudo-terminals of every pane and a control socket (`/tmp/master-agent-<uid>/`).
 2. The master pane runs your own `claude` command through a shim on `PATH`; the shim adds an inline `--mcp-config` and `--settings` (hooks), so nothing is written to `~/.claude`.
@@ -97,28 +151,80 @@ Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to 
 4. Claude Code hooks (`master-agent hook <event>`) tell the daemon when a worker stops, asks or ends; that arrives at the master as a message starting with `[master-agent events`, which is data, never the user.
 5. Notes (focus, claims, open items, memory) are plain files under `.claude/session-bridge-notes` in the project, so a restart or a new master picks up where the last one stopped.
 
-More: [restart](docs/restart/README.md), [worker grid](docs/grid/README.md), [home screen](docs/home/README.md), [MCP tools](docs/p6/README.md), [the master's instructions](instructions.md).
+## Updating
+
+Release builds update themselves: 20 seconds after the window starts, and every 6 hours, the window looks for a newer release on GitHub, checks it (sha256, archive, CPU, signature, `--version`) and puts it next to the old one. Nothing running is touched: a chip `↻ v0.2.0` in the status bar says it is ready, and `Ctrl-] R` applies it (the master and every worker come back). `Ctrl-] u` opens the update panel; `master-agent update` checks by hand, `master-agent update --rollback` goes back one version. Turn it off with `MASTER_AGENT_NO_UPDATE=1`, `--no-auto-update`, or `master-agent update auto off`. A binary you built yourself, or installed by Homebrew, never replaces itself (it tells you the command). See [docs/update](docs/update/README.md).
+
+The first release with the updater has to be installed by hand once (0.1.0 cannot update itself).
 
 ## FAQ
 
-**Does it change my Claude config?** No. It writes nothing to `~/.claude`. Its own files: `~/.config/master-agent/` (saved commands, layout), the socket directory, and the project notes in `<project>/.claude/session-bridge-notes`.
+<details>
+<summary><b>Does it change my Claude config?</b></summary>
 
-**Which account do workers use?** The one of the master's `claude` (`CLAUDE_CONFIG_DIR`), also when it is set only by an alias.
+No. It writes nothing to `~/.claude`. Its own files: `~/.config/master-agent/` (saved commands, layout), the socket directory, and the project notes in `<project>/.claude/session-bridge-notes`.
 
-**Can the master edit my files?** By default yes: it is a normal Claude Code session. `master-agent --guard-master` (or `MASTER_AGENT_GUARD_MASTER=1`) denies the edit tools and Bash writes outside temp dirs and git writes, so it can only delegate.
+</details>
 
-**Does it send data anywhere?** One thing: the update check asks `api.github.com` for the latest release (GitHub sees your IP and `User-Agent: master-agent/<version>`; nothing else is sent) and downloads it from `github.com` when there is one. [Turn it off](#updating) if you do not want that. A build you compiled yourself never does it. The `claude` sessions it hosts talk to Anthropic as they always do.
+<details>
+<summary><b>Which account do workers use?</b></summary>
 
-**Does it work with Codex CLI, Gemini CLI, OpenCode, Aider?** Not yet; see the [roadmap](docs/ROADMAP.md).
+The one of the master's `claude` (`CLAUDE_CONFIG_DIR`), also when it is set only by an alias.
 
-**Linux / Windows?** Not yet; see the [roadmap](docs/ROADMAP.md).
+</details>
 
-**A pane shows a trust or permission dialog.** Answer it in the pane; the card of that worker says `asks you` while it waits.
+<details>
+<summary><b>Can the master edit my files?</b></summary>
 
-## Contributing, security, license
+By default yes: it is a normal Claude Code session. `master-agent --guard-master` (or `MASTER_AGENT_GUARD_MASTER=1`) denies the edit tools and Bash writes outside temp dirs and git writes, so it can only delegate.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · MIT, see [LICENSE](LICENSE).
+</details>
+
+<details>
+<summary><b>Does it send data anywhere?</b></summary>
+
+One thing: the update check asks `api.github.com` for the latest release (GitHub sees your IP and `User-Agent: master-agent/<version>`; nothing else is sent) and downloads it from `github.com` when there is one. [Turn it off](#updating) if you do not want that. A build you compiled yourself never does it. The `claude` sessions it hosts talk to Anthropic as they always do.
+
+</details>
+
+<details>
+<summary><b>Does it work with Codex CLI, Gemini CLI, OpenCode, Aider?</b></summary>
+
+Not yet; see the [roadmap](docs/ROADMAP.md).
+
+</details>
+
+<details>
+<summary><b>Linux / Windows?</b></summary>
+
+Not yet; see the [roadmap](docs/ROADMAP.md).
+
+</details>
+
+<details>
+<summary><b>A pane shows a trust or permission dialog.</b></summary>
+
+Answer it in the pane; the card of that worker says `asks you` while it waits.
+
+</details>
+
+## Documentation
+
+| Page | About |
+| --- | --- |
+| [Dashboard](docs/dashboard/README.md) · [Grid](docs/grid/README.md) · [Home screen](docs/home/README.md) | the window, its layouts, keys and mouse |
+| [Restart](docs/restart/README.md) · [Update](docs/update/README.md) | how sessions come back, how releases are checked |
+| [MCP tools](docs/p6/tools.md) · [Master's instructions](instructions.md) | what the master and the workers can call, and what the master is told |
+| [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) | Linux, Windows and other agents; what changed |
+
+## Contributing
+
+Issues and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems as described in [SECURITY.md](SECURITY.md).
 
 Looking for the earlier Claude Code *skill* version? It is at [trmquang93/master-agent](https://github.com/trmquang93/master-agent) and is no longer maintained.
 
-Master Agent is an independent project, not affiliated with or endorsed by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.
+---
+
+<div align="center">
+<sub><a href="LICENSE">MIT</a> · Master Agent is an independent project, not affiliated with or endorsed by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.</sub>
+</div>
