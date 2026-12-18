@@ -6177,6 +6177,8 @@ fn ui_done_a_stop_needs_a_summary_and_the_card_opens_a_box_that_closes_with_esc_
     tool_call(&mut c, "worker_stop", json!({"name": "ana", "summary": "Fixed the parser.\nAll 12 tests pass."}));
     let i = wait_info(&mut c, "ana in Done", |i| lane_cards(i, "Done") == ["ana"] && lane_cards(i, "Idle").is_empty());
     assert!(!c.call(json!({"op": "list"})).to_string().contains("\"ana\""), "the pane is gone: only the record is left");
+    // (the window's own copy drops the pane a moment after the daemon: until then the record is the card of an ended pane, which has [ full ])
+    o.wait("the window dropped the pane", |t| t.lines().last().is_some_and(|l| !l.contains("ana")));
     let t = o.wait_for("Fixed the"); // (the lane is 13 cells wide: the first line is cut)
     assert!(t.contains("✓ ana") && !t.contains("All 12 tests pass.") && !t.contains("tests pass"), "the card shows the first line only:\n{t}");
     // a click opens the box
