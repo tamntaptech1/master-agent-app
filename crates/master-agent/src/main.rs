@@ -535,7 +535,7 @@ fn ui(cli: Cli) -> Result<()> {
                     args.push("--".into());
                     args.extend(cli.claude.iter().map(Into::into));
                 }
-                let note = format!("restarted: the panes were handed to a daemon (pid {daemon_pid}) and keep running; closing this terminal no longer ends them (master-agent attach)");
+                let note = format!("restarted: panes handed to a daemon (pid {daemon_pid}), still running; closing this terminal keeps them");
                 let reap = children.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
                 return Err(restart::exec_attach(ui_file.as_deref(), args, &note, &reap));
             }
