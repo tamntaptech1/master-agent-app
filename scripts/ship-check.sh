@@ -49,7 +49,7 @@ mkdir -p "$FRESH_HOME/Library" "$BIN"
 ln -s "$REAL_HOME/Library/Keychains" "$FRESH_HOME/Library/Keychains"
 ln -s "$RELEASE" "$BIN/master-agent"
 ln -s "$CLAUDE" "$BIN/claude"
-for t in sh env git ls cat security; do   # security: claude reads its login from the macOS keychain through it
+for t in sh env git ls cat security sed cut stty rm; do   # security: claude reads its login from the macOS keychain through it; sed cut stty rm: the home-screen prompt loop (PROMPT_SCRIPT) calls them
   p=$(command -v "$t") || die "no $t on PATH"
   ln -s "$p" "$BIN/$t"
 done
