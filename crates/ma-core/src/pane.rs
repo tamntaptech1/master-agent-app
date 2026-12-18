@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A pane that was idle and now has no prompt on screen stays idle while its output is younger than this (a repaint), not "starting".
+const REPAINT_HOLD_MS: u64 = 1000;
+
 #[derive(Debug)]
 pub struct ApiErr {
     pub code: &'static str,
@@ -439,30 +442,34 @@ impl Pane {
         let mut st = self.st.lock().unwrap();
         let rows = st.screen.rows();
         let draft = detect::draft_shown(&*st.screen);
+        let quiet_ms = st.last_output.elapsed().as_millis() as u64;
         let v = detect::ui(
             &Inputs {
                 rows: &rows,
                 s1: &st.s1,
-                quiet_ms: st.last_output.elapsed().as_millis() as u64,
+                quiet_ms,
                 since_send_ms: st.last_send.map(|t| t.elapsed().as_millis() as u64),
                 draft,
             },
             &self.cfg.timing,
         );
-        if st.ui_last.0 != v.ui {
-            st.ui_last = (v.ui, Instant::now());
+        // "starting" means claude has not shown its prompt yet. A pane that was idle and now repaints (a resize or a zoom makes claude
+        // redraw: the output resets quiet_ms and the input box may be gone for a moment) is not starting: keep idle until the output stops.
+        let ui = if v.ui == Ui::Starting && st.ui_last.0 == Ui::Idle && quiet_ms < REPAINT_HOLD_MS { Ui::Idle } else { v.ui };
+        if st.ui_last.0 != ui {
+            st.ui_last = (ui, Instant::now());
         }
         json!({
-            "pane": self.id, "name": self.name, "proc": st.proc, "ui": v.ui, "size": [st.screen.size().0, st.screen.size().1],
+            "pane": self.id, "name": self.name, "proc": st.proc, "ui": ui, "size": [st.screen.size().0, st.screen.size().1],
             "since_ms": st.ui_last.1.elapsed().as_millis() as u64,
-            "dialog_title": detect::attention_title(&rows, v.ui),
+            "dialog_title": detect::attention_title(&rows, ui),
             "ended_ms": st.ended_at.map(|t| t.elapsed().as_millis() as u64),
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
             "mcp": self.mcp.load(Ordering::SeqCst),
             "signals": {"s1_busy": st.s1.busy, "s3_busy": v.s3_busy, "prompt": v.prompt, "healed": v.healed,
-                        "quiet_ms": st.last_output.elapsed().as_millis() as u64,
+                        "quiet_ms": quiet_ms,
                         "submits": st.s1.submits, "stops": st.s1.stops, "attention": st.s1.attention},
         })
     }
@@ -757,6 +764,91 @@ mod tests {
         assert_eq!(s["proc"], "dead");
         assert_eq!(s["exit_status"], 3);
         assert!(s["ended_ms"].as_u64().unwrap() >= 30);
+    }
+
+    fn local() -> std::sync::Arc<super::Pane> {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let cfg = std::sync::Arc::new(crate::config::Config::default());
+        let spec = ma_proto::SpawnReq { name: "w".into(), argv: vec![], rows: Some(40), cols: Some(120), ..ma_proto::SpawnReq::default() };
+        super::Pane::build(1, spec, cfg, tx, None, None)
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/../../fixtures/screens/{name}.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// The pane's ui as the board reads it when the last output was `quiet_ms` ago.
+    fn ui_after(p: &super::Pane, quiet_ms: u64) -> String {
+        p.st.lock().unwrap().last_output = std::time::Instant::now() - std::time::Duration::from_millis(quiet_ms);
+        p.state()["ui"].as_str().unwrap().to_string()
+    }
+
+    /// An idle pane (the idle screen, silent for a second, polled once) with or without a finished turn behind it.
+    fn idle_pane(turn_done: bool) -> std::sync::Arc<super::Pane> {
+        let p = local();
+        p.feed(&fixture("idle"));
+        if turn_done {
+            let mut st = p.st.lock().unwrap();
+            st.s1.on_hook("UserPromptSubmit", &serde_json::Value::Null);
+            st.s1.on_hook("Stop", &serde_json::Value::Null);
+        }
+        assert_eq!(ui_after(&p, 1000), "idle");
+        p
+    }
+
+    #[test]
+    fn a_resize_repaint_does_not_flip_an_idle_pane_to_starting() {
+        for turn_done in [false, true] {
+            let p = idle_pane(turn_done);
+            p.resize(24, 80);
+            for q in [0, 100, 299] {
+                assert_eq!(ui_after(&p, q), "idle", "turn_done={turn_done} quiet_ms={q}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_and_partial_redraw_does_not_flip_an_idle_pane_to_starting() {
+        for turn_done in [false, true] {
+            let p = idle_pane(turn_done);
+            p.resize(24, 80);
+            // claude clears the screen and redraws top-down: the input box is not back yet
+            p.feed(b"\x1b[2J\x1b[H  Claude Code\r\n  ~/proj\r\n");
+            for q in [0, 50, 299, 999] {
+                assert_eq!(ui_after(&p, q), "idle", "turn_done={turn_done} quiet_ms={q}");
+            }
+        }
+    }
+
+    #[test]
+    fn starting_is_reported_again_after_a_second_of_silence_without_a_prompt() {
+        let p = idle_pane(true);
+        p.feed(b"\x1b[2J\x1b[H  $ \r\n");
+        assert_eq!(ui_after(&p, 0), "idle");
+        assert_eq!(ui_after(&p, 1000), "starting");
+        assert_eq!(p.state()["ui"], "starting", "and it stays starting");
+    }
+
+    #[test]
+    fn a_fresh_pane_starts_as_starting_while_its_prompt_repaints() {
+        let p = local();
+        assert_eq!(ui_after(&p, 0), "starting");
+        p.feed(&fixture("idle"));
+        assert_eq!(ui_after(&p, 0), "starting", "no idle yet, so nothing to hold");
+        assert_eq!(ui_after(&p, 299), "starting");
+        assert_eq!(ui_after(&p, 300), "idle");
+    }
+
+    #[test]
+    fn real_busy_wins_over_the_repaint_hold() {
+        let p = idle_pane(true);
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&fixture("busy"));
+        assert_eq!(ui_after(&p, 0), "busy", "busy screen");
+        let p = idle_pane(true);
+        p.resize(24, 80);
+        p.st.lock().unwrap().s1.on_hook("UserPromptSubmit", &serde_json::Value::Null);
+        assert_eq!(ui_after(&p, 0), "busy", "hook says busy");
     }
 
     #[test]
