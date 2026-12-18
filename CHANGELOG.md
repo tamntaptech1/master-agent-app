@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 - `master_status` keeps the report of the last restart as a `RESTORE` line (what came back, what did not) until the next restart, and has an `UPDATE` line while an update waits for the user's restart. The master's instructions say to tell the user about an update once and never to update or restart the window itself.
 - `master-agent --restore [manifest]` brings every session back from the manifest a failed exec left, however old it is. See docs/restart.
@@ -59,6 +61,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.4.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.4.0
 [0.3.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.3.0
 [0.2.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.2.0
 [0.1.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.1.0
