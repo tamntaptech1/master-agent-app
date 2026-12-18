@@ -1,5 +1,5 @@
 //! The dashboard board (pure: no App, no Manager, no PTY): five lanes of cards, laid out from a window rectangle and
-//! drawn into a ratatui [`Buffer`]. The rules are PLAN-tui-dashboard.md sections 4, 5 and 6.
+//! drawn into a ratatui [`Buffer`].
 //!
 //! * [`Model`]: the cards of each lane (workers from [`board::lanes`], open items as given by the caller).
 //! * [`split`]: where the board sits next to the master pane.

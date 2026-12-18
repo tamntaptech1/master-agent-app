@@ -10,9 +10,10 @@ expression: snap(&o)
                                                                                         │
                              ╭─ master-agent keys ────────────────────────────────────────────────────────────────────────────────╮ created or one you trust?
                              │ prefix (default Ctrl-]) then:                                                                      │
-                             │   Tab / o     next pane          1-9   pane by number (1 = master)                                 │ execute files here.
-                             │   z           fullscreen the focused pane (again: back)                                            │
-                             │   l           layout: grid of panes / one large pane + cards (or click the chip)                   │
+                             │   Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)                  │ execute files here.
+                             │   z           fullscreen the focused pane or the card's worker (again: back)                       │
+                             │   l           layout: grid of panes / dashboard board (or click the chip)                          │
+                             │   dashboard:  arrows Home End move · Tab / Shift-Tab card · Enter or Space open · Esc master       │
                              │   c           show / hide the worker column                                                        │
                              │   [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q                           │
                              │   t           transcript of the focused session (clean history)                                    │
@@ -33,8 +34,7 @@ expression: snap(&o)
                              │ Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.                            │
                              │ OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.                       │
                              │                                                                                                    │
-                             ╰────────────────────────────────────────────────────────────────────────────────────────────────────╯
-─────────────────────────────────────────────────────────────────────────────────────── │
+─────────────────────────────╰────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ❯ Try "edit <filepath> to…"                                                             │
 ─────────────────────────────────────────────────────────────────────────────────────── │
   ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                                 │

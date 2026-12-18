@@ -799,33 +799,48 @@ fn arrange_works_through_attach() {
     let ui = w.dir.join("ui.toml");
     win.wait("grid chip", |t| t.contains("[ grid ]"));
     // the control socket and a master's worker_view change the attached window, never the saved choice
+    let r = c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("dash chip", |t| t.contains("[ dash ]"));
+    let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("grid chip", |t| t.contains("[ grid ]"));
+    // "rail" is an alias of the dashboard (a master's prompt may still say it), by the control socket and by the tool
     let r = c.call(json!({"op": "layout", "action": "arrange_rail"}));
     assert_eq!(r["ok"], true, "{r}");
-    win.wait("rail chip", |t| t.contains("[ rail ]"));
+    win.wait("dash chip by the rail alias", |t| t.contains("[ dash ]"));
+    let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("grid chip", |t| t.contains("[ grid ]"));
+    let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "rail"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    win.wait("dash chip by the tool's rail alias", |t| t.contains("[ dash ]"));
+    let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "dashboard"}}));
+    assert_eq!(r["ok"], true, "{r}");
     let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
     assert_eq!(r["ok"], true, "{r}");
     win.wait("grid chip", |t| t.contains("[ grid ]"));
     assert!(!ui.exists(), "only the user's key or click writes ui.toml");
     // the user's key in the attached window writes it; the next attach reads it
     win.prefixed(b"l");
-    win.wait("rail chip", |t| t.contains("[ rail ]"));
+    win.wait("dash chip", |t| t.contains("[ dash ]"));
     let end = Instant::now() + Duration::from_secs(5);
     while !ui.exists() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"rail\"\n");
+    assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"dashboard\"\n");
     win.prefixed(b"d");
     assert_eq!(win.exited(10), Some(0));
     let win2 = w.attach(160, 40, false);
-    win2.wait("rail chip after attach", |t| t.contains("[ rail ]"));
+    win2.wait("dash chip after attach", |t| t.contains("[ dash ]"));
     let info = c.call(json!({"op": "layout", "action": "info"}));
-    assert_eq!((info["arrange"].clone(), info["cards"].as_array().map(|a| a.len())), (json!("rail"), Some(2)), "{info}");
+    assert_eq!((info["arrange"].clone(), info["lanes"].as_array().map(|a| a.len())), (json!("dashboard"), Some(5)), "{info}");
 }
 
 /// worker_view focus <name> puts the focus on that worker's pane, whichever worker, in the grid (a worker that is only a card takes
-/// a pane) and in the rail (it becomes the large pane); `focused` says which pane has it; a hidden column comes back for it.
+/// a pane) and in the dashboard (the board's cursor goes to its card); `focused` says which pane has it; a hidden column comes back for it.
 #[test]
-fn worker_view_focus_by_name_reaches_every_worker_in_grid_and_rail() {
+fn worker_view_focus_by_name_reaches_every_worker_in_grid_and_dashboard() {
     let w = World::new("focusname");
     assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&w.dir).status().unwrap().success()); // the notes live in the project's repository
     let wrapper = w.wrapper.display().to_string();
@@ -841,9 +856,10 @@ fn worker_view_focus_by_name_reaches_every_worker_in_grid_and_rail() {
     let pane: Vec<u64> = names.iter().map(|n| pane_named(&mut c, n).unwrap()["pane"].as_u64().unwrap()).collect();
     let info = |c: &mut Ctl| c.call(json!({"op": "layout", "action": "info"}));
     let live = |i: &Value| i["panes"].as_array().unwrap().iter().map(|p| p["pane"].as_u64().unwrap()).collect::<Vec<_>>();
-    for arrange in ["grid", "rail"] {
+    for arrange in ["grid", "dashboard"] {
         tool(&mut c, "worker_view", json!({"action": arrange}));
-        win.wait(&format!("{arrange} chip"), |t| t.contains(&format!("[ {arrange} ]")));
+        let chip = if arrange == "grid" { "grid" } else { "dash" };
+        win.wait(&format!("{arrange} chip"), |t| t.contains(&format!("[ {chip} ]")));
         let i = info(&mut c);
         if arrange == "grid" {
             assert!(!i["cards"].as_array().unwrap().is_empty(), "5 workers at 160x40 leave some as cards, so the test meets a worker that is not a pane: {i}");
@@ -854,9 +870,10 @@ fn worker_view_focus_by_name_reaches_every_worker_in_grid_and_rail() {
             assert!(out.contains(&format!("LAYOUT\tfocus\t{}", names[k])), "{out}");
             let i = info(&mut c);
             assert_eq!(i["focus"], json!(pane[k]), "{arrange}: focus {}: {i}", names[k]);
-            assert!(live(&i).contains(&pane[k]), "{arrange}: {} is a live pane: {i}", names[k]);
-            if arrange == "rail" {
-                assert_eq!(live(&i)[1], pane[k], "rail: the focused worker is the large pane: {i}");
+            if arrange == "grid" {
+                assert!(live(&i).contains(&pane[k]), "grid: {} is a live pane: {i}", names[k]);
+            } else {
+                assert_eq!(i["cursor"], json!({"kind": "worker", "id": pane[k]}), "dashboard: the board's cursor is on the card of {}: {i}", names[k]);
             }
             let who = tool(&mut c, "worker_view", json!({"action": "focused"}));
             assert!(who.starts_with(&format!("FOCUSED\t{}\t{}", names[k], pane[k])), "{who}");

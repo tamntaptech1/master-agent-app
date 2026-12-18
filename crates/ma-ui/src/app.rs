@@ -3,9 +3,10 @@ use crate::caps::Caps;
 use crate::copymode::{self, Copy};
 use crate::keys;
 use crate::outertty;
+use crate::dashboard::{self, Cursor, Move, Moved};
 use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
-use crate::{cards, clipboard, dots, prefs, render};
+use crate::{board, cards, clipboard, dots, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ma_core::screen::{MouseMode, ScreenEvent};
@@ -30,7 +31,7 @@ pub struct UiOpts {
     pub ask_master: bool,
     /// Checked before a restart ends anything: Err(why) aborts it ("the new binary does not start"). None: always allowed.
     pub can_restart: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
-    /// where the grid / rail choice is kept (ui.toml); None = not kept
+    /// where the grid / dashboard choice is kept (ui.toml); None = not kept
     pub arrange_file: Option<std::path::PathBuf>,
     /// The layout the window had before a restart (by names, see App::ui_state): applied as the panes appear. None: a plain start.
     pub restore_ui: Option<serde_json::Value>,
@@ -71,13 +72,18 @@ enum Mode {
     Update,
     /// `w` in the restart box: the restart happens when no pane is busy any more (Esc cancels)
     RestartWait(Instant),
+    /// an open item with no live worker to open: its full text, read-only (the board never writes the notes); the item's id
+    Item(String),
 }
 
 /// What a restart's layout still has to put back, by pane name (the ids are new).
 struct Restore {
     focus: Option<String>,
     zoom: Option<String>,
-    rail: Option<String>,
+    last_worker: Option<String>,
+    /// the board's cursor: a worker by name, an item by id; and whether the board had the keyboard
+    cursor: Option<(bool, String)>,
+    board_focus: bool,
     since: Instant,
 }
 
@@ -93,8 +99,15 @@ enum BarAct {
     Help,
     /// the update chip (u)
     Update,
-    /// the `[ grid ]` / `[ rail ]` chip (l)
+    /// the `[ grid ]` / `[ dash ]` chip (l)
     Layout,
+}
+
+/// A tab of a narrow window: a pane, or the dashboard's board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabId {
+    Pane(u32),
+    Board,
 }
 
 enum Drag {
@@ -115,12 +128,28 @@ struct Info {
     /// the input box holds text the user typed
     draft: bool,
     /// the dashboard's card data (`board::Worker`): time since the pane wrote, time since it ended, the dialog question
-    #[allow(dead_code)] // read by the dashboard wiring (lane D)
     quiet_ms: u64,
-    #[allow(dead_code)]
     ended_ms: Option<u64>,
-    #[allow(dead_code)]
     dialog_title: String,
+    /// claude's session id ("" until its hook said): an open item names its worker `cli_<session id>`
+    session_id: String,
+}
+
+impl Info {
+    /// What the board knows about this worker.
+    fn worker(&self, id: u32) -> board::Worker {
+        board::Worker {
+            id,
+            name: self.name.clone(),
+            dead: self.dead,
+            stopped: self.stopped,
+            exit_status: self.exit_status,
+            ui: self.ui.clone(),
+            quiet_ms: self.quiet_ms,
+            ended_ms: self.ended_ms,
+            title: self.dialog_title.clone(),
+        }
+    }
 }
 
 struct App {
@@ -162,6 +191,22 @@ struct App {
     lost: Option<String>,
     info: HashMap<u32, Info>,
     info_at: Instant,
+    /// dashboard: the board has the keyboard (else the master pane; the cursor stays drawn, dim)
+    board_focus: bool,
+    /// dashboard: the card the cursor is on
+    cursor: Option<Cursor>,
+    /// the cursor moved: the next layout scrolls its lane just enough to show the card
+    reveal: bool,
+    dscroll: dashboard::Scroll,
+    model: dashboard::Model,
+    arranged: Option<dashboard::Arranged>,
+    /// the last output line of the worker cards on screen (Working, Idle), read at most every 150 ms
+    last_lines: HashMap<u32, String>,
+    lines_at: Instant,
+    /// the open items as the board shows them: sorted, their cards, and what they were made from (items generation, minute)
+    items: ma_proto::BoardItems,
+    item_cards: Vec<dashboard::ItemCard>,
+    items_seen: (u64, board::Now),
     title: String,
     input_tx: Sender<(u32, Vec<u8>)>,
     column_visible: Arc<AtomicBool>,
@@ -189,7 +234,12 @@ fn bar_act_name(a: BarAct) -> String {
 }
 
 fn arrange_name(a: Arrange) -> &'static str {
-    if a == Arrange::Rail { "rail" } else { "grid" }
+    if a == Arrange::Dashboard { "dashboard" } else { "grid" }
+}
+
+/// The chip's word (8 cells with the brackets, as wide as `[ grid ]`).
+fn chip_word(a: Arrange) -> &'static str {
+    if a == Arrange::Dashboard { "dash" } else { "grid" }
 }
 
 fn ago(ms: u64) -> String {
@@ -213,7 +263,7 @@ fn button_rect(header: Rect) -> Option<Rect> {
 impl App {
     /// Something to hide (more than one pane in the layout) or to restore (zoomed), and a mouse to click it with.
     fn button_rect(&self, header: Rect) -> Option<Rect> {
-        if !self.caps.mouse || !(self.layout.panes.len() > 1 || self.lopts.zoom) {
+        if !self.caps.mouse || self.layout.tabbed || !(self.layout.panes.len() > 1 || self.layout.dashboard || self.lopts.zoom) {
             return None;
         }
         button_rect(header)
@@ -226,10 +276,103 @@ impl App {
             return;
         }
         if self.lopts.zoom && self.focus == p {
+            // back: the window is what it was before (the board keeps its cursor and the keyboard if it had it)
             self.lopts.zoom = false;
         } else {
             self.focus_pane(p);
             self.lopts.zoom = true;
+            if self.lopts.arrange == Arrange::Dashboard && p != self.master {
+                self.cursor = Some(Cursor::Worker(p));
+                self.reveal = true;
+            }
+        }
+    }
+
+    /// The board has the keys: dashboard on screen, not fullscreen, keyboard on the board.
+    fn board_keys(&self) -> bool {
+        self.layout.dashboard && !self.lopts.zoom && self.board_focus
+    }
+
+    /// The pane that gets unprefixed keys, pastes and `prefix ]`. None: the board has the keyboard, or the focused worker is not on screen
+    /// (a card is not a pane: nothing is ever typed into a worker you cannot see).
+    fn typing_pane(&self) -> Option<u32> {
+        if self.board_keys() || (self.layout.dashboard && !self.lopts.zoom && self.focus != self.master) {
+            return None;
+        }
+        Some(self.focus)
+    }
+
+    /// Select a pane the way `prefix 1-9`, Tab, a tab or a status bar item does: a pane in the grid; in the dashboard the master gets the
+    /// keyboard and a worker's card gets the cursor (it is not opened).
+    fn goto(&mut self, id: u32) {
+        if !self.all().contains(&id) {
+            return;
+        }
+        self.focus_pane(id);
+        if self.layout.dashboard && !self.lopts.zoom {
+            if id == self.master {
+                self.board_focus = false;
+            } else {
+                self.board_focus = true;
+                self.cursor = Some(Cursor::Worker(id));
+                self.reveal = true;
+            }
+        }
+    }
+
+    /// The dashboard's cursor to a card (a worker card also takes the focus: `focus` stays the worker under the cursor).
+    fn set_cursor(&mut self, c: Cursor) {
+        if let Cursor::Worker(id) = &c {
+            self.focus_pane(*id);
+        }
+        self.cursor = Some(c);
+        self.reveal = true;
+    }
+
+    /// The keyboard back to the master pane (the cursor stays, drawn dim).
+    fn to_master(&mut self) {
+        self.board_focus = false;
+        let m = self.master;
+        self.focus_pane(m);
+    }
+
+    /// Enter or Space on a card, or a click: a worker opens fullscreen (the same call as `[ full ]`); an item opens its worker, or a read-only box.
+    fn open_cursor(&mut self) {
+        match self.cursor.clone() {
+            Some(Cursor::Worker(id)) => {
+                self.board_focus = true;
+                self.toggle_zoom(Some(id));
+            }
+            Some(Cursor::Item(id)) => self.open_item(&id),
+            None => {}
+        }
+    }
+
+    fn open_item(&mut self, id: &str) {
+        let Some(item) = self.items.items.iter().find(|i| i.id == id).cloned() else { return };
+        self.board_focus = true;
+        match self.item_worker(&item) {
+            Some(w) => self.toggle_zoom(Some(w)),
+            None => self.mode = Mode::Item(item.id),
+        }
+    }
+
+    /// The pane of an item's worker, in this window.
+    fn item_worker(&self, item: &ma_proto::OpenItem) -> Option<u32> {
+        let ids = self.workers();
+        let refs: Vec<board::PaneRef> = ids.iter().filter_map(|id| self.info.get(id).map(|i| board::PaneRef { id: *id, name: &i.name, session_id: &i.session_id })).collect();
+        board::link_worker(item, &refs)
+    }
+
+    /// Switch the arrangement of this window. Entering the dashboard with a worker focused hands the keyboard to the board (its pane is gone).
+    fn set_arrange(&mut self, a: Arrange) {
+        self.lopts.arrange = a;
+        if a == Arrange::Dashboard && self.focus != self.master {
+            self.board_focus = true;
+            self.cursor = Some(Cursor::Worker(self.focus));
+            self.reveal = true;
+        } else {
+            self.board_focus = false;
         }
     }
 
@@ -389,7 +532,15 @@ impl App {
             "zoom": if self.lopts.zoom { name(self.focus) } else { None },
             "column": self.lopts.column,
             "master_pct": self.lopts.master_pct,
-            "rail": if self.lopts.rail != 0 { name(self.lopts.rail) } else { None },
+            "last_worker": if self.lopts.last_worker != 0 { name(self.lopts.last_worker) } else { None },
+            "board": {
+                "focus": self.board_focus,
+                "cursor": match &self.cursor {
+                    Some(Cursor::Worker(id)) => name(*id).map(|n| serde_json::json!({"worker": n})),
+                    Some(Cursor::Item(id)) => Some(serde_json::json!({"item": id})),
+                    None => None,
+                },
+            },
         })
     }
 
@@ -399,9 +550,24 @@ impl App {
         if r.since.elapsed() > Duration::from_secs(30) {
             return;
         }
-        if let Some(id) = r.rail.as_deref().and_then(|n| self.pane_named(n)) {
-            self.lopts.rail = id;
-            r.rail = None;
+        if let Some(id) = r.last_worker.as_deref().and_then(|n| self.pane_named(n)) {
+            self.lopts.last_worker = id;
+            r.last_worker = None;
+        }
+        match r.cursor.clone() {
+            Some((false, id)) => {
+                self.cursor = Some(Cursor::Item(id));
+                self.board_focus = r.board_focus;
+                r.cursor = None;
+            }
+            Some((true, n)) => {
+                if let Some(id) = self.pane_named(&n) {
+                    self.cursor = Some(Cursor::Worker(id));
+                    self.board_focus = r.board_focus;
+                    r.cursor = None;
+                }
+            }
+            None => {}
         }
         if let Some(id) = r.focus.as_deref().and_then(|n| self.pane_named(n)) {
             self.focus_pane(id);
@@ -412,7 +578,7 @@ impl App {
             self.lopts.zoom = true;
             r.zoom = None;
         }
-        if r.focus.is_some() || r.zoom.is_some() || r.rail.is_some() {
+        if r.focus.is_some() || r.zoom.is_some() || r.last_worker.is_some() || r.cursor.is_some() {
             self.restore = Some(r);
         }
     }
@@ -478,6 +644,7 @@ impl App {
                     quiet_ms: s["signals"]["quiet_ms"].as_u64().unwrap_or(0),
                     ended_ms: s["ended_ms"].as_u64(),
                     dialog_title: s["dialog_title"].as_str().unwrap_or("").to_string(),
+                    session_id: s["session_id"].as_str().unwrap_or("").to_string(),
                 },
             );
         }
@@ -494,7 +661,7 @@ impl App {
         if self.all().contains(&id) {
             self.focus = id;
             if id != self.master {
-                self.lopts.rail = id;
+                self.lopts.last_worker = id;
             }
         }
     }
@@ -513,14 +680,47 @@ impl App {
             self.focus = self.master;
         }
         let ws = self.workers();
+        self.refresh_items();
+        self.lopts.items = self.item_cards.len();
+        // narrow window: the tab the keyboard is on is the one shown
+        self.lopts.board_view = self.board_focus;
         self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
+        if !self.layout.dashboard && !self.lopts.zoom {
+            self.board_focus = false;
+        } else if self.layout.dashboard && !self.lopts.zoom && !self.board_focus && self.focus != self.master {
+            // the master has the keyboard, and a worker is not on screen in the dashboard: the focus is the master's
+            self.focus = self.master;
+        }
+        self.build_board(&ws);
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait" },
+            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
-            "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect), "selected": c.selected})).collect::<Vec<_>>(),
+            "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
+            "board": self.layout.board.map(rect),
+            "board_focus": self.board_keys(),
+            "cursor": match &self.cursor {
+                Some(Cursor::Worker(id)) => serde_json::json!({"kind": "worker", "id": id}),
+                Some(Cursor::Item(id)) => serde_json::json!({"kind": "item", "id": id}),
+                None => serde_json::Value::Null,
+            },
+            "lanes": self.arranged.as_ref().map_or(vec![], |a| a.lanes.iter().map(|v| {
+                let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
+                serde_json::json!({
+                    "name": v.lane.name(), "count": v.total, "scroll": v.scroll, "above": v.above(), "below": v.below(), "rect": rect(v.rect),
+                    "cards": v.cards.iter().filter_map(|p| {
+                        let c = self.model.lanes[li].get(p.row)?;
+                        Some(match &c.key {
+                            Cursor::Worker(id) => serde_json::json!({"kind": "worker", "id": id, "name": c.name, "rect": rect(p.rect)}),
+                            Cursor::Item(id) => serde_json::json!({"kind": "item", "id": id, "rect": rect(p.rect)}),
+                        })
+                    }).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>()),
+            "done_hidden": self.done_hidden(&ws),
+            "items_unreadable": self.items.unreadable,
             "rules": self.layout.rules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "hrules": self.layout.hrules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "chip": self.chip_rect().map(rect),
@@ -553,16 +753,112 @@ impl App {
         }
     }
 
+    /// The open items of the master's focus, sorted and dated for the lane. Read again when they changed or the minute did (a due date passes).
+    fn refresh_items(&mut self) {
+        let (gen, now) = (self.m.items_generation(), board::Now::local());
+        if self.items_seen == (gen, now.clone()) {
+            return;
+        }
+        let bi = self.m.board_items();
+        let sorted = board::sort_items(&bi.items, &now);
+        self.item_cards = sorted
+            .iter()
+            .map(|i| {
+                let (due, over) = board::due_text(&i.due, &now);
+                dashboard::ItemCard::new(&i.id, &i.kind, &i.text, &due, over)
+            })
+            .collect();
+        self.items = ma_proto::BoardItems { items: sorted, ..bi };
+        self.items_seen = (gen, now);
+    }
+
+    /// Ended workers the Done column does not show (older than the last ten).
+    fn done_hidden(&self, ws: &[u32]) -> usize {
+        let ended = ws.iter().filter_map(|id| self.info.get(id).map(|i| i.worker(*id))).filter(|w| board::column_of(w) == board::Lane::Done).count();
+        ended.saturating_sub(self.model.cards(board::Lane::Done).len())
+    }
+
+    /// The cards and their placement for this frame; the cursor is kept on a card that exists. One model feeds the drawing, the keys and the mouse.
+    fn build_board(&mut self, ws: &[u32]) {
+        let workers: Vec<board::Worker> = ws.iter().filter_map(|id| self.info.get(id).map(|i| i.worker(*id))).collect();
+        self.last_lines.retain(|id, _| ws.contains(id));
+        let build = |app: &App| {
+            let lines: Vec<String> = workers.iter().map(|w| app.last_lines.get(&w.id).cloned().unwrap_or_default()).collect();
+            dashboard::Model::build(&workers, &lines, &app.item_cards, app.items.legacy as usize, app.items.unreadable)
+        };
+        self.model = build(self);
+        // a cursor on a worker that is gone, or on an item that is: the first card (a worker that is only not on the board, an old Done one, stays selectable)
+        let gone = match &self.cursor {
+            Some(Cursor::Worker(id)) => !ws.contains(id),
+            Some(c @ Cursor::Item(_)) => self.model.locate(c).is_none(),
+            None => false,
+        };
+        if gone {
+            self.cursor = None;
+        }
+        if self.cursor.is_none() && self.board_focus && self.layout.dashboard {
+            self.cursor = self.model.first();
+            self.reveal = true;
+        }
+        let Some(rect) = self.layout.board else {
+            self.arranged = None;
+            return;
+        };
+        let mut a = dashboard::arrange(rect, &self.model, &self.dscroll);
+        if self.reveal {
+            if let Some(c) = self.cursor.clone() {
+                dashboard::reveal(rect, &self.model, &mut self.dscroll, &c);
+                a = dashboard::arrange(rect, &self.model, &self.dscroll);
+            }
+            self.reveal = false;
+        }
+        // what is scrolled out of range is clamped for good (a lane that lost cards)
+        for v in &a.lanes {
+            let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
+            self.dscroll.0[li] = v.scroll;
+        }
+        // the last output line of the worker cards on screen, at most every 150 ms (60 workers must not clone 60 screens per frame)
+        let stale = self.lines_at.elapsed() >= Duration::from_millis(150);
+        let mut changed = false;
+        for v in a.lanes.iter().filter(|v| matches!(v.lane, board::Lane::Working | board::Lane::Idle)) {
+            let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
+            for p in &v.cards {
+                let Some(Cursor::Worker(id)) = self.model.lanes[li].get(p.row).map(|c| c.key.clone()) else { continue };
+                if stale || !self.last_lines.contains_key(&id) {
+                    let line = match self.m.pane(id) {
+                        Ok(pane) => {
+                            let st = pane.st.lock().unwrap();
+                            cards::last_line(&st.screen.rows(), &st.title)
+                        }
+                        Err(_) => String::new(),
+                    };
+                    changed |= self.last_lines.insert(id, line.clone()) != Some(line);
+                }
+            }
+        }
+        if stale {
+            self.lines_at = Instant::now();
+        }
+        if changed {
+            self.model = build(self);
+        }
+        self.arranged = Some(a);
+    }
+
     // ---- drawing ---------------------------------------------------------------------------------------------
 
     fn render(&self, f: &mut Frame) {
         let area = f.area();
         let buf = f.buffer_mut();
         render::fill(buf, area, Style::default());
-        let tabs: Vec<u32> = if self.layout.tabbed { self.all() } else { vec![] };
+        if let (true, Some(row)) = (self.layout.tabbed, self.layout.tabs_row) {
+            self.tab_bar(buf, row);
+        }
         for pr in &self.layout.panes {
-            let focused = pr.id == self.focus;
-            self.header(buf, pr.header, pr.id, focused, &tabs);
+            let focused = pr.id == self.focus && !self.board_keys();
+            if !self.layout.tabbed {
+                self.header(buf, pr.header, pr.id, focused);
+            }
             match &self.mode {
                 Mode::Copy(c, id) if *id == pr.id => render::copy_view(buf, pr.content, c),
                 _ => {
@@ -583,7 +879,19 @@ impl App {
             render::put(buf, x, y, x + 1, g.encode_utf8(&mut [0; 4]), Style::default().add_modifier(Modifier::DIM));
         }
         for c in &self.layout.cards {
-            self.card(buf, c.rect, c.id, c.selected);
+            self.card(buf, c.rect, c.id);
+        }
+        if let (Some(r), Some(a)) = (self.layout.board, &self.arranged) {
+            dashboard::render(buf, a, &self.model, self.cursor.as_ref(), self.board_keys());
+            self.paint_dots(buf, a);
+            if !self.caps.color {
+                // NO_COLOR / a mono terminal: the board's lane and glyph colours go, the glyphs, names and counts stay
+                for y in r.y..r.y + r.height {
+                    for x in r.x..r.x + r.width {
+                        buf[(x, y)].set_fg(ratatui::style::Color::Reset);
+                    }
+                }
+            }
         }
         if self.layout.more > 0 {
             let m = self.layout.more_row;
@@ -627,11 +935,15 @@ impl App {
                 let l = vec![format!("Waiting for {} to finish; nothing new is sent meanwhile.", self.busy_names().join(", ")), "The restart happens by itself at the first idle moment.".to_string(), String::new(), "Esc  cancel".into()];
                 render::popup(buf, body, "restart waits", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
+            Mode::Item(id) => {
+                let (title, l) = self.item_lines(id);
+                render::popup(buf, body, &title, &l.iter().map(String::as_str).collect::<Vec<_>>());
+            }
             _ => {}
         }
         self.status(buf);
         // the real cursor of the focused pane (the terminal's IME preedit appears there)
-        if matches!(self.mode, Mode::Normal) && self.scroll.get(&self.focus).copied().unwrap_or(0) == 0 {
+        if matches!(self.mode, Mode::Normal) && self.typing_pane() == Some(self.focus) && self.scroll.get(&self.focus).copied().unwrap_or(0) == 0 {
             if let (Some(pr), Ok(p)) = (self.layout.panes.iter().find(|p| p.id == self.focus), self.m.pane(self.focus)) {
                 let st = p.st.lock().unwrap();
                 if !st.screen.cursor_hidden() && st.proc == ma_proto::Proc::Alive {
@@ -653,35 +965,108 @@ impl App {
         }
     }
 
+    /// The glyph of every worker card is the state dot of the status bar and the headers (same colours, same spinner and blink), on the card's own
+    /// row: reverse video shows the colour as the glyph's, a plain row has the default background.
+    fn paint_dots(&self, buf: &mut ratatui::buffer::Buffer, a: &dashboard::Arranged) {
+        for v in &a.lanes {
+            let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
+            for p in &v.cards {
+                let Some(Cursor::Worker(id)) = self.model.lanes[li].get(p.row).map(|c| c.key.clone()) else { continue };
+                let Some(i) = self.info.get(&id) else { continue };
+                let (x, y) = match v.density {
+                    dashboard::Density::Bordered => (p.rect.x + 1, p.rect.y + 1),
+                    _ => (p.rect.x, p.rect.y),
+                };
+                let rev = buf[(x, y)].modifier & Modifier::REVERSED;
+                buf[(x, y)].set_style(Style::reset());
+                let base = Style::default().add_modifier(rev);
+                dots::put(buf, x, y, x + 1, base, &self.dot(i, true));
+            }
+        }
+    }
+
+    /// The tab bar of a narrow window (one pane, or one of the master and the board, at a time).
+    fn tab_bar(&self, buf: &mut ratatui::buffer::Buffer, r: Rect) {
+        if r.height == 0 {
+            return;
+        }
+        let base = Style::default().add_modifier(Modifier::REVERSED);
+        render::fill(buf, r, base);
+        let (spans, left, right) = self.tab_spans(r.width);
+        let active = self.active_tab();
+        for (t, x0, x1) in spans {
+            let st = if t == active { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
+            match t {
+                TabId::Pane(id) => {
+                    let i = self.info.get(&id).cloned().unwrap_or_default();
+                    let mut x = render::put(buf, r.x + x0, r.y, r.x + x1, " ", st);
+                    x = dots::put(buf, x, r.y, r.x + x1, st, &self.dot(&i, false));
+                    render::put(buf, x, r.y, r.x + x1, &format!(" {} ", i.name), st);
+                }
+                TabId::Board => {
+                    render::put(buf, r.x + x0, r.y, r.x + x1, " ▦ board ", st);
+                }
+            }
+        }
+        if left {
+            render::put(buf, r.x, r.y, r.x + 1, "‹", base);
+        }
+        if right {
+            render::put(buf, r.x + r.width - 1, r.y, r.x + r.width, "›", base);
+        }
+    }
+
+    /// The lines of the box of an item that has no worker to open (read-only: the board never writes the notes).
+    fn item_lines(&self, id: &str) -> (String, Vec<String>) {
+        let Some(it) = self.items.items.iter().find(|i| i.id == id) else { return (format!("item {id}"), vec!["This item is no longer open.".into(), String::new(), "Esc  close".into()]) };
+        let (_, over) = board::due_text(&it.due, &self.items_seen.1);
+        let kind = match it.kind.as_str() {
+            "ask" => "ask: waits on you",
+            "wait" => "wait: waits on something else",
+            _ => "later: parked",
+        };
+        let mut l = vec![kind.to_string()];
+        l.push(if it.due.is_empty() { "due: none".to_string() } else { format!("due: {}{}", it.due, if over { " (over)" } else { "" }) });
+        l.push(format!("since: {}", it.since.replace('T', " ")));
+        l.push(match (it.worker.as_str(), it.session.as_str()) {
+            ("", "") => "worker: none".to_string(),
+            ("", s) => format!("worker: {s} (not in this window)"),
+            (w, _) => format!("worker: {w} (not in this window)"),
+        });
+        l.push(String::new());
+        // the text, wrapped to a box that fits a small window
+        let width = (self.layout.status.width as usize).saturating_sub(10).clamp(20, 64);
+        let mut line = String::new();
+        for word in it.text.split_whitespace() {
+            if !line.is_empty() && unicode_width::UnicodeWidthStr::width(line.as_str()) + 1 + unicode_width::UnicodeWidthStr::width(word) > width {
+                l.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            l.push(line);
+        }
+        l.push(String::new());
+        l.push("Esc  close".into());
+        (id.to_string(), l)
+    }
+
     /// "Busy: ana, bob (their turn is cut)." when a pane is in the middle of a turn
     fn busy_line(&self) -> Option<String> {
         let busy: Vec<String> = self.all().iter().filter_map(|id| self.info.get(id)).filter(|i| i.ui == "busy").map(|i| i.name.clone()).collect();
         (!busy.is_empty()).then(|| format!("Busy: {} (their turn is cut).", busy.join(", ")))
     }
 
-    fn header(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, focused: bool, tabs: &[u32]) {
+    /// A pane's header row: its dot, name, state and age, and the fullscreen button.
+    fn header(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, focused: bool) {
         if r.height == 0 {
             return;
         }
         let base = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
         render::fill(buf, r, base);
-        if !tabs.is_empty() {
-            let (spans, left, right) = self.tab_spans(r.width);
-            for (t, x0, x1) in spans {
-                let i = self.info.get(&t).cloned().unwrap_or_default();
-                let st = if t == self.focus { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
-                let mut x = render::put(buf, r.x + x0, r.y, r.x + x1, " ", st);
-                x = dots::put(buf, x, r.y, r.x + x1, st, &self.dot(&i, false));
-                render::put(buf, x, r.y, r.x + x1, &format!(" {} ", i.name), st);
-            }
-            if left {
-                render::put(buf, r.x, r.y, r.x + 1, "‹", base);
-            }
-            if right {
-                render::put(buf, r.x + r.width - 1, r.y, r.x + r.width, "›", base);
-            }
-            return;
-        }
         let i = self.info.get(&id).cloned().unwrap_or_default();
         let mut t = format!(" {}  {}", i.name, if i.dead { format!("ended (status {})", i.exit_status.unwrap_or(-1)) } else { format!("{} {}", i.ui, ago(i.since_ms)) });
         if let Some(off) = self.scroll.get(&id).filter(|o| **o > 0) {
@@ -706,7 +1091,7 @@ impl App {
     fn bar_right(&self) -> Vec<(String, Option<BarAct>)> {
         let plain = |s: &str| (s.to_string(), None);
         if self.prefix_pending {
-            return vec![plain(" PREFIX: Tab pane · 1-9 · z fullscreen · [ copy · t log · c col · q quit · R restart · ? help ")];
+            return vec![plain(" PREFIX: Tab pane · 1-9 · z fullscreen · l layout · [ copy · t log · c col · q quit · R restart · ? help ")];
         }
         if let Mode::Copy(c, _) = &self.mode {
             return vec![match &c.typing {
@@ -782,7 +1167,7 @@ impl App {
     /// A click on a bar item.
     fn bar_click(&mut self, act: BarAct) {
         match act {
-            BarAct::Focus(id) => self.focus_pane(id),
+            BarAct::Focus(id) => self.goto(id),
             BarAct::Back => self.toggle_zoom(None),
             BarAct::Quit => self.mode = Mode::Quit,
             BarAct::Restart => self.mode = Mode::Restart,
@@ -815,24 +1200,19 @@ impl App {
             render::put(buf, c.x, c.y, c.x + c.width, &label, bar.add_modifier(Modifier::BOLD));
         }
         if let Some(c) = self.chip_rect() {
-            render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", arrange_name(self.lopts.arrange)), bar.add_modifier(Modifier::BOLD));
+            render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", chip_word(self.lopts.arrange)), bar.add_modifier(Modifier::BOLD));
         }
     }
 
-    /// A worker without a live pane: icon, name, state; second row = what it says or asks.
-    /// `selected`: the card of the worker in the large pane (rail): the whole card in reverse video, marker and text kept.
-    fn card(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, selected: bool) {
+    /// A worker without a live pane (the grid's overflow strip): icon, name, state; second row = what it says or asks.
+    fn card(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32) {
         if r.height == 0 || r.width < 4 {
             return;
         }
         let i = self.info.get(&id).cloned().unwrap_or_default();
-        let rv = if selected { Modifier::REVERSED } else { Modifier::empty() };
-        let base = Style::default().add_modifier(rv);
-        if selected {
-            render::fill(buf, r, base);
-        }
+        let base = Style::default();
         let (end, dim) = (r.x + r.width, base.add_modifier(Modifier::DIM));
-        let name = if id == self.focus || selected { base.add_modifier(Modifier::BOLD) } else { base };
+        let name = if id == self.focus { base.add_modifier(Modifier::BOLD) } else { base };
         let state = if i.dead { "ended".to_string() } else { format!("{} {}", i.ui, ago(i.since_ms)) };
         let mut x = render::put(buf, r.x, r.y, end, " ", base);
         x = dots::put(buf, x, r.y, end, base, &self.dot(&i, true));
@@ -856,18 +1236,44 @@ impl App {
         }
     }
 
-    /// The grid / rail chip at the right end of the status bar: shown while the split view is.
+    /// The grid / dash chip at the right end of the status bar: shown while the split view is, and while the dashboard is the arrangement (its board
+    /// may fill the window, and the chip is then the way back to the grid).
     fn chip_rect(&self) -> Option<Rect> {
         let s = self.layout.status;
-        self.layout.divider.filter(|_| s.width >= 60).map(|_| Rect { x: s.x + s.width - 8, width: 8, ..s })
+        (s.width >= 60 && (self.layout.divider.is_some() || self.layout.dashboard)).then(|| Rect { x: s.x + s.width - 8, width: 8, ..s })
     }
 
-    /// The tab bar of a narrow window: (pane, x0, x1) of the tabs shown, windowed around the focus, and whether tabs are cut left / right.
-    fn tab_spans(&self, width: u16) -> (Vec<(u32, u16, u16)>, bool, bool) {
-        let tabs = self.all();
+    /// What the tabs of a narrow window are: every pane (grid), or the master and the board (dashboard).
+    fn tab_ids(&self) -> Vec<TabId> {
+        if self.layout.dashboard {
+            vec![TabId::Pane(self.master), TabId::Board]
+        } else {
+            self.all().into_iter().map(TabId::Pane).collect()
+        }
+    }
+
+    /// The tab the keyboard is on.
+    fn active_tab(&self) -> TabId {
+        match (self.layout.dashboard, self.board_focus) {
+            (true, true) => TabId::Board,
+            (true, false) => TabId::Pane(self.master),
+            _ => TabId::Pane(self.focus),
+        }
+    }
+
+    /// The tab bar of a narrow window: (tab, x0, x1) of the tabs shown, windowed around the active one, and whether tabs are cut left / right.
+    fn tab_spans(&self, width: u16) -> (Vec<(TabId, u16, u16)>, bool, bool) {
+        let tabs = self.tab_ids();
         // every dot frame is one cell wide: "○" stands for any
-        let w: Vec<u16> = tabs.iter().map(|t| format!(" ○ {} ", self.info.get(t).map_or("", |i| i.name.as_str())).chars().count() as u16).collect();
-        let fi = tabs.iter().position(|t| *t == self.focus).unwrap_or(0);
+        let w: Vec<u16> = tabs
+            .iter()
+            .map(|t| match t {
+                TabId::Pane(id) => format!(" ○ {} ", self.info.get(id).map_or("", |i| i.name.as_str())).chars().count() as u16,
+                TabId::Board => " ▦ board ".chars().count() as u16,
+            })
+            .collect();
+        let active = self.active_tab();
+        let fi = tabs.iter().position(|t| *t == active).unwrap_or(0);
         let mut s = 0;
         if w.iter().sum::<u16>() > width {
             while s < fi && 2 + w[s..=fi].iter().sum::<u16>() > width {
@@ -886,14 +1292,25 @@ impl App {
         (out, s > 0, right)
     }
 
-    /// The user's key or click: switch grid <-> rail and keep the choice. (ctl / MCP switches do not write.)
+    /// A click on a tab of the narrow window.
+    fn click_tab(&mut self, t: TabId) {
+        match t {
+            TabId::Pane(id) => self.goto(id),
+            TabId::Board => {
+                self.board_focus = true;
+                self.reveal = true;
+            }
+        }
+    }
+
+    /// The user's key or click: switch grid <-> dashboard and keep the choice. (ctl / MCP switches do not write.)
     fn toggle_arrange(&mut self) {
-        self.lopts.arrange = if self.lopts.arrange == Arrange::Grid { Arrange::Rail } else { Arrange::Grid };
+        self.set_arrange(if self.lopts.arrange == Arrange::Grid { Arrange::Dashboard } else { Arrange::Grid });
         if let Some(f) = &self.arrange_file {
             let _ = prefs::save(f, self.lopts.arrange);
         }
-        if self.layout.tabbed {
-            self.banner(format!("layout: {} (applies at 100+ columns)", arrange_name(self.lopts.arrange)));
+        if self.lopts.arrange == Arrange::Grid && self.layout.status.width < layout::NARROW {
+            self.banner(format!("layout: {} (applies at {}+ columns)", arrange_name(self.lopts.arrange), layout::NARROW));
         }
     }
 
@@ -930,7 +1347,8 @@ impl App {
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
-        let Ok(p) = self.m.pane(self.focus) else { return };
+        let Some(target) = self.typing_pane() else { return };
+        let Ok(p) = self.m.pane(target) else { return };
         let bracketed = p.st.lock().unwrap().screen.modes().bracketed_paste;
         // bracketed when the child asked for it; else the markers are dropped (and the text typed as is)
         let clean = s.replace("\x1b[200~", "").replace("\x1b[201~", "");
@@ -943,7 +1361,7 @@ impl App {
             bytes.extend_from_slice(b"\x1b[201~");
         }
         for chunk in bytes.chunks(4096) {
-            self.send_keys(self.focus, chunk.to_vec());
+            self.send_keys(target, chunk.to_vec());
         }
     }
 
@@ -969,7 +1387,7 @@ impl App {
                 }
                 return;
             }
-            Mode::Help => {
+            Mode::Help | Mode::Item(_) => {
                 self.mode = Mode::Normal;
                 return;
             }
@@ -1018,13 +1436,65 @@ impl App {
             self.prefix_pending = true;
             return;
         }
-        let Ok(p) = self.m.pane(self.focus) else { return };
+        if self.board_keys() {
+            self.board_key(k);
+            return;
+        }
+        let Some(target) = self.typing_pane() else { return };
+        let Ok(p) = self.m.pane(target) else { return };
         let (modes, alive) = {
             let st = p.st.lock().unwrap();
             (st.screen.modes(), st.proc == ma_proto::Proc::Alive)
         };
         if alive {
-            self.send_keys(self.focus, keys::encode_key(&k, &modes));
+            self.send_keys(target, keys::encode_key(&k, &modes));
+        }
+    }
+
+    /// A key while the board has the keyboard: it moves the cursor or opens a card; nothing else does anything, and nothing reaches a worker.
+    fn board_key(&mut self, k: KeyEvent) {
+        let mv = match k.code {
+            KeyCode::Left => Some(Move::Left),
+            KeyCode::Right => Some(Move::Right),
+            KeyCode::Up => Some(Move::Up),
+            KeyCode::Down => Some(Move::Down),
+            KeyCode::Home => Some(Move::Home),
+            KeyCode::End => Some(Move::End),
+            KeyCode::BackTab => Some(Move::Prev),
+            KeyCode::Tab if k.modifiers.contains(KeyModifiers::SHIFT) => Some(Move::Prev),
+            KeyCode::Tab => Some(Move::Next),
+            _ => None,
+        };
+        if let Some(mv) = mv {
+            self.board_move(mv);
+            return;
+        }
+        let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Enter | KeyCode::Char(' ') if plain => self.open_cursor(),
+            KeyCode::Esc => self.to_master(),
+            _ => {}
+        }
+    }
+
+    fn board_move(&mut self, mv: Move) {
+        match self.model.step(self.cursor.as_ref(), mv) {
+            Moved::To(c) => self.set_cursor(c),
+            Moved::Leave => self.to_master(),
+        }
+    }
+
+    /// `prefix Tab` in the dashboard: the master, then the cards in reading order, then the master again.
+    fn dash_cycle(&mut self, back: bool) {
+        if self.board_focus {
+            self.board_move(if back { Move::Prev } else { Move::Next });
+            return;
+        }
+        let on_board = self.cursor.as_ref().is_some_and(|c| self.model.locate(c).is_some());
+        let to = if on_board { self.cursor.clone() } else if back { self.model.last() } else { self.model.first() };
+        if let Some(c) = to {
+            self.board_focus = true;
+            self.set_cursor(c);
         }
     }
 
@@ -1035,14 +1505,19 @@ impl App {
     fn prefix_cmd(&mut self, k: KeyEvent) {
         let all = self.all();
         let idx = all.iter().position(|i| *i == self.focus).unwrap_or(0);
+        let board = self.layout.dashboard && !self.lopts.zoom;
         match k.code {
+            KeyCode::Tab | KeyCode::Char('o') | KeyCode::Char('n') if board => self.dash_cycle(false),
+            KeyCode::BackTab if board => self.dash_cycle(true),
             KeyCode::Tab | KeyCode::Char('o') | KeyCode::Char('n') => self.focus_pane(all[(idx + 1) % all.len()]),
             KeyCode::BackTab | KeyCode::Char('p') if k.code == KeyCode::BackTab => self.focus_pane(all[(idx + all.len() - 1) % all.len()]),
             KeyCode::Char(c @ '1'..='9') => {
                 if let Some(id) = all.get(c as usize - '1' as usize) {
-                    self.focus_pane(*id);
+                    self.goto(*id);
                 }
             }
+            // fullscreen: the card under the board's cursor (its worker), else the focused pane; again: back
+            KeyCode::Char('z') if board && self.board_focus => self.open_cursor(),
             KeyCode::Char('z') => self.toggle_zoom(None),
             KeyCode::Char('l') => self.toggle_arrange(),
             KeyCode::Char('c') => {
@@ -1050,13 +1525,15 @@ impl App {
                 self.column_visible.store(self.lopts.column, Ordering::SeqCst);
                 if !self.lopts.column {
                     self.focus = self.master;
+                    self.board_focus = false;
                 }
             }
             KeyCode::Char('[') => self.enter_copy(),
             KeyCode::Char('t') => self.enter_transcript(),
             KeyCode::Char(']') => {
-                let f = self.focus;
-                self.send_keys(f, vec![self.prefix]);
+                if let Some(t) = self.typing_pane() {
+                    self.send_keys(t, vec![self.prefix]);
+                }
             }
             KeyCode::Char('p') => {
                 let t = self.register.clone();
@@ -1106,6 +1583,10 @@ impl App {
     }
 
     fn enter_copy(&mut self) {
+        if !self.layout.panes.iter().any(|p| p.id == self.focus) {
+            self.banner("copy mode needs the pane on screen: open the card (Enter), or focus the master");
+            return;
+        }
         let Ok(p) = self.m.pane(self.focus) else { return };
         let lines = p.screen_text(200_000, true);
         let h = self.layout.panes.iter().find(|x| x.id == self.focus).map_or(20, |x| x.content.height as usize);
@@ -1139,6 +1620,12 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
+        if let Mode::Item(_) = self.mode {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.mode = Mode::Normal;
+            }
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
@@ -1178,13 +1665,42 @@ impl App {
                 return;
             }
             // narrow window: a click on a tab focuses it
-            if self.layout.tabbed && at(self.layout.panes[0].header) {
-                let x = m.column - self.layout.panes[0].header.x;
-                if let Some(id) = self.tab_spans(self.layout.panes[0].header.width).0.iter().find(|(_, x0, x1)| x >= *x0 && x < *x1).map(|t| t.0) {
-                    self.focus_pane(id);
+            if let (true, Some(tr)) = (self.layout.tabbed, self.layout.tabs_row) {
+                if at(tr) {
+                    let x = m.column - tr.x;
+                    if let Some(t) = self.tab_spans(tr.width).0.iter().find(|(_, x0, x1)| x >= *x0 && x < *x1).map(|t| t.0) {
+                        self.click_tab(t);
+                    }
+                    return;
                 }
-                return;
             }
+        }
+        // the board: a card opens (worker: fullscreen, like [ full ]), the wheel scrolls the lane under it
+        if let Some(b) = self.layout.board.filter(|b| m.column >= b.x && m.column < b.x + b.width && m.row >= b.y && m.row < b.y + b.height) {
+            let (hit, lane) = match &self.arranged {
+                Some(a) => (a.hit(&self.model, m.column, m.row), a.lanes.iter().find(|v| m.column >= v.rect.x && m.column < v.rect.x + v.rect.width).map(|v| v.lane)),
+                None => (dashboard::Hit::None, None),
+            };
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.board_focus = true;
+                    if let dashboard::Hit::Card(c) = hit {
+                        self.set_cursor(c);
+                        self.open_cursor();
+                        if self.lopts.zoom {
+                            self.drag = Some(Drag::Swallow);
+                        }
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    if let Some(l) = lane {
+                        let d = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
+                        dashboard::wheel(b, &self.model, &mut self.dscroll, l, d);
+                    }
+                }
+                _ => {}
+            }
+            return;
         }
         let hit = self.pane_at(m.column, m.row);
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
@@ -1203,6 +1719,9 @@ impl App {
             if let Some((id, _, _)) = hit {
                 if id != self.focus {
                     self.focus_pane(id);
+                }
+                if self.layout.dashboard && !self.lopts.zoom {
+                    self.board_focus = false;
                 }
             }
         }
@@ -1383,6 +1902,7 @@ impl App {
                     self.lopts.column = false;
                     self.column_visible.store(false, Ordering::SeqCst);
                     self.focus = self.master;
+                    self.board_focus = false;
                 }
                 "focus" => {
                     if let Some(p) = pane {
@@ -1392,6 +1912,14 @@ impl App {
                             self.column_visible.store(true, Ordering::SeqCst);
                         }
                         self.focus_pane(p);
+                        // the dashboard shows the worker as a card: the cursor goes to it and the board has the keyboard
+                        if self.lopts.arrange == Arrange::Dashboard {
+                            self.board_focus = p != self.master;
+                            if p != self.master {
+                                self.cursor = Some(Cursor::Worker(p));
+                                self.reveal = true;
+                            }
+                        }
                     }
                 }
                 "zoom" => self.toggle_zoom(pane),
@@ -1401,10 +1929,10 @@ impl App {
                     self.quit = true;
                 }
                 // from a master (worker_view): changes the window now, never the user's saved choice
-                "arrange_grid" => self.lopts.arrange = Arrange::Grid,
-                // lane E bridge: worker_view dashboard / rail both send arrange_dashboard now; until the dashboard is wired (lane D) it shows the rail. Lane D replaces this line.
-                "arrange_rail" | "arrange_dashboard" => self.lopts.arrange = Arrange::Rail,
-                "arrange_toggle" => self.lopts.arrange = if self.lopts.arrange == Arrange::Grid { Arrange::Rail } else { Arrange::Grid },
+                "arrange_grid" => self.set_arrange(Arrange::Grid),
+                // `arrange_rail`: what a master's saved prompt may still send; it means the dashboard
+                "arrange_rail" | "arrange_dashboard" => self.set_arrange(Arrange::Dashboard),
+                "arrange_toggle" => self.set_arrange(if self.lopts.arrange == Arrange::Grid { Arrange::Dashboard } else { Arrange::Grid }),
                 _ => {}
             },
         }
@@ -1413,9 +1941,10 @@ impl App {
 
 const HELP: &[&str] = &[
     "prefix (default Ctrl-]) then:",
-    "  Tab / o     next pane          1-9   pane by number (1 = master)",
-    "  z           fullscreen the focused pane (again: back)",
-    "  l           layout: grid of panes / one large pane + cards (or click the chip)",
+    "  Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)",
+    "  z           fullscreen the focused pane or the card's worker (again: back)",
+    "  l           layout: grid of panes / dashboard board (or click the chip)",
+    "  dashboard:  arrows Home End move · Tab / Shift-Tab card · Enter or Space open · Esc master",
     "  c           show / hide the worker column",
     "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
     "  t           transcript of the focused session (clean history)",
@@ -1616,6 +2145,17 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         lost: None,
         info: HashMap::new(),
         info_at: Instant::now() - Duration::from_secs(10),
+        board_focus: false,
+        cursor: None,
+        reveal: false,
+        dscroll: dashboard::Scroll::default(),
+        model: dashboard::Model::default(),
+        arranged: None,
+        last_lines: HashMap::new(),
+        lines_at: Instant::now() - Duration::from_secs(10),
+        items: ma_proto::BoardItems::default(),
+        item_cards: vec![],
+        items_seen: (u64::MAX, board::Now { date: String::new(), time: String::new() }),
         title: String::new(),
         input_tx: key_tx,
         column_visible,
@@ -1630,7 +2170,16 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             app.lopts.master_pct = (p as u16).clamp(20, 80);
         }
         let s = |k: &str| st[k].as_str().map(String::from);
-        app.restore = Some(Restore { focus: s("focus").filter(|n| n != "master"), zoom: s("zoom"), rail: s("rail"), since: Instant::now() });
+        // `rail` is what a manifest of an older version calls the last focused worker
+        let cursor = st["board"]["cursor"]["worker"].as_str().map(|n| (true, n.to_string())).or_else(|| st["board"]["cursor"]["item"].as_str().map(|i| (false, i.to_string())));
+        app.restore = Some(Restore {
+            focus: s("focus").filter(|n| n != "master"),
+            zoom: s("zoom"),
+            last_worker: s("last_worker").or_else(|| s("rail")),
+            cursor,
+            board_focus: st["board"]["focus"].as_bool().unwrap_or(false),
+            since: Instant::now(),
+        });
     }
     let started = Instant::now();
     let test_panic = std::env::var_os("MASTER_AGENT_TEST_PANIC").is_some(); // test hook: proves the terminal is restored after a panic

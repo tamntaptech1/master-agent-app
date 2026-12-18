@@ -217,7 +217,7 @@ fn hook(event: String) -> i32 {
     .unwrap_or(0)
 }
 
-/// ui.toml next to commands.toml: the window's one saved choice (grid / rail).
+/// ui.toml next to commands.toml: the window's one saved choice (grid / dashboard).
 pub(crate) fn ui_prefs_file() -> PathBuf {
     commands::config_path(&|k| std::env::var(k).ok()).with_file_name("ui.toml")
 }

@@ -1,6 +1,8 @@
-//! Where each pane goes. Pure rectangle math: master left; the worker side is a grid of live panes (C) or one large pane
-//! with the other workers as cards (B, "rail"); a worker that does not fit the grid is a card too, so every worker is
-//! on screen (no paging, nothing scrolls); narrow windows show one pane at a time, zoom shows the focused pane alone.
+//! Where each pane goes. Pure rectangle math: master left; the worker side is a grid of live panes, or the dashboard board
+//! (a column per state, drawn by dashboard.rs, no live worker pane); in the grid a worker that does not fit is a card, so every
+//! worker is on screen (no paging, nothing scrolls); narrow windows show one pane at a time (the dashboard: the master or the
+//! board), zoom shows the focused pane alone.
+use crate::dashboard;
 use ratatui::layout::Rect;
 use std::collections::HashMap;
 
@@ -13,11 +15,11 @@ pub const NARROW: u16 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Arrange {
-    /// C: master | grid of live worker panes (+ cards for the ones that do not fit)
+    /// master | grid of live worker panes (+ cards for the ones that do not fit)
     #[default]
     Grid,
-    /// B: master | one large worker pane + a stable list of cards under it (every worker, the large one's highlighted)
-    Rail,
+    /// master | board: a column per state (Open items, Working, Needs you, Idle, Done) of cards; a worker opens fullscreen
+    Dashboard,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,13 +28,17 @@ pub struct Opts {
     pub column: bool,
     pub master_pct: u16,
     pub arrange: Arrange,
-    /// the last focused worker (0 = none): stays a pane while the master has the focus
-    pub rail: u32,
+    /// the last focused worker (0 = none): the grid keeps it as a pane while the master has the focus
+    pub last_worker: u32,
+    /// dashboard: open items there are (the board shows with a worker or an item)
+    pub items: usize,
+    /// dashboard, window too narrow to split: show the board (else the master pane); one of the two, behind a tab bar
+    pub board_view: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, rail: 0 }
+        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false }
     }
 }
 
@@ -48,8 +54,6 @@ pub struct PaneRect {
 pub struct CardRect {
     pub id: u32,
     pub rect: Rect,
-    /// rail: the card of the worker shown in the large pane (drawn highlighted; the list itself never changes)
-    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -69,6 +73,12 @@ pub struct Layout {
     /// workers that fit neither as a pane nor as a card (the "+N more" line)
     pub more: usize,
     pub more_row: Rect,
+    /// dashboard: the board's rectangle (None: grid, fullscreen, master alone, or the master tab of a narrow window)
+    pub board: Option<Rect>,
+    /// the dashboard is the arrangement of this window (a board to show): the chip is there even when the board fills the window
+    pub dashboard: bool,
+    /// `tabbed`: the tab bar row (the header row of the shown pane, or the row above the board)
+    pub tabs_row: Option<Rect>,
 }
 
 /// Every cell of a divider / rule with the box-drawing glyph that joins it to its neighbours (│ ─ ├ ┤ ┬ ┴ ┼).
@@ -166,18 +176,13 @@ impl Strip {
     }
 }
 
-/// Place the cards of `ids` (in order) in the strip; `selected` is the highlighted one. When the strip cannot show them all
-/// ("+N more"), the shown window slides so the selected card is on screen (centred when it can be).
-fn place_cards(l: &mut Layout, strip_rect: Rect, ids: &[u32], s: &Strip, selected: Option<u32>) {
-    let start = match selected.and_then(|id| ids.iter().position(|x| *x == id)) {
-        Some(i) if s.more > 0 => i.saturating_sub(s.shown / 2).min(ids.len() - s.shown.min(ids.len())),
-        _ => 0,
-    };
+/// Place the cards of `ids` (in order) in the strip.
+fn place_cards(l: &mut Layout, strip_rect: Rect, ids: &[u32], s: &Strip) {
     let (bw, ex) = (strip_rect.width / s.cols, strip_rect.width % s.cols);
-    for (i, id) in ids.iter().skip(start).take(s.shown).enumerate() {
+    for (i, id) in ids.iter().enumerate().take(s.shown) {
         let (cx, cy) = (i as u16 % s.cols, i as u16 / s.cols);
         let w = bw + if cx < ex { 1 } else { 0 };
-        l.cards.push(CardRect { id: *id, rect: Rect { x: strip_rect.x + cx * bw + cx.min(ex), y: strip_rect.y + cy * s.rowh, width: w, height: s.rowh }, selected: selected == Some(*id) });
+        l.cards.push(CardRect { id: *id, rect: Rect { x: strip_rect.x + cx * bw + cx.min(ex), y: strip_rect.y + cy * s.rowh, width: w, height: s.rowh } });
     }
     if s.more > 0 && strip_rect.height > 0 {
         l.more = s.more;
@@ -241,28 +246,7 @@ fn grid(l: &mut Layout, col: Rect, workers: &[u32], eff: Option<u32>) {
     }
     l.grid = (cols as u16, rows as u16);
     let rest: Vec<u32> = workers.iter().copied().filter(|w| !slots.contains(w)).collect();
-    place_cards(l, Rect { y: area.y + area.height, height: s.h, ..col }, &rest, &s, None);
-}
-
-/// B: one large pane (the focused worker) and a card for every worker under it (the large one's is `selected`, the list never reorders or shrinks). Cards: 2 rows in one column; when
-/// they would take more than half the area, 1 row; then more columns; the large pane never drops below MIN_ROWS.
-fn rail(l: &mut Layout, col: Rect, workers: &[u32], eff: Option<u32>) {
-    let large = eff.unwrap_or(workers[0]);
-    // the list is every worker, in worker order, whoever is selected (the large pane's card is highlighted, not removed);
-    // a lone worker has nothing to switch to: no list
-    let list: &[u32] = if workers.len() > 1 { workers } else { &[] };
-    let ncol = card_cols(col.width);
-    let fits = |s: &Strip| s.h * 2 <= col.height && col.height - s.h >= MIN_ROWS;
-    let s = [(2, 1), (1, 1)]
-        .into_iter()
-        .chain((2..=ncol).map(|c| (1, c)))
-        .map(|(rowh, cols)| Strip::all(list.len(), rowh, cols))
-        .find(fits)
-        .unwrap_or_else(|| Strip::capped(list.len(), ncol, col.height.saturating_sub(MIN_ROWS)));
-    let area = Rect { height: col.height - s.h, ..col };
-    l.panes.push(pane(large, area));
-    l.grid = (1, 1);
-    place_cards(l, Rect { y: area.y + area.height, height: s.h, ..col }, list, &s, Some(large));
+    place_cards(l, Rect { y: area.y + area.height, height: s.h, ..col }, &rest, &s);
 }
 
 pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -> Layout {
@@ -274,10 +258,39 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     let mut l = Layout { status, grid: (1, 1), ..Layout::default() };
     let known = focus == master || workers.contains(&focus);
     let focus = if known { focus } else { master };
-    if o.zoom || workers.is_empty() || !o.column || area.width < NARROW {
+    let dash = o.arrange == Arrange::Dashboard;
+    // nothing to put beside the master: no workers (and, in the dashboard, no open items)
+    let empty = workers.is_empty() && !(dash && o.items > 0);
+    if o.zoom || empty || !o.column {
         let id = if workers.is_empty() || (!o.zoom && !o.column) { master } else { focus };
-        l.tabbed = !o.zoom && !workers.is_empty() && o.column && area.width < NARROW;
         l.panes.push(pane(id, body));
+        return l;
+    }
+    if dash {
+        // the dashboard never shows a live worker pane (zoom, above, is the one way to see one): a card is not a pane
+        l.dashboard = true;
+        match dashboard::split(area.width, o.master_pct) {
+            Some(s) => {
+                l.panes.push(pane(master, Rect { width: s.master, ..body }));
+                l.divider = Some(Rect { x: body.x + s.master, width: 1, ..body });
+                l.board = Some(Rect { x: body.x + s.master + 1, width: body.width - s.master - 1, ..body });
+            }
+            None => {
+                l.tabbed = true;
+                l.tabs_row = Some(Rect { height: 1, ..body });
+                if o.board_view {
+                    l.board = Some(Rect { y: body.y + 1, height: body.height - 1, ..body });
+                } else {
+                    l.panes.push(pane(master, body));
+                }
+            }
+        }
+        return l;
+    }
+    if area.width < NARROW {
+        l.tabbed = true;
+        l.panes.push(pane(focus, body));
+        l.tabs_row = l.panes.last().map(|p| p.header);
         return l;
     }
     let lw = (area.width as u32 * o.master_pct as u32 / 100) as u16;
@@ -286,11 +299,8 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     l.divider = Some(Rect { x: body.x + lw, width: 1, ..body });
     let col = Rect { x: body.x + lw + 1, width: body.width - lw - 1, ..body };
     // the worker that stays a pane: the focused one, or the last focused while the master has the focus
-    let eff = [focus, o.rail].into_iter().find(|id| workers.contains(id));
-    match o.arrange {
-        Arrange::Grid => grid(&mut l, col, workers, eff),
-        Arrange::Rail => rail(&mut l, col, workers, eff),
-    }
+    let eff = [focus, o.last_worker].into_iter().find(|id| workers.contains(id));
+    grid(&mut l, col, workers, eff);
     l
 }
 
@@ -358,7 +368,7 @@ mod tests {
 
     #[test]
     fn no_paging_every_worker_is_a_pane_or_a_card() {
-        for a in [Arrange::Grid, Arrange::Rail] {
+        for a in [Arrange::Grid] {
             for (w, h) in [(100, 24), (120, 30), (160, 40), (200, 50), (240, 60), (300, 80)] {
                 for n in 1..=40usize {
                     for focus in [1, 2, 2 + n as u32 / 2, 1 + n as u32] {
@@ -396,10 +406,10 @@ mod tests {
         let l = compute(r(160, 40), 1, &all, 3, &Opts::default());
         assert_eq!(rect_ids(&l).0, vec![2, 3]);
         // the master has the focus: the last focused worker stays a pane
-        let l = compute(r(160, 40), 1, &all, 1, &Opts { rail: 8, ..Opts::default() });
+        let l = compute(r(160, 40), 1, &all, 1, &Opts { last_worker: 8, ..Opts::default() });
         assert_eq!(rect_ids(&l).0, vec![2, 8]);
         // a stale remembered worker is ignored
-        let l = compute(r(160, 40), 1, &all, 1, &Opts { rail: 99, ..Opts::default() });
+        let l = compute(r(160, 40), 1, &all, 1, &Opts { last_worker: 99, ..Opts::default() });
         assert_eq!(rect_ids(&l).0, vec![2, 3]);
     }
 
@@ -486,8 +496,8 @@ mod tests {
             let l = compute(r(w, 50), 1, &ws_, 1, &o);
             assert!(l.rules.is_empty() && l.hrules.is_empty() && rule_glyphs(&l).is_empty());
         }
-        // rail: one large pane, nothing to separate
-        let l = compute(r(200, 50), 1, &ws(5), 1, &with(Arrange::Rail));
+        // dashboard: a board, nothing to separate but the master divider
+        let l = compute(r(200, 50), 1, &ws(5), 1, &with(Arrange::Dashboard));
         assert!(l.rules.is_empty() && l.hrules.is_empty());
     }
 
@@ -505,74 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn rail_one_large_pane_rest_cards() {
-        let col = Rect { x: 111, y: 0, width: 89, height: 49 };
-        let l = compute(r(200, 50), 1, &ws(5), 3, &with(Arrange::Rail));
-        assert_eq!((l.panes.len(), l.panes[1].id), (2, 3));
-        assert_eq!(rect_ids(&l).1, vec![2, 3, 4, 5, 6], "every worker keeps its card, the large one (3) too");
-        assert!(l.cards.iter().all(|c| c.rect.height == 2 && c.rect.width == col.width));
-        let large = l.panes[1].header.height + l.panes[1].content.height;
-        assert_eq!((large, l.cards[0].rect.y), (49 - 10, 39), "cards sit under the large pane");
-        // the master has the focus: the last focused worker stays large; none yet = the first
-        let l = compute(r(200, 50), 1, &ws(5), 1, &Opts { rail: 5, ..with(Arrange::Rail) });
-        assert_eq!(l.panes[1].id, 5);
-        let l = compute(r(200, 50), 1, &ws(5), 1, &with(Arrange::Rail));
-        assert_eq!(l.panes[1].id, 2);
-        // one worker: no cards, same as the grid
-        let l = compute(r(200, 50), 1, &ws(1), 2, &with(Arrange::Rail));
-        assert_eq!((l.panes.len(), l.cards.len(), l.panes[1].content.height), (2, 0, 48));
-        // 12 workers at 160x40: 2-row cards would take more than half: 1 row each
-        let l = compute(r(160, 40), 1, &ws(12), 2, &with(Arrange::Rail));
-        assert!(l.cards.len() == 12 && l.cards.iter().all(|c| c.rect.height == 1 && c.rect.width == 71), "{:?}", l.cards);
-        // 30 workers: 1-row cards in 2 columns
-        let l = compute(r(160, 40), 1, &ws(30), 2, &with(Arrange::Rail));
-        assert!(l.cards.len() == 30 && l.cards[0].rect.width < 71 && l.cards[1].rect.x > l.cards[0].rect.x, "{:?}", &l.cards[..2]);
-        // never a large pane below MIN_ROWS, however many workers
-        for n in 1..=60 {
-            let l = compute(r(160, 40), 1, &ws(n), 2, &with(Arrange::Rail));
-            assert!(l.panes[1].header.height + l.panes[1].content.height >= MIN_ROWS, "{n} workers");
-        }
-    }
-
-    #[test]
-    fn rail_list_is_stable_whatever_is_selected() {
-        for (w, h, n) in [(200u16, 50u16, 2usize), (200, 50, 5), (200, 50, 8), (160, 40, 12), (160, 40, 30), (240, 60, 12)] {
-            let base = compute(r(w, h), 1, &ws(n), 2, &with(Arrange::Rail));
-            assert_eq!(base.more, 0, "{n} workers at {w}x{h}");
-            for sel in ws(n) {
-                let l = compute(r(w, h), 1, &ws(n), sel, &with(Arrange::Rail));
-                assert_eq!(l.panes[1].id, sel);
-                let ids: Vec<u32> = l.cards.iter().map(|c| c.id).collect();
-                assert_eq!(ids, ws(n), "{n} workers at {w}x{h}, {sel} selected: one card per worker, in worker order");
-                let flagged: Vec<u32> = l.cards.iter().filter(|c| c.selected).map(|c| c.id).collect();
-                assert_eq!(flagged, vec![sel], "{n} workers at {w}x{h}: only the card of the large pane is highlighted");
-                // nothing moves: the same rects and the same large pane for every selection
-                assert_eq!(l.cards.iter().map(|c| c.rect).collect::<Vec<_>>(), base.cards.iter().map(|c| c.rect).collect::<Vec<_>>());
-                assert_eq!(l.panes[1].header, base.panes[1].header);
-            }
-        }
-    }
-
-    #[test]
-    fn rail_overflow_scrolls_the_list_to_keep_the_selected_card_on_screen() {
-        // 60 workers at 160x40: the strip is capped, "+N more" stays, the selected card is always among the shown ones
-        for sel in ws(60) {
-            let l = compute(r(160, 40), 1, &ws(60), sel, &with(Arrange::Rail));
-            assert!(l.more > 0 && l.cards.len() + l.more == 60, "sel {sel}: {} shown, {} more", l.cards.len(), l.more);
-            let flagged: Vec<u32> = l.cards.iter().filter(|c| c.selected).map(|c| c.id).collect();
-            assert_eq!(flagged, vec![sel], "the selected card is on screen and highlighted");
-            let ids: Vec<u32> = l.cards.iter().map(|c| c.id).collect();
-            assert!(ids.windows(2).all(|p| p[0] + 1 == p[1]), "the shown cards keep the worker order: {ids:?}");
-        }
-    }
-
-    #[test]
-    fn grid_cards_are_never_highlighted() {
-        let l = compute(r(160, 40), 1, &ws(12), 5, &Opts::default());
-        assert!(!l.cards.is_empty() && l.cards.iter().all(|c| !c.selected));
-    }
-
-    #[test]
     fn narrow_window_shows_one_pane_with_tabs() {
         let l = compute(r(80, 24), 1, &[2, 3], 3, &Opts::default());
         assert_eq!(l.panes.len(), 1);
@@ -582,16 +524,71 @@ mod tests {
     }
 
     #[test]
-    fn narrow_is_tabbed_in_both_modes() {
-        for a in [Arrange::Grid, Arrange::Rail] {
-            let l = compute(r(90, 30), 1, &ws(12), 5, &with(a));
-            assert!(l.tabbed && l.panes.len() == 1 && l.panes[0].id == 5 && l.cards.is_empty() && l.rules.is_empty(), "{a:?}");
+    fn narrow_grid_is_tabbed_on_the_focused_pane() {
+        let l = compute(r(90, 30), 1, &ws(12), 5, &with(Arrange::Grid));
+        assert!(l.tabbed && l.panes.len() == 1 && l.panes[0].id == 5 && l.cards.is_empty() && l.rules.is_empty());
+        assert_eq!(l.tabs_row, Some(l.panes[0].header));
+    }
+
+    fn dash(items: usize) -> Opts {
+        Opts { items, ..with(Arrange::Dashboard) }
+    }
+
+    #[test]
+    fn dashboard_split_rule_master_40_board_79() {
+        // the table of the board: master = clamp(55%, 40, width - 80), board = the rest after the 1-cell divider, never under 79
+        for w in 120..=300u16 {
+            let l = compute(r(w, 40), 1, &ws(3), 1, &dash(0));
+            let (m, b) = (l.panes[0].header.width, l.board.unwrap().width);
+            assert!(m >= 40 && b >= 79 && m + 1 + b == w, "{w}: master {m} board {b}");
+            assert_eq!(l.divider.map(|d| d.x), Some(m));
+            assert_eq!((l.panes.len(), l.cards.len(), l.tabbed, l.dashboard), (1, 0, false, true), "no live worker pane, no card strip");
+        }
+        // 120 wide: the master sits at its minimum
+        let l = compute(r(120, 40), 1, &ws(3), 1, &dash(0));
+        assert_eq!((l.panes[0].header.width, l.board.unwrap().width), (40, 79));
+        let b = l.board.unwrap();
+        assert_eq!((b.x, b.y, b.height), (41, 0, 39), "the board is the window less the status bar");
+    }
+
+    #[test]
+    fn dashboard_below_120_is_one_view_behind_a_tab_bar() {
+        for w in [60u16, 79, 90, 100, 119] {
+            let master = compute(r(w, 30), 1, &ws(3), 3, &dash(0));
+            assert!(master.tabbed && master.board.is_none() && master.dashboard, "{w}");
+            assert_eq!((master.panes.len(), master.panes[0].id, master.panes[0].content.width), (1, 1, w), "the master pane, never the focused worker");
+            assert_eq!(master.tabs_row, Some(master.panes[0].header));
+            let board = compute(r(w, 30), 1, &ws(3), 3, &Opts { board_view: true, ..dash(0) });
+            assert!(board.tabbed && board.panes.is_empty() && board.dashboard, "{w}");
+            assert_eq!(board.tabs_row, Some(Rect { x: 0, y: 0, width: w, height: 1 }));
+            assert_eq!(board.board, Some(Rect { x: 0, y: 1, width: w, height: 28 }), "the board is under the tab bar");
         }
     }
 
     #[test]
+    fn dashboard_shows_for_a_worker_or_an_item_else_the_master_is_alone() {
+        let alone = compute(r(160, 40), 1, &[], 1, &dash(0));
+        assert!(alone.board.is_none() && !alone.dashboard && alone.panes[0].content.width == 160 && alone.divider.is_none());
+        let items_only = compute(r(160, 40), 1, &[], 1, &dash(2));
+        assert!(items_only.board.is_some() && items_only.dashboard && items_only.panes.len() == 1);
+        let grid_items = compute(r(160, 40), 1, &[], 1, &Opts { items: 2, ..Opts::default() });
+        assert!(grid_items.board.is_none() && !grid_items.dashboard, "the grid has no board");
+    }
+
+    #[test]
+    fn dashboard_column_hidden_and_zoom() {
+        let hidden = compute(r(160, 40), 1, &ws(3), 3, &Opts { column: false, ..dash(0) });
+        assert!(hidden.board.is_none() && hidden.panes[0].id == 1 && !hidden.dashboard);
+        let z = compute(r(160, 40), 1, &ws(3), 3, &Opts { zoom: true, ..dash(0) });
+        assert_eq!((z.panes.len(), z.panes[0].id, z.panes[0].content.width), (1, 3, 160));
+        assert!(z.board.is_none() && !z.tabbed && z.divider.is_none() && !z.dashboard, "zoom wins over the board, at any width");
+        let zn = compute(r(90, 30), 1, &ws(3), 3, &Opts { zoom: true, board_view: true, ..dash(0) });
+        assert_eq!((zn.panes.len(), zn.panes[0].id, zn.tabbed, zn.board), (1, 3, false, None));
+    }
+
+    #[test]
     fn zoom_wins_in_both_modes() {
-        for a in [Arrange::Grid, Arrange::Rail] {
+        for a in [Arrange::Grid, Arrange::Dashboard] {
             let z = compute(r(160, 50), 1, &ws(5), 4, &Opts { zoom: true, ..with(a) });
             assert_eq!((z.panes.len(), z.panes[0].id, z.panes[0].content.width, z.cards.len()), (1, 4, 160, 0), "{a:?}");
             assert!(!z.tabbed && z.divider.is_none());
@@ -611,7 +608,7 @@ mod tests {
 
     #[test]
     fn every_cell_belongs_to_one_pane() {
-        for a in [Arrange::Grid, Arrange::Rail] {
+        for a in [Arrange::Grid, Arrange::Dashboard] {
             for (w, h) in [(100u16, 24u16), (120, 40), (161, 40), (200, 50)] {
                 for n in (1..=12).chain([40]) {
                     for focus in [1, 2 + n as u32 / 2] {
@@ -622,6 +619,8 @@ mod tests {
                         rects.extend(l.hrules.iter().copied());
                         rects.extend(l.cards.iter().map(|c| c.rect));
                         rects.extend(l.divider);
+                        rects.extend(l.board);
+                        rects.extend(l.tabs_row.filter(|_| l.panes.is_empty()));
                         rects.push(l.status);
                         if l.more > 0 {
                             rects.push(l.more_row);

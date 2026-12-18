@@ -287,11 +287,69 @@ fn snap(o: &Outer) -> String {
     dir_placeholder(o, norm(&o.text()))
 }
 
+/// A right-aligned age on a card ("   9s│", "  12s│") keeps its right edge and loses its digits: the span of spaces and age is the same text whatever the age.
+fn norm_cards(t: &str) -> String {
+    t.lines()
+        .map(|l| {
+            let c: Vec<char> = l.chars().collect();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < c.len() {
+                if c[i].is_ascii_digit() && (i == 0 || c[i - 1] == ' ') {
+                    let mut j = i;
+                    while j < c.len() && c[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j < c.len() && matches!(c[j], 's' | 'm' | 'h') && (j + 1 == c.len() || matches!(c[j + 1], '│' | '┃')) {
+                        // spaces already written before the age belong to it
+                        let spaces = out.chars().rev().take_while(|ch| *ch == ' ').count();
+                        let keep = out.len() - spaces;
+                        out.truncate(keep);
+                        out.extend(std::iter::repeat(' ').take(spaces + (j - i + 1) - 2));
+                        out.push('N');
+                        out.push(c[j]);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                out.push(c[i]);
+                i += 1;
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The screen of a window with the dashboard on it: ages masked (the ones in cards by their right edge, the others as in `norm`).
+fn snap_dash(o: &Outer) -> String {
+    // how many events the master answers in one turn depends on how they batch ("answered 3 lines" / "answered 5 lines"): the count is masked
+    let t = norm(&norm_cards(&o.text()));
+    let t = t
+        .lines()
+        .map(|l| match l.find("answered ") {
+            Some(b) => {
+                let (head, rest) = l.split_at(b + 9);
+                let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 && rest[digits..].starts_with(" lines") { format!("{head}{}{}", "N".repeat(digits), &rest[digits..]) } else { l.to_string() }
+            }
+            None => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    dir_placeholder(o, t)
+}
+
 /// The work dir name differs per process: the placeholder keeps the width of the path it replaces, so no column moves.
 fn dir_placeholder(o: &Outer, text: String) -> String {
     let (private, plain) = (format!("/private{}", o.dir.display()), o.dir.display().to_string());
     let pad = |p: &str| format!("<dir>{}", " ".repeat(p.chars().count().saturating_sub(5)));
-    let t = text.replace(&private, &pad(&private)).replace(&plain, &pad(&plain));
+    // the path may be cut by the pane's width ("/private/tmp/ma-ui-67248-car"): the longest prefix of it that is on the screen is the part to hide
+    let hide = |t: String, full: &str| {
+        let cs: Vec<char> = full.chars().collect();
+        (12..=cs.len()).rev().map(|n| cs[..n].iter().collect::<String>()).find(|p| t.contains(p.as_str())).map_or(t.clone(), |p| t.replace(&p, &pad(&p)))
+    };
+    let t = hide(hide(text, &private), &plain);
     t.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
 }
 
@@ -1014,7 +1072,7 @@ fn ui_resize_fuzz_never_panics() {
         let (cols, rows) = (1 + next(250) as u16, 1 + next(80) as u16);
         o.resize(cols, rows);
         if i % 11 == 5 {
-            // both arrangements get fuzzed: the grid and the rail, with cards, at every size
+            // both arrangements get fuzzed: the grid and the dashboard, with cards, at every size
             o.send(PREFIX);
             o.send(b"l");
         }
@@ -2523,6 +2581,37 @@ fn wait_info(c: &mut Ctl, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
+/// The cards of one lane of the dashboard (worker name or item id), top to bottom, as the window says it placed them.
+fn lane_cards(i: &Value, lane: &str) -> Vec<String> {
+    if i["lanes"].as_array().is_some_and(|l| l.is_empty()) {
+        return Vec::new(); // the window has not switched to the dashboard yet
+    }
+    let l = i["lanes"].as_array().unwrap().iter().find(|l| l["name"] == json!(lane)).unwrap_or_else(|| panic!("no lane {lane}: {i}"));
+    l["cards"].as_array().unwrap().iter().map(|c| c["name"].as_str().or(c["id"].as_str()).unwrap_or("?").to_string()).collect()
+}
+
+/// The count in the header of lane k (0 = Open items .. 4 = Done); None until the dashboard is on screen.
+fn lane_count(i: &Value, k: usize) -> Option<u64> {
+    i["lanes"].as_array().and_then(|l| l.get(k)).and_then(|l| l["count"].as_u64())
+}
+
+/// (lane name, count in its header) of the five lanes, in order.
+fn lane_counts(i: &Value) -> Vec<(String, u64)> {
+    i["lanes"].as_array().unwrap().iter().map(|l| (l["name"].as_str().unwrap().to_string(), l["count"].as_u64().unwrap())).collect()
+}
+
+/// The rectangle of the card of a worker (by name) in the layout info.
+fn card_rect(i: &Value, name: &str) -> (u64, u64) {
+    for l in i["lanes"].as_array().unwrap() {
+        for c in l["cards"].as_array().unwrap() {
+            if c["name"] == json!(name) || c["id"] == json!(name) {
+                return (c["rect"]["x"].as_u64().unwrap() + 3, c["rect"]["y"].as_u64().unwrap() + 1);
+            }
+        }
+    }
+    panic!("no card {name}: {i}")
+}
+
 fn spawn_workers(c: &mut Ctl, names: &[String]) -> Vec<u64> {
     names.iter().map(|n| c.worker(n, "idle", &[])).collect()
 }
@@ -2588,8 +2677,8 @@ fn ui_overflow_becomes_cards_not_pages() {
 }
 
 #[test]
-fn ui_switch_to_rail_by_key_chip_and_ctl() {
-    let mut o = Outer::launch("rail", 200, 50, &[]);
+fn ui_switch_to_dashboard_by_key_chip_and_ctl() {
+    let mut o = Outer::launch("dashsw", 200, 50, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let all = names("r", 5);
@@ -2599,13 +2688,15 @@ fn ui_switch_to_rail_by_key_chip_and_ctl() {
     assert!(grid.lines().last().unwrap().trim_end().ends_with("[ grid ]"), "{grid}");
     o.send(PREFIX);
     o.send(b"l");
-    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
+    o.wait("dash chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ dash ]"));
     o.settle();
-    let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
-    assert_eq!((i["panes"].as_array().unwrap().len(), i["cards"].as_array().unwrap().len()), (2, 5), "5 workers: the large pane + a card for every one of them: {i}");
+    let i = wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard"));
+    assert_eq!((i["panes"].as_array().unwrap().len(), i["cards"].as_array().unwrap().len()), (1, 0), "only the master is a pane; the workers are cards of the board: {i}");
+    assert_eq!(lane_counts(&i), [("Open items", 0), ("Working", 0), ("Needs you", 0), ("Idle", 5), ("Done", 0)].map(|(n, c)| (n.to_string(), c)), "{i}");
+    assert_eq!(lane_cards(&i, "Idle"), all, "worker order, as in the status bar: {i}");
     sizes_match(&mut c);
-    let rail = snap(&o);
-    insta::assert_snapshot!("rail_5", rail);
+    let dash = snap_dash(&o);
+    insta::assert_snapshot!("dashboard_5", dash);
     // the chip is clickable: back to the same grid
     let chip = i["chip"].clone();
     click(&mut o, chip["x"].as_u64().unwrap() + 2, chip["y"].as_u64().unwrap());
@@ -2613,91 +2704,124 @@ fn ui_switch_to_rail_by_key_chip_and_ctl() {
     o.settle();
     sizes_match(&mut c);
     assert_eq!(snap(&o), grid, "switching back restores the same grid");
-    // the control socket (what worker_view grid / rail sends) gives the same screens
-    c.call(json!({"op": "layout", "action": "arrange_rail"}));
-    o.wait("rail chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ rail ]"));
-    o.settle();
-    assert_eq!(snap(&o), rail);
-    c.call(json!({"op": "layout", "action": "arrange_toggle"}));
-    o.wait("grid chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ grid ]"));
-    o.settle();
-    assert_eq!(snap(&o), grid);
+    // the control socket (what worker_view grid / dashboard sends) gives the same screens; rail is the old name of the dashboard
+    for action in ["arrange_dashboard", "arrange_rail"] {
+        c.call(json!({"op": "layout", "action": action}));
+        o.wait("dash chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ dash ]"));
+        o.settle();
+        assert_eq!(snap_dash(&o), dash, "{action}");
+        c.call(json!({"op": "layout", "action": "arrange_toggle"}));
+        o.wait("grid chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ grid ]"));
+        o.settle();
+        assert_eq!(snap(&o), grid, "{action}: toggled back");
+    }
 }
 
 #[test]
-fn ui_rail_card_click_and_tab_swap_focus() {
-    let mut o = Outer::launch("railfocus", 200, 50, &[]);
+fn ui_dashboard_click_opens_fullscreen_and_back() {
+    let mut o = Outer::launch("dashclick", 200, 50, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let all: Vec<String> = ["ana", "bob", "cy"].iter().map(|s| s.to_string()).collect();
     let pane = spawn_workers(&mut c, &all);
     wait_idle(&o, &all);
-    c.call(json!({"op": "layout", "action": "arrange_rail"}));
-    let i = wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail") && i["cards"].as_array().unwrap().len() == 3);
-    assert_eq!(ids(&i["panes"], "pane")[1], pane[0], "the first worker is large at the start: {i}");
-    let large = |i: &Value| ids(&i["panes"], "pane")[1];
-    let cards = |i: &Value| ids(&i["cards"], "pane");
-    // the list is every worker in order, whoever is large; the large one's card is the one flagged
-    let selected = |i: &Value| ids(&Value::Array(i["cards"].as_array().unwrap().iter().filter(|c| c["selected"] == json!(true)).cloned().collect()), "pane");
-    assert_eq!((cards(&i), selected(&i)), (pane.clone(), vec![pane[0]]), "{i}");
-    // click the card of bob
-    let r = i["cards"].as_array().unwrap().iter().find(|c| c["pane"] == json!(pane[1])).unwrap()["rect"].clone();
-    click(&mut o, r["x"].as_u64().unwrap() + 4, r["y"].as_u64().unwrap());
-    let i = wait_info(&mut c, "bob large", |i| i["focus"] == json!(pane[1]));
-    assert_eq!((large(&i), cards(&i), selected(&i)), (pane[1], pane.clone(), vec![pane[1]]), "{i}");
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let i = wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard") && lane_cards(i, "Idle").len() == 3);
+    assert_eq!((i["zoom"].clone(), i["focus"].clone(), i["board_focus"].clone()), (json!(false), json!(1), json!(false)), "the master has the keyboard: {i}");
+    // click the card of bob: fullscreen on bob, exactly the state `[ full ]` / prefix z gives
+    let (x, y) = card_rect(&i, "bob");
+    click(&mut o, x, y);
+    let i = wait_info(&mut c, "bob fullscreen", |i| i["zoom"] == json!(true));
+    assert_eq!((i["focus"].clone(), i["cursor"].clone(), ids(&i["panes"], "pane")), (json!(pane[1]), json!({"kind": "worker", "id": pane[1]}), vec![pane[1]]), "{i}");
     sizes_match(&mut c);
-    // prefix 4 = cy
+    o.settle();
+    let full = snap(&o);
+    assert!(full.contains("[ back ]"), "{full}");
+    // [ back ]: the dashboard again, the cursor on the card we came from
+    let b = i["panes"][0]["button"].clone();
+    click(&mut o, b["x"].as_u64().unwrap() + 2, b["y"].as_u64().unwrap());
+    let i = wait_info(&mut c, "back to the board", |i| i["zoom"] == json!(false));
+    assert_eq!((i["arrange"].clone(), i["cursor"].clone(), i["board_focus"].clone()), (json!("dashboard"), json!({"kind": "worker", "id": pane[1]}), json!(true)), "{i}");
+    // prefix z on the card does the same, and prefix z again comes back
+    o.send(PREFIX);
+    o.send(b"z");
+    wait_info(&mut c, "fullscreen by prefix z", |i| i["zoom"] == json!(true) && i["focus"] == json!(pane[1]));
+    o.settle();
+    assert_eq!(snap(&o), full, "prefix z shows the same screen as the click");
+    o.send(PREFIX);
+    o.send(b"z");
+    wait_info(&mut c, "back by prefix z", |i| i["zoom"] == json!(false));
+    // [ full ] of the grid shows the same fullscreen worker
+    c.call(json!({"op": "layout", "action": "arrange_grid"}));
+    let g = wait_info(&mut c, "grid", |i| i["arrange"] == json!("grid") && i["panes"].as_array().unwrap().len() == 4);
+    let h = g["panes"].as_array().unwrap().iter().find(|p| p["pane"] == json!(pane[1])).unwrap()["button"].clone();
+    click(&mut o, h["x"].as_u64().unwrap() + 2, h["y"].as_u64().unwrap());
+    wait_info(&mut c, "[ full ] in the grid", |i| i["zoom"] == json!(true) && i["focus"] == json!(pane[1]));
+    o.settle();
+    assert_eq!(snap(&o), full, "[ full ] of the grid and a click on the card give the same fullscreen");
+    // the keys that select without opening: prefix 4 = cy (cursor, not fullscreen), prefix 1 = master, prefix Tab walks master -> cards -> master
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "dashboard again", |i| i["arrange"] == json!("dashboard"));
+    c.call(json!({"op": "layout", "action": "zoom", "pane": pane[1]}));
+    wait_info(&mut c, "unzoomed", |i| i["zoom"] == json!(false));
     o.send(PREFIX);
     o.send(b"4");
-    let i = wait_info(&mut c, "cy large", |i| i["focus"] == json!(pane[2]));
-    assert_eq!((large(&i), cards(&i), selected(&i)), (pane[2], pane.clone(), vec![pane[2]]), "{i}");
-    // the master takes the focus: the last worker stays large
+    let i = wait_info(&mut c, "cy selected", |i| i["cursor"] == json!({"kind": "worker", "id": pane[2]}));
+    assert_eq!((i["zoom"].clone(), i["board_focus"].clone(), i["focus"].clone()), (json!(false), json!(true), json!(pane[2])), "selects, does not open: {i}");
     o.send(PREFIX);
     o.send(b"1");
     let i = wait_info(&mut c, "master focused", |i| i["focus"] == json!(1));
-    assert_eq!((large(&i), cards(&i), selected(&i)), (pane[2], pane.clone(), vec![pane[2]]), "{i}");
-    // Tab walks master -> ana: ana is large
+    assert_eq!(i["board_focus"], json!(false), "{i}");
+    // the board remembers its cursor: prefix Tab from the master lands on it (cy), the next one is past the last card: the master again
     o.send(PREFIX);
     o.send(b"\t");
-    let i = wait_info(&mut c, "ana focused", |i| i["focus"] == json!(pane[0]));
-    assert_eq!(large(&i), pane[0], "{i}");
-    o.wait_for("[○ana]");
+    wait_info(&mut c, "Tab from the master lands on the cursor", |i| i["cursor"] == json!({"kind": "worker", "id": pane[2]}) && i["board_focus"] == json!(true));
+    o.send(PREFIX);
+    o.send(b"\t");
+    wait_info(&mut c, "past the last card: the master", |i| i["board_focus"] == json!(false) && i["focus"] == json!(1));
+    // Shift-Tab on the board walks back through the cards (ana, bob, cy order)
+    o.send(PREFIX);
+    o.send(b"\t");
+    wait_info(&mut c, "on the board again", |i| i["board_focus"] == json!(true));
+    for want in [pane[1], pane[0]] {
+        o.send(b"\x1b[Z");
+        wait_info(&mut c, "Shift-Tab walks back", |i| i["cursor"] == json!({"kind": "worker", "id": want}));
+    }
 }
 
 #[test]
-fn ui_card_states() {
-    let mut o = Outer::launch("cardstates", 200, 50, &[]);
+fn ui_dashboard_columns_by_state_120x40() {
+    let o = Outer::launch("cardstates", 120, 40, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
-    c.worker("busy", "idle", &[("FAKE_WORK_S", "600")]);
+    let busy = c.worker("busy", "idle", &[("FAKE_WORK_S", "600")]);
     c.worker("dlg", "trust", &[]);
-    c.worker("fin", "idle", &[]);
-    c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    let fin = c.worker("fin", "idle", &[]);
+    let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
     c.worker("calm", "idle", &[]);
     o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ calm") && t.contains("○ fin") && t.contains("○ bad"));
-    c.call(json!({"op": "layout", "action": "arrange_rail"}));
-    // numbers: 1 master, 2 busy, 3 dlg, 4 fin, 5 bad, 6 calm
-    for (n, text) in [("2", "hello\r"), ("4", "/exit\r"), ("5", "/exit\r")] {
-        o.send(PREFIX);
-        o.send(n.as_bytes());
-        o.wait("focus moved", |t| t.contains("[") && t.contains("]"));
-        std::thread::sleep(Duration::from_millis(400));
-        o.send(text.as_bytes());
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    // a card is not a pane: the worker's keys are the control socket's (the same text the window would type)
+    for (p, text) in [(busy, "hello"), (fin, "/exit"), (bad, "/exit")] {
+        let r = c.call(json!({"op": "send", "pane": p, "text": text}));
+        assert_eq!(r["ok"], true, "{r}");
     }
-    o.send(PREFIX);
-    o.send(b"6");
-    let t = o.wait("every card state", |t| t.contains("● busy") && t.contains("! dlg") && t.contains("✓ fin") && t.contains("✗ bad") && t.contains("ended (status 1)") && t.contains("ended (status 0)"));
-    assert!(t.contains("asks you: trust folder"), "{t}");
-    assert!(t.contains("hello"), "the busy card shows the last output line of the worker: {t}");
-    let i = info(&mut c);
-    assert_eq!(i["cards"].as_array().unwrap().len(), 5, "{i}");
+    let i = wait_info(&mut c, "every worker in its column", |i| {
+        lane_cards(i, "Working") == ["busy"] && lane_cards(i, "Needs you") == ["dlg", "bad"] && lane_cards(i, "Idle") == ["calm"] && lane_cards(i, "Done") == ["fin"]
+    });
+    assert_eq!(lane_counts(&i), [("Open items", 0), ("Working", 1), ("Needs you", 2), ("Idle", 1), ("Done", 1)].map(|(n, c)| (n.to_string(), c)), "{i}");
+    let t = o.wait("every card state", |t| t.contains("● busy") && t.contains("! dlg") && t.contains("✓ fin") && t.contains("✗ bad") && t.contains("ended (sta") && t.contains("○ calm"));
+    assert!(t.contains("trust this"), "the dialog's own text is the card's second line: {t}");
+    assert_eq!(i["done_hidden"], json!(0), "{i}");
+    o.settle();
+    insta::assert_snapshot!("dashboard_states_120x40", snap_dash(&o));
 }
 
 #[test]
 fn ui_chip_hidden_when_tabbed_zoomed_or_alone() {
     let mut o = Outer::launch("chiphide", 160, 40, &[]);
     o.wait_for("○ master");
-    let has_chip = |o: &Outer| o.text().lines().last().unwrap_or("").contains("[ grid ]") || o.text().lines().last().unwrap_or("").contains("[ rail ]");
+    let has_chip = |o: &Outer| ["[ grid ]", "[ dash ]"].iter().any(|c| o.text().lines().last().unwrap_or("").contains(c));
     assert!(!has_chip(&o), "master alone: no chip");
     let mut c = o.ctl();
     c.worker("ana", "idle", &[]);
@@ -2714,11 +2838,15 @@ fn ui_chip_hidden_when_tabbed_zoomed_or_alone() {
     o.wait_for("[ grid ]");
     o.resize(90, 30);
     o.wait("narrow tabs", |t| !t.contains('│') && !t.contains("[ grid ]"));
+    // the grid cannot split here, so the chip is hidden; the dashboard fills the window at 90 columns and keeps the chip (the way back to the grid)
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait_for("[ dash ]");
     o.send(PREFIX);
     o.send(b"l");
     o.wait_for("applies at 100+ columns");
     o.resize(160, 40);
-    o.wait_for("[ rail ]");
+    o.wait_for("[ grid ]");
 }
 
 #[test]
@@ -2736,9 +2864,15 @@ fn ui_arrange_persists_only_from_the_user() {
         o.wait_for("[ grid ]");
         assert!(!ui.exists(), "nothing is written until the user chooses");
         // a master's worker_view and the control socket change the window, never the saved choice
-        let r = c.call(json!({"op": "layout", "action": "arrange_rail"}));
+        let r = c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
         assert_eq!(r["ok"], true, "{r}");
-        o.wait_for("[ rail ]");
+        o.wait_for("[ dash ]");
+        let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
+        assert_eq!(r["ok"], true, "{r}");
+        o.wait_for("[ grid ]");
+        let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "dashboard"}}));
+        assert_eq!(r["ok"], true, "{r}");
+        o.wait_for("[ dash ]");
         let r = c.call(json!({"op": "tool", "name": "worker_view", "args": {"action": "grid"}}));
         assert_eq!(r["ok"], true, "{r}");
         o.wait_for("[ grid ]");
@@ -2747,12 +2881,12 @@ fn ui_arrange_persists_only_from_the_user() {
         // the user's key writes it
         o.send(PREFIX);
         o.send(b"l");
-        o.wait_for("[ rail ]");
+        o.wait_for("[ dash ]");
         let end = Instant::now() + Duration::from_secs(5);
         while !ui.exists() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"rail\"\n");
+        assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"dashboard\"\n");
         // and the chip click writes it back
         let i = info(&mut c);
         click(&mut o, i["chip"]["x"].as_u64().unwrap() + 2, i["chip"]["y"].as_u64().unwrap());
@@ -2761,12 +2895,24 @@ fn ui_arrange_persists_only_from_the_user() {
         assert_eq!(std::fs::read_to_string(&ui).unwrap(), "arrange = \"grid\"\n");
     }
     // a new window reads it
-    std::fs::write(&ui, "arrange = \"rail\"\n").unwrap();
+    std::fs::write(&ui, "arrange = \"dashboard\"\n").unwrap();
     {
         let o = Outer::launch("prefs2", 160, 40, &env);
         o.wait_for("○ master");
         o.ctl().worker("ana", "idle", &[]);
-        o.wait_for("[ rail ]");
+        o.wait_for("[ dash ]");
+    }
+    // a file an older version wrote (rail) opens as the dashboard and is left exactly as it is (other keys included)
+    let old = "# mine\narrange = \"rail\"\nauto_update = false\n";
+    std::fs::write(&ui, old).unwrap();
+    {
+        let o = Outer::launch("prefs2b", 160, 40, &env);
+        o.wait_for("○ master");
+        o.ctl().worker("ana", "idle", &[]);
+        o.wait_for("[ dash ]");
+        o.wait_for("Idle");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(std::fs::read_to_string(&ui).unwrap(), old, "loading never rewrites the file");
     }
     // garbage means the grid, and no crash
     std::fs::write(&ui, "\u{1}\u{2} arrange = ???\n[[").unwrap();
@@ -2785,7 +2931,7 @@ fn winches(o: &Outer, name: &str) -> usize {
 }
 
 #[test]
-fn ui_mode_switch_resizes_each_visible_pane_once() {
+fn ui_dashboard_zero_sigwinch() {
     let mut o = Outer::launch("winch", 200, 50, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
@@ -2798,21 +2944,36 @@ fn ui_mode_switch_resizes_each_visible_pane_once() {
     sizes_match(&mut c);
     std::thread::sleep(Duration::from_millis(600));
     let base: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
-    // C -> B: the large pane (x01) is resized once, the others become cards: their ptys are left alone
+    // grid -> dashboard: every worker is a card now, and a card is not a pane: no worker's pty is touched
     o.send(PREFIX);
     o.send(b"l");
-    wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+    let i = wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard"));
     sizes_match(&mut c);
     std::thread::sleep(Duration::from_millis(600));
     let now: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
-    assert_eq!(now.iter().zip(&base).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![1, 0, 0, 0], "rail: one resize for the large pane, none for cards");    // B -> C: x01 is resized once; the cards come back at the size their pty never left
+    assert_eq!(now.iter().zip(&base).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 0, 0, 0], "dashboard: no worker is resized");
+    // opening a card: that one worker is resized once (to the fullscreen), no other; back to the board: nobody
+    let (x, y) = card_rect(&i, "x02");
+    click(&mut o, x, y);
+    wait_info(&mut c, "x02 fullscreen", |i| i["zoom"] == json!(true));
+    sizes_match(&mut c);
+    std::thread::sleep(Duration::from_millis(600));
+    let open: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
+    assert_eq!(open.iter().zip(&now).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 1, 0, 0], "opening a card resizes that worker once");
+    o.send(PREFIX);
+    o.send(b"z");
+    wait_info(&mut c, "back to the board", |i| i["zoom"] == json!(false));
+    std::thread::sleep(Duration::from_millis(600));
+    let shut: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
+    assert_eq!(shut, open, "back to the board resizes nobody");
+    // dashboard -> grid: x02 is back in its cell (once); the others never left the size they have
     o.send(PREFIX);
     o.send(b"l");
     wait_info(&mut c, "grid", |i| i["arrange"] == json!("grid"));
     sizes_match(&mut c);
     std::thread::sleep(Duration::from_millis(600));
     let back: Vec<usize> = all.iter().map(|n| winches(&o, n)).collect();
-    assert_eq!(back.iter().zip(&now).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![1, 0, 0, 0], "grid: the large pane is resized once, a card that comes back at its old size is not touched");
+    assert_eq!(back.iter().zip(&shut).map(|(a, b)| a - b).collect::<Vec<_>>(), vec![0, 1, 0, 0], "grid: the worker that was fullscreen is resized once, the others not at all");
     // moving the focus in C resizes nothing
     for _ in 0..5 {
         o.send(PREFIX);
@@ -2823,6 +2984,372 @@ fn ui_mode_switch_resizes_each_visible_pane_once() {
     assert_eq!(all.iter().map(|n| winches(&o, n)).collect::<Vec<_>>(), back, "focus changes never resize a pane in the grid");
 }
 
+
+
+/// A notes folder for the master of the window (its focus) and what the board reads from it.
+fn items_file(o: &Outer) -> PathBuf {
+    let mut f = find_files(&o.dir, "items.json");
+    assert_eq!(f.len(), 1, "one items.json in the notes: {f:?}");
+    f.remove(0)
+}
+
+/// Rewrite items.json the way a hand edit does (an atomic rename, so the watcher only ever sees a whole file).
+fn write_items(p: &Path, text: &str) {
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, p).unwrap();
+}
+
+#[test]
+fn ui_dashboard_items_live() {
+    let mut o = restorable("dashitems", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "dash items"}));
+    let sid = start_worker(&mut c, &o, "ana", "hello ana");
+    o.wait_for("○ ana");
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard"));
+    // items add shows a card (a second at the most, with the load of a whole suite around it), items done removes it
+    let t0 = Instant::now();
+    tool_call(&mut c, "items", json!({"action": "add", "text": "ask: who pays", "due": "2099-01-01"}));
+    let i = wait_info(&mut c, "the first item", |i| lane_cards(i, "Open items") == ["i1"]);
+    assert!(t0.elapsed() < Duration::from_millis(2500), "the card came {:?} after the tool call", t0.elapsed());
+    assert_eq!(lane_counts(&i)[0], ("Open items".to_string(), 1), "{i}");
+    o.wait_for("who pays");
+    tool_call(&mut c, "items", json!({"action": "add", "text": "wait: second"}));
+    wait_info(&mut c, "two items, asking you first", |i| lane_cards(i, "Open items") == ["i1", "i2"]);
+    tool_call(&mut c, "items", json!({"action": "done", "id": "i1"}));
+    wait_info(&mut c, "i1 is done", |i| lane_cards(i, "Open items") == ["i2"]);
+    // a hand edit refreshes the board (the file is the truth): a third item, and the second one linked to the worker
+    let f = items_file(&o);
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    let mut third = v["items"][0].clone();
+    third["id"] = json!("i9");
+    third["kind"] = json!("later");
+    third["text"] = json!("hand made");
+    third["session"] = json!("");
+    v["items"][0]["session"] = json!(format!("cli_{sid}"));
+    v["items"].as_array_mut().unwrap().push(third);
+    write_items(&f, &v.to_string());
+    let i = wait_info(&mut c, "the hand edit", |i| lane_cards(i, "Open items") == ["i2", "i9"]);
+    // an item linked to a worker of this window opens that worker fullscreen
+    let (x, y) = card_rect(&i, "i2");
+    click(&mut o, x, y);
+    let j = wait_info(&mut c, "the linked worker fullscreen", |i| i["zoom"] == json!(true));
+    assert_eq!(j["focus"], json!(2), "{j}");
+    o.send(PREFIX);
+    o.send(b"z");
+    wait_info(&mut c, "back to the board", |i| i["zoom"] == json!(false));
+    // an unlinked one opens a read-only box with its text; any key closes it, and nothing was written
+    let before = std::fs::read_to_string(&f).unwrap();
+    let (x, y) = card_rect(&i, "i9");
+    click(&mut o, x, y);
+    wait_info(&mut c, "the item box", |i| i["mode"] == json!("item"));
+    let t = o.wait_for("hand made");
+    assert!(t.contains("i9"), "{t}");
+    o.send(b"n");
+    wait_info(&mut c, "the box is closed", |i| i["mode"] == json!("normal"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), before, "the board never writes the notes");
+    // garbage in the file: an empty lane with a note, the window lives; a good file brings the cards back
+    write_items(&f, "{{ half a file");
+    let j = wait_info(&mut c, "unreadable", |i| i["items_unreadable"] == json!(true));
+    assert!(lane_cards(&j, "Open items").is_empty(), "{j}");
+    o.wait_for("items unread"); // the lane is 13 cells wide: "items unread…"
+    write_items(&f, &before);
+    wait_info(&mut c, "readable again", |i| i["items_unreadable"] == json!(false) && lane_cards(i, "Open items") == ["i2", "i9"]);
+    assert!(o.exited(0).is_none());
+}
+
+#[test]
+fn ui_dashboard_keyboard_only() {
+    // Pass: with no mouse at all, arrows, Home / End, Tab, Shift-Tab, Enter and Esc reach and open every one of 12 workers and an item,
+    // and not one byte of it is typed into a worker.
+    let mut o = restorable("dashkeys", 120, 40, &[("MASTER_AGENT_PROFILE", "no-mouse")]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "dash keys"}));
+    let all = names("k", 12);
+    let pane = spawn_workers(&mut c, &all);
+    tool_call(&mut c, "items", json!({"action": "add", "text": "ask: pick me", "due": "2099-01-01"}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let i = wait_info(&mut c, "12 idle workers and an item", |i| lane_cards(i, "Idle").len() == 12 && lane_cards(i, "Open items") == ["i1"]);
+    assert_eq!(i["chip"]["w"], json!(8), "{i}");
+    let cur = |w: &str, id: Value| json!({"kind": w, "id": id});
+    // the master has the keys; prefix Tab hands them to the board, on its first card (the item)
+    o.send(PREFIX);
+    o.send(b"\t");
+    wait_info(&mut c, "the item", |i| i["cursor"] == cur("item", json!("i1")) && i["board_focus"] == json!(true));
+    // Right: the next lane that has cards; Down / Up inside it; End / Home; Left back
+    o.send(b"\x1b[C");
+    wait_info(&mut c, "Right to Idle", |i| i["cursor"] == cur("worker", json!(pane[0])));
+    o.send(b"\x1b[B");
+    wait_info(&mut c, "Down", |i| i["cursor"] == cur("worker", json!(pane[1])));
+    o.send(b"\x1b[F");
+    wait_info(&mut c, "End", |i| i["cursor"] == cur("worker", json!(pane[11])));
+    o.send(b"\x1b[A");
+    wait_info(&mut c, "Up", |i| i["cursor"] == cur("worker", json!(pane[10])));
+    o.send(b"\x1b[H");
+    wait_info(&mut c, "Home", |i| i["cursor"] == cur("worker", json!(pane[0])));
+    o.send(b"\x1b[D");
+    wait_info(&mut c, "Left to the items", |i| i["cursor"] == cur("item", json!("i1")));
+    // Tab visits every card in reading order, Enter opens a worker fullscreen and prefix z comes back; Shift-Tab walks back
+    for (n, p) in pane.iter().enumerate() {
+        o.send(b"\t");
+        wait_info(&mut c, &format!("Tab to worker {n}"), |i| i["cursor"] == cur("worker", json!(p)));
+        o.send(b"\r");
+        let i = wait_info(&mut c, &format!("Enter opens worker {n}"), |i| i["zoom"] == json!(true));
+        assert_eq!(i["focus"], json!(p), "{i}");
+        o.send(PREFIX);
+        o.send(b"z");
+        // (the worker repaints after the resize and may show as Working for a moment: the next Tab walks the settled board)
+        let i = wait_info(&mut c, "back", |i| i["zoom"] == json!(false) && lane_cards(i, "Idle").len() == 12);
+        assert_eq!((i["cursor"].clone(), i["board_focus"].clone()), (cur("worker", json!(p)), json!(true)), "{i}");
+    }
+    for p in pane.iter().rev().skip(1) {
+        o.send(b"\x1b[Z");
+        wait_info(&mut c, "Shift-Tab walks back", |i| i["cursor"] == cur("worker", json!(p)));
+    }
+    // the item (unlinked) opens its box with Enter; a key closes it
+    o.send(b"\x1b[Z");
+    wait_info(&mut c, "the item again", |i| i["cursor"] == cur("item", json!("i1")));
+    o.send(b" ");
+    wait_info(&mut c, "the item box", |i| i["mode"] == json!("item"));
+    o.send(b"x");
+    wait_info(&mut c, "closed", |i| i["mode"] == json!("normal"));
+    // plain letters mean nothing on the board; Esc gives the keyboard back to the master, Tab past the last card too
+    o.send(b"hello");
+    o.send(b"\x1b");
+    wait_info(&mut c, "Esc: the master", |i| i["board_focus"] == json!(false) && i["focus"] == json!(1));
+    std::thread::sleep(Duration::from_millis(300));
+    for n in &all {
+        assert!(raw_of(&o, n).is_empty(), "{n} was typed into: {:?}", String::from_utf8_lossy(&raw_of(&o, n)));
+    }
+}
+
+#[test]
+fn ui_dashboard_overflow_scrolls_inside_the_lane() {
+    let mut o = Outer::launch("dashflow", 80, 24, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("v", 60);
+    let pane = spawn_workers(&mut c, &all);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    // 80 columns: the board is its own tab, one prefix Tab away
+    o.wait("tab bar", |t| t.lines().next().unwrap_or("").contains("▦ board"));
+    o.send(PREFIX);
+    o.send(b"\t");
+    wait_info(&mut c, "60 idle workers on the board", |i| i["board_focus"] == json!(true) && lane_count(i, 3) == Some(60));
+    o.send(b"\x1b");
+    wait_info(&mut c, "Esc", |i| i["board_focus"] == json!(false));
+    for (cols, rows) in [(80, 24), (120, 40)] {
+        o.resize(cols, rows);
+        // the board is on screen, with the keyboard
+        o.send(PREFIX);
+        o.send(b"\t");
+        let i = wait_info(&mut c, "board", |i| i["board_focus"] == json!(true) && i["cols"] == json!(cols));
+        let idle = i["lanes"][3].clone();
+        assert!(idle["cards"].as_array().unwrap().len() < 60 && idle["below"].as_u64().unwrap() > 0, "{cols}x{rows}: the lane scrolls: {idle}");
+        let t = o.settle();
+        assert!(!t.to_lowercase().contains("page"), "no page indicator: {t}");
+        assert!(t.contains(&format!("▼ {}", idle["below"])), "the hidden count is drawn on the border: {t}");
+        // every name is reached by the keys, and the cursor never leaves the screen
+        o.send(b"\x1b[H");
+        wait_info(&mut c, "Home", |i| i["cursor"]["id"] == json!(pane[0]));
+        let mut seen = vec![];
+        for _ in 1..60 {
+            o.send(b"\x1b[B");
+        }
+        for n in 0..60usize {
+            let i = info(&mut c);
+            let _ = n;
+            let l = &i["lanes"][3];
+            let (above, placed, below) = (l["above"].as_u64().unwrap() as usize, l["cards"].as_array().unwrap().len(), l["below"].as_u64().unwrap() as usize);
+            assert_eq!(above + placed + below, 60, "the hidden counts are exact: {l}");
+            seen.extend(lane_cards(&i, "Idle"));
+            break;
+        }
+        let end = wait_info(&mut c, "End of the lane by Down x59", |i| i["cursor"]["id"] == json!(pane[59]));
+        let l = &end["lanes"][3];
+        assert!(lane_cards(&end, "Idle").contains(&"v60".to_string()) && l["above"].as_u64().unwrap() > 0 && l["below"] == json!(0), "{l}");
+        assert!(!seen.is_empty());
+        // the wheel over the lane scrolls that lane by 3 rows
+        let r = &end["lanes"][3]["rect"];
+        let (x, y) = (r["x"].as_u64().unwrap() as u16 + 3, r["y"].as_u64().unwrap() as u16 + 3);
+        let before = end["lanes"][3]["scroll"].as_u64().unwrap();
+        o.send(&mouse(64, x, y, true));
+        let j = wait_info(&mut c, "the wheel scrolled the lane up", |i| i["lanes"][3]["scroll"].as_u64().unwrap() < before);
+        assert_eq!(j["lanes"][2]["scroll"], json!(0), "only the lane under the wheel moved");
+        // and every one of the 60 names is reachable: walk up and look at the cursor's card on screen
+        for k in (0..59).rev() {
+            o.send(b"\x1b[A");
+            let i = wait_info(&mut c, "Up", |i| i["cursor"]["id"] == json!(pane[k]));
+            let l = &i["lanes"][3];
+            let placed = lane_cards(&i, "Idle");
+            assert!(placed.contains(&all[k]), "{cols}x{rows}: the cursor's card {} is on screen: {l}", all[k]);
+        }
+        o.send(b"\x1b");
+        wait_info(&mut c, "Esc", |i| i["board_focus"] == json!(false));
+    }
+}
+
+#[test]
+fn ui_dashboard_done_shows_the_last_10() {
+    let o = Outer::launch("dashdone", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let all = names("d", 15);
+    let pane = spawn_workers(&mut c, &all);
+    let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "16 idle", |i| lane_count(i, 3) == Some(16));
+    // end them one after another (the end times differ by far more than the clock's tick)
+    let end_one = |c: &mut Ctl, p: u64, name: &str| {
+        assert_eq!(c.call(json!({"op": "send", "pane": p, "text": "/exit"}))["ok"], true);
+        wait_info(c, &format!("{name} ended"), |i| lane_cards(i, "Done").iter().chain(lane_cards(i, "Needs you").iter()).any(|n| n == name));
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    for (n, p) in pane.iter().enumerate().take(14) {
+        end_one(&mut c, *p, &all[n]);
+    }
+    end_one(&mut c, bad, "bad");
+    let i = info(&mut c);
+    let want: Vec<String> = (4..14).rev().map(|n| all[n].clone()).collect();
+    assert_eq!(lane_cards(&i, "Done"), want, "the 10 that ended last, newest first: {i}");
+    assert_eq!((i["done_hidden"].clone(), lane_counts(&i)[4].1), (json!(4), 10), "the header counts what is shown: {i}");
+    assert_eq!(lane_cards(&i, "Needs you"), ["bad"], "a crash stays in Needs you: {i}");
+    let t = o.settle();
+    for n in &all[..4] {
+        assert!(!t.contains(&format!("✓ {n}")), "{n} is off the board: {t}");
+    }
+    assert!(t.contains("✓ d14") && t.contains("✓ d05"), "{t}");
+    // the four are still panes of the window (the grid shows every pane, prefix 2-9 and the status bar reach them)
+    let list = c.call(json!({"op": "list"})).to_string();
+    for n in &all[..4] {
+        assert!(list.contains(n.as_str()), "{n} is still a pane: {list}");
+    }
+    c.call(json!({"op": "layout", "action": "arrange_grid"}));
+    wait_info(&mut c, "grid", |i| i["arrange"] == json!("grid"));
+    let t = o.settle();
+    assert!(t.contains("d01"), "the grid shows the oldest ended worker: {t}");
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    // the 15th pushes the oldest one out
+    end_one(&mut c, pane[14], "d15");
+    let i = wait_info(&mut c, "d15 in, d05 out", |i| lane_cards(i, "Done").first() == Some(&"d15".to_string()));
+    assert_eq!((lane_cards(&i, "Done").len(), lane_cards(&i, "Done").contains(&"d05".to_string()), i["done_hidden"].clone()), (10, false, json!(5)), "{i}");
+}
+
+#[test]
+fn ui_dashboard_narrow_tab_and_master() {
+    let mut o = Outer::launch("dashnarrow", 90, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    c.worker("bob", "trust", &[]);
+    o.wait("workers up", |t| t.contains("○ ana") || t.contains("! bob") || t.contains("ana"));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let head = |o: &Outer| o.text().lines().next().unwrap_or("").to_string();
+    // the master is the tab in front: its pane, the tab bar names both tabs
+    o.wait("tab bar", |t| t.lines().next().unwrap_or("").contains("master") && t.lines().next().unwrap_or("").contains("▦ board"));
+    assert!(o.text().contains("Claude Code"), "the master is shown: {}", o.text());
+    assert!(!o.text().contains("Working"), "and not the board");
+    assert!(o.text().lines().last().unwrap().trim_end().ends_with("[ dash ]"), "the chip is the way back to the grid: {}", o.text());
+    // prefix Tab: the board takes the window; prefix 1: the master again
+    o.send(PREFIX);
+    o.send(b"\t");
+    o.wait("the board", |t| t.contains("Working") && t.contains("Needs you") && !t.contains("Claude Code"));
+    assert!(head(&o).contains("board"), "{}", head(&o));
+    o.send(PREFIX);
+    o.send(b"1");
+    o.wait("the master", |t| t.contains("Claude Code") && !t.contains("Working"));
+    o.send(PREFIX);
+    o.send(b"\t");
+    o.wait("the board again", |t| t.contains("Working"));
+    // a click on the tabs does the same
+    let tabs = head(&o);
+    let at = |w: &str| tabs.chars().take_while(|_| true).collect::<Vec<_>>().windows(w.chars().count()).position(|s| s.iter().collect::<String>() == w).unwrap() as u64;
+    click(&mut o, at("master") + 1, 0);
+    o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("Working"));
+    click(&mut o, at("▦ board") + 3, 0);
+    o.wait("the board by click", |t| t.contains("Working"));
+}
+
+#[test]
+fn ui_dashboard_draws_and_takes_keys_in_every_terminal() {
+    // Pass: the same board, Enter, the arrows and Shift-Tab (a legacy CSI Z, never kitty) work whether the terminal answers the probes or not
+    for (tag, kind) in [("dt-silent", Term::Silent), ("dt-legacy", Term::Legacy), ("dt-kitty", Term::Kitty)] {
+        let mut o = Outer::launch_term(tag, 120, 30, &[], true, kind);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        let pane = spawn_workers(&mut c, &names("t", 3));
+        c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+        wait_info(&mut c, "3 idle", |i| lane_count(i, 3) == Some(3));
+        o.wait("the board", |t| t.contains("● Idle") && t.contains("○ t01"));
+        o.send(PREFIX);
+        o.send(b"\t");
+        wait_info(&mut c, tag, |i| i["cursor"] == json!({"kind": "worker", "id": pane[0]}));
+        o.send(b"\x1b[B");
+        wait_info(&mut c, tag, |i| i["cursor"]["id"] == json!(pane[1]));
+        o.send(b"\x1b[Z");
+        wait_info(&mut c, tag, |i| i["cursor"]["id"] == json!(pane[0]));
+        o.send(b"\x1b[C");
+        o.send(b"\x1b[D");
+        o.send(b"\r");
+        let i = wait_info(&mut c, tag, |i| i["zoom"] == json!(true));
+        assert_eq!(i["focus"], json!(pane[0]), "{tag}: {i}");
+        o.send(PREFIX);
+        o.send(b"z");
+        wait_info(&mut c, tag, |i| i["zoom"] == json!(false));
+    }
+}
+
+#[test]
+fn ui_dashboard_snapshots_80x24_120x40_200x50() {
+    // The same scene at three sizes: 1 master, a busy worker, an idle one, a trust dialog, a crash, one that ended well, and three open items
+    // (one overdue). Ages are masked (they count up), the folder of the window is a placeholder.
+    let mut o = restorable("dashsnap", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "dash snap"}));
+    let busy = c.worker("api", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
+    c.worker("dlg", "trust", &[]);
+    let fin = c.worker("fin", "idle", &[]);
+    let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    c.worker("ana", "idle", &[]);
+    o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ ana") && t.contains("○ fin") && t.contains("○ bad"));
+    for (p, text) in [(busy, "work"), (fin, "/exit"), (bad, "/exit")] {
+        assert_eq!(c.call(json!({"op": "send", "pane": p, "text": text}))["ok"], true);
+    }
+    tool_call(&mut c, "items", json!({"action": "add", "text": "ask: ship 0.3 notes", "due": "2099-01-01"}));
+    tool_call(&mut c, "items", json!({"action": "add", "text": "wait: CI fix on main", "due": "2099-12-19"}));
+    tool_call(&mut c, "items", json!({"action": "add", "text": "ask: reply to North", "due": "2020-01-01"}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the scene", |i| {
+        lane_counts(i) == [("Open items", 3), ("Working", 1), ("Needs you", 2), ("Idle", 1), ("Done", 1)].map(|(n, c)| (n.to_string(), c))
+    });
+    // the master has answered the window's events and the worker is at work: the scene is still
+    o.wait("the scene is still", |t| t.contains("○ master  idle") && t.contains("● api") && t.contains("answered"));
+    for (cols, rows) in [(120, 40), (80, 24), (200, 50)] {
+        o.resize(cols, rows);
+        wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
+        if cols < 120 {
+            // the board is its own tab here: one prefix Tab brings it to the window
+            o.send(PREFIX);
+            o.send(b"\t");
+            o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+        }
+        o.settle();
+        insta::assert_snapshot!(format!("dashboard_{cols}x{rows}"), snap_dash(&o));
+        if cols < 120 {
+            o.send(PREFIX);
+            o.send(b"1");
+            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
+        }
+    }
+}
 
 #[test]
 fn ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it() {
@@ -3770,7 +4297,7 @@ fn ui_dots_in_headers_and_cards_are_never_blocks_selected_or_not() {
     c.worker("cy", "idle", &[("FAKE_WORK_S", "120")]);
     c.worker("ana", "idle", &[]);
     o.wait("workers up", |t| t.contains("○ cy") && t.contains("○ ana"));
-    c.call(json!({"op": "layout", "action": "arrange_rail"}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
     let p = c.call(json!({"op": "send", "pane": 2, "text": "work"}));
     assert_eq!(p["ok"], true, "{p}");
     o.wait("cy busy", |t| t.contains("● cy"));
@@ -3823,7 +4350,7 @@ fn mode_of(c: &mut Ctl) -> String {
 
 #[test]
 fn ui_status_bar_tabs_focus_their_pane_on_click_in_every_layout_and_width() {
-    // Pass: in the grid, the rail, fullscreen, and at 90 and 60 columns, the tab of the master and of each worker is exactly the cells it is drawn in
+    // Pass: in the grid, the dashboard, fullscreen, and at 90 and 60 columns, the tab of the master and of each worker is exactly the cells it is drawn in
     // (mark, dot, name, mark), a click on its first, dot or last cell focuses that pane, and the cell after the last tab does nothing.
     let mut o = Outer::launch("bar_tabs", 160, 40, &[]);
     o.wait_for("○ master");
@@ -3834,10 +4361,10 @@ fn ui_status_bar_tabs_focus_their_pane_on_click_in_every_layout_and_width() {
     let master = info(&mut c)["focus"].as_u64().unwrap();
     let mut order: Vec<(u64, &str)> = vec![(master, "master")];
     order.extend(workers.iter().copied().zip(names));
-    for (what, cols, rows) in [("grid", 160, 40), ("rail", 160, 40), ("zoom", 160, 40), ("narrow 90", 90, 30), ("narrow 60", 60, 24)] {
+    for (what, cols, rows) in [("grid", 160, 40), ("dashboard", 160, 40), ("zoom", 160, 40), ("narrow 90", 90, 30), ("narrow 60", 60, 24)] {
         o.resize(cols, rows);
         // (a layout command is applied by the window a moment after the call returns: wait for what it changes, never click before)
-        let arrange = if what == "rail" { "rail" } else { "grid" };
+        let arrange = if what == "dashboard" { "dashboard" } else { "grid" };
         c.call(json!({"op": "layout", "action": format!("arrange_{arrange}")}));
         wait_info(&mut c, "arranged", |i| i["arrange"] == json!(arrange));
         let zoom = |c: &mut Ctl, on: bool| {
@@ -3963,7 +4490,7 @@ fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
     let (_, x, y, w) = by(&items, "layout").unwrap();
     cells_are(&o, x, y, w, "[ grid ]");
     click(&mut o, x + 1, y);
-    wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+    wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard"));
     // fullscreen: "z back" replaces quit and restart and leaves the fullscreen
     c.call(json!({"op": "layout", "action": "zoom", "pane": ana}));
     let items = loop {
@@ -3986,7 +4513,7 @@ fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
     }
     std::thread::sleep(Duration::from_millis(200));
     let i = info(&mut c);
-    assert_eq!((i["mode"].as_str().unwrap(), i["zoom"].clone(), i["arrange"].as_str().unwrap()), ("normal", json!(false), "rail"), "the prefix hint and the gaps do nothing");
+    assert_eq!((i["mode"].as_str().unwrap(), i["zoom"].clone(), i["arrange"].as_str().unwrap()), ("normal", json!(false), "dashboard"), "the prefix hint and the gaps do nothing");
     // a narrow bar keeps "? help" only
     o.resize(60, 24);
     let items = loop {
@@ -3996,7 +4523,8 @@ fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert!(by(&items, "restart").is_none() && by(&items, "layout").is_none(), "{items:?}");
+    // (the dashboard fills a narrow window, so its chip stays: it is the way back to the grid)
+    assert!(by(&items, "restart").is_none() && by(&items, "layout").is_some(), "{items:?}");
     let (_, x, y, w) = by(&items, "help").unwrap();
     cells_are(&o, x, y, w, "? help");
     click(&mut o, x, y);
@@ -4013,7 +4541,10 @@ fn ui_status_bar_has_no_tab_hit_areas_while_a_banner_covers_the_tabs() {
     let tabs = bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect::<Vec<_>>();
     assert_eq!(tabs.len(), 2);
     o.send(PREFIX);
-    o.send(b"l"); // narrow: "layout: rail (applies at 100+ columns)" takes the bar's left part for 4 s
+    o.send(b"l"); // the dashboard fills a narrow window: no banner, the chip is there
+    o.wait("the dashboard", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ dash ]"));
+    o.send(PREFIX);
+    o.send(b"l"); // back to the grid: narrow, "layout: grid (applies at 100+ columns)" takes the bar's left part for 4 s
     o.wait("the banner", |t| t.lines().last().unwrap_or("").contains("layout: "));
     let items = bar_items(&mut c);
     assert!(items.iter().all(|i| !i.0.starts_with("focus:")), "tabs are not drawn, so they are not clickable: {items:?}");
@@ -4119,8 +4650,8 @@ fn ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_sel
         let ana = c.worker("ana", "idle", &[]);
         let dlg = c.worker("dlg", "trust", &[]);
         o.wait("workers up", |t| t.contains("○ ana") && t.contains("! dlg"));
-        c.call(json!({"op": "layout", "action": "arrange_rail"}));
-        wait_info(&mut c, "rail", |i| i["arrange"] == json!("rail"));
+        c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+        wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard"));
         let mut seen = std::collections::BTreeSet::new();
         let mut check = |what: &str, inverse: bool, fg: vt100::Color, bg: vt100::Color, seen: &mut std::collections::BTreeSet<String>| {
             for (theme, (tfg, tbg)) in [("black on white", ((0, 0, 0), (255, 255, 255))), ("white on black", ((255, 255, 255), (0, 0, 0)))] {

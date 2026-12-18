@@ -1,6 +1,6 @@
-//! Dashboard data (pure: no App, no Manager, no PTY): which column a worker is in, what its card says, and which
-//! cards a column shows. The mapping is the table of PLAN-tui-dashboard.md section 3; the layout and the drawing are
-//! `dashboard.rs`.
+//! Dashboard data (pure: no App, no Manager, no PTY): which column a worker is in, what its card says, which cards a column
+//! shows, and how the open items are ordered, dated and linked to a worker. The layout and the drawing are `dashboard.rs`.
+use ma_proto::OpenItem;
 use ratatui::style::Color;
 
 /// The Done column shows the most recently ended workers only: older ones are not shown (no scroll, no aging timer).
@@ -192,6 +192,90 @@ pub fn lanes(workers: &[Worker]) -> Placed {
     p
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Open items
+
+/// The local date and time the due dates are compared with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Now {
+    /// `YYYY-MM-DD`
+    pub date: String,
+    /// `HH:MM`
+    pub time: String,
+}
+
+impl Now {
+    pub fn local() -> Now {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&t, &mut tm) };
+        Now { date: format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday), time: format!("{:02}:{:02}", tm.tm_hour, tm.tm_min) }
+    }
+}
+
+/// What a card shows for a due date, and whether it is over. `17:00` when it is due today at a time, `today` for a date alone,
+/// `12-19` for another day, nothing when there is none. A date alone is due from its start (as `items` itself counts it).
+pub fn due_text(due: &str, now: &Now) -> (String, bool) {
+    let due = due.trim();
+    let (date, time) = match due.split_once(' ') {
+        Some((d, t)) => (d, Some(t)),
+        None => (due, None),
+    };
+    if date.len() != 10 {
+        return (String::new(), false);
+    }
+    let over = match time {
+        Some(t) => (date, t) <= (now.date.as_str(), now.time.as_str()),
+        None => date <= now.date.as_str(),
+    };
+    let text = match (date == now.date, time) {
+        (true, Some(t)) => t.to_string(),
+        (true, None) => "today".to_string(),
+        _ => date[5..].to_string(),
+    };
+    (text, over)
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "ask" => 0,
+        "wait" => 1,
+        _ => 2,
+    }
+}
+
+fn id_number(id: &str) -> u64 {
+    id.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(u64::MAX)
+}
+
+/// The items in the order of the lane: past due first, then `ask`, `wait`, `later`, then the oldest first.
+pub fn sort_items(items: &[OpenItem], now: &Now) -> Vec<OpenItem> {
+    let mut v: Vec<(bool, OpenItem)> = items.iter().map(|i| (due_text(&i.due, now).1, i.clone())).collect();
+    v.sort_by(|(oa, a), (ob, b)| {
+        (!oa, kind_rank(&a.kind), &a.since, id_number(&a.id)).cmp(&(!ob, kind_rank(&b.kind), &b.since, id_number(&b.id)))
+    });
+    v.into_iter().map(|(_, i)| i).collect()
+}
+
+/// A worker pane as an item looks for it: pane id, pane name, the claude session id of the pane ("" when none).
+pub struct PaneRef<'a> {
+    pub id: u32,
+    pub name: &'a str,
+    pub session_id: &'a str,
+}
+
+/// The pane an item belongs to: its worker's name (from the focus record) names a pane, else the item's `session` is `cli_<sid>` of a
+/// pane's session. None: retired, in another window, or no worker at all.
+pub fn link_worker(item: &OpenItem, panes: &[PaneRef]) -> Option<u32> {
+    if !item.worker.is_empty() {
+        if let Some(p) = panes.iter().find(|p| p.name == item.worker) {
+            return Some(p.id);
+        }
+    }
+    let sid = item.session.strip_prefix("cli_").filter(|s| !s.is_empty())?;
+    panes.iter().find(|p| p.session_id == sid).map(|p| p.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,7 +290,7 @@ mod tests {
         Worker { id, dead: true, exit_status: Some(0), ended_ms: Some(ago_ms), quiet_ms: ago_ms + 5, ..Worker::default() }
     }
 
-    /// The table of PLAN-tui-dashboard.md section 3, written out row by row (not derived from `column_of`).
+    /// The table of docs/dashboard/README.md, written out row by row (not derived from `column_of`).
     fn expected(dead: bool, stopped: bool, status: Option<i64>, ui: &str) -> Lane {
         match (dead, stopped, status, ui) {
             (true, true, _, _) => Lane::Done,
@@ -362,5 +446,62 @@ mod tests {
         assert_eq!(Lane::ALL.map(Lane::name), ["Open items", "Working", "Needs you", "Idle", "Done"]);
         assert_eq!(Lane::ALL.map(Lane::short), ["Items", "Working", "Needs", "Idle", "Done"]);
         assert_eq!(lanes(&[]), Placed::default());
+    }
+
+    fn item(id: &str, kind: &str, since: &str, due: &str) -> OpenItem {
+        OpenItem { id: id.into(), kind: kind.into(), text: format!("text of {id}"), since: since.into(), due: due.into(), ..OpenItem::default() }
+    }
+
+    fn now() -> Now {
+        Now { date: "2026-12-18".into(), time: "15:30".into() }
+    }
+
+    #[test]
+    fn item_sort_and_due() {
+        // 17:00 today and a date alone today, another day, none, and one already over
+        assert_eq!(due_text("2026-12-18 17:00", &now()), ("17:00".to_string(), false));
+        assert_eq!(due_text("2026-12-18 15:30", &now()), ("15:30".to_string(), true), "the minute itself is due");
+        assert_eq!(due_text("2026-12-18 09:00", &now()), ("09:00".to_string(), true));
+        assert_eq!(due_text("2026-12-18", &now()), ("today".to_string(), true), "a date alone is due from its start");
+        assert_eq!(due_text("2026-12-19", &now()), ("12-19".to_string(), false));
+        assert_eq!(due_text("2026-12-19 08:00", &now()), ("12-19".to_string(), false));
+        assert_eq!(due_text("2026-12-17", &now()), ("12-17".to_string(), true));
+        for none in ["", " ", "soon", "12-19"] {
+            assert_eq!(due_text(none, &now()), (String::new(), false), "{none:?}");
+        }
+        let items = vec![
+            item("i1", "later", "2026-12-10T09:00:00+07:00", ""),
+            item("i2", "wait", "2026-12-11T09:00:00+07:00", ""),
+            item("i3", "ask", "2026-12-12T09:00:00+07:00", ""),
+            item("i10", "ask", "2026-12-12T09:00:00+07:00", ""),
+            item("i4", "ask", "2026-12-09T09:00:00+07:00", ""),
+            item("i5", "later", "2026-12-15T09:00:00+07:00", "2026-12-17"),
+            item("i6", "wait", "2026-12-14T09:00:00+07:00", "2026-12-18 10:00"),
+            item("i7", "ask", "2026-12-08T09:00:00+07:00", "2026-12-19"),
+        ];
+        let ids = |v: Vec<OpenItem>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(sort_items(&items, &now())),
+            ["i6", "i5", "i7", "i4", "i3", "i10", "i2", "i1"],
+            "past due first (oldest first inside), then ask, wait, later, oldest first, equal times by id number"
+        );
+    }
+
+    fn pane<'a>(id: u32, name: &'a str, sid: &'a str) -> PaneRef<'a> {
+        PaneRef { id, name, session_id: sid }
+    }
+
+    #[test]
+    fn item_link_resolution() {
+        let panes = [pane(2, "ana", "sid-a"), pane(3, "bob", "sid-b"), pane(4, "cyd", "")];
+        let it = |worker: &str, session: &str| OpenItem { id: "i1".into(), worker: worker.into(), session: session.into(), ..OpenItem::default() };
+        assert_eq!(link_worker(&it("bob", "cli_sid-a"), &panes), Some(3), "the worker's name wins");
+        assert_eq!(link_worker(&it("", "cli_sid-a"), &panes), Some(2), "no name: cli_<sid> of a pane's session");
+        assert_eq!(link_worker(&it("gone", "cli_sid-b"), &panes), Some(3), "a name no pane has falls back to the session");
+        assert_eq!(link_worker(&it("gone", "cli_zzz"), &panes), None, "retired: unlinked");
+        assert_eq!(link_worker(&it("", ""), &panes), None, "no session: unlinked");
+        assert_eq!(link_worker(&it("", "cli_"), &panes), None);
+        assert_eq!(link_worker(&it("", "sid-a"), &panes), None, "a session without the cli_ prefix is not a worker id");
+        assert_eq!(link_worker(&it("", "cli_"), &[pane(5, "x", "")]), None, "an empty session id never matches a pane without one");
     }
 }

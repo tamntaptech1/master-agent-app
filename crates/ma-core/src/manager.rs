@@ -58,7 +58,7 @@ pub struct Manager {
     pub restart: AtomicBool,
     /// A restart waits for the busy panes (restart box, `w`): tools and events start no new turn until it happens or is cancelled.
     pub draining: AtomicBool,
-    /// The window's own layout (names, not pane ids), left here by the UI when it ends for a restart: focus, zoom, column, divider, rail.
+    /// The window's own layout (names, not pane ids), left here by the UI when it ends for a restart: focus, zoom, column, divider, last worker.
     pub ui_state: Mutex<Option<Value>>,
     /// The updater's last status (the `update` event's fields), None before the first one.
     update: Mutex<Option<Value>>,
