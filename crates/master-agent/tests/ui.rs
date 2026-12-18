@@ -615,6 +615,65 @@ fn ui_in_a_pane_that_reads_the_mouse_only_a_shift_click_opens_a_link() {
     assert!(o.exited(0).is_none());
 }
 
+/// The OSC 8 links in a stream written to the outer terminal: (id, target, text), a link's neighbouring cells (each is written as its own
+/// open + glyph + close) joined into one. Panics on a sequence that is not an OSC 8 ended by ST (ESC \\): that is the "nothing else injected" check.
+fn osc8_links(raw: &[u8]) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let (mut i, mut open, mut joined) = (0, None::<(String, String)>, false);
+    while i < raw.len() {
+        if raw[i..].starts_with(b"\x1b]8;") {
+            let end = raw[i..].windows(2).position(|w| w == b"\x1b\\").expect("an OSC 8 without its ST terminator") + i;
+            let body = String::from_utf8_lossy(&raw[i + 4..end]).to_string();
+            assert!(!body.contains('\x07') && !body.contains('\x1b'), "a control character inside an OSC 8: {body:?}");
+            let (params, uri) = body.split_once(';').expect("OSC 8 params;uri");
+            open = (!uri.is_empty()).then(|| (params.strip_prefix("id=").expect("an id").to_string(), uri.to_string()));
+            joined = open.is_some() && joined_with_previous(&out, &open, raw, i);
+            if let (Some((id, uri)), false) = (&open, joined) {
+                out.push((id.clone(), uri.clone(), String::new()));
+            }
+            i = end + 2;
+        } else if raw[i] == 0x1b {
+            i += 1;
+        } else {
+            if let Some(last) = out.last_mut().filter(|_| open.is_some()) {
+                let n = String::from_utf8_lossy(&raw[i..]).chars().next().map_or(1, char::len_utf8);
+                last.2.push_str(&String::from_utf8_lossy(&raw[i..i + n]));
+                i += n - 1;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// an open sequence at `at` continues the link before it when that one was closed right before it and has the same id and target
+fn joined_with_previous(out: &[(String, String, String)], open: &Option<(String, String)>, raw: &[u8], at: usize) -> bool {
+    let close = b"\x1b]8;;\x1b\\";
+    raw[..at].ends_with(close) && out.last().is_some_and(|l| open.as_ref().is_some_and(|(id, uri)| l.0 == *id && l.1 == *uri))
+}
+
+/// Pass: the links a pane shows reach the OUTER terminal as OSC 8 (so its own Cmd/Option-click works as in a bare terminal): the target before
+/// the text and the close after it, the two rows of a link claude wraps share one id, a plain URL (no OSC 8 from the child) gets none, and
+/// everything is well formed (ST-terminated, no stray control character).
+#[test]
+fn ui_the_links_of_a_pane_reach_the_outer_terminal_as_osc8() {
+    let (_bin, path) = fake_browser("osc8");
+    let mut o = Outer::launch("osc8", 160, 40, &[("FAKE_LINKS", "1"), ("PATH", &path)]);
+    o.wait_for("the docs");
+    o.settle();
+    let raw = o.raw.lock().unwrap().clone();
+    let links = osc8_links(&raw);
+    let docs: Vec<_> = links.iter().filter(|l| l.1 == "https://example.com/docs").collect();
+    assert!(docs.iter().any(|l| l.2 == "the docs"), "the docs link, whole: {links:?}");
+    let long: Vec<_> = links.iter().filter(|l| l.1 == "https://example.com/long/hard/wrapped/url").collect();
+    assert!(long.iter().any(|l| l.2 == "https://example.com/long/hard/") && long.iter().any(|l| l.2 == "wrapped/url"), "both rows: {links:?}");
+    assert_eq!(long.iter().map(|l| &l.0).collect::<std::collections::HashSet<_>>().len(), 1, "one id for the link wrapped over two rows: {long:?}");
+    assert_ne!(docs[0].0, long[0].0, "another link, another id");
+    assert!(links.iter().all(|l| !l.1.contains("plain")), "a plain URL is not an OSC 8 link: {links:?}");
+    // the text on the outer screen is what it was without links
+    assert!(o.text().contains("docs: the docs and more"), "{}", o.text());
+}
+
 /// The line discipline of the outer terminal, as the window's own tty has it right now (read on the master side of the window's pty).
 #[derive(Debug, Clone, Copy)]
 struct Tty {

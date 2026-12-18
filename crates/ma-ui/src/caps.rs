@@ -14,6 +14,8 @@ pub struct Caps {
     pub mouse: bool,
     pub paste: bool,
     pub osc52: bool,
+    /// the links of a pane are passed on to the terminal as OSC 8 (false: Terminal.app, which has none, or the profile says "no-osc8")
+    pub osc8: bool,
     pub ssh: bool,
     /// colour on the state dots (false: NO_COLOR is set)
     pub color: bool,
@@ -46,6 +48,7 @@ pub fn detect(get: &dyn Fn(&str) -> Option<String>) -> Result<Caps, String> {
         mouse: true,
         paste: true,
         osc52: prog != "Apple_Terminal",
+        osc8: prog != "Apple_Terminal",
         color: !get("NO_COLOR").is_some_and(|v| !v.is_empty()),
         motion: !get("MASTER_AGENT_REDUCE_MOTION").is_some_and(|v| !v.is_empty() && v != "0"),
         ssh: get("SSH_CONNECTION").map_or(false, |v| !v.is_empty()),
@@ -62,6 +65,7 @@ pub fn detect(get: &dyn Fn(&str) -> Option<String>) -> Result<Caps, String> {
                 "no-mouse" => c.mouse = false,
                 "no-paste" => c.paste = false,
                 "no-osc52" => c.osc52 = false,
+                "no-osc8" => c.osc8 = false,
                 "reduce-motion" => c.motion = false,
                 _ => {}
             }

@@ -53,6 +53,19 @@ pub enum ScreenEvent {
     Bell,
 }
 
+/// A stretch of one row that is (part of) an OSC 8 link. A link that wraps over rows is one run per row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkRun {
+    pub row: u16,
+    pub col: u16,
+    /// width in columns (a wide glyph counts 2)
+    pub cols: u16,
+    /// the target, control characters removed
+    pub uri: String,
+    /// runs with the same group and target are one link: the `id=` the child gave it, else its text
+    pub group: String,
+}
+
 pub trait Screen: Send {
     fn process(&mut self, bytes: &[u8]);
     fn set_size(&mut self, rows: u16, cols: u16);
@@ -62,6 +75,11 @@ pub trait Screen: Send {
     fn cell(&self, row: u16, col: u16) -> Option<CellView>;
     /// the web link (http or https) under a cell: the target of an OSC 8 link the child printed over that text, else a plain URL in the text
     fn link_at(&self, row: u16, col: u16) -> Option<String>;
+    /// every OSC 8 link of the child that is on the screen now (scrolled back or not), one run per row: what the outer terminal is told so
+    /// that its own link handling works on it. Empty when the child printed none.
+    fn link_runs(&self) -> Vec<LinkRun> {
+        Vec::new()
+    }
     fn cursor(&self) -> (u16, u16);
     fn cursor_hidden(&self) -> bool;
     fn modes(&self) -> Modes;
@@ -93,30 +111,57 @@ pub fn text_with_scrollback(s: &mut dyn Screen, max_lines: usize) -> Vec<String>
 /// How many OSC 8 links a screen remembers (the newest).
 const MAX_LINKS: usize = 64;
 
+/// A link target that is safe to put back into an escape sequence: the control characters (ESC, BEL, the C1 string terminator, ...) are
+/// removed, so a child cannot end the sequence early and inject its own. None when nothing is left or it is longer than `max` bytes.
+pub fn clean_uri(uri: &str, max: usize) -> Option<String> {
+    let u: String = uri.chars().filter(|c| !c.is_control()).collect();
+    (!u.is_empty() && u.len() <= max).then_some(u)
+}
+
+/// The longest target a screen remembers.
+const MAX_URI: usize = 4096;
+
+/// One OSC 8 link the child printed.
+struct Link {
+    /// the text it showed
+    label: String,
+    uri: String,
+    /// the `id=` it was given, else empty
+    id: String,
+    /// where its text started (row, col) on the screen at the time it ended, and how long the scrollback was then
+    at: (u16, u16),
+    sb: usize,
+}
+
+/// the `id` among the `key=value` pairs (separated by ':') of OSC 8's second field
+fn osc8_id(params: &[u8]) -> String {
+    String::from_utf8_lossy(params).split(':').find_map(|kv| kv.strip_prefix("id=")).unwrap_or_default().to_string()
+}
+
 #[derive(Default)]
 struct Cb {
     events: Vec<ScreenEvent>,
     /// The OSC 8 links the child printed, oldest first: (the text it showed, its target). vt100 keeps no link per cell, so a click finds
     /// the link again by the text under it (which also follows the text when the screen scrolls, and forgets it when it is repainted).
-    links: Vec<(String, String)>,
-    /// the OSC 8 link being printed: its target, the cursor where its text starts and the scrollback length then
-    open: Option<(String, (u16, u16), usize)>,
+    links: Vec<Link>,
+    /// the OSC 8 link being printed: its target, its id, the cursor where its text starts and the scrollback length then
+    open: Option<(String, String, (u16, u16), usize)>,
 }
 
 impl Cb {
     /// the link being printed ends here: remember its text
     fn close_link(&mut self, s: &vt100::Screen) {
-        let Some((uri, (r0, c0), sb0)) = self.open.take() else { return };
+        let Some((uri, id, (r0, c0), sb0)) = self.open.take() else { return };
         let (r1, c1) = s.cursor_position();
         // a link that made the screen scroll started that many rows higher
         let r0 = r0.saturating_sub(s.scrollback_len().saturating_sub(sb0).min(u16::MAX as usize) as u16);
         let label: String = s.contents_between(r0, c0, r1, c1).chars().filter(|c| *c != '\n').collect();
         let label = label.trim().to_string();
-        if label.chars().count() < 2 || !is_web(&uri) {
+        if label.chars().count() < 2 {
             return;
         }
-        self.links.retain(|(l, u)| !(*l == label && *u == uri));
-        self.links.push((label, uri));
+        self.links.retain(|l| !(l.label == label && l.uri == uri));
+        self.links.push(Link { label, uri, id, at: (r0, c0), sb: s.scrollback_len() });
         if self.links.len() > MAX_LINKS {
             self.links.remove(0);
         }
@@ -146,8 +191,8 @@ impl vt100::Callbacks for Cb {
         }
         self.close_link(s);
         let uri = String::from_utf8_lossy(&params[2..].join(&b';')).into_owned();
-        if !uri.is_empty() {
-            self.open = Some((uri, s.cursor_position(), s.scrollback_len()));
+        if let Some(uri) = clean_uri(&uri, MAX_URI) {
+            self.open = Some((uri, osc8_id(params[1]), s.cursor_position(), s.scrollback_len()));
         }
     }
 }
@@ -267,10 +312,70 @@ impl Screen for Vt100Screen {
         }
         let (g, l) = at?;
         let cb = self.p.callbacks();
-        if let Some(uri) = cb.links.iter().rev().find(|(label, _)| glued.match_indices(label.as_str()).any(|(i, _)| i <= g && g < i + label.len())).map(|(_, u)| u) {
-            return Some(uri.clone());
+        if let Some(l) = cb.links.iter().rev().filter(|l| is_web(&l.uri)).find(|l| glued.match_indices(l.label.as_str()).any(|(i, _)| i <= g && g < i + l.label.len())) {
+            return Some(l.uri.clone());
         }
         url_at(&lines, l)
+    }
+    fn link_runs(&self) -> Vec<LinkRun> {
+        let cb = self.p.callbacks();
+        if cb.links.is_empty() {
+            return Vec::new();
+        }
+        let s = self.p.screen();
+        let (rows, cols) = self.size();
+        // the screen as text like link_at has it (the blanks at the end of every row cut, the rows glued), and where each cell is in it:
+        // (byte offset, row, col, width in columns)
+        let mut glued = String::new();
+        let mut cells: Vec<(usize, u16, u16, u16)> = Vec::new();
+        for r in 0..rows {
+            let mut row = Vec::new();
+            for c in 0..cols {
+                let Some(cell) = s.cell(r, c) else { continue };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                row.push((c, if cell.has_contents() { cell.contents().to_string() } else { " ".to_string() }, if cell.is_wide() { 2 } else { 1 }));
+            }
+            while row.last().is_some_and(|(_, t, _)| t == " ") {
+                row.pop();
+            }
+            for (c, t, w) in row {
+                cells.push((glued.len(), r, c, w));
+                glued.push_str(&t);
+            }
+        }
+        // vt100 keeps no link per cell: a link is found again by its text. Where its text started (shifted by what has scrolled since, and
+        // by the scrolled-back view) is the cell it belongs to; if the text is no longer there, it is the one place showing it, if only one does
+        // (the same words elsewhere are not the link).
+        let view = s.scrollback() as i64;
+        let now = s.scrollback_len();
+        let mut owner: Vec<Option<usize>> = vec![None; cells.len()];
+        for (li, l) in cb.links.iter().enumerate() {
+            let at = (l.at.0 as i64 - now.saturating_sub(l.sb) as i64 + view, l.at.1);
+            let found: Vec<usize> = glued.match_indices(l.label.as_str()).map(|(i, _)| i).collect();
+            let here = |i: usize| cells.binary_search_by_key(&i, |c| c.0).ok().is_some_and(|k| (cells[k].1 as i64, cells[k].2) == at);
+            let start = found.iter().copied().find(|&i| here(i)).or_else(|| (found.len() == 1).then(|| found[0]));
+            if let Some(i) = start {
+                let (k0, k1) = (cells.partition_point(|c| c.0 < i), cells.partition_point(|c| c.0 < i + l.label.len()));
+                owner[k0..k1].fill(Some(li));
+            }
+        }
+        let mut runs: Vec<LinkRun> = Vec::new();
+        let mut open: Option<(usize, u16)> = None; // (link, the column the previous cell of the run ended at) of the run being built
+        for (k, &(_, r, c, w)) in cells.iter().enumerate() {
+            let Some(li) = owner[k] else {
+                open = None;
+                continue;
+            };
+            let l = &cb.links[li];
+            match (&open, runs.last_mut()) {
+                (Some((o, end)), Some(run)) if *o == li && *end == c && run.row == r => run.cols += w,
+                _ => runs.push(LinkRun { row: r, col: c, cols: w, uri: l.uri.clone(), group: if l.id.is_empty() { l.label.clone() } else { l.id.clone() } }),
+            }
+            open = Some((li, c + w));
+        }
+        runs
     }
     fn cursor(&self) -> (u16, u16) {
         self.p.screen().cursor_position()

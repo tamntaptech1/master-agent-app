@@ -82,6 +82,9 @@ pub fn pane_cells(buf: &mut Buffer, r: Rect, screen: &mut dyn Screen, offset: us
             x += 1;
         }
     }
+    if caps.osc8 {
+        crate::hyperlink::note(buf, r, &screen.link_runs());
+    }
     if offset > 0 {
         screen.set_scrollback(0);
     }

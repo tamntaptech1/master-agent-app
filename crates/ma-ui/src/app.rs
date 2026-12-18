@@ -1172,6 +1172,7 @@ impl App {
             _ => {}
         }
         self.status(buf);
+        crate::hyperlink::finish(buf);
         // the real cursor of the focused pane (the terminal's IME preedit appears there)
         if matches!(self.mode, Mode::Normal) && self.typing_pane() == Some(self.focus) && self.scroll.get(&self.focus).copied().unwrap_or(0) == 0 {
             if let (Some(pr), Ok(p)) = (self.layout.panes.iter().find(|p| p.id == self.focus), self.m.pane(self.focus)) {
