@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 ### Added
 - A worker the master closes keeps a card in the dashboard's Done column. `worker_stop` now needs a `summary` (1-3 sentences: what the worker did and the result; `keep=true`, which only disowns a running pane, needs none): a stop without it is refused and says so, and the pane is left alone. The summary is kept with the worker's name, end time and how it ended in `focus/<id>/done.json` of the notes (so a window restart, a detach and a second window see the same; the newest 10 are kept, one per name), and the card shows its first line. A `job` worker's stop records its report as the summary. A click, Enter or Space on a Done card that has a summary opens an info box like an open item's: the whole summary, when and how it ended, `[ full ]` when a pane of that name still exists (`f`), `[ x ]`, Esc, any key or a click outside to close. Done still shows the 10 that ended last, panes that ended by themselves and stopped workers together. See docs/dashboard.
 
@@ -74,6 +76,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.5.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.0
 [0.4.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.4.0
 [0.3.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.3.0
 [0.2.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.2.0
