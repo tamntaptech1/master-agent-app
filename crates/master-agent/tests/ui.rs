@@ -2914,7 +2914,10 @@ fn ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it() {
     assert!(t.contains("Unsent text in: ana. It is NOT kept: send or clear it first."), "{t}");
     o.send(b"y");
     o.wait_for("restored 2/2");
-    assert!(o.text().contains("unsent text not kept: ana"), "{}", o.text());
+    // ana is named (a master mid-redraw at that instant may be listed too: the draft the test types is ana's)
+    let t = o.text();
+    let kept = t.split("unsent text not kept: ").nth(1).and_then(|r| r.lines().next()).unwrap_or("");
+    assert!(kept.split(',').any(|n| n.trim().split_whitespace().next() == Some("ana")), "{t}");
     // nothing the user typed went to a file: not in the manifest, the notes, the window's folder
     let hit = std::process::Command::new("grep").args(["-rl", "SECRET-DRAFT-123"]).arg(&o.dir).output().unwrap();
     let hits: Vec<String> = String::from_utf8_lossy(&hit.stdout).lines().filter(|l| !l.ends_with(".raw") && !l.ends_with("master.log")).map(String::from).collect();
