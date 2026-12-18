@@ -3117,6 +3117,8 @@ fn ui_update_chip_and_overlay_snapshots() {
     uw.publish();
     let mut o = uw.launch("upd2", 100, 30);
     o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
+    // the chip is drawn from the state, the banner follows with the event: wait for the banner, then for it to go (8 s)
+    o.wait("the banner", |t| t.contains("Updated to v99.0.0"));
     o.wait("the banner went", |t| !t.contains("Updated to v99.0.0"));
     o.settle();
     insta::assert_snapshot!("update_chip_100x30", last_line(&o));
