@@ -10,6 +10,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 - A worker that ended with status 0 (or was stopped on purpose) is a check mark and `(done)` in the status bar, the pane headers and the narrow tab bar, as on its card; it was a red cross and `(dead)` there. A crash stays a cross and `(dead)`.
 - The status bar never draws half a session name (`✗bad(dea`) next to the key hint: sessions that do not fit whole are left out, so a gap stays before it.
+- Links in a pane can be opened: a click on an OSC 8 link claude prints (its login URL, a PR URL) or on a plain `http(s)://` URL opens it in the browser (`open`, or `xdg-open`), also when the URL is wrapped over rows; when the program has the mouse (claude does) use Shift-click. The status bar says what was opened, since the text of a link can differ from its target. Only http and https open. Before, vt100 dropped the OSC 8 target (nothing else was ever written to the outer terminal for it) and a click on a URL only copied one character.
 
 ## [0.4.0] - 2026-12-18
 

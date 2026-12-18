@@ -8,6 +8,7 @@ pub mod dashboard;
 pub mod dots;
 pub mod keys;
 pub mod layout;
+pub mod openurl;
 pub mod outertty;
 pub mod overlay;
 pub mod prefs;
