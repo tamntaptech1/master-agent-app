@@ -883,6 +883,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-update"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "mac_address"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
