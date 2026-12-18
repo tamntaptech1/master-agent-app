@@ -952,7 +952,7 @@ const HOME: &str = "Start an agent in this";
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
 const ESC: &[u8] = b"\x1b";
-const THREE: &str = "last = \"claude-personal\"\n\n[[command]]\nname = \"claude\"\nline = \"claude\"\n\n[[command]]\nname = \"claude-personal\"\nline = \"CLAUDE_CONFIG_DIR=~/.claude-personal claude\"\n\n[[command]]\nname = \"claude-sub\"\nline = \"CLAUDE_CONFIG_DIR=~/.claude-sub claude\"\n";
+const THREE: &str = "last = \"claude-standard\"\n\n[[command]]\nname = \"claude\"\nline = \"claude\"\n\n[[command]]\nname = \"claude-standard\"\nline = \"CLAUDE_CONFIG_DIR=~/.claude-standard claude\"\n\n[[command]]\nname = \"claude-sub\"\nline = \"CLAUDE_CONFIG_DIR=~/.claude-sub claude\"\n";
 
 /// A fixture folder: a stub $SHELL that records what the home screen runs ("<args> | <cwd>"), a stub claude that records
 /// that it ran, and the commands file outside the launch folder (launch_with wipes that one), so a test can restart master-agent on it.
@@ -1037,7 +1037,7 @@ fn ui_home_screen_snapshots_100x30_60x20_40x15() {
         let mut o = fx.launch(&format!("{cols}x{rows}"), cols, rows);
         still(&o);
         let t = snap(&o);
-        assert!(t.contains("master-agent") && t.contains("claude-sub") && t.contains("▸ claude-personal"), "{t}");
+        assert!(t.contains("master-agent") && t.contains("claude-sub") && t.contains("▸ claude-standard"), "{t}");
         assert!(t.contains("New command…") && t.contains("Run a one-off command…") && t.contains("Quit"), "the menu is usable at {cols}x{rows}:\n{t}");
         assert_eq!(t.contains('⣿') || t.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), cols >= 60, "the logo shows from 60 columns:\n{t}");
         insta::assert_snapshot!(format!("home_{cols}x{rows}"), t);
@@ -1072,20 +1072,20 @@ fn ui_default_master_shows_home_and_never_starts_claude_unasked() {
 #[test]
 fn ui_home_arrow_enter_runs_the_selected_command_returns_home_and_remembers_it() {
     let fx = Fx::new("arrows");
-    fx.config(&THREE.replace("last = \"claude-personal\"\n\n", ""));
+    fx.config(&THREE.replace("last = \"claude-standard\"\n\n", ""));
     let mut o = fx.launch("a", 100, 30);
     assert!(o.text().contains("▸ claude  "), "first row preselected without a last used");
     o.send(DOWN);
-    o.wait_for("▸ claude-personal");
+    o.wait_for("▸ claude-standard");
     o.send(b"jk");
     o.send(b"\r");
     let runs = fx.wait_runs(&o, 1);
-    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-personal claude | ") && runs[0].ends_with(&format!("ma-ui-{}-arrows-a", std::process::id())), "{runs:?}");
-    assert!(o.text().contains("▸ claude-personal"), "back at the home screen with the last used command selected:\n{}", o.text());
-    assert!(fx.cfg_text().contains("last = \"claude-personal\""), "{}", fx.cfg_text());
+    assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-standard claude | ") && runs[0].ends_with(&format!("ma-ui-{}-arrows-a", std::process::id())), "{runs:?}");
+    assert!(o.text().contains("▸ claude-standard"), "back at the home screen with the last used command selected:\n{}", o.text());
+    assert!(fx.cfg_text().contains("last = \"claude-standard\""), "{}", fx.cfg_text());
     let _ = o.child.kill();
     let mut o2 = fx.launch("b", 100, 30);
-    assert!(o2.text().contains("▸ claude-personal"), "{}", o2.text());
+    assert!(o2.text().contains("▸ claude-standard"), "{}", o2.text());
     let _ = o2.child.kill();
 }
 
@@ -1179,12 +1179,12 @@ fn ui_home_edit_changes_the_entry_keeps_the_rest_and_esc_cancels() {
     let fx = Fx::new("edit");
     fx.config(THREE);
     let mut o = fx.launch("a", 100, 30);
-    o.send(b"\x05"); // ctrl+e on the preselected claude-personal
+    o.send(b"\x05"); // ctrl+e on the preselected claude-standard
     o.wait_for("Edit command");
-    assert!(o.text().contains("claude-personal") && o.text().contains("CLAUDE_CONFIG_DIR=~/.claude-personal claude"), "the form starts with the current values:\n{}", o.text());
+    assert!(o.text().contains("claude-standard") && o.text().contains("CLAUDE_CONFIG_DIR=~/.claude-standard claude"), "the form starts with the current values:\n{}", o.text());
     o.send(b"zzz");
     o.send(ESC);
-    o.wait("menu again", |t| t.contains("▸ claude-personal") && !t.contains("Edit command"));
+    o.wait("menu again", |t| t.contains("▸ claude-standard") && !t.contains("Edit command"));
     assert_eq!(fx.cfg_text(), THREE, "cancel changes nothing");
     o.send(b"\x05");
     o.wait_for("Edit command");
@@ -1192,7 +1192,7 @@ fn ui_home_edit_changes_the_entry_keeps_the_rest_and_esc_cancels() {
     o.wait("edited", |t| t.contains("saved work") && t.contains("▸ work"));
     let f = fx.cfg_text();
     assert!(f.contains("last = \"work\""), "the last used follows the rename: {f}");
-    assert!(f.contains("name = \"claude\"") && f.contains("name = \"claude-sub\"") && !f.contains("claude-personal"), "{f}");
+    assert!(f.contains("name = \"claude\"") && f.contains("name = \"claude-sub\"") && !f.contains("claude-standard"), "{f}");
     o.send(b"\r");
     let runs = fx.wait_runs(&o, 1);
     assert!(runs[0].starts_with("-ic CLAUDE_CONFIG_DIR=~/.claude-work claude --model opus | "), "{runs:?}");
@@ -1205,17 +1205,17 @@ fn ui_home_delete_asks_to_confirm() {
     fx.config(THREE);
     let mut o = fx.launch("a", 100, 30);
     o.send(b"\x04");
-    o.wait_for("Delete claude-personal?");
+    o.wait_for("Delete claude-standard?");
     o.send(b"n"); // anything but y keeps it
-    o.wait("kept", |t| !t.contains("Delete claude-personal?") && t.contains("▸ claude-personal"));
+    o.wait("kept", |t| !t.contains("Delete claude-standard?") && t.contains("▸ claude-standard"));
     assert_eq!(fx.cfg_text(), THREE);
     o.send(b"\x04");
-    o.wait_for("Delete claude-personal?");
+    o.wait_for("Delete claude-standard?");
     o.send(b"y");
-    let t = o.wait("deleted", |t| t.contains("deleted claude-personal") && !t.contains("claude-personal  CLAUDE"));
+    let t = o.wait("deleted", |t| t.contains("deleted claude-standard") && !t.contains("claude-standard  CLAUDE"));
     assert!(t.contains("claude-sub") && t.contains("claude  ") , "{t}");
     let f = fx.cfg_text();
-    assert!(!f.contains("claude-personal") && f.contains("claude-sub") && !f.contains("last ="), "{f}");
+    assert!(!f.contains("claude-standard") && f.contains("claude-sub") && !f.contains("last ="), "{f}");
     // delete the rest: the empty list stays empty (the default claude is for a first run only) and ctrl+e / ctrl+d do nothing on New
     o.send(b"\x04y"); // claude-sub
     o.send(UP);
