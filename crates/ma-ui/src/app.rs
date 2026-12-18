@@ -619,7 +619,13 @@ impl App {
         }
         // the first event is the state the window started with (an update an earlier window installed is not news): only a change is
         if state == "installed" && prev.as_ref().map_or(false, |p| *p != (state.clone(), version.clone())) {
-            self.banner_long(format!("Updated to v{}. Restart to apply ({} R).", version.unwrap_or_default(), prefix_name(self.prefix)));
+            let (v, p) = (version.unwrap_or_default(), prefix_name(self.prefix));
+            if self.m.remote().is_some() {
+                // attach mode: the window restarts alone, the daemon keeps the old binary until e
+                self.banner_long(format!("Updated to v{v}. Restart to apply: {p} R, y = the window; {p} R, e = the daemon too."));
+            } else {
+                self.banner_long(format!("Updated to v{v}. Restart to apply ({p} R)."));
+            }
         }
     }
 

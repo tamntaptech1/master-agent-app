@@ -56,7 +56,7 @@ auto-update: on    last check: 12 min ago
 
 `R` is the restart box (same `y`, same busy-panes text, `w` to wait); `x` hides the chip for that version; `a` writes `auto_update` (the other lines
 of `ui.toml` stay); a notice-only install shows `run: <command>` and `Enter` copies it. The master sees one line in `master_status` while an update
-waits: `UPDATE\tinstalled 0.2.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.` Nothing is typed into its pane
+waits: `UPDATE\tinstalled 0.2.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.` In attach mode (the daemon answers) it reads `UPDATE\tinstalled 0.2.0; Ctrl-] R restarts the window only (the daemon runs the older binary and keeps its code); its own code needs Ctrl-] R then e (restart everything). Do not restart it yourself.`; the bar's "Updated to ..." line and `master-agent update` say the same when a daemon runs Nothing is typed into its pane
 and no tool updates or restarts the window.
 
 `master-agent update [--check | --rollback | auto on|off]`: checks, installs and prints each step. Exit 0: up to date, updated, or (`--check`) one is

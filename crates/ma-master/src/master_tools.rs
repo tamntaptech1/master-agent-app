@@ -39,8 +39,15 @@ pub struct MasterLayer {
 /// The `UPDATE` line of master_status for the updater's status (the `update` event's fields): only while a new binary waits for a restart
 /// or a newer version is on offer that this build cannot install itself. The master only reads it: there is no tool that updates or restarts.
 pub fn update_line(u: &Value) -> Option<String> {
+    update_line_for(u, false)
+}
+
+/// `daemon`: the process that asks is a daemon (attach mode). Ctrl-] R then restarts the window only; the daemon keeps running the older binary,
+/// and its own code needs Ctrl-] R then e (restart everything).
+pub fn update_line_for(u: &Value, daemon: bool) -> Option<String> {
     let v = u.get("version").and_then(Value::as_str)?;
     match u.get("state").and_then(Value::as_str)? {
+        "installed" if daemon => Some(format!("UPDATE\tinstalled {v}; Ctrl-] R restarts the window only (the daemon runs the older binary and keeps its code); its own code needs Ctrl-] R then e (restart everything). Do not restart it yourself.")),
         "installed" => Some(format!("UPDATE\tinstalled {v}; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.")),
         "notice" if u.get("dismissed").and_then(Value::as_bool) != Some(true) => {
             let how = u.get("cmd").and_then(Value::as_str).map(|c| format!("by hand: {c}")).or_else(|| u.get("note").and_then(Value::as_str).map(String::from)).unwrap_or_default();

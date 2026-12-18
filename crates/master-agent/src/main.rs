@@ -573,6 +573,7 @@ fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     m.ask_master.store(ask, Ordering::SeqCst);
+    m.is_daemon.store(true, Ordering::SeqCst);
     m.spawn_state_ticker();
     update::start(&m, no_update);
     if let Some(shim) = shim.clone() {

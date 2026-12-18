@@ -1041,7 +1041,8 @@ fn update_status_reaches_the_master_status_and_an_attached_client() {
     let mut c = w.ctl();
     let status = tool(&mut c, "master_status", json!({}));
     let line = status.lines().find(|l| l.starts_with("UPDATE\t")).unwrap_or_else(|| panic!("no UPDATE line in:\n{status}"));
-    assert_eq!(line, "UPDATE\tinstalled 99.0.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself.");
+    // attach mode: Ctrl-] R restarts the window only, the daemon (older binary) needs Ctrl-] R then e
+    assert_eq!(line, "UPDATE\tinstalled 99.0.0; Ctrl-] R restarts the window only (the daemon runs the older binary and keeps its code); its own code needs Ctrl-] R then e (restart everything). Do not restart it yourself.");
     // a UI that attaches (here: a bare protocol client, which takes the window's place) gets the status in the attach reply
     let st = w.state();
     let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();

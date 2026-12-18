@@ -124,7 +124,7 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
         .with_nudge(Arc::new(move || nudge.nudge()))
         .with_status_extra(Arc::new(move || {
             let restore = update_m.restore_report().map(|r| format!("RESTORE\t{r}"));
-            update_m.update_status().and_then(|u| crate::master_tools::update_line(&u)).into_iter().chain(restore).collect()
+            update_m.update_status().and_then(|u| crate::master_tools::update_line_for(&u, update_m.is_daemon.load(std::sync::atomic::Ordering::SeqCst))).into_iter().chain(restore).collect()
         }));
     if let Some(p) = slots.pending_events {
         master = master.with_events(p);
