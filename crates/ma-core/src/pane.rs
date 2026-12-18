@@ -43,6 +43,9 @@ pub struct PaneState {
     pub hold: Option<String>,
     pub title: String,
     carry: Vec<u8>,
+    /// the end of the output that the screen's parser has taken but not finished (an escape sequence or a UTF-8 character cut by a read): an attach hands
+    /// it to the mirror after the snapshot, so the mirror's parser is in the same state when the rest arrives
+    partial: Vec<u8>,
     ui_last: (Ui, Instant),
     pub stopped: bool,
     pub bell: bool,
@@ -124,6 +127,7 @@ impl Pane {
                 hold: None,
                 title: String::new(),
                 carry: vec![],
+                partial: vec![],
                 ui_last: (Ui::Starting, Instant::now()),
                 stopped: false,
                 bell: false,
@@ -150,6 +154,7 @@ impl Pane {
         let (rows, cols) = st.screen.size();
         let mut ansi = st.screen.scrollback_ansi();
         ansi.extend(st.screen.state_ansi());
+        ansi.extend_from_slice(&st.partial);
         let info = json!({"pane": self.id, "name": self.name, "argv": st.spec.argv, "rows": rows, "cols": cols});
         *self.tap.lock().unwrap() = Some(tap);
         Snap { info, ansi }
@@ -292,6 +297,8 @@ impl Pane {
                 }
             }
             st.screen.process(&data[last..]);
+            let partial = std::mem::take(&mut st.partial);
+            st.partial = unfinished_tail(partial, data);
             st.last_output = Instant::now();
             events = st.screen.take_events();
             for e in &events {
@@ -606,4 +613,100 @@ impl Pane {
 
 fn transcript_size(s1: &S1) -> u64 {
     s1.transcript.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
+}
+
+/// The bytes at the end of `prev ++ data` that a terminal parser has consumed without finishing: an escape sequence without its final byte, a string
+/// (OSC, DCS, ...) without its terminator, or a UTF-8 character without its last bytes. Empty when the output ends at a boundary.
+fn unfinished_tail(prev: Vec<u8>, data: &[u8]) -> Vec<u8> {
+    const MAX: usize = 1 << 16; // a longer string is not worth carrying (and not a screen update)
+    let joined;
+    let b: &[u8] = if prev.is_empty() {
+        data
+    } else {
+        joined = [prev.as_slice(), data].concat();
+        &joined
+    };
+    let mut start = b.len();
+    // a UTF-8 character cut short
+    for back in 1..=3.min(b.len()) {
+        let c = b[b.len() - back];
+        if c & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match c {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        if need > back {
+            start = b.len() - back;
+        }
+        break;
+    }
+    // an escape sequence cut short: only the last ESC can be unfinished
+    if let Some(p) = b.iter().rposition(|c| *c == 0x1b) {
+        let rest = &b[p + 1..];
+        let open = match rest.first() {
+            None => true,
+            Some(b'[') => !rest[1..].iter().any(|c| (0x40..=0x7e).contains(c) || *c >= 0x80 || *c == 0x18 || *c == 0x1a),
+            Some(b']') => !rest[1..].iter().any(|c| matches!(c, 0x07 | 0x18 | 0x1a)),
+            Some(b'P' | b'X' | b'^' | b'_') => !rest[1..].iter().any(|c| matches!(c, 0x18 | 0x1a)),
+            Some(0x20..=0x2f) => rest.iter().all(|c| (0x20..=0x2f).contains(c)),
+            Some(_) => false,
+        };
+        if open {
+            start = start.min(p);
+        }
+    }
+    if b.len() - start > MAX {
+        return vec![];
+    }
+    b[start..].to_vec()
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::unfinished_tail as tail;
+
+    fn t(prev: &[u8], data: &[u8]) -> Vec<u8> {
+        tail(prev.to_vec(), data)
+    }
+
+    #[test]
+    fn output_that_ends_at_a_boundary_has_no_unfinished_tail() {
+        assert!(t(b"", b"plain text\r\n").is_empty());
+        assert!(t(b"", b"\x1b[31mred\x1b[0m").is_empty());
+        assert!(t(b"", "日本語 ế".as_bytes()).is_empty());
+        assert!(t(b"", b"\x1b]0;title\x07").is_empty());
+        assert!(t(b"", b"\x1b]0;title\x1b\\").is_empty());
+        assert!(t(b"", b"\x1b7\x1b(B").is_empty());
+    }
+
+    #[test]
+    fn a_cut_escape_sequence_or_character_is_the_tail() {
+        assert_eq!(t(b"", b"abc\x1b"), b"\x1b");
+        assert_eq!(t(b"", b"abc\x1b[3"), b"\x1b[3");
+        assert_eq!(t(b"", b"x\x1b[38;2;1"), b"\x1b[38;2;1");
+        assert_eq!(t(b"", b"x\x1b]0;tit"), b"\x1b]0;tit");
+        assert_eq!(t(b"", b"x\x1b("), b"\x1b(");
+        assert_eq!(t(b"", b"x\x1bPq#0"), b"\x1bPq#0");
+        assert_eq!(t(b"", &"日".as_bytes()[..2]), &"日".as_bytes()[..2]);
+        assert_eq!(t(b"", &"ế".as_bytes()[..1]), &"ế".as_bytes()[..1]);
+        // a cut character after a finished sequence
+        let mut d = b"\x1b[0m".to_vec();
+        d.extend_from_slice(&"日".as_bytes()[..1]);
+        assert_eq!(t(b"", &d), &"日".as_bytes()[..1]);
+    }
+
+    #[test]
+    fn the_tail_carries_over_until_the_sequence_is_finished() {
+        let first = t(b"", b"line \x1b[3");
+        assert_eq!(first, b"\x1b[3");
+        let second = tail(first, b"1");
+        assert_eq!(second, b"\x1b[31");
+        assert!(tail(second, b"mred").is_empty());
+    }
 }
