@@ -1198,10 +1198,13 @@ fn after_a_sigkill_the_home_screen_resumes_the_master_and_the_workers_and_contin
     win2.send(b"\r");
     // from the moment this daemon has the work, the file names every worker still to come back (a crash right now loses none of them)
     let mut first = Value::Null;
-    c.until("the new daemon owns the state", |_| {
+    // (read the file in a tight loop: the workers come back and their cut turns are continued within a few hundred ms, and the first state is the one to see)
+    let end = Instant::now() + Duration::from_secs(15);
+    while first["owner"]["pid"] != daemon2 {
         first = saved_state(&w).unwrap_or(Value::Null);
-        first["owner"]["pid"] == daemon2
-    });
+        assert!(Instant::now() < end, "timeout waiting for the new daemon to own the state: {first}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(saved_names(&first), ["ana", "cy", "dee"], "{first}");
     assert!(first["workers"][1]["cut"].is_string(), "and cy is still known to be cut: {first}");
     win2.wait_for("resumed: master, workers: ana, cy, dee");
