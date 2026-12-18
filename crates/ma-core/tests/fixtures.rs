@@ -135,3 +135,18 @@ fn hooks_drive_s1() {
     s1.on_hook("Stop", &Value::Null);
     assert!(!s1.busy && s1.stops == 1 && s1.attention.is_none());
 }
+
+#[test]
+fn attention_title_is_the_question_a_pane_waits_on() {
+    let perm = load("permission").rows();
+    assert_eq!(detect::permission_title(&perm), "Do you want to proceed?");
+    assert_eq!(detect::attention_title(&perm, Ui::Permission), "Do you want to proceed?");
+    assert!(detect::permission_shown(&perm));
+    let trust = load("trust").rows();
+    assert!(detect::attention_title(&trust, Ui::Trust).starts_with("Quick safety check: Is this a project you created or one you trust?"));
+    // a pane that waits for nothing has no question, whatever is on its screen
+    assert_eq!(detect::attention_title(&perm, Ui::Idle), "");
+    assert_eq!(detect::attention_title(&trust, Ui::Busy), "");
+    assert_eq!(detect::attention_title(&load("idle").rows(), Ui::Permission), "");
+    assert!(!detect::permission_shown(&load("idle").rows()));
+}

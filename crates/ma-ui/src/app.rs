@@ -114,6 +114,13 @@ struct Info {
     stopped: bool,
     /// the input box holds text the user typed
     draft: bool,
+    /// the dashboard's card data (`board::Worker`): time since the pane wrote, time since it ended, the dialog question
+    #[allow(dead_code)] // read by the dashboard wiring (lane D)
+    quiet_ms: u64,
+    #[allow(dead_code)]
+    ended_ms: Option<u64>,
+    #[allow(dead_code)]
+    dialog_title: String,
 }
 
 struct App {
@@ -468,6 +475,9 @@ impl App {
                     exit_status: s["exit_status"].as_i64(),
                     stopped: s["stopped"].as_bool().unwrap_or(false),
                     draft: s["draft"] == serde_json::json!(true),
+                    quiet_ms: s["signals"]["quiet_ms"].as_u64().unwrap_or(0),
+                    ended_ms: s["ended_ms"].as_u64(),
+                    dialog_title: s["dialog_title"].as_str().unwrap_or("").to_string(),
                 },
             );
         }

@@ -27,7 +27,7 @@ fn trust_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files)")
 }
-fn permission_title() -> &'static Regex {
+fn permission_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(&R, r"(?i)^Do you want to\b")
 }
@@ -93,21 +93,36 @@ pub fn dialog_title(rows: &[String]) -> String {
     String::new()
 }
 
-/// A tool-permission question ("Do you want to proceed?" + numbered options).
-pub fn permission_shown(rows: &[String]) -> bool {
+/// A tool-permission question ("Do you want to proceed?" + numbered options): its title line, else "".
+pub fn permission_title(rows: &[String]) -> String {
     let tail = live_lines(rows);
     for (i, line) in tail.iter().enumerate() {
-        if !permission_title().is_match(line) {
+        if !permission_titles().is_match(line) {
             continue;
         }
         let rest = &tail[i + 1..];
         if let Some(c) = rest.iter().position(|l| cursor_option().is_match(l)) {
             if rest[c + 1..].iter().all(|l| l.is_empty() || list_or_footer().is_match(l)) {
-                return true;
+                return line.to_string();
             }
         }
     }
-    false
+    String::new()
+}
+
+pub fn permission_shown(rows: &[String]) -> bool {
+    !permission_title(rows).is_empty()
+}
+
+/// The question line of what the pane waits for, by its `ui`: the dialog title (trust, dialog, held) or the permission
+/// question; "" when the pane waits for nothing, or the title line is not on screen (a trust dialog is also recognised
+/// by its options alone).
+pub fn attention_title(rows: &[String], ui: Ui) -> String {
+    match ui {
+        Ui::Trust | Ui::Dialog | Ui::Held => dialog_title(rows),
+        Ui::Permission => permission_title(rows),
+        Ui::Starting | Ui::Idle | Ui::Busy => String::new(),
+    }
 }
 
 pub fn busy_shown(rows: &[String]) -> bool {

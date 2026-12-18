@@ -1,4 +1,5 @@
 pub mod app;
+pub mod board;
 pub mod cards;
 pub mod caps;
 pub mod clipboard;

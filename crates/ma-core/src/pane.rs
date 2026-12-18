@@ -37,6 +37,8 @@ pub struct PaneState {
     gen: u64,
     pub proc: Proc,
     pub exit_status: Option<i32>,
+    /// when the child ended (None while it runs or before it ever ran)
+    pub ended_at: Option<Instant>,
     pub last_output: Instant,
     pub last_send: Option<Instant>,
     pub s1: S1,
@@ -64,7 +66,8 @@ pub struct Pane {
     tap: Mutex<Option<Arc<Tap>>>,
     /// UI side: this pane lives in a daemon; keys and resizes go there, the screen is fed from its stream
     remote: Option<Arc<dyn Remote>>,
-    cached: Mutex<Value>,
+    /// the daemon's last state() and when it arrived (its ages are counted on from there)
+    cached: Mutex<(Value, Instant)>,
     /// the pane's claude has an MCP connection to this window (set by the first whoami / tool call from a process of this pane)
     pub mcp: AtomicBool,
 }
@@ -121,6 +124,7 @@ impl Pane {
                 gen: 0,
                 proc: Proc::Dead,
                 exit_status: None,
+                ended_at: None,
                 last_output: Instant::now(),
                 last_send: None,
                 s1: S1::default(),
@@ -137,7 +141,7 @@ impl Pane {
             ctl: Mutex::new(None),
             tap: Mutex::new(tap),
             remote,
-            cached: Mutex::new(json!({})),
+            cached: Mutex::new((json!({}), Instant::now())),
             mcp: AtomicBool::new(false),
         })
     }
@@ -210,7 +214,7 @@ impl Pane {
             st.s1.transcript = v["transcript"].as_str().map(String::from);
             st.s1.session_id = v["session_id"].as_str().map(String::from);
         }
-        *self.cached.lock().unwrap() = v.clone();
+        *self.cached.lock().unwrap() = (v.clone(), Instant::now());
         let _ = self.tx.try_send(UiEvent::Dirty(self.id));
     }
 
@@ -229,6 +233,7 @@ impl Pane {
             st.pid = sp.pid;
             st.proc = Proc::Alive;
             st.exit_status = None;
+            st.ended_at = None;
             st.last_output = Instant::now();
             st.last_send = None;
             st.s1 = S1::default();
@@ -333,6 +338,7 @@ impl Pane {
             }
             st.proc = Proc::Dead;
             st.exit_status = Some(status);
+            st.ended_at = Some(Instant::now());
             (st.spec.on_exit.clone(), st.stopped, st.spec.name.clone())
         };
         if let Some(t) = self.tap.lock().unwrap().as_ref() {
@@ -414,10 +420,21 @@ impl Pane {
 
     // ---- state -----------------------------------------------------------------------------------------------
 
-    /// proc, ui and the raw signals.
+    /// proc, ui and the raw signals. `dialog_title`: the question a pane in trust / dialog / held / permission waits on ("" otherwise).
+    /// `ended_ms`: time since the child ended (null while it runs). In attach mode `signals.quiet_ms` and `ended_ms` keep counting
+    /// between the daemon's pushes (a cached age would freeze for 250 ms and then jump).
     pub fn state(&self) -> Value {
         if self.remote.is_some() {
-            return self.cached.lock().unwrap().clone();
+            let (v, at) = &*self.cached.lock().unwrap();
+            let mut v = v.clone();
+            let since = at.elapsed().as_millis() as u64;
+            if let Some(q) = v["signals"]["quiet_ms"].as_u64() {
+                v["signals"]["quiet_ms"] = (q + since).into();
+            }
+            if let Some(e) = v["ended_ms"].as_u64() {
+                v["ended_ms"] = (e + since).into();
+            }
+            return v;
         }
         let mut st = self.st.lock().unwrap();
         let rows = st.screen.rows();
@@ -438,6 +455,8 @@ impl Pane {
         json!({
             "pane": self.id, "name": self.name, "proc": st.proc, "ui": v.ui, "size": [st.screen.size().0, st.screen.size().1],
             "since_ms": st.ui_last.1.elapsed().as_millis() as u64,
+            "dialog_title": detect::attention_title(&rows, v.ui),
+            "ended_ms": st.ended_at.map(|t| t.elapsed().as_millis() as u64),
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
@@ -673,6 +692,71 @@ mod tests {
 
     fn t(prev: &[u8], data: &[u8]) -> Vec<u8> {
         tail(prev.to_vec(), data)
+    }
+
+    struct Stub;
+    impl crate::tap::Remote for Stub {
+        fn input(&self, _: u32, _: &[u8]) {}
+        fn resize(&self, _: u32, _: u16, _: u16) {}
+        fn respawn(&self, _: u32, _: Vec<String>) {}
+        fn shutdown(&self) {}
+        fn restart(&self) {}
+        fn drain(&self, _: bool) {}
+        fn update(&self, _: &str) {}
+        fn layout_reply(&self, _: u64, _: Result<serde_json::Value, String>) {}
+    }
+
+    fn mirror() -> std::sync::Arc<super::Pane> {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        super::Pane::mirror(7, "w", vec![], 24, 80, std::sync::Arc::new(Stub), std::sync::Arc::new(crate::config::Config::default()), tx)
+    }
+
+    #[test]
+    fn an_attached_pane_keeps_counting_the_ages_the_daemon_pushed() {
+        let p = mirror();
+        p.apply_state(&serde_json::json!({"proc": "dead", "ui": "idle", "ended_ms": 1000, "signals": {"quiet_ms": 5000}, "dialog_title": "Do you want to proceed?"}));
+        let a = p.state();
+        assert_eq!(a["dialog_title"], "Do you want to proceed?");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let b = p.state();
+        let (q0, q1) = (a["signals"]["quiet_ms"].as_u64().unwrap(), b["signals"]["quiet_ms"].as_u64().unwrap());
+        let (e0, e1) = (a["ended_ms"].as_u64().unwrap(), b["ended_ms"].as_u64().unwrap());
+        assert!((5000..5100).contains(&q0) && q1 >= q0 + 100 && q1 < q0 + 1000, "quiet_ms {q0} -> {q1}");
+        assert!((1000..1100).contains(&e0) && e1 >= e0 + 100 && e1 < e0 + 1000, "ended_ms {e0} -> {e1}");
+        // a pane that has not ended has no ended_ms to count
+        p.apply_state(&serde_json::json!({"proc": "alive", "ended_ms": null, "signals": {"quiet_ms": 10}}));
+        assert!(p.state()["ended_ms"].is_null());
+        // an empty first state (before the daemon pushed one) stays empty
+        assert_eq!(mirror().state(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn state_carries_the_question_of_a_waiting_pane_and_the_end_time() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let cfg = std::sync::Arc::new(crate::config::Config::default());
+        let spec = ma_proto::SpawnReq { name: "w".into(), argv: vec![], rows: Some(40), cols: Some(120), ..ma_proto::SpawnReq::default() };
+        let p = super::Pane::build(1, spec, cfg, tx, None, None);
+        let screen = |name: &str| std::fs::read(format!("{}/../../fixtures/screens/{name}.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        p.feed(&screen("permission"));
+        let s = p.state();
+        assert_eq!(s["ui"], "permission");
+        assert_eq!(s["dialog_title"], "Do you want to proceed?");
+        assert!(s["ended_ms"].is_null());
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&screen("trust"));
+        let s = p.state();
+        assert_eq!(s["ui"], "trust");
+        assert!(s["dialog_title"].as_str().unwrap().starts_with("Quick safety check"));
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&screen("idle"));
+        assert_eq!(p.state()["dialog_title"], "");
+        // the end time starts when the child ends and counts from there
+        p.on_exit(0, 3);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let s = p.state();
+        assert_eq!(s["proc"], "dead");
+        assert_eq!(s["exit_status"], 3);
+        assert!(s["ended_ms"].as_u64().unwrap() >= 30);
     }
 
     #[test]
