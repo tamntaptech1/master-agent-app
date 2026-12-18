@@ -657,3 +657,27 @@ fn a_job_that_is_stopped_after_its_report_leaves_the_report_as_its_summary() {
     let r = &done_records(&h)[0];
     assert_eq!((r["name"].as_str(), r["summary"].as_str(), r["how"].as_str()), (Some("api"), Some("all done"), Some("stopped")), "{r}");
 }
+
+/// Protects: a worker never has to infer the master's rules: the window puts them after the brief itself, in code.
+#[test]
+fn the_brief_carries_the_masters_rules_in_code() {
+    let h = H::new();
+    h.notes.set_rules(&["2026-12-01 10:00 [web-aaaa] rule: never deploy on Friday", "keep the changelog short\n  one more line"]);
+    h.start("api", "build the thing");
+    let typed = h.typed();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    let brief = &typed[0];
+    assert!(brief.starts_with("build the thing\n\n"), "{brief}");
+    assert!(brief.contains("You cannot add or change one"), "{brief}");
+    assert!(brief.contains("\nRULE\t2026-12-01 10:00 [web-aaaa] rule: never deploy on Friday\nRULE\tkeep the changelog short\n  one more line"), "{brief}");
+    let ledger = std::fs::read_to_string(h.notes_dir().join("workers/api/sent.jsonl")).unwrap();
+    assert!(ledger.contains(&echo_hash(brief)), "what is recorded as sent is what was typed");
+}
+
+/// Protects: with no rule the brief is typed as it is.
+#[test]
+fn a_brief_without_rules_is_typed_as_it_is() {
+    let h = H::new();
+    h.start("api", "build the thing");
+    assert_eq!(h.typed(), ["build the thing"]);
+}

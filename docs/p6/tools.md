@@ -136,9 +136,11 @@ Callable by: master.
 | --- | --- | --- | --- |
 | `action` | one of `add`, `read`, `edit` | yes | what to do |
 | `agreed` | string | no | the user's own words agreeing that a rule line may change or go (edit) |
+| `meaning` | string | no | what the rule means, in your words (add rule, optional) |
 | `new` | string | no | replacement (edit) |
 | `old` | string | no | text to replace (edit) |
 | `text` | string | no | the note to add |
+| `user_quote` | string | no | a rule (add) or a new rule line (edit): the user's own words, copied from a prompt they typed to you |
 
 ## items
 
