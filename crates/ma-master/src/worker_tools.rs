@@ -980,9 +980,11 @@ impl Inner {
                 o.out(&["LAYOUT", action, name]);
             }
             // changes the window now; the user's own saved choice (key or click) is never written from here
-            "grid" | "rail" => {
-                self.layout(if action == "grid" { "arrange_grid" } else { "arrange_rail" }, None)?;
-                o.out(&["LAYOUT", action, "-"]);
+            // `rail` (the old second arrangement, no longer in the schema) is the dashboard: a master's saved prompt may still send it
+            "grid" | "dashboard" | "rail" => {
+                let (ctl, shown) = if action == "grid" { ("arrange_grid", "grid") } else { ("arrange_dashboard", "dashboard") };
+                self.layout(ctl, None)?;
+                o.out(&["LAYOUT", shown, "-"]);
             }
             "rebalance" => {
                 self.layout("rebalance", None)?;

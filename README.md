@@ -14,7 +14,7 @@ Master Agent is a terminal app (Rust, one binary named `master-agent`). It hosts
 
 - **one master** `claude` session: the one you talk to;
 - **worker** `claude` sessions, each in its own pane and folder, started by the master with a brief;
-- a **grid / rail TUI** that shows every worker live (a grid of panes, or one large pane with the others as cards);
+- a **grid / dashboard TUI** that shows every worker live (a grid of panes, or a board with a column per state: open items, working, needs you, idle, done);
 - **MCP tools** the window gives the master (`worker_start`, `worker_send`, `worker_read`, `worker_stop`, `worker_view`, `memory`, `items`, `focus`, `events`, `notify_user`, ...) and two tools it gives workers (`report`, `ask_master`). Reference: [docs/p6/tools.md](docs/p6/tools.md).
 
 Workers are ordinary Claude Code sessions: you can click into any pane and type. The app only manages sessions; how you plan, approve or verify work stays in your own `CLAUDE.md` and skills.
@@ -77,7 +77,7 @@ Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 | `Tab` / `o` | next pane |
 | `1`-`9` | pane by number (1 = master) |
 | `z` | fullscreen the focused pane (again: back); a click on `[ full ]` in a pane header does the same |
-| `l` | switch grid / rail (or click the `[ grid ]` / `[ rail ]` chip, bottom right) |
+| `l` | switch grid / dashboard (or click the `[ grid ]` / `[ dash ]` chip, bottom right) |
 | `c` | show / hide the worker column |
 | `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
 | `t` | clean transcript of the focused session |

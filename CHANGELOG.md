@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - `master_status` keeps the report of the last restart as a `RESTORE` line (what came back, what did not) until the next restart, and has an `UPDATE` line while an update waits for the user's restart. The master's instructions say to tell the user about an update once and never to update or restart the window itself.
 - `master-agent --restore [manifest]` brings every session back from the manifest a failed exec left, however old it is. See docs/restart.
 
+### Changed
+- The dashboard replaces the rail: the second arrangement is a board with five columns (Open items, Working, Needs you, Idle, Done) instead of one large pane with a card list. A card shows the worker's state, its last output line (or the dialog it asks) and the time since its last output; a click or Enter opens the worker fullscreen, `[ back ]` returns to the board. Done lists the 10 workers that ended last. Switch with `prefix l` or the `[ grid ]` / `[ dash ]` chip. A saved `arrange = "rail"` in `ui.toml` is read as the dashboard.
+- `worker_view` takes `grid` or `dashboard`; `rail` is still accepted and means `dashboard` (it is no longer in the tool schema).
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

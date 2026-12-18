@@ -1402,7 +1402,8 @@ impl App {
                 }
                 // from a master (worker_view): changes the window now, never the user's saved choice
                 "arrange_grid" => self.lopts.arrange = Arrange::Grid,
-                "arrange_rail" => self.lopts.arrange = Arrange::Rail,
+                // lane E bridge: worker_view dashboard / rail both send arrange_dashboard now; until the dashboard is wired (lane D) it shows the rail. Lane D replaces this line.
+                "arrange_rail" | "arrange_dashboard" => self.lopts.arrange = Arrange::Rail,
                 "arrange_toggle" => self.lopts.arrange = if self.lopts.arrange == Arrange::Grid { Arrange::Rail } else { Arrange::Grid },
                 _ => {}
             },

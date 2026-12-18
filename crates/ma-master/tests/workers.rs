@@ -339,9 +339,11 @@ fn view_goes_to_the_windows_layout_and_prints_the_viewer_lines() {
     h.ok("worker_view", json!({"action": "focus", "name": "api"}));
     h.ok("worker_view", json!({"action": "rebalance"}));
     h.ok("worker_view", json!({"action": "grid"}));
-    h.ok("worker_view", json!({"action": "rail"}));
+    h.ok("worker_view", json!({"action": "dashboard"}));
+    // the old name is an alias of the dashboard (no longer in the schema): the window gets the same command, the reply names the dashboard
+    assert_eq!(h.ok("worker_view", json!({"action": "rail"})), ["LAYOUT\tdashboard\t-"]);
     let pane = Some(h.pane("api"));
-    assert_eq!(*seen.lock().unwrap(), [("column_hide".to_string(), None), ("column_show".to_string(), None), ("zoom".to_string(), pane), ("focus".to_string(), pane), ("rebalance".to_string(), None), ("arrange_grid".to_string(), None), ("arrange_rail".to_string(), None)]);
+    assert_eq!(*seen.lock().unwrap(), [("column_hide".to_string(), None), ("column_show".to_string(), None), ("zoom".to_string(), pane), ("focus".to_string(), pane), ("rebalance".to_string(), None), ("arrange_grid".to_string(), None), ("arrange_dashboard".to_string(), None), ("arrange_dashboard".to_string(), None)]);
     assert!(h.refused("worker_view", json!({"action": "zoom"})).contains("zoom needs name"));
 }
 

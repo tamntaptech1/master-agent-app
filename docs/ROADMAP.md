@@ -71,7 +71,7 @@ What is Claude-specific today, and what the adapter has to provide:
 | **Master guard** | `crates/ma-guard/src/master_guard.rs` | claude `permissions.deny` plus a `PreToolUse` hook on `Bash` | an equivalent, or "unsupported: guard off" |
 | **Notes folder name** | `ma-notes`: `<project>/.claude/session-bridge-notes` | lives under `.claude/` | keep, or add a neutral path |
 
-Agent-neutral already: the daemon and control socket, PTY panes and screen emulation, the grid / rail layout, copy mode, redaction, the `user_quote` gate, the notes files, the MCP tool surface.
+Agent-neutral already: the daemon and control socket, PTY panes and screen emulation, the grid / dashboard layout, copy mode, redaction, the `user_quote` gate, the notes files, the MCP tool surface.
 
 Order of work:
 

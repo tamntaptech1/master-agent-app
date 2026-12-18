@@ -1007,12 +1007,12 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
 }
 
 
-/// worker_view gains grid and rail: the schema offers them, and the call reaches the window (no window here: it says so, it does not say "unknown action")
+/// worker_view offers grid and dashboard (rail is only an alias, kept out of the schema): each call reaches the window (no window here: it says so, it does not say "unknown action")
 #[test]
-fn worker_view_grid_and_rail() {
+fn worker_view_grid_and_dashboard() {
     let d = Daemon::start("viewgrid", &["sh", "-c", "sleep 300"], &[]);
     let mut c = d.ctl();
-    for action in ["grid", "rail"] {
+    for action in ["grid", "dashboard", "rail"] {
         let r = c.req("tool", json!({"name": "worker_view", "args": {"action": action}}));
         let text = r.to_string();
         assert!(!text.contains("unknown action"), "{action}: {r}");
@@ -1022,7 +1022,8 @@ fn worker_view_grid_and_rail() {
     assert!(r.to_string().contains("unknown action"), "{r}");
     let tools = ma_proto::tool::mcp_tools(ma_proto::tool::Role::Master);
     let view = tools.iter().find(|t| t["name"] == "worker_view").unwrap();
-    assert!(view["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "rail"), "{view}");
+    let offered: Vec<&str> = view["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(offered.contains(&"grid") && offered.contains(&"dashboard") && !offered.contains(&"rail"), "{view}");
 }
 
 /// The `claude` that is really installed: not the window's shim (which sits in a master-agent dir ahead of it on PATH), or MA_REAL_CLAUDE.

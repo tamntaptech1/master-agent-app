@@ -223,7 +223,7 @@
       "name": "worker_stop"
     },
     {
-      "description": "Window layout: show or hide the worker column, zoom or focus a worker by name, rebalance, arrange the workers as a grid of panes or one large pane with cards (rail), or read which pane has the focus (focused).",
+      "description": "Window layout: show or hide the worker column, zoom or focus a worker by name, rebalance, arrange the workers as a grid of panes or as a dashboard (a board with a column per state: open items, working, needs you, idle, done), or read which pane has the focus (focused).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -237,7 +237,7 @@
               "focused",
               "rebalance",
               "grid",
-              "rail"
+              "dashboard"
             ],
             "type": "string"
           },
