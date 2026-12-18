@@ -63,7 +63,7 @@ fn update_subcommand_check_install_and_rollback() {
     let exe = copy_of_binary(&e);
     let original = std::fs::read(&exe).unwrap();
     // nothing newer
-    e.server.publish("0.1.0").send();
+    e.server.publish(env!("CARGO_PKG_VERSION")).send();
     let r = run(&e, &exe, true, &[], &["update"]);
     assert_eq!((r.code, r.out.contains("up to date")), (0, true), "{} {}", r.out, r.err);
     // a newer one: --check only says so
@@ -127,7 +127,7 @@ fn auto_on_off_writes_one_line_and_keeps_the_rest() {
     assert_eq!(std::fs::read_to_string(&e.settings).unwrap(), "arrange = \"rail\"\nauto_update = false\n");
     // the file stops the timer but not a check the user types
     let exe = copy_of_binary(&e);
-    e.server.publish("0.1.0").send();
+    e.server.publish(env!("CARGO_PKG_VERSION")).send();
     let r = run(&e, &exe, true, &[], &["update", "--check"]);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert!(!e.server.requests().is_empty());

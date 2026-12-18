@@ -3078,7 +3078,8 @@ fn ui_update_installs_in_the_background_and_restart_applies_it() {
     let chip = i["update_chip"]["rect"].clone();
     click(&mut o, chip["x"].as_u64().unwrap() + 2, chip["y"].as_u64().unwrap());
     let t = o.wait_for("[Esc] close");
-    for want in ["master-agent 0.1.0 (running)", "installed: v99.0.0, restart to apply", "auto-update: on", "[R] restart now", "[c] check now", "[a] turn auto-update off", "[x] dismiss"] {
+    let running = format!("master-agent {} (running)", env!("CARGO_PKG_VERSION"));
+    for want in [running.as_str(), "installed: v99.0.0, restart to apply", "auto-update: on", "[R] restart now", "[c] check now", "[a] turn auto-update off", "[x] dismiss"] {
         assert!(t.contains(want), "{want:?} missing:\n{t}");
     }
     // a turns auto-update off (the file keeps its other keys), again on; c asks again at once
@@ -3137,7 +3138,7 @@ fn ui_update_notice_only_install_shows_the_command_and_enter_copies_it() {
     uw.publish();
     let mut o = uw.launch("upd4", 120, 30);
     o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↑ v99.0.0"));
-    assert!(fake::says(&uw.bin).ends_with("0.1.0"), "the file was not replaced");
+    assert!(fake::says(&uw.bin).ends_with(env!("CARGO_PKG_VERSION")), "the file was not replaced");
     assert_eq!(uw.srv.downloads(".tar.gz"), 0);
     open_update_overlay(&mut o);
     let t = o.text();
