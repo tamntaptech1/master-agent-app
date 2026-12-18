@@ -21,6 +21,17 @@ All notable changes to this project are documented here. The format follows [Kee
 - The window's terminal no longer goes cooked while the window runs (what was typed was echoed under the input box and the prefix key did nothing): a panic on any thread other than the window's own used to run ratatui's panic hook, which switched raw mode off and left the alternate screen while the window went on. Only a panic of the window's own thread gives the terminal back now; a panic elsewhere is shown as a banner and written to `ui.log` (next to the control socket).
 - Self-healing terminal: at a focus-in, a resize, a SIGCONT and once a second the window checks that the outer terminal is still raw (icanon, echo, isig, iexten, icrnl, ixon off). When something turned it cooked, the window puts raw mode back, repaints, shows "terminal had left raw mode (...): restored" and writes a line to `ui.log`.
 
+## [0.2.0] - 2026-12-18
+
+### Added
+- Auto update from GitHub Releases, on by default: 20 seconds after the window starts, and every 6 hours, a release build looks for a newer release, downloads it, verifies it and puts it next to the old file by rename; the running window, its panes and its workers are not touched. A status-bar chip (`↻ v0.2.0` installed, `↑ v0.2.0` on offer) says when it is ready, and `Ctrl-] R` applies it. Checks before anything is replaced: sha256 (against the `.sha256` file and GitHub's digest), size, archive layout, Mach-O type, code signature and `--version`; any failure puts the previous binary back. A binary you built yourself or installed by Homebrew never replaces itself (it tells you the command). See [docs/update](docs/update/README.md).
+- `master-agent update [--check | --rollback | auto on|off]` and the `Ctrl-] u` panel (restart now, check now, auto-update on/off, dismiss, copy the manual command). Turn updating off with `master-agent update auto off`, `MASTER_AGENT_NO_UPDATE=1` or `--no-auto-update`. The update check is a network call (GitHub API only, no identifier sent).
+- The release workflow builds arm64 and x86_64 archives with a `.sha256` beside each, signs them ad hoc and checks the tag against the crate version. 0.1.0 cannot update itself: install 0.2.0 by hand once.
+
+### Changed
+- A restart (`prefix R`, or after an update) brings every session back: the master and each worker in the old pane order under its own session id, a cut turn continued once, focus, zoom, column and divider by name, wait-for-idle (`w`), one report; unsent drafts are warned about and never kept. See docs/restart.
+- `master_start` lists only the focuses of the master's own folder: a new focus records its folder; an older one belongs where its master sessions ran, else to the folder holding the notes.
+
 ## [0.1.0]
 
 First public release.
@@ -39,4 +50,5 @@ First public release.
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 [0.3.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.3.0
+[0.2.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.2.0
 [0.1.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.1.0
