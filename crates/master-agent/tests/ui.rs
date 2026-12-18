@@ -944,8 +944,11 @@ fn ui_inside_tmux() {
     let t = Tmux { bin, sock: format!("ma-test-{}", std::process::id()), dir: dir.clone() };
     let conf = dir.join("tmux.conf");
     std::fs::write(&conf, "set -g mouse on\nset -g set-clipboard on\nset -g default-terminal tmux-256color\nset -ga terminal-features ',*:clipboard'\n").unwrap();
+    // the window's own HOME and config folder, with the arrangement the test expects (the dashboard: a narrow window's first tab row says "board"), never the user's
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::write(dir.join("ui.toml"), "arrange = \"dashboard\"\n").unwrap();
     let cmd = format!(
-        "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+        "cd {d}; exec env -i PATH=\"$PATH\" HOME={d}/home MASTER_AGENT_CONFIG={d}/commands.toml TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
         d = dir.display(), bin = BIN, w = wrapper.display()
     );
     let o = std::process::Command::new(&t.bin)
