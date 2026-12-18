@@ -46,6 +46,7 @@ pub fn after_boot(m: Arc<Manager>, mf: Manifest, mode: Mode) {
     std::thread::spawn(move || {
         let (full, short) = run(&m, &mf, mode);
         crate::resume::restored();
+        m.set_restore_report(full.clone()); // master_status keeps it (RESTORE) until the next restart
         if let Some(t) = TOOLS.get() {
             t.events.push("RESTARTED", &[full]);
         }

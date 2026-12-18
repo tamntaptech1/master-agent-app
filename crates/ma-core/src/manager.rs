@@ -62,6 +62,8 @@ pub struct Manager {
     pub ui_state: Mutex<Option<Value>>,
     /// The updater's last status (the `update` event's fields), None before the first one.
     update: Mutex<Option<Value>>,
+    /// The report of the last restart's restore (what came back, what did not), for master_status; None when this process was not started by one.
+    restore_report: Mutex<Option<String>>,
     /// The process that owns the tool layer installs this; the UI's requests reach the updater through it.
     pub update_hook: Mutex<Option<UpdateFn>>,
     /// The process that owns the tool layer installs this; the home screen's "Resume the last work" reaches it through the control socket.
@@ -103,6 +105,7 @@ impl Manager {
             draining: AtomicBool::new(false),
             ui_state: Mutex::new(None),
             update: Mutex::new(None),
+            restore_report: Mutex::new(None),
             update_hook: Mutex::new(None),
             resume_hook: Mutex::new(None),
             quit_hook: Mutex::new(None),
@@ -216,6 +219,14 @@ impl Manager {
     pub fn mirror_update(&self, v: Value) {
         *self.update.lock().unwrap() = Some(v.clone());
         let _ = self.tx.try_send(UiEvent::Update(v));
+    }
+
+    pub fn set_restore_report(&self, report: String) {
+        *self.restore_report.lock().unwrap() = Some(report);
+    }
+
+    pub fn restore_report(&self) -> Option<String> {
+        self.restore_report.lock().unwrap().clone()
     }
 
     pub fn update_status(&self) -> Option<Value> {

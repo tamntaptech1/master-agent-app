@@ -2947,6 +2947,11 @@ fn ui_restart_restores_every_session_with_the_same_names_and_order() {
     for n in ["ana", "bob", "cy", "dee", "eve"] {
         assert!(status.contains(&format!("CLI_WORKER\t{n}\t")), "{n} missing:\n{status}");
     }
+    // the report stays in master_status (RESTORE) until the next restart: the master can read it long after the event scrolled by
+    let restore = status.lines().find(|l| l.starts_with("RESTORE\t")).unwrap_or_else(|| panic!("no RESTORE line:\n{status}"));
+    for want in ["restored 6/6", "cut turns continued: cy", "waiting for the user: dee (trust)"] {
+        assert!(restore.contains(want), "{want:?} missing from {restore}");
+    }
     // the cut turn: continued once, the prompt not again; nothing for the others
     let sid_of = |n: &str| sids.iter().find(|s| s.0 == n).unwrap().1.clone();
     until("cy was continued", 30, || typed(&o).iter().any(|t| t.1 == CONTINUE));
@@ -3293,6 +3298,65 @@ fn restore_flag_without_a_manifest_says_so_and_exits_2() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Pass: when the exec after a restart fails (here the file at the binary's path was replaced by one that answers --version and then exits, so
+/// the restart goes through and nothing starts), the manifest stays; `master-agent --restore` reads it, however old it is, and brings master
+/// and workers back under their own `--resume`, and the manifest is gone after it.
+#[test]
+fn restore_flag_reads_the_manifest_a_failed_exec_left() {
+    let pid = std::process::id();
+    let bindir = format!("/tmp/ma-ui-{pid}-rfx-bin");
+    let _ = std::fs::remove_dir_all(&bindir);
+    std::fs::create_dir_all(&bindir).unwrap();
+    let copy = format!("{bindir}/master-agent");
+    std::fs::copy(BIN, &copy).unwrap();
+    let mut o = restorable("rfx1", 160, 40, &[("MA_TEST_BIN", &copy)]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "failed exec"}));
+    let mut sids = vec![msid];
+    for (n, brief) in [("ana", "hello ana"), ("bob", "hello bob")] {
+        sids.push(start_worker(&mut c, &o, n, brief));
+    }
+    o.wait("ana and bob idle", |t| t.contains("○ ana") && t.contains("○ bob"));
+    until("three starts logged", 10, || argv_starts(&o).len() == 3);
+    // the new binary at the old path: it passes the preflight (--version) and then does nothing
+    let stub = format!("{bindir}/stub");
+    std::fs::write(&stub, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo master-agent 0.0.0; exit 0; fi\nexit 3\n").unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(&stub, &copy).unwrap();
+    restart_now(&mut o);
+    let ma = o.dir.join("ma");
+    let manifests = || -> Vec<PathBuf> {
+        std::fs::read_dir(&ma).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("restart-") && n.to_string_lossy().ends_with(".json"))).collect()).unwrap_or_default()
+    };
+    until("the manifest the failed exec left", 20, || manifests().iter().any(|p| !p.to_string_lossy().contains("restart-ui-")));
+    let manifest = manifests().into_iter().find(|p| !p.to_string_lossy().contains("restart-ui-")).unwrap();
+    // old: a manifest read through the restart's own environment would refuse it after 120 s; --restore does not
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    v["at"] = json!(1000);
+    std::fs::write(&manifest, v.to_string()).unwrap();
+    assert_eq!(argv_starts(&o).len(), 3, "the failed exec started nothing");
+    // a second window, the real binary, the same notes folder, sessions and sockets
+    let d1 = o.dir.display().to_string();
+    let bin_restore = format!("{BIN} --restore");
+    let bridge = format!("{d1}/claude"); // the workers' claude: the first window's wrapper (this one's own is the master's)
+    let (sock, argv, sess, cfg, home) = (format!("{d1}/ma"), format!("{d1}/argv.log"), format!("{d1}/sessions"), format!("{d1}/cfg"), format!("{d1}/home"));
+    let o2 = Outer::launch("rfx2", 160, 40, &[("BRIDGE_CLAUDE", &bridge), ("MASTER_AGENT_DIR", &sock), ("FAKE_ARGV", &argv), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfg), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("MA_TEST_CWD", &d1), ("MA_TEST_BIN", &bin_restore)]);
+    o2.wait_for("restored 3/3");
+    until("three new --resume starts", 20, || argv_starts(&o).len() >= 6);
+    let starts = argv_starts(&o);
+    assert_eq!(starts.len(), 6, "{starts:?}");
+    assert!(starts[3..].iter().all(|a| a.iter().any(|x| x == "--resume") && !a.iter().any(|x| x == "--session-id")), "{starts:?}");
+    sids.sort();
+    assert_eq!(resume_ids(&starts[3..]), sids, "each session came back under its own id");
+    assert!(!manifest.exists(), "the manifest is deleted once it is read");
+    let mut c2 = o2.ctl();
+    let status = tool_call(&mut c2, "master_status", json!({}));
+    assert!(status.contains("CLI_WORKER\tana\t") && status.contains("CLI_WORKER\tbob\t"), "{status}");
+    let _ = std::fs::remove_dir_all(&bindir);
+}
+
 // ---- auto-update: the chip, the overlay, the notice (docs/update/README.md) ---------------------------------------------------------------------
 
 /// A private world for the updater: a fake GitHub on loopback, a copy of the binary to run (and a second one for the replacement to exec),
@@ -3330,10 +3394,16 @@ impl UpdWorld {
     }
 
     fn launch(&self, name: &str, cols: u16, rows: u16) -> Outer {
+        self.launch_with(name, cols, rows, &[])
+    }
+
+    fn launch_with(&self, name: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer {
         let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
         let (sock_dir, argv) = (format!("{d}/ma"), format!("{d}/argv.log"));
         let (state, bin) = (self.path().join("state").display().to_string(), self.bin.display().to_string());
-        Outer::launch(name, cols, rows, &[("MASTER_AGENT_DIR", &sock_dir), ("FAKE_ARGV", &argv), ("MASTER_AGENT_UPDATE_API", &self.srv.base), ("MASTER_AGENT_UPDATE_FIRST_DELAY_MS", "300"), ("XDG_STATE_HOME", &state), ("MA_TEST_BIN", &bin)])
+        let mut env = vec![("MASTER_AGENT_DIR", sock_dir.as_str()), ("FAKE_ARGV", argv.as_str()), ("MASTER_AGENT_UPDATE_API", self.srv.base.as_str()), ("MASTER_AGENT_UPDATE_FIRST_DELAY_MS", "300"), ("XDG_STATE_HOME", state.as_str()), ("MA_TEST_BIN", bin.as_str())];
+        env.extend_from_slice(extra);
+        Outer::launch(name, cols, rows, &env)
     }
 }
 
@@ -3424,6 +3494,56 @@ fn ui_update_chip_in_a_narrow_bar_is_the_glyph_alone() {
     let o = uw.launch("upd3", 60, 24);
     o.wait("the chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("↻"));
     assert!(!last_line(&o).contains("99.0.0") || o.text().contains("Updated to"), "{}", o.text());
+}
+
+/// Pass: the update path end to end with the restart of section 8: the updater puts the new file at the binary's path, `Ctrl-] R y` runs THAT
+/// file (the stub that logs its arguments and runs the real binary), and master + five workers (two idle, one mid-turn, one at the trust dialog,
+/// one dead) come back as six claudes started with their own --resume, the cut turn continued once, one report in master_status.
+#[test]
+fn ui_update_then_restart_resumes_every_session_with_the_new_binary() {
+    let uw = UpdWorld::new(false);
+    uw.publish();
+    let d = format!("/tmp/ma-ui-{}-updn", std::process::id());
+    let (bridge, sess, cfg, home) = (format!("{d}/claude"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"));
+    let mut o = uw.launch_with("updn", 200, 50, &[("BRIDGE_CLAUDE", &bridge), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfg), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home)]);
+    std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let msid = wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "update then restart"}));
+    worker_cfg(&o, "cy", "idle", 300);
+    worker_cfg(&o, "dee", "trust", 1);
+    let mut sids = vec![msid];
+    for (n, brief) in [("ana", "hello ana"), ("bob", "hello bob"), ("cy", "work on cy"), ("dee", "hello dee"), ("eve", "hello eve")] {
+        sids.push(start_worker(&mut c, &o, n, brief));
+    }
+    o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
+    let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
+    assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
+    o.wait("eve dead", |t| t.contains("eve(dead)"));
+    o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
+    assert_eq!(fake::says(&uw.bin), "master-agent 99.0.0", "the update is on disk");
+    until("six starts logged", 10, || argv_starts(&o).len() == 6);
+    restart_now(&mut o);
+    o.wait_for("restored 6/6");
+    until("six claudes started again", 20, || argv_starts(&o).len() >= 12);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(std::fs::read_to_string(uw.path().join("wrapper.log")).map_or(false, |l| l.contains("--state-file")), "the restart ran the file the update put there");
+    let starts = argv_starts(&o);
+    assert_eq!(starts.len(), 12, "exactly six new starts: {starts:?}");
+    assert!(starts[6..].iter().all(|a| a.iter().any(|x| x == "--resume") && !a.iter().any(|x| x == "--session-id")), "{:?}", &starts[6..]);
+    sids.sort();
+    assert_eq!(resume_ids(&starts[6..]), sids, "each session resumed under its own id");
+    let mut c2 = o.ctl();
+    assert_eq!(pane_order(&mut c2).iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["master", "ana", "bob", "cy", "dee", "eve"]);
+    let mut status = String::new();
+    until("the RESTORE line", 10, || {
+        status = tool_call(&mut c2, "master_status", json!({}));
+        status.contains("RESTORE\t")
+    });
+    let restore = status.lines().find(|l| l.starts_with("RESTORE\t")).unwrap();
+    assert!(restore.contains("restored 6/6") && restore.contains("cut turns continued: cy"), "{restore}");
 }
 
 #[test]
