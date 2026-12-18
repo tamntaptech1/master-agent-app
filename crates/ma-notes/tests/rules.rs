@@ -135,13 +135,27 @@ fn rules_survive_undecodable_bytes() {
         b"## Log\n- 2026-12-01 10:00 [m] rule: keep \xff this\n",
     )
     .unwrap();
-    let r = s.notes().rules_for(None).unwrap_or_default();
-    assert!(
-        r.is_empty(),
-        "a tagged rule is not for a master with no focus: {r:?}"
-    );
-    assert_eq!(s.notes().rules_for(Some("m")).unwrap().len(), 1);
-    assert!(s.notes().rules_for(Some("m")).unwrap()[0].contains("keep"));
+    let r = s.notes().rules_for(None).unwrap();
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(r[0].contains("keep"));
+}
+
+/// Protects: a rule whose focus is gone (pruned, replaced, brought back from the archive) is every master's, so no rule drops out of the list
+/// because its author left; one of another focus that still exists is not.
+#[test]
+fn a_rule_of_a_focus_that_is_gone_is_every_masters() {
+    let s = sb();
+    let n = s.notes();
+    let (a, _b) = (master(&n, &me(1), "Alpha"), master(&n, &me(2), "Beta"));
+    n.memory_add(&me(2), "rule", "only beta ships").unwrap();
+    s.put(&format!(
+        "{}- 2026-09-02 10:00 [pruned-focus] rule: never touch prod on weekends\n",
+        s.md()
+    ));
+    let mine = n.rules_for(Some(&a)).unwrap();
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert!(mine[0].ends_with("[pruned-focus] rule: never touch prod on weekends"));
+    assert_eq!(n.rules_for(None).unwrap().len(), 1);
 }
 
 // ---- rotation and migration ---------------------------------------------------------------------------------------------------

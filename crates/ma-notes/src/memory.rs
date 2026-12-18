@@ -324,8 +324,9 @@ impl Notes {
         Ok(())
     }
 
-    /// The rules a master sees: every rule of notes.md that is hand-written or was recorded by `focus` (rules are per master: another
-    /// focus's `rule:` entries stay in the file but are not this master's). `focus` None (not attached yet): the hand-written ones only.
+    /// The rules a master sees: every rule of notes.md except the `rule:` entries that another existing focus recorded (rules are per master).
+    /// Hand-written rules, and entries tagged with a focus that is gone (pruned, replaced, an archived rule brought back), are for every master,
+    /// so no rule drops out of the list only because its author left. `focus` None (not attached yet): the same, minus nothing it could own.
     /// notes.md is read as bytes, bad ones replaced; a missing file has no rules.
     pub fn rules_for(&self, focus: Option<&str>) -> Result<Vec<String>> {
         let text = match std::fs::read(self.path("notes.md")) {
@@ -333,13 +334,18 @@ impl Notes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
             Err(e) => return Err(io_err("cannot read", &self.path("notes.md"), e)),
         };
+        let others: Vec<String> = self
+            .load_all()
+            .map(|m| {
+                m.keys()
+                    .filter(|k| Some(k.as_str()) != focus)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(rules_in(&text)
             .into_iter()
-            .filter(|r| match (&r.tag, focus) {
-                (None, _) => true,
-                (Some(t), Some(f)) => t == f,
-                (Some(_), None) => false,
-            })
+            .filter(|r| r.tag.as_ref().map_or(true, |t| !others.contains(t)))
             .map(|r| r.text)
             .collect())
     }

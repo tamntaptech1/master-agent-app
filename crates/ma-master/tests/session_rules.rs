@@ -87,11 +87,11 @@ fn session_start_brings_archived_rules_back_once() {
     let notes = g.notes_dir();
     std::fs::create_dir_all(notes.join("archive")).unwrap();
     std::fs::write(notes.join("notes.md"), "## Log\n- 2026-12-01 09:00 [x] fact: here\n").unwrap();
-    std::fs::write(notes.join("archive/notes-log-2026-09.md"), "- 2026-09-02 10:00 [probe-work-sido] rule: never touch prod on weekends\n").unwrap();
+    std::fs::write(notes.join("archive/notes-log-2026-09.md"), "- 2026-09-02 10:00 [retired-focus] rule: never touch prod on weekends\n").unwrap();
     g.ok("master_start", json!({"title": "Probe work"}));
     let e = events(&g);
     let (lines, _) = session_start(&e, &g.master, "resume").unwrap();
-    assert!(lines.iter().any(|l| l == "RULE\t2026-09-02 10:00 [probe-work-sido] rule: never touch prod on weekends"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "RULE\t2026-09-02 10:00 [retired-focus] rule: never touch prod on weekends"), "{lines:?}");
     assert_eq!(notes_md(&g).matches("never touch prod on weekends").count(), 1);
     session_start(&e, &g.master, "resume").unwrap();
     assert_eq!(notes_md(&g).matches("never touch prod on weekends").count(), 1, "once");
