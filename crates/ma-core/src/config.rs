@@ -11,6 +11,9 @@ pub struct Config {
     pub truecolor: bool,
     /// COLORTERM as the outer terminal has it ("truecolor" / "24bit"); the child gets it when truecolor is on
     pub colorterm: Option<String>,
+    /// the window passes the links a pane prints (OSC 8) on to its terminal: then (only then) the child gets FORCE_HYPERLINK=1, because the
+    /// variables that would tell claude the terminal has links are dropped from its environment
+    pub hyperlinks: bool,
     /// TERM for the child; None = xterm-256color (the emulator, not the outer terminal, is what the child talks to)
     pub term: Option<String>,
     /// the outer terminal's own colours, asked once at start: the answers to the child's OSC 10/11/12/4 queries
@@ -33,6 +36,7 @@ impl Default for Config {
             sock: None,
             token: None,
             truecolor: true,
+            hyperlinks: false,
             colorterm: None,
             term: None,
             colors: Default::default(),

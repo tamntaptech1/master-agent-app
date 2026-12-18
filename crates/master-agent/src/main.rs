@@ -468,7 +468,7 @@ fn child_term_config(caps: &ma_ui::caps::Caps, get: &dyn Fn(&str) -> Option<Stri
     let outer = get("TERM").unwrap_or_default();
     let colorterm = get("COLORTERM").map(|v| v.to_lowercase()).filter(|v| v == "truecolor" || v == "24bit");
     let term = (caps.depth == Depth::C16).then(|| if outer.contains("256color") { "xterm".to_string() } else { outer });
-    Config { truecolor: caps.depth == Depth::True, colorterm, term, ..Config::default() }
+    Config { truecolor: caps.depth == Depth::True, hyperlinks: caps.osc8, colorterm, term, ..Config::default() }
 }
 
 fn ui(cli: Cli) -> Result<()> {
@@ -705,6 +705,21 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panes_are_told_about_links_when_the_outer_terminal_gets_them() {
+        let env = |extra: &'static [(&'static str, &'static str)]| {
+            move |k: &str| match k {
+                "TERM" => Some("xterm-256color".to_string()),
+                "LANG" => Some("en_US.UTF-8".to_string()),
+                _ => extra.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()),
+            }
+        };
+        let cfg = |extra: &'static [(&'static str, &'static str)]| child_term_config(&ma_ui::caps::detect(&env(extra)).unwrap(), &env(extra));
+        assert!(cfg(&[("TERM_PROGRAM", "iTerm.app")]).hyperlinks);
+        assert!(!cfg(&[("TERM_PROGRAM", "Apple_Terminal")]).hyperlinks, "Terminal.app has no OSC 8");
+        assert!(!cfg(&[("MASTER_AGENT_PROFILE", "no-osc8")]).hyperlinks);
+    }
 
     #[test]
     fn default_master_shows_the_home_screen_first_and_never_starts_claude_itself() {
