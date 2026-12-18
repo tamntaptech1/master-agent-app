@@ -3351,6 +3351,155 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     }
 }
 
+/// The scene of the dashboard snapshots: 1 master, a busy worker, an idle one, a trust dialog, a crash, one that ended well and three open items
+/// (one overdue), every lane filled. Waits until the board and the master are still.
+fn dash_scene(o: &Outer, c: &mut Ctl) {
+    o.wait_for("○ master");
+    wait_master_sid(c);
+    tool_call(c, "master_start", json!({"title": "dash snap"}));
+    let busy = c.worker("api", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
+    c.worker("dlg", "trust", &[]);
+    let fin = c.worker("fin", "idle", &[]);
+    let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    c.worker("ana", "idle", &[]);
+    o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ ana") && t.contains("○ fin") && t.contains("○ bad"));
+    for (p, text) in [(busy, "work"), (fin, "/exit"), (bad, "/exit")] {
+        assert_eq!(c.call(json!({"op": "send", "pane": p, "text": text}))["ok"], true);
+    }
+    tool_call(c, "items", json!({"action": "add", "text": "ask: ship 0.3 notes", "due": "2099-01-01"}));
+    tool_call(c, "items", json!({"action": "add", "text": "wait: CI fix on main", "due": "2099-12-19"}));
+    tool_call(c, "items", json!({"action": "add", "text": "ask: reply to North", "due": "2020-01-01"}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(c, "the scene", |i| {
+        lane_counts(i) == [("Open items", 3), ("Working", 1), ("Needs you", 2), ("Idle", 1), ("Done", 1)].map(|(n, c)| (n.to_string(), c))
+    });
+    o.wait("the scene is still", |t| t.contains("○ master  idle") && t.contains("● api") && t.contains("answered"));
+}
+
+/// What the cells of the screen are painted with, one line per run of cells that share a style other than the default:
+/// `row  col-col  style  "text"`. A colour is the index of the 16 colours of the user's theme; `rgb(r,g,b)` and `idxN` (above 15) are what a 16-colour
+/// profile must never emit. Blank cells count only when they carry a background, and runs one blank apart with the same style are one run. Runs that are
+/// only a card's border or blank are left out (the text snapshot has them).
+fn style_runs(o: &Outer) -> String {
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    let (rows, cols) = (s.size().0.get(), s.size().1.get());
+    let color = |c: vt100::Color| match c {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(n) if n < 16 => Some(n.to_string()),
+        vt100::Color::Idx(n) => Some(format!("idx{n}")),
+        vt100::Color::Rgb(r, g, b) => Some(format!("rgb({r},{g},{b})")),
+    };
+    let mut runs: Vec<(u16, u16, u16, String, String)> = Vec::new(); // row, first col, last col, style, text
+    for row in 0..rows {
+        for col in 0..cols {
+            let cell = s.cell(row, col).unwrap();
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let blank = cell.contents().trim().is_empty();
+            let mut style = Vec::new();
+            if !blank {
+                style.extend(color(cell.fgcolor()).map(|f| format!("fg={f}")));
+            }
+            style.extend(color(cell.bgcolor()).map(|b| format!("bg={b}")));
+            for (on, name) in [(cell.bold(), "bold"), (cell.dim(), "dim"), (cell.italic(), "italic"), (cell.underline(), "underline"), (cell.inverse(), "inverse")] {
+                if on && (!blank || name == "inverse") {
+                    style.push(name.to_string());
+                }
+            }
+            if style.is_empty() {
+                continue;
+            }
+            let (style, text) = (style.join(" "), if blank { " ".to_string() } else { cell.contents().to_string() });
+            match runs.last_mut() {
+                Some((r, _, c1, st, tx)) if *r == row && *st == style && *c1 + 1 == col => {
+                    *c1 = col;
+                    tx.push_str(&text);
+                }
+                _ => runs.push((row, col, col, style, text)),
+            }
+        }
+    }
+    // runs one blank apart, same style: one run
+    let mut merged: Vec<(u16, u16, u16, String, String)> = Vec::new();
+    for r in runs {
+        match merged.last_mut() {
+            Some(m) if m.0 == r.0 && m.3 == r.3 && m.2 + 2 == r.1 && !m.4.trim().is_empty() && !r.4.trim().is_empty() => {
+                m.2 = r.2;
+                m.4 = format!("{} {}", m.4, r.4);
+            }
+            _ => merged.push(r),
+        }
+    }
+    merged
+        .into_iter()
+        .filter(|(_, _, _, _, tx)| !tx.trim().is_empty() && !tx.chars().all(|c| "│╭╮╰╯─┃┏┓┗┛━ ".contains(c)))
+        .map(|(row, c0, c1, style, tx)| {
+            let shown: String = tx.chars().map(|c| if SPINNER.contains(&c) { '●' } else { c }).collect(); // the spinner frame moves
+            format!("{row:>2} {c0:>3}-{c1:<3} {style:<24} {:?}", norm(shown.trim_end()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn ui_dashboard_snapshot_60x20_bands() {
+    // Pass: below 79 cells the five lanes stack as bands (header, then cards, one band under the other) in a 60x20 window, a mix of states
+    // in them; the same scene as the 80x24 snapshot, so the two read side by side.
+    let mut o = restorable("dashbands", 120, 40, &[]); // the scene is built in a window wide enough for every pane, then the window shrinks
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    o.resize(60, 20);
+    wait_info(&mut c, "resized", |i| i["cols"] == json!(60) && i["rows"] == json!(20));
+    o.send(PREFIX);
+    o.send(b"\t");
+    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    o.wait("the status bar, not a notice", |t| t.lines().last().is_some_and(|l| l.contains("!dlg(trust)") && l.contains("prefix:")));
+    o.settle();
+    let t = snap_dash(&o);
+    // the bands: one header under the other, in the order of the lanes, all on the screen
+    let at = |h: &str| t.lines().position(|l| l.contains(h)).unwrap_or_else(|| panic!("{h:?} not on screen:\n{t}"));
+    let heads = ["Open items", "Working", "Needs you", "Idle", "Done"].map(at);
+    assert!(heads.windows(2).all(|w| w[0] < w[1]), "the lanes are stacked in order: {heads:?}\n{t}");
+    assert!(t.lines().all(|l| l.chars().count() <= 60), "{t}");
+    insta::assert_snapshot!("dashboard_60x20_bands", t);
+}
+
+#[test]
+fn ui_dashboard_snapshot_16color() {
+    // Pass: on a 16-colour terminal (MASTER_AGENT_PROFILE=16color) the board draws only the 16 theme colours, each state keeps a colour of its own
+    // and the card under the cursor is still told apart from the others. The snapshot has the text and, under it, the style of every run of cells.
+    let mut o = restorable("dash16", 120, 40, &[("MASTER_AGENT_PROFILE", "16color"), ("MASTER_AGENT_REDUCE_MOTION", "1")]); // (a still dot: the dialog's blink and the busy spinner would change the styles under the snapshot)
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    o.resize(110, 30); // wide enough for the whole status bar, still under 120 so the board is its own tab
+    wait_info(&mut c, "resized", |i| i["cols"] == json!(110) && i["rows"] == json!(30));
+    o.send(PREFIX);
+    o.send(b"\t"); // the board is its own tab here
+    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
+    o.wait("the status bar, not a notice", |t| t.lines().last().is_some_and(|l| l.contains("✗bad(dead)") && l.contains("prefix:")));
+    o.send(b"\x1b[C"); // → : the cursor leaves the open items for the card of the busy worker
+    wait_info(&mut c, "the cursor on a worker card", |i| i["cursor"]["kind"] == json!("worker"));
+    o.settle();
+    let styles = style_runs(&o);
+    assert!(!styles.contains("rgb(") && !styles.contains("idx"), "only the 16 theme colours:\n{styles}");
+    let raw = String::from_utf8_lossy(&o.raw.lock().unwrap()).to_string();
+    assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
+    let line = |needle: &str| styles.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no style line with {needle:?}:\n{styles}")).to_string();
+    // the lane headers keep their hues (cyan, yellow, red, green, grey), the card of a crash its red, and a busy dot the one colour it has at 16 colours
+    for (lane, fg) in [("Open items", 6), ("Working", 3), ("Needs you", 1), ("Idle", 2), ("Done", 8)] {
+        let head = styles.lines().find(|l| l.starts_with(" 2 ") && l.contains(&format!("fg={fg} ")) && l.contains("●")).unwrap_or_else(|| panic!("{lane}: no ● in fg={fg} on the header row:\n{styles}"));
+        assert!(!head.is_empty());
+    }
+    assert!(line("\"✗").contains("fg=1"), "a crash is red");
+    // the cursor is on the busy worker's card: its row is reverse video (the state dot is then the background), and it is the only reversed row of the board
+    assert!(line("api").contains("inverse"), "the card under the cursor is reversed");
+    assert!(styles.lines().filter(|l| l.contains("inverse") && !l.starts_with("29 ") && !l.starts_with(" 0 ")).all(|l| l.contains("bg=5") || l.contains("api")), "only the cursor card is reversed:\n{styles}");
+    insta::assert_snapshot!("dashboard_16color", format!("{}\n--- styles (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, styles)));
+}
+
 #[test]
 fn ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it() {
     let mut o = Outer::launch("tabs", 90, 30, &[]);
