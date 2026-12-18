@@ -165,6 +165,8 @@ struct App {
     prefix: u8,
     master: u32,
     ask_master: bool,
+    /// the master pane shows the home screen (its title says so, see ma_core::HOME_TITLE): no claude in it yet, or any more
+    home: bool,
     arrange_file: Option<std::path::PathBuf>,
     focus: u32,
     lopts: Opts,
@@ -806,8 +808,12 @@ impl App {
         }
         self.info_at = Instant::now();
         self.info.clear();
+        self.home = false;
         for p in self.m.panes() {
             let s = p.state();
+            if p.id == self.master {
+                self.home = self.ask_master && s["title"] == ma_core::HOME_TITLE;
+            }
             // the master pane asks for the claude command first: until a claude shows in it, it is not "starting"
             let plain = self.ask_master && p.id == self.master && s["ui"] == "starting";
             self.info.insert(
@@ -856,6 +862,11 @@ impl App {
             self.focus = self.master;
         }
         if !self.lopts.column && self.focus != self.master && !self.lopts.zoom {
+            self.focus = self.master;
+        }
+        // the home screen has the whole window: no board beside it (it is there as soon as a claude is)
+        self.lopts.home = self.home;
+        if self.home && self.lopts.arrange == Arrange::Dashboard && !self.lopts.zoom {
             self.focus = self.master;
         }
         let ws = self.workers();
@@ -2467,6 +2478,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         prefix: opts.prefix,
         master: opts.master,
         ask_master: opts.ask_master,
+        home: false,
         arrange_file: opts.arrange_file.clone(),
         focus: opts.master,
         lopts: Opts { master_pct: opts.col_pct, arrange: prefs::load(opts.arrange_file.as_deref()), ..Opts::default() },

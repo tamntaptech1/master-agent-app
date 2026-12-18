@@ -6393,6 +6393,48 @@ fn ui_dashboard_board_is_there_with_no_worker_no_item_and_no_ended_worker() {
     wait_info(&mut c, "ana on the board", |i| lane_cards(i, "Idle") == ["ana"]);
 }
 
+/// Pass: in the dashboard arrangement the board is not drawn while the master pane shows the home screen (no claude yet, or claude ended and the
+/// home screen is back): at 80x24, 120x40 and 200x50 the home screen has the whole window; once a command is chosen the board is there, with no
+/// worker and no item (as in ui_dashboard_board_is_there_with_no_worker_no_item_and_no_ended_worker), and when that claude exits it goes again.
+#[test]
+fn ui_dashboard_has_no_board_while_the_master_pane_is_at_the_home_screen() {
+    const LANES: [&str; 3] = ["Open items", "Working", "Needs you"];
+    let home_only = |o: &Outer, c: &mut Ctl, cols: u16, what: &str| {
+        let i = wait_info(c, what, |i| i["board"].is_null() && i["chip"].is_null() && i["panes"].as_array().is_some_and(|p| p.len() == 1));
+        let t = o.wait_for(HOME);
+        assert_eq!((i["arrange"].clone(), i["chip"].clone(), i["tabbed"].clone()), (json!("dashboard"), json!(null), json!(false)), "{what}: {i}");
+        assert_eq!(i["panes"][0]["header"]["w"], json!(cols), "{what}: the home screen has the full width: {i}");
+        for lane in LANES {
+            assert!(!t.contains(lane), "{what}: {lane:?} lane on the home screen:\n{t}");
+        }
+    };
+    let mut o = home_window("noboardhome", &[("plain", "claude")], &[]);
+    let mut c = o.ctl();
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the dashboard arrangement", |i| i["arrange"] == json!("dashboard"));
+    for (cols, rows) in [(80, 24), (120, 40), (200, 50)] {
+        o.resize(cols, rows);
+        wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
+        home_only(&o, &mut c, cols, &format!("home screen at {cols}x{rows}"));
+        still(&o);
+    }
+    // a command is chosen: claude starts and the board is there beside it, idle at its prompt or not, with nothing on it
+    o.resize(120, 40);
+    wait_info(&mut c, "resized", |i| i["cols"] == json!(120) && i["rows"] == json!(40));
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let i = wait_info(&mut c, "the board beside claude", |i| !i["board"].is_null());
+    assert_eq!(i["cards"], json!([]), "{i}");
+    let t = o.wait("the lanes", |t| ["Working", "Needs you", "Idle", "Done"].iter().all(|l| t.contains(l)));
+    assert!(!t.contains(HOME), "{t}");
+    o.wait("claude idle at its prompt", |t| t.contains("○ master"));
+    wait_info(&mut c, "still the board", |i| !i["board"].is_null());
+    // claude exits: the home screen is back, alone again
+    o.send(b"/exit\r");
+    o.wait("home again", |t| t.contains("no claude") && t.contains(HOME));
+    home_only(&o, &mut c, 120, "home screen again after claude exited");
+}
+
 #[test]
 fn ui_done_snapshots_80x24_120x40_200x50() {
     // Pass: the Done column with a card of a stopped worker (its summary's first line), a card of one that ended by itself, and the box of the stopped
