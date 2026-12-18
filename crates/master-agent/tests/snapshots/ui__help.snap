@@ -7,10 +7,11 @@ expression: snap(&o)
 ▝▜██████▀  Sonnet 5.5 with high effort                                                  │ Accessing workspace:
  ▝▝   ▝▝   <dir>                                                                        │
                                                                                         │ <dir>
-                            ╭─ master-agent keys ──────────────────────────────────────────────────────────────────────────────────╮
-                            │ prefix (default Ctrl-]) then:                                                                        │created or one you trust?
-                            │   Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)                    │
-                            │   z           fullscreen the focused pane / the card's worker / the quick look (again: back)         │execute files here.
+                                                                                        │
+                            ╭─ master-agent keys ──────────────────────────────────────────────────────────────────────────────────╮created or one you trust?
+                            │ prefix (default Ctrl-]) then:                                                                        │
+                            │   Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)                    │execute files here.
+                            │   z           fullscreen the focused pane / the card's worker / the quick look (again: back)         │
                             │   l           layout: grid of panes / dashboard board (or click the chip)                            │
                             │   dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master │
                             │   c           show / hide the worker column                                                          │
@@ -20,8 +21,7 @@ expression: snap(&o)
                             │   p           paste the in-app register (last copy)                                                  │
                             │   r           restart the master pane when it has ended                                              │
                             │   q           quit: ends the master and every worker (asks first)                                    │
-                            │   R           restart the app: same binary again, master + workers resume (asks first)               │
-                            │               attach mode: only the window restarts, panes keep running; e in the box: everything    │
+                            │   R           restart the app, asks first: master + workers resume. Attach: window only (e: all)     │
                             │   u           update: what is installed, check now, restart to apply, auto-update on / off           │
                             │   d           detach (attach mode): panes keep running     ?  this help                              │
                             │                                                                                                      │
