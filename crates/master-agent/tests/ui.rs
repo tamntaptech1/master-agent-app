@@ -976,7 +976,7 @@ fn ui_inside_tmux() {
     assert!(contains(&raw, "\x1b[200~dòng một\nkhác\x1b[201~".as_bytes()), "tmux's bracketed paste is forwarded whole to claude");
     // resize follows
     t.run(&["resize-window", "-t", "ma", "-x", "90", "-y", "30"]);
-    t.wait("narrow after resize-window", |s| !s.contains('│') && s.lines().next().map_or(false, |l| l.contains("ana")));
+    t.wait("narrow after resize-window", |s| !s.contains('│') && s.lines().next().map_or(false, |l| l.contains("board")));
     t.run(&["resize-window", "-t", "ma", "-x", "160", "-y", "40"]);
     t.wait("wide again", |s| s.contains('│') && !s.contains('◌'));
     // copy mode (prefix [): select the first line and copy: tmux gets an OSC 52 and holds it in a buffer
