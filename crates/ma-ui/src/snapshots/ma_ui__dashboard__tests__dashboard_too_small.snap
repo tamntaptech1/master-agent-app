@@ -1,0 +1,12 @@
+---
+source: crates/ma-ui/src/dashboard.rs
+expression: dump(&buf)
+---
+ master | board
+window too small: prefix l fo…
+
+
+
+
+
+status bar

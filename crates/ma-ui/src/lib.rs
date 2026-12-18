@@ -4,6 +4,7 @@ pub mod cards;
 pub mod caps;
 pub mod clipboard;
 pub mod copymode;
+pub mod dashboard;
 pub mod dots;
 pub mod keys;
 pub mod layout;
