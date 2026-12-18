@@ -629,6 +629,8 @@ impl App {
         let ver = u.version.as_deref().unwrap_or("?");
         let mut l = vec![format!("master-agent {} (running)", u.running)];
         l.push(match u.state.as_str() {
+            // attach mode: y in the box restarts the window only; the daemon keeps its old code until e
+            "installed" if self.m.remote().is_some() => format!("installed: v{ver}, restart to apply (R then y: the window; R then e: the daemon too)"),
             "installed" => format!("installed: v{ver}, restart to apply"),
             "notice" => match (&u.cmd, &u.note) {
                 (Some(_), _) => format!("v{ver} is out; this install cannot take it by itself"),
