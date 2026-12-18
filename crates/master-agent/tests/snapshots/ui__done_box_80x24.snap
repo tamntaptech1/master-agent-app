@@ -1,0 +1,28 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: t
+---
+ ○ master  ▦ board
+╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
+│● Open items 0│ │● Working   0│ │● Needs you 0│ │● Idle      1│ │● Done      3│
+│none open     │ │             │ │             │ │╭───────────╮│ │┏━━━━━━━━━━━┓│
+│              │ │             │ │             │ ││○ ana    Ns││ │┃✓ web    Ns┃│
+│              │ │             │ │             │ ││❯ hello ana││ │┃Shipped 0.…┃│
+│              │ │             │ │             │ │╰───────────╯│ │┗━━━━━━━━━━━┛│
+│     ╭─ web ───────────────────────────────────────────────────────────╮─────╮│
+│     │ [ x ]   Esc closes                                              │   Ns││
+│     │                                                                 │the …││
+│     │ ended: NN:NN (N ago)                                            │─────╯│
+│     │ how:   stopped by the master                                    │─────╮│
+│     │                                                                 │   Ns││
+│     │ Shipped 0.5 to the beta channel after the smoke run: login,     │(sta…││
+│     │ upload and share all work; the upload retry still needs a look. │─────╯│
+│     ╰─────────────────────────────────────────────────────────────────╯      │
+│              │ │             │ │             │ │             │ │             │
+│              │ │             │ │             │ │             │ │             │
+│              │ │             │ │             │ │             │ │             │
+│              │ │             │ │             │ │             │ │             │
+│              │ │             │ │             │ │             │ │             │
+│              │ │             │ │             │ │             │ │             │
+╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
+[○master] ○ana  ✓fin(done)    prefix: Ctrl-]  q quit  R restart  ? help [ dash ]

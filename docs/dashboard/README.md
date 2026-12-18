@@ -10,9 +10,23 @@ A board with one column per state replaces the old rail. `prefix l` or the `[ gr
 | Working | busy workers and workers still starting |
 | Needs you | a dialog (trust, permission) or a crash (non-zero or unknown exit) |
 | Idle | alive and waiting for a brief |
-| Done | the 10 workers that ended last, newest first; older ones stay panes (status bar, `prefix 2-9`) |
+| Done | the 10 workers that ended last, newest first: panes that ended by themselves, and workers the master stopped with `worker_stop` (a card with the summary it gave, no pane); older ended panes stay panes (status bar, `prefix 2-9`) |
 
 A worker card shows the state glyph, name, time since its last output, and a second row: the last output line, the dialog it asks, or `ended (status N)`.
+
+## Done: stopped workers and their summary
+
+`worker_stop` closes the pane, so a stopped worker would leave the board. It needs a `summary` (1-3 sentences: what the worker did and the result); without one the call is refused and nothing is stopped (`keep=true`, which only disowns a running pane, needs none). The summary is cleaned (control characters out, secrets redacted, at most 2000 characters) and kept, with the name, the end time and how it ended (`stopped`, or `ended` with the exit status when the pane had already exited), in **`<notes>/focus/<id>/done.json`**, next to the focus's `items.json`: `{"done": [{name, summary, ended_ms, how, status}]}`, newest first, one record per name, the newest 10 kept. The items watch reads it with the items (`BoardItems.done`), so a window restart, a detach and a second window see the same cards; a worker started or resumed again under that name loses its record. A `job` worker (stopped after its report) records the report as its summary.
+
+| Card | Row 1 | Row 2 | Click, Enter, Space |
+| --- | --- | --- | --- |
+| stopped worker (record, no pane) | `✓` name, time since it ended | first line of the summary | info box |
+| pane that ended by itself, no record | `✓` name, time since it ended | `ended (status N)` (last output while running) | the worker fullscreen, as before |
+| pane that ended and has a record of that name | as the record | as the record | info box, with `[ full ]` |
+
+A record whose name has a pane that runs again, or that crashed (Needs you), is not shown. The 10 are counted over panes and records together (`done_hidden` in `layout info` says how many are left out). With no worker pane at all the dashboard still shows the board while there are records.
+
+The info box is the open item's box (a reverse-video pop-up, centred, wrapped to 64 cells at most): `[ full ]` (only with a pane) `[ x ]` and `Esc closes` in its first row, then `ended: <time> (<age> ago)`, `how: stopped by the master | exited by itself (status N)`, and the whole summary (cut with `…` only when the window is too small to hold it; a record with no summary says `no summary`). `[ x ]`, Esc, any key and a click outside close it, a click inside does nothing, `[ full ]` or `f` opens the pane fullscreen. Layout info has `mode: "ended"` and `ended_box` {name, rect, full, close}. The cursor on an ended card is not put back by a restart.
 
 ## Layout
 
@@ -31,7 +45,7 @@ Cards shrink 4-row bordered, 2-row, 1-row; a lane that still overflows scrolls w
 | ← → | previous / next non-empty lane, same row (clamped) |
 | ↑ ↓, Home, End | move inside the lane |
 | Tab, Shift-Tab | next / previous card in reading order; past the last card the keyboard goes to the master |
-| Enter, Space | worker: the quick look (below); item: its worker fullscreen, or a read-only box with the full text |
+| Enter, Space | worker: the quick look (below); item: its worker fullscreen, or a read-only box with the full text; a Done card with a summary (a stopped worker): a box with the summary |
 | Esc | keyboard back to the master |
 
 Nothing else is typed anywhere: with the board focused no key reaches a worker's pty. `prefix z` opens / closes fullscreen on the cursor's worker (no quick look), `prefix 2-9` selects the nth worker's card, `prefix Tab` cycles master, cards, master, `prefix c` hides / shows the column.
@@ -76,4 +90,11 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | ui_dashboard_items_live | items added, done, hand-edited, unreadable, linked, unlinked |
 | ui_dashboard_draws_and_takes_keys_in_every_terminal | silent, legacy and kitty terminals |
 | ui_dashboard_snapshots_80x24_120x40_200x50 | the same scene at three sizes |
+| ma-master workers::stopping_without_a_summary_is_refused_and_touches_nothing_while_keep_needs_none, ::stopping_with_a_summary_keeps_an_ended_record_the_done_column_reads, ::a_pane_that_had_already_ended_is_recorded_with_its_exit_status, ::the_record_list_is_newest_first_one_per_name_and_at_most_ten, ::a_job_that_is_stopped_after_its_report_leaves_the_report_as_its_summary | the refusal, the record, its cleaning, the cap, the job |
+| ma-master items_watch::a_worker_stopped_with_a_summary_reaches_the_board_at_once_and_a_window_that_starts_later_reads_it_from_the_files | the board gets it at once; the file is what a later window reads |
+| ma-ui board::records_and_ended_panes_share_one_cap_of_ten_ordered_by_the_end_time, ::a_record_stands_for_the_ended_pane_of_its_name_and_gives_way_to_a_pane_that_lives_or_crashed, dashboard::an_ended_worker_is_a_done_card_with_the_first_line_of_its_summary_and_the_cursor_walks_through_it, infobox::* | the merge, the card, the box text and buttons |
+| ui_done_a_stop_needs_a_summary_and_the_card_opens_a_box_that_closes_with_esc_its_button_or_a_click_outside | refusal, card, box, the three ways to close |
+| ui_done_the_column_shows_the_ten_newest_ended_workers_records_included | cap of 10 over panes and records, no summary |
+| ui_done_the_card_and_its_summary_come_back_after_a_window_restart | restart keeps the card and the box |
+| ui_done_snapshots_80x24_120x40_200x50, ui_done_snapshot_16color | board and box at three sizes and in 16 colours |
 | daemon arrange_works_through_attach, worker_view_focus_by_name_reaches_every_worker_in_grid_and_dashboard | ctl, tool, alias and focus through the daemon |

@@ -30,7 +30,7 @@ pub struct Opts {
     pub arrange: Arrange,
     /// the last focused worker (0 = none): the grid keeps it as a pane while the master has the focus
     pub last_worker: u32,
-    /// dashboard: open items there are (the board shows with a worker or an item)
+    /// dashboard: open items and ended workers there are (the board shows with a worker, an item or an ended worker)
     pub items: usize,
     /// dashboard, window too narrow to split: show the board (else the master pane); one of the two, behind a tab bar
     pub board_view: bool,
@@ -259,7 +259,7 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     let known = focus == master || workers.contains(&focus);
     let focus = if known { focus } else { master };
     let dash = o.arrange == Arrange::Dashboard;
-    // nothing to put beside the master: no workers (and, in the dashboard, no open items)
+    // nothing to put beside the master: no workers (and, in the dashboard, no open items and no ended workers)
     let empty = workers.is_empty() && !(dash && o.items > 0);
     if o.zoom || empty || !o.column {
         let id = if workers.is_empty() || (!o.zoom && !o.column) { master } else { focus };

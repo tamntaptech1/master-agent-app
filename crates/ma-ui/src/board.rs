@@ -144,21 +144,27 @@ pub fn age(ms: u64) -> String {
     if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else { format!("{}h", s / 3600) }
 }
 
-/// The Done rule: of the ended workers (indexes into `workers`) keep the `DONE_MAX` that ended most recently, newest first.
-/// Equal end times keep the worker order.
-pub fn done_last(workers: &[Worker], mut idx: Vec<usize>) -> Vec<usize> {
-    idx.sort_by_key(|&i| workers[i].ended_age_ms());
-    idx.truncate(DONE_MAX);
-    idx
-}
-
 /// Which workers each worker column shows (indexes into the slice given to `lanes`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placed {
     pub working: Vec<usize>,
     pub needs_you: Vec<usize>,
     pub idle: Vec<usize>,
+    /// the ended panes the Done column shows
     pub done: Vec<usize>,
+    /// the ended records (workers stopped with a summary: no pane) the Done column shows, indexes into the slice given to `lanes_with`
+    pub ended: Vec<usize>,
+    /// the Done column's cards in order, panes and records together, newest end first
+    pub done_order: Vec<DoneRef>,
+    /// how many ended workers there are in all (the Done column shows at most `DONE_MAX` of them)
+    pub done_total: usize,
+}
+
+/// One card of the Done column: an ended pane, or the record of a worker that was stopped with a summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoneRef {
+    Worker(usize),
+    Ended(usize),
 }
 
 impl Placed {
@@ -177,6 +183,13 @@ impl Placed {
 /// Sort the workers into columns. Inside a column the worker order stays (a card never jumps under the pointer), except
 /// Done: newest end first, at most `DONE_MAX`.
 pub fn lanes(workers: &[Worker]) -> Placed {
+    lanes_with(workers, &[])
+}
+
+/// `lanes`, with the workers that were stopped with a summary (`ended`: name and time since they ended). Their panes are gone, so their cards come
+/// from the records; the `DONE_MAX` newest of panes and records together are shown. A record whose name still has a pane in Done is that pane's card
+/// (one card, with the summary); one whose pane runs again or needs a look is not shown (the worker lives on).
+pub fn lanes_with(workers: &[Worker], ended: &[(&str, u64)]) -> Placed {
     let mut p = Placed::default();
     let mut done = vec![];
     for (i, w) in workers.iter().enumerate() {
@@ -188,7 +201,31 @@ pub fn lanes(workers: &[Worker]) -> Placed {
             Lane::Items => unreachable!("column_of never returns Items"),
         }
     }
-    p.done = done_last(workers, done);
+    let mut recs = vec![];
+    let mut covered = vec![];
+    for (j, (name, _)) in ended.iter().enumerate() {
+        match workers.iter().position(|w| w.name == *name) {
+            None => recs.push(j),
+            Some(i) if done.contains(&i) => {
+                covered.push(i);
+                recs.push(j);
+            }
+            Some(_) => {}
+        }
+    }
+    done.retain(|i| !covered.contains(i));
+    // newest end first; equal times keep the worker order, panes before records
+    let mut all: Vec<(u64, DoneRef)> = done
+        .iter()
+        .map(|&i| (workers[i].ended_age_ms(), DoneRef::Worker(i)))
+        .chain(recs.iter().map(|&j| (ended[j].1, DoneRef::Ended(j))))
+        .collect();
+    all.sort_by_key(|(age, _)| *age);
+    p.done_total = all.len();
+    all.truncate(DONE_MAX);
+    p.done_order = all.iter().map(|(_, d)| *d).collect();
+    p.done = all.iter().filter_map(|(_, d)| if let DoneRef::Worker(i) = d { Some(*i) } else { None }).collect();
+    p.ended = all.iter().filter_map(|(_, d)| if let DoneRef::Ended(j) = d { Some(*j) } else { None }).collect();
     p
 }
 
@@ -234,6 +271,19 @@ pub fn due_text(due: &str, now: &Now) -> (String, bool) {
         _ => date[5..].to_string(),
     };
     (text, over)
+}
+
+/// The local time of a unix time in milliseconds: `22:55` on the day of `now_ms`, `12-17 22:55` on another day.
+pub fn local_when(ms: u64, now_ms: u64) -> String {
+    let tm = |ms: u64| {
+        let t = (ms / 1000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&t, &mut tm) };
+        tm
+    };
+    let (a, n) = (tm(ms), tm(now_ms));
+    let hm = format!("{:02}:{:02}", a.tm_hour, a.tm_min);
+    if (a.tm_year, a.tm_yday) == (n.tm_year, n.tm_yday) { hm } else { format!("{:02}-{:02} {hm}", a.tm_mon + 1, a.tm_mday) }
 }
 
 fn kind_rank(kind: &str) -> u8 {
@@ -439,6 +489,45 @@ mod tests {
         assert_eq!(p.idle, (24..40).collect::<Vec<usize>>());
         assert!(p.done.is_empty());
         assert_eq!(p.of(Lane::Items), &[] as &[usize]);
+    }
+
+    // ---- workers stopped with a summary (no pane): their records share the Done column ------------------------------------------------
+
+    #[test]
+    fn records_and_ended_panes_share_one_cap_of_ten_ordered_by_the_end_time() {
+        // 6 ended panes (ages 10 s, 20 s ... 60 s) and 6 records (ages 15 s, 25 s ... 65 s): the 10 youngest of the 12, newest first
+        let ws: Vec<Worker> = (0..6).map(|i| Worker { name: format!("p{i}"), ..ended(i, (i as u64 + 1) * 10_000) }).collect();
+        let names: Vec<String> = (0..6).map(|i| format!("r{i}")).collect();
+        let ended: Vec<(&str, u64)> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i as u64 * 10_000 + 15_000)).collect();
+        let p = lanes_with(&ws, &ended);
+        let order: Vec<String> = p.done_order.iter().map(|d| match d { DoneRef::Worker(i) => ws[*i].name.clone(), DoneRef::Ended(j) => ended[*j].0.to_string() }).collect();
+        assert_eq!(order, ["p0", "r0", "p1", "r1", "p2", "r2", "p3", "r3", "p4", "r4"], "{order:?}");
+        assert_eq!((p.done_total, p.done.len(), p.ended.len()), (12, 5, 5), "p5 and r5 are the two that dropped out");
+        // only records: ten of fifteen
+        let many: Vec<(&str, u64)> = (0..15).map(|i| ("x", i as u64 * 1000)).collect::<Vec<_>>();
+        let names: Vec<String> = (0..15).map(|i| format!("x{i}")).collect();
+        let many: Vec<(&str, u64)> = many.iter().enumerate().map(|(i, (_, a))| (names[i].as_str(), *a)).collect();
+        let p = lanes_with(&[], &many);
+        assert_eq!((p.done_order.len(), p.done_total), (DONE_MAX, 15));
+        assert_eq!(p.done_order[0], DoneRef::Ended(0), "the youngest first");
+        // no records: exactly lanes()
+        assert_eq!(lanes_with(&ws, &[]), lanes(&ws));
+    }
+
+    #[test]
+    fn a_record_stands_for_the_ended_pane_of_its_name_and_gives_way_to_a_pane_that_lives_or_crashed() {
+        let gone = Worker { name: "gone".into(), ..ended(1, 60_000) };
+        let live = Worker { id: 2, name: "live".into(), ui: "busy".into(), ..Worker::default() };
+        let crashed = Worker { id: 3, name: "crashed".into(), dead: true, exit_status: Some(1), ended_ms: Some(1000), ..Worker::default() };
+        let ws = [gone, live, crashed];
+        let ended = [("gone", 5_000), ("live", 6_000), ("crashed", 7_000), ("nobody", 8_000)];
+        let p = lanes_with(&ws, &ended);
+        // "gone": its pane is in Done, so the record is its card (the pane's own card is not drawn twice); "nobody" has no pane: a card;
+        // "live" runs again and "crashed" needs a look: no ended card for them
+        assert_eq!(p.done_order, [DoneRef::Ended(0), DoneRef::Ended(3)]);
+        assert!(p.done.is_empty());
+        assert_eq!((p.working.clone(), p.needs_you.clone()), (vec![1], vec![2]));
+        assert_eq!(p.done_total, 2);
     }
 
     #[test]

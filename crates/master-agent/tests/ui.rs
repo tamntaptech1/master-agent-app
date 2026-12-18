@@ -6113,3 +6113,292 @@ fn sigcont_and_a_resize_put_a_cooked_outer_tty_back_at_once() {
     }
     assert!(o.exited(0).is_none());
 }
+
+
+// ---- Done: a worker stopped with a summary stays a card, and the card opens an info box ------------------------------------------------
+
+/// Where the focus of the window's master keeps its ended records (the notes folder of the window's project).
+fn done_json(o: &Outer) -> PathBuf {
+    let f = find_files(&o.dir, "focus.json");
+    assert_eq!(f.len(), 1, "one focus in the notes: {f:?}");
+    f[0].with_file_name("done.json")
+}
+
+fn tool_raw(c: &mut Ctl, name: &str, args: Value) -> (bool, String) {
+    let r = c.call(json!({"op": "tool", "name": name, "args": args}));
+    assert_eq!(r["ok"], true, "{name}: {r}");
+    (r["is_error"] == true, r["text"].as_str().unwrap_or("").to_string())
+}
+
+fn rect_of(v: &Value) -> (u64, u64, u64, u64) {
+    (v["x"].as_u64().unwrap(), v["y"].as_u64().unwrap(), v["w"].as_u64().unwrap(), v["h"].as_u64().unwrap())
+}
+
+/// The info box of an ended worker is open, drawn, and its rects are known.
+fn wait_ended_box(c: &mut Ctl) -> Value {
+    wait_info(c, "the ended worker's box", |i| i["mode"] == json!("ended") && i["ended_box"]["rect"]["w"].as_u64().unwrap_or(0) > 0)
+}
+
+/// "ended: 22:55 (3m ago)" is the one line of the box that depends on the clock: the same text (and width) whatever the time.
+fn mask_ended(t: &str) -> String {
+    t.lines()
+        .map(|l| match (l.find("ended: "), l.find(" ago)")) {
+            (Some(a), Some(b)) => {
+                let (head, seg, tail) = (&l[..a], &l[a..b + 5], &l[b + 5..]);
+                let masked = "ended: NN:NN (N ago)";
+                format!("{head}{masked}{}{tail}", " ".repeat(seg.chars().count().saturating_sub(masked.chars().count())))
+            }
+            _ => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn ui_done_a_stop_needs_a_summary_and_the_card_opens_a_box_that_closes_with_esc_its_button_or_a_click_outside() {
+    // Pass: worker_stop without a summary is refused and the worker runs on; with one, its pane is gone and a Done card with the summary's first
+    // line stays; a click or Enter on the card opens a box with the whole summary, when and how it ended (no [ full ]: no pane); Esc, [ x ] and a
+    // click outside each close it, a click inside it does not.
+    let mut o = restorable("donesum", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "done summary"}));
+    start_worker(&mut c, &o, "ana", "hello ana");
+    o.wait_for("○ ana");
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "ana idle on the board", |i| lane_cards(i, "Idle") == ["ana"]);
+    let (err, text) = tool_raw(&mut c, "worker_stop", json!({"name": "ana"}));
+    assert!(err && text.contains("summary"), "refused, and it says what to pass: {text}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let i = info(&mut c);
+    assert_eq!((lane_cards(&i, "Idle"), lane_cards(&i, "Done")), (vec!["ana".to_string()], Vec::<String>::new()), "a refused stop changes nothing: {i}");
+    tool_call(&mut c, "worker_stop", json!({"name": "ana", "summary": "Fixed the parser.\nAll 12 tests pass."}));
+    let i = wait_info(&mut c, "ana in Done", |i| lane_cards(i, "Done") == ["ana"] && lane_cards(i, "Idle").is_empty());
+    assert!(!c.call(json!({"op": "list"})).to_string().contains("\"ana\""), "the pane is gone: only the record is left");
+    let t = o.wait_for("Fixed the"); // (the lane is 13 cells wide: the first line is cut)
+    assert!(t.contains("✓ ana") && !t.contains("All 12 tests pass.") && !t.contains("tests pass"), "the card shows the first line only:\n{t}");
+    // a click opens the box
+    let (x, y) = card_rect(&i, "ana");
+    click(&mut o, x, y);
+    let i = wait_ended_box(&mut c);
+    assert!(i["ended_box"]["full"].is_null(), "no pane, no [ full ]: {i}");
+    let t = o.wait_for("All 12 tests pass.");
+    for want in ["ana", "ended: ", " ago)", "how:   stopped by the master", "Fixed the parser.", "[ x ]   Esc closes"] {
+        assert!(t.contains(want), "{want:?} missing:\n{t}");
+    }
+    // a click inside the box (not on [ x ]) leaves it open
+    let (bx, by, bw, bh) = rect_of(&i["ended_box"]["rect"]);
+    click(&mut o, bx + bw - 3, by + bh - 2);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(info(&mut c)["mode"], json!("ended"), "a click inside does not close it");
+    // Esc
+    o.send(b"\x1b");
+    wait_info(&mut c, "closed by Esc", |i| i["mode"] == json!("normal"));
+    // Enter on the card (the cursor is on it, the board has the keys): the same box; its button
+    o.send(b"\r");
+    let i = wait_ended_box(&mut c);
+    let (cx, cy, _, _) = rect_of(&i["ended_box"]["close"]);
+    click(&mut o, cx + 1, cy);
+    wait_info(&mut c, "closed by [ x ]", |i| i["mode"] == json!("normal"));
+    // Space, and a click outside the box (on the master's pane)
+    o.send(b" ");
+    wait_ended_box(&mut c);
+    click(&mut o, 3, 3);
+    wait_info(&mut c, "closed by a click outside", |i| i["mode"] == json!("normal"));
+    assert!(o.exited(0).is_none());
+}
+
+#[test]
+fn ui_done_the_column_shows_the_ten_newest_ended_workers_records_included() {
+    // Pass: a done.json of 12 records (the notes keep the 10 newest) and a pane that ended by itself are 11 ended workers: the 10 that ended last,
+    // newest first (the pane first), and the one that is not shown is counted.
+    let mut o = restorable("done10", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "done ten"}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // r00 ended 1 minute ago, r01 2 minutes ... r11 12 minutes ago
+    let recs: Vec<Value> = (0..12).map(|n| json!({"name": format!("r{n:02}"), "summary": format!("summary {n}"), "ended_ms": now - (n + 1) * 60_000, "how": "stopped", "status": null})).collect();
+    // (the focus of the master exists after master_start; the file is the truth, as items.json is)
+    write_items(&done_json(&o), &json!({"done": recs}).to_string());
+    let pane = c.worker("fin", "idle", &[]);
+    wait_info(&mut c, "the records shown", |i| lane_cards(i, "Done").len() == 10);
+    assert_eq!(c.call(json!({"op": "send", "pane": pane, "text": "/exit"}))["ok"], true);
+    let i = wait_info(&mut c, "fin ended: the newest of 11", |i| lane_cards(i, "Done").first() == Some(&"fin".to_string()));
+    let want: Vec<String> = ["fin"].into_iter().map(String::from).chain((0..9).map(|n| format!("r{n:02}"))).collect();
+    assert_eq!(lane_cards(&i, "Done"), want, "{i}");
+    assert_eq!((i["done_hidden"].clone(), lane_counts(&i)[4].1), (json!(1), 10), "the header counts what is shown: {i}");
+    // a record without a summary (a hand edit) is a card, and its box says so
+    write_items(&done_json(&o), &json!({"done": [{"name": "hand", "summary": "", "ended_ms": now, "how": "ended", "status": 3}]}).to_string());
+    let i = wait_info(&mut c, "the hand-made record", |i| lane_cards(i, "Done").contains(&"hand".to_string()));
+    let (x, y) = card_rect(&i, "hand");
+    click(&mut o, x, y);
+    wait_ended_box(&mut c);
+    let t = o.wait_for("no summary");
+    assert!(t.contains("exited by itself (status 3)"), "{t}");
+}
+
+#[test]
+fn ui_done_the_card_and_its_summary_come_back_after_a_window_restart() {
+    // Pass: the ended record is a file of the focus, so a restarted window (a new process, a new board) shows the same Done card and the same box.
+    let mut o = restorable("donerestart", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "done restart"}));
+    start_worker(&mut c, &o, "ana", "hello ana");
+    start_worker(&mut c, &o, "bob", "hello bob");
+    o.wait("both idle", |t| t.contains("○ ana") && t.contains("○ bob"));
+    tool_call(&mut c, "worker_stop", json!({"name": "ana", "summary": "Fixed the parser.\nAll 12 tests pass."}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "ana in Done", |i| lane_cards(i, "Done") == ["ana"]);
+    assert!(done_json(&o).is_file());
+    restart_now(&mut o);
+    o.wait_for("restored 2/2");
+    let mut c2 = o.ctl();
+    c2.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let i = wait_info(&mut c2, "the Done card of the old window", |i| lane_cards(i, "Done") == ["ana"] && lane_cards(i, "Idle") == ["bob"]);
+    o.wait_for("Fixed the"); // (the lane is 13 cells wide)
+    let (x, y) = card_rect(&i, "ana");
+    click(&mut o, x, y);
+    wait_ended_box(&mut c2);
+    o.wait_for("All 12 tests pass.");
+}
+
+
+/// The scene of the Done snapshots: a master, an idle worker, two workers the master stopped with a summary (a two-line one and a long one) and a
+/// pane that ended by itself: the Done column holds both kinds of card. Waits until the board and the master are still.
+fn done_scene(o: &Outer, c: &mut Ctl) {
+    o.wait_for("○ master");
+    wait_master_sid(c);
+    tool_call(c, "master_start", json!({"title": "done scene"}));
+    for n in ["ana", "api", "web"] {
+        start_worker(c, o, n, &format!("hello {n}"));
+    }
+    let fin = c.worker("fin", "idle", &[]);
+    o.wait("panes up", |t| t.contains("○ ana") && t.contains("○ api") && t.contains("○ web") && t.contains("○ fin"));
+    assert_eq!(c.call(json!({"op": "send", "pane": fin, "text": "/exit"}))["ok"], true);
+    o.wait("fin ended", |t| t.contains("fin(done)"));
+    tool_call(c, "worker_stop", json!({"name": "api", "summary": "Fixed the parser.\nAll 12 tests pass."}));
+    std::thread::sleep(Duration::from_millis(1100)); // (web ended after api: the order of the cards is by the end time)
+    tool_call(c, "worker_stop", json!({"name": "web", "summary": "Shipped 0.5 to the beta channel after the smoke run: login, upload and share all work; the upload retry still needs a look."}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(c, "the scene", |i| lane_cards(i, "Done") == ["web", "api", "fin"] && lane_cards(i, "Idle") == ["ana"]);
+    o.wait("the scene is still", |t| t.contains("○ master  idle") && t.contains("○ ana"));
+}
+
+/// Like `calm_dash` with an ended worker's box open: the clock's line masked, the master idle on a still screen.
+fn calm_box(o: &Outer) -> String {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        wait_status_bar(o);
+        o.settle();
+        let s = mask_ended(&snap_dash(o));
+        if s.lines().last().is_some_and(|l| l.contains("○master")) {
+            return s;
+        }
+        assert!(Instant::now() < end, "the master was never idle on a still screen:\n{s}");
+    }
+}
+
+#[test]
+fn ui_done_snapshots_80x24_120x40_200x50() {
+    // Pass: the Done column with a card of a stopped worker (its summary's first line), a card of one that ended by itself, and the box of the stopped
+    // one open over the board, at three sizes. Ages and the clock line of the box are masked.
+    let mut o = restorable("donesnap", 120, 40, &[]);
+    let mut c = o.ctl();
+    done_scene(&o, &mut c);
+    for (cols, rows) in [(120, 40), (80, 24), (200, 50)] {
+        o.resize(cols, rows);
+        wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
+        if cols < 120 {
+            o.send(PREFIX);
+            o.send(b"\t");
+            o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+        }
+        let board = calm_dash(&o);
+        assert!(board.contains("✓ web") && board.contains("✓ api"), "{board}");
+        insta::assert_snapshot!(format!("done_board_{cols}x{rows}"), board);
+        let i = info(&mut c);
+        let (x, y) = card_rect(&i, "web");
+        click(&mut o, x, y);
+        wait_ended_box(&mut c);
+        let t = calm_box(&o);
+        assert!(t.contains("Shipped 0.5") && t.contains("how:   stopped by the master"), "{t}");
+        insta::assert_snapshot!(format!("done_box_{cols}x{rows}"), t);
+        o.send(b"\x1b");
+        wait_info(&mut c, "the box is closed", |i| i["mode"] == json!("normal"));
+        if cols < 120 {
+            o.send(PREFIX);
+            o.send(b"1");
+            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
+        }
+    }
+}
+
+#[test]
+fn ui_done_snapshot_16color() {
+    // Pass: on a 16-colour terminal the Done cards and the open box draw only the 16 theme colours: a ✓ in green, the box in reverse video.
+    let mut o = restorable("done16", 120, 40, &[("MASTER_AGENT_PROFILE", "16color"), ("MASTER_AGENT_REDUCE_MOTION", "1")]);
+    let mut c = o.ctl();
+    done_scene(&o, &mut c);
+    o.resize(110, 30);
+    wait_info(&mut c, "resized", |i| i["cols"] == json!(110) && i["rows"] == json!(30));
+    o.send(PREFIX);
+    o.send(b"\t");
+    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    let i = wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
+    let (x, y) = card_rect(&i, "api");
+    click(&mut o, x, y);
+    wait_ended_box(&mut c);
+    let text = calm_box(&o);
+    let styles = style_runs(&o);
+    assert!(!styles.contains("rgb(") && !styles.contains("idx"), "only the 16 theme colours:\n{styles}");
+    let raw = String::from_utf8_lossy(&o.raw.lock().unwrap()).to_string();
+    assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
+    assert!(styles.lines().any(|l| l.contains("\"✓") && l.contains("fg=2")), "the ✓ of a Done card is green:\n{styles}");
+    insta::assert_snapshot!("done_box_16color", format!("{text}\n--- styles (row col-col style text) ---\n{}", dir_placeholder(&o, mask_ended(&styles))));
+}
+
+
+#[test]
+fn ui_done_a_record_of_an_ended_pane_is_that_panes_card_and_full_opens_the_pane() {
+    // Pass: a pane that ended and a record of the same name are one card (the pane is not drawn twice); its box has [ full ], which opens that pane
+    // fullscreen (so does f); a pane that runs again hides the record.
+    let mut o = restorable("donefull", 120, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "done full"}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let pane = c.worker("ghost", "idle", &[]);
+    o.wait_for("○ ghost");
+    assert_eq!(c.call(json!({"op": "send", "pane": pane, "text": "/exit"}))["ok"], true);
+    wait_info(&mut c, "ghost ended", |i| lane_cards(i, "Done") == ["ghost"]);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    write_items(&done_json(&o), &json!({"done": [{"name": "ghost", "summary": "Gave up: the build never finished.", "ended_ms": now, "how": "stopped", "status": null}]}).to_string());
+    let i = wait_info(&mut c, "the record is the card", |i| i["lanes"][4]["cards"][0]["kind"] == json!("ended"));
+    assert_eq!((lane_cards(&i, "Done"), i["done_hidden"].clone()), (vec!["ghost".to_string()], json!(0)), "one card, not two: {i}");
+    o.wait_for("Gave up: t"); // (the lane is 13 cells wide)
+    let (x, y) = card_rect(&i, "ghost");
+    click(&mut o, x, y);
+    let i = wait_ended_box(&mut c);
+    assert!(i["ended_box"]["full"].is_object(), "a pane of that name exists: [ full ]: {i}");
+    o.wait_for("[ full ]  [ x ]");
+    let (fx, fy, _, _) = rect_of(&i["ended_box"]["full"]);
+    click(&mut o, fx + 1, fy);
+    let j = wait_info(&mut c, "the pane fullscreen", |i| i["zoom"] == json!(true));
+    assert_eq!((j["mode"].clone(), j["focus"].clone()), (json!("normal"), json!(pane)), "{j}");
+    // back to the board, and f does the same
+    o.send(PREFIX);
+    o.send(b"z");
+    wait_info(&mut c, "back on the board", |i| i["zoom"] == json!(false));
+    let (x, y) = card_rect(&info(&mut c), "ghost");
+    click(&mut o, x, y);
+    wait_ended_box(&mut c);
+    o.send(b"f");
+    wait_info(&mut c, "f: the pane fullscreen", |i| i["zoom"] == json!(true) && i["mode"] == json!("normal"));
+}

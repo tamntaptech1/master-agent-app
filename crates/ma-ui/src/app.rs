@@ -6,7 +6,7 @@ use crate::outertty;
 use crate::dashboard::{self, Cursor, Move, Moved};
 use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
-use crate::{board, cards, clipboard, dots, openurl, prefs, render};
+use crate::{board, cards, clipboard, dots, infobox, openurl, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use ma_core::screen::{MouseMode, ScreenEvent};
@@ -74,6 +74,8 @@ enum Mode {
     RestartWait(Instant),
     /// an open item with no live worker to open: its full text, read-only (the board never writes the notes); the item's id
     Item(String),
+    /// a Done card of a worker that was stopped with a summary: its summary, when and how it ended; the worker's name
+    Ended(String),
 }
 
 /// What a restart's layout still has to put back, by pane name (the ids are new).
@@ -209,6 +211,8 @@ struct App {
     items: ma_proto::BoardItems,
     item_cards: Vec<dashboard::ItemCard>,
     items_seen: (u64, board::Now),
+    /// where the box of an ended worker was drawn last (its buttons are found from it)
+    ended_box: std::cell::Cell<Rect>,
     title: String,
     input_tx: Sender<(u32, Vec<u8>)>,
     column_visible: Arc<AtomicBool>,
@@ -254,6 +258,11 @@ fn arrange_name(a: Arrange) -> &'static str {
 /// The chip's word (8 cells with the brackets, as wide as `[ grid ]`).
 fn chip_word(a: Arrange) -> &'static str {
     if a == Arrange::Dashboard { "dash" } else { "grid" }
+}
+
+/// Unix time now, in milliseconds (an ended worker's record says when it ended in the same unit).
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn ago(ms: u64) -> String {
@@ -408,6 +417,7 @@ impl App {
                 }
             }
             Some(Cursor::Item(id)) => self.open_item(&id),
+            Some(Cursor::Ended(name)) => self.open_ended(&name),
             None => {}
         }
     }
@@ -449,6 +459,56 @@ impl App {
 
     fn popup_geom(&self) -> Option<PopupGeom> {
         self.popup.as_ref().and_then(|_| popup_geom(self.body()))
+    }
+
+    // ---- a Done card of a worker that was stopped with a summary: no pane, an info box like an open item's ----------------------------------
+
+    fn ended_rec(&self, name: &str) -> Option<&ma_proto::EndedWorker> {
+        self.items.done.iter().find(|d| d.name == name)
+    }
+
+    /// The pane the box may open fullscreen: one of that name still in the window (an ended pane that was not removed).
+    fn ended_pane(&self, name: &str) -> Option<u32> {
+        self.pane_named(name).filter(|id| *id != self.master)
+    }
+
+    fn ended_view(&self, name: &str) -> infobox::EndedBox {
+        let width = (self.layout.status.width as usize).saturating_sub(10).clamp(20, 64);
+        let max_rows = (self.layout.status.y as usize).saturating_sub(2);
+        match self.ended_rec(name) {
+            Some(rec) => infobox::ended_box(rec, unix_ms(), self.ended_pane(name).is_some(), width, max_rows),
+            None => infobox::EndedBox { title: name.to_string(), lines: vec![format!("{}   Esc closes", infobox::CLOSE), String::new(), "This worker is no longer in the Done column.".into()], button_row: 0, has_full: false },
+        }
+    }
+
+    fn open_ended(&mut self, name: &str) {
+        if self.ended_rec(name).is_some() {
+            self.board_focus = true;
+            self.mode = Mode::Ended(name.to_string());
+        }
+    }
+
+    /// [ full ] of the box: the worker's pane fullscreen (the same call as a card's).
+    fn ended_full(&mut self, name: &str) {
+        self.mode = Mode::Normal;
+        if let Some(p) = self.ended_pane(name) {
+            self.board_focus = true;
+            self.toggle_zoom(Some(p));
+        }
+    }
+
+    /// A press while the box is open: [ x ] and anywhere outside it close it, [ full ] goes fullscreen, the rest of the box does nothing.
+    fn ended_click(&mut self, name: &str, m: MouseEvent) {
+        let b = self.ended_box.get();
+        let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+        let v = self.ended_view(name);
+        let (full, close) = infobox::buttons(b, v.button_row, v.has_full);
+        if full.is_some_and(at) {
+            self.ended_full(name);
+            self.drag = Some(Drag::Swallow);
+        } else if at(close) || !at(b) {
+            self.mode = Mode::Normal;
+        }
     }
 
     fn open_item(&mut self, id: &str) {
@@ -641,7 +701,8 @@ impl App {
                 "cursor": match &self.cursor {
                     Some(Cursor::Worker(id)) => name(*id).map(|n| serde_json::json!({"worker": n})),
                     Some(Cursor::Item(id)) => Some(serde_json::json!({"item": id})),
-                    None => None,
+                    Some(Cursor::Ended(_)) | None => None, // an ended worker's card is not put back by a restart: the cursor goes to the first card
+
                 },
             },
         })
@@ -784,7 +845,7 @@ impl App {
         }
         let ws = self.workers();
         self.refresh_items();
-        self.lopts.items = self.item_cards.len();
+        self.lopts.items = self.item_cards.len() + self.items.done.len(); // (the board also stays for workers that ended and have no pane any more)
         // narrow window: the tab the keyboard is on is the one shown
         self.lopts.board_view = self.board_focus;
         self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
@@ -807,7 +868,7 @@ impl App {
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item" },
+            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
@@ -817,9 +878,18 @@ impl App {
                 (Some(p), Some(g)) => serde_json::json!({"pane": p.pane, "rect": rect(g.frame), "inner": rect(g.content), "full": rect(g.full), "close": rect(g.close)}),
                 _ => serde_json::Value::Null,
             },
+            "ended_box": match &self.mode {
+                Mode::Ended(name) if self.ended_box.get().width > 0 => {
+                    let v = self.ended_view(name);
+                    let (full, close) = infobox::buttons(self.ended_box.get(), v.button_row, v.has_full);
+                    serde_json::json!({"name": name, "rect": rect(self.ended_box.get()), "full": full.map(rect), "close": rect(close)})
+                }
+                _ => serde_json::Value::Null,
+            },
             "cursor": match &self.cursor {
                 Some(Cursor::Worker(id)) => serde_json::json!({"kind": "worker", "id": id}),
                 Some(Cursor::Item(id)) => serde_json::json!({"kind": "item", "id": id}),
+                Some(Cursor::Ended(name)) => serde_json::json!({"kind": "ended", "name": name}),
                 None => serde_json::Value::Null,
             },
             "lanes": self.arranged.as_ref().map_or(vec![], |a| a.lanes.iter().map(|v| {
@@ -831,11 +901,12 @@ impl App {
                         Some(match &c.key {
                             Cursor::Worker(id) => serde_json::json!({"kind": "worker", "id": id, "name": c.name, "rect": rect(p.rect)}),
                             Cursor::Item(id) => serde_json::json!({"kind": "item", "id": id, "rect": rect(p.rect)}),
+                            Cursor::Ended(name) => serde_json::json!({"kind": "ended", "name": name, "rect": rect(p.rect)}),
                         })
                     }).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>()),
-            "done_hidden": self.done_hidden(&ws),
+            "done_hidden": self.model.done_hidden,
             "items_unreadable": self.items.unreadable,
             "rules": self.layout.rules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "hrules": self.layout.hrules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
@@ -888,25 +959,22 @@ impl App {
         self.items_seen = (gen, now);
     }
 
-    /// Ended workers the Done column does not show (older than the last ten).
-    fn done_hidden(&self, ws: &[u32]) -> usize {
-        let ended = ws.iter().filter_map(|id| self.info.get(id).map(|i| i.worker(*id))).filter(|w| board::column_of(w) == board::Lane::Done).count();
-        ended.saturating_sub(self.model.cards(board::Lane::Done).len())
-    }
-
     /// The cards and their placement for this frame; the cursor is kept on a card that exists. One model feeds the drawing, the keys and the mouse.
     fn build_board(&mut self, ws: &[u32]) {
         let workers: Vec<board::Worker> = ws.iter().filter_map(|id| self.info.get(id).map(|i| i.worker(*id))).collect();
         self.last_lines.retain(|id, _| ws.contains(id));
+        let now = unix_ms();
+        let ended: Vec<dashboard::EndedCard> =
+            self.items.done.iter().map(|d| dashboard::EndedCard { name: d.name.clone(), age_ms: now.saturating_sub(d.ended_ms), summary: d.summary.clone() }).collect();
         let build = |app: &App| {
             let lines: Vec<String> = workers.iter().map(|w| app.last_lines.get(&w.id).cloned().unwrap_or_default()).collect();
-            dashboard::Model::build(&workers, &lines, &app.item_cards, app.items.legacy as usize, app.items.unreadable)
+            dashboard::Model::build(&workers, &lines, &app.item_cards, &ended, app.items.legacy as usize, app.items.unreadable)
         };
         self.model = build(self);
         // a cursor on a worker that is gone, or on an item that is: the first card (a worker that is only not on the board, an old Done one, stays selectable)
         let gone = match &self.cursor {
             Some(Cursor::Worker(id)) => !ws.contains(id),
-            Some(c @ Cursor::Item(_)) => self.model.locate(c).is_none(),
+            Some(c @ (Cursor::Item(_) | Cursor::Ended(_))) => self.model.locate(c).is_none(),
             None => false,
         };
         if gone {
@@ -1048,6 +1116,10 @@ impl App {
                 let (title, l) = self.item_lines(id);
                 render::popup(buf, body, &title, &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
+            Mode::Ended(name) => {
+                let v = self.ended_view(name);
+                self.ended_box.set(render::popup(buf, body, &v.title, &v.lines.iter().map(String::as_str).collect::<Vec<_>>()));
+            }
             _ => {}
         }
         self.status(buf);
@@ -1184,19 +1256,7 @@ impl App {
         l.push(String::new());
         // the text, wrapped to a box that fits a small window
         let width = (self.layout.status.width as usize).saturating_sub(10).clamp(20, 64);
-        let mut line = String::new();
-        for word in it.text.split_whitespace() {
-            if !line.is_empty() && unicode_width::UnicodeWidthStr::width(line.as_str()) + 1 + unicode_width::UnicodeWidthStr::width(word) > width {
-                l.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-        if !line.is_empty() {
-            l.push(line);
-        }
+        l.extend(infobox::wrap(&it.text.split_whitespace().collect::<Vec<_>>().join(" "), width));
         l.push(String::new());
         l.push("Esc  close".into());
         (id.to_string(), l)
@@ -1538,6 +1598,16 @@ impl App {
                 self.mode = Mode::Normal;
                 return;
             }
+            Mode::Ended(name) => {
+                // f: fullscreen the worker's pane when there is one; every other key closes the box
+                let name = name.clone();
+                if matches!(k.code, KeyCode::Char('f') | KeyCode::Char('F')) && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                    self.ended_full(&name);
+                } else {
+                    self.mode = Mode::Normal;
+                }
+                return;
+            }
             Mode::Update => {
                 self.on_update_key(k);
                 return;
@@ -1777,6 +1847,13 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
+        let ended = if let Mode::Ended(n) = &self.mode { Some(n.clone()) } else { None };
+        if let Some(name) = ended {
+            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.ended_click(&name, m);
+            }
+            return;
+        }
         if let Mode::Item(_) = self.mode {
             if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
                 self.mode = Mode::Normal;
@@ -2367,6 +2444,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         items: ma_proto::BoardItems::default(),
         item_cards: vec![],
         items_seen: (u64::MAX, board::Now { date: String::new(), time: String::new() }),
+        ended_box: Default::default(),
         title: String::new(),
         input_tx: key_tx,
         column_visible,
