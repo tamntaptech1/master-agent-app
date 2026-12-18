@@ -103,7 +103,7 @@ Callable by: master.
 
 ## worker_stop
 
-Stop a worker's pane, or just disown it (keep).
+Stop a worker's pane for good (pass summary: what it did and the result, which the window's Done column shows), or just disown a running one (keep).
 
 Callable by: master.
 
@@ -112,6 +112,7 @@ Callable by: master.
 | `any_focus` | boolean | no | another focus's worker (needs user_quote) |
 | `keep` | boolean | no | leave the pane running, only drop ownership |
 | `name` | string | yes | worker name |
+| `summary` | string | no | 1-3 sentences: what the worker did and how it ended. Required to stop the pane (a stop without it is refused); not needed with keep |
 | `user_quote` | string | no | the user's own words that allow any_focus |
 
 ## worker_view

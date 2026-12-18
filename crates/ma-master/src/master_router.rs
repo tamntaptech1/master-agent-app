@@ -102,7 +102,9 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
     if cfg.mcp_exe.is_none() {
         cfg.mcp_exe = opts.exe;
     }
-    let mut workers = WorkerLayer::new(m.clone(), notes.clone()).with_cfg(cfg).with_gate(gate.clone());
+    let items = crate::ItemsWatch::new(&m, notes.clone());
+    let nudge = items.clone();
+    let mut workers = WorkerLayer::new(m.clone(), notes.clone()).with_cfg(cfg).with_gate(gate.clone()).with_nudge(Arc::new(move || nudge.nudge()));
     if let Some(e) = slots.worker_events {
         workers = workers.with_events(e);
     }
@@ -115,7 +117,6 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
         ("gates".to_string(), "ok".to_string()),
     ];
     let update_m = m.clone();
-    let items = crate::ItemsWatch::new(&m, notes.clone());
     let nudge = items.clone();
     let mut master = MasterLayer::new(notes.clone(), workers.clone(), gate)
         .with_layers(layers)

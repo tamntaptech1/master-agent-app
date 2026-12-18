@@ -3,6 +3,7 @@ pub mod master_agents;
 pub mod master_notes;
 pub mod master_router;
 pub mod master_tools;
+pub mod done;
 pub mod events;
 pub mod items_watch;
 pub mod sweep;

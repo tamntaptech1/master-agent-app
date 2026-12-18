@@ -19,7 +19,7 @@ struct St {
     focus: Option<String>,
     resolved: Option<Instant>,
     last_poll: Option<Instant>,
-    sigs: Option<[Sig; 4]>,
+    sigs: Option<[Sig; 5]>,
 }
 
 pub struct ItemsWatch {
@@ -130,13 +130,14 @@ impl ItemsWatch {
     }
 }
 
-fn signature(notes: &Notes, fid: &str) -> [Sig; 4] {
+fn signature(notes: &Notes, fid: &str) -> [Sig; 5] {
     let dir = notes.root.join("focus").join(fid);
     let sig = |name: &str| std::fs::metadata(dir.join(name)).ok().and_then(|md| Some((md.modified().ok()?, md.len())));
-    [sig("items.json"), sig("focus.json"), sig("open-items.legacy.md"), sig("open-items.md")]
+    [sig("items.json"), sig("focus.json"), sig("open-items.legacy.md"), sig("open-items.md"), sig("done.json")]
 }
 
-/// The items of `fid`, as the window gets them: the worker's name looked up in focus.json by the item's session.
+/// The items of `fid`, as the window gets them: the worker's name looked up in focus.json by the item's session; and the workers stopped with a summary
+/// (done.json).
 pub fn board(notes: &Notes, fid: &str) -> BoardItems {
     let v = notes.items_view(fid);
     let items = v
@@ -147,5 +148,5 @@ pub fn board(notes: &Notes, fid: &str) -> BoardItems {
             OpenItem { id: i.id, kind: i.kind, text: i.text, session: i.session, worker, since: i.since, due: i.due }
         })
         .collect();
-    BoardItems { focus: Some(fid.to_string()), items, legacy: v.legacy as u32, unreadable: v.unreadable }
+    BoardItems { focus: Some(fid.to_string()), items, legacy: v.legacy as u32, unreadable: v.unreadable, done: crate::done::read(&notes.root, fid) }
 }

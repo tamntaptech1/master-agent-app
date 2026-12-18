@@ -220,7 +220,7 @@ fn the_flow_prints_the_same_tag_lines_as_worker_tui_py_and_the_golden() {
     h.until("rust dead", || h.state("api")["proc"] == "dead");
     got.push(h.refused("worker_send", json!({"name": "api", "text": "x"})));
     got.push(h.layer.status_text(Some("api")));
-    got.push(h.ok("worker_stop", json!({"name": "api"})).join("\n"));
+    got.push(h.ok("worker_stop", json!({"name": "api", "summary": "did the job: all green"})).join("\n"));
 
     let want_n: Vec<Vec<String>> = want.iter().map(|t| normal(t, &pyrepo)).collect();
     let got_n: Vec<Vec<String>> = got.iter().map(|t| normal(t, &h.repo)).collect();
@@ -313,7 +313,7 @@ fn a_dialog_a_resume_and_a_history_read_print_what_worker_tui_py_prints() {
     want.push(p.worker(&["read", "--name", "api", "--history"], ""));
     got.push(h.ok("worker_read", json!({"name": "api", "mode": "history"})).join("\n"));
     want.push(p.worker(&["stop", "--name", "api"], ""));
-    got.push(h.ok("worker_stop", json!({"name": "api"})).join("\n"));
+    got.push(h.ok("worker_stop", json!({"name": "api", "summary": "did the job: all green"})).join("\n"));
     h.set_env(&[("FAKE_MODE", "idle")]);
     p.env.push(("FAKE_MODE", "idle".into()));
     want.push(p.worker(&["resume", "--name", "api", "--brief", "-"], "welcome back"));

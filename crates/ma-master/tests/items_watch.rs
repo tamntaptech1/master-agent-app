@@ -125,3 +125,34 @@ fn a_master_with_no_focus_of_its_own_shows_no_items() {
     let focus = g.m.board_items().focus.unwrap();
     assert!(focus.starts_with("second"), "{focus}");
 }
+
+#[test]
+fn a_worker_stopped_with_a_summary_reaches_the_board_at_once_and_a_window_that_starts_later_reads_it_from_the_files() {
+    let g = G::new();
+    // the periodic look is an hour away: what shows up came from the nudge of the stop
+    g.a.items.set_every(Duration::from_secs(3600), Duration::from_secs(3600));
+    g.a.items.start();
+    g.ok("master_start", json!({"title": "Probe work"}));
+    g.until("the focus", || g.m.board_items().focus.is_some());
+    g.ok("worker_start", json!({"name": "ana", "cwd": g.repo, "brief": "b"}));
+    assert!(g.m.board_items().done.is_empty());
+    let t = Instant::now();
+    g.ok("worker_stop", json!({"name": "ana", "summary": "Fixed the parser.\nAll tests pass."}));
+    g.until("the ended worker shows", || g.m.board_items().done.len() == 1);
+    assert!(t.elapsed() < Duration::from_millis(800), "a nudge, not the hour: {:?}", t.elapsed());
+    let b = g.m.board_items();
+    let d = &b.done[0];
+    assert_eq!((d.name.as_str(), d.summary.as_str(), d.how.as_str(), d.status), ("ana", "Fixed the parser.\nAll tests pass.", "stopped", None));
+    assert!(d.ended_ms > 1_700_000_000_000, "{d:?}");
+    // the record is a file of the focus (like items.json): a window that starts later, or after a restart, reads the same from it
+    let fid = b.focus.clone().unwrap();
+    let file = g.notes_dir().join("focus").join(&fid).join("done.json");
+    assert!(file.is_file(), "{}", file.display());
+    let later = ma_master::items_watch::board(&g.a.notes.notes_existing().unwrap(), &fid);
+    assert_eq!(later.done, b.done);
+    // a garbage file: no ended workers, no panic, and the items are still there
+    g.ok("items", json!({"action": "add", "text": "ask: q"}));
+    std::fs::write(&file, "{ half a file").unwrap();
+    let broken = ma_master::items_watch::board(&g.a.notes.notes_existing().unwrap(), &fid);
+    assert!(broken.done.is_empty() && broken.items.len() == 1, "{broken:?}");
+}

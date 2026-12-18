@@ -94,7 +94,7 @@ Every worker is a card, and its column is its state. A card shows the time since
 | 🟠 **Working** | busy workers, and workers still starting |
 | 🔴 **Needs you** | a trust or permission dialog, or a crash |
 | 🟢 **Idle** | alive and waiting for a brief |
-| ⚪ **Done** | the 10 workers that ended last |
+| ⚪ **Done** | the 10 workers that ended last; one the master stops keeps a card with its summary, and a click opens it |
 
 Click a card, or move with the arrow keys and press `Enter`, to open that worker in a **quick look**: a small live pane over the board. Type your answer there. `[ full ]` makes it fullscreen, `[ x ]` or a click outside closes it. More in [docs/dashboard](docs/dashboard/README.md).
 

@@ -30,7 +30,7 @@ pub struct Opts {
     pub arrange: Arrange,
     /// the last focused worker (0 = none): the grid keeps it as a pane while the master has the focus
     pub last_worker: u32,
-    /// dashboard: open items there are (the board shows with a worker or an item)
+    /// dashboard: open items and ended workers there are (the board shows with or without them: it is always there)
     pub items: usize,
     /// dashboard, window too narrow to split: show the board (else the master pane); one of the two, behind a tab bar
     pub board_view: bool,
@@ -259,8 +259,8 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     let known = focus == master || workers.contains(&focus);
     let focus = if known { focus } else { master };
     let dash = o.arrange == Arrange::Dashboard;
-    // nothing to put beside the master: no workers (and, in the dashboard, no open items)
-    let empty = workers.is_empty() && !(dash && o.items > 0);
+    // nothing to put beside the master: no workers in the grid. The dashboard's board is always there (empty lanes too), so it can be used at once
+    let empty = workers.is_empty() && !dash;
     if o.zoom || empty || !o.column {
         let id = if workers.is_empty() || (!o.zoom && !o.column) { master } else { focus };
         l.panes.push(pane(id, body));
@@ -566,9 +566,13 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_shows_for_a_worker_or_an_item_else_the_master_is_alone() {
+    fn the_dashboard_board_is_always_there_the_grid_has_none_without_workers() {
         let alone = compute(r(160, 40), 1, &[], 1, &dash(0));
-        assert!(alone.board.is_none() && !alone.dashboard && alone.panes[0].content.width == 160 && alone.divider.is_none());
+        assert!(alone.board.is_some() && alone.dashboard && alone.panes.len() == 1 && alone.divider.is_some(), "no worker, no item: the board is still there");
+        let grid_alone = compute(r(160, 40), 1, &[], 1, &with(Arrange::Grid));
+        assert!(grid_alone.board.is_none() && !grid_alone.dashboard && grid_alone.panes[0].content.width == 160 && grid_alone.divider.is_none());
+        let narrow = compute(r(100, 30), 1, &[], 1, &Opts { board_view: true, ..dash(0) });
+        assert!(narrow.board.is_some() && narrow.tabbed, "narrow: the board view is there too");
         let items_only = compute(r(160, 40), 1, &[], 1, &dash(2));
         assert!(items_only.board.is_some() && items_only.dashboard && items_only.panes.len() == 1);
         let grid_items = compute(r(160, 40), 1, &[], 1, &Opts { items: 2, ..Opts::default() });

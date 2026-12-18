@@ -277,11 +277,12 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "worker_stop",
             roles: M,
-            description: "Stop a worker's pane, or just disown it (keep).",
+            description: "Stop a worker's pane for good (pass summary: what it did and the result, which the window's Done column shows), or just disown a running one (keep).",
             schema: || {
                 obj(
                     vec![
                         ("name", s("worker name")),
+                        ("summary", s("1-3 sentences: what the worker did and how it ended. Required to stop the pane (a stop without it is refused); not needed with keep")),
                         ("keep", b("leave the pane running, only drop ownership")),
                         ("any_focus", b("another focus's worker (needs user_quote)")),
                         ("user_quote", s("the user's own words that allow any_focus")),

@@ -1139,7 +1139,7 @@ fn real_claude_trust_dialog_of_a_worker_is_answered_through_worker_keys() {
     assert!(!after.contains("trust this folder"), "{after}");
 
     // (the brief it waited with stays held: no turn is started, nothing is spent)
-    tool(&mut c, "worker_stop", json!({"name": "real1"}));
+    tool(&mut c, "worker_stop", json!({"name": "real1", "summary": "did the job: all green"}));
     std::fs::write(
         io.join("EVIDENCE.txt"),
         format!("binary: {}\nclaude: {claude}\nDown presses: {presses}\n\n--- worker screen when it asked (refused twice) ---\n{before}\n\n--- after Down (highlight) ---\n{highlighted}\n\n--- after Enter ---\n{after}\n", bin()),

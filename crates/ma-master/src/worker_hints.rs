@@ -32,7 +32,7 @@ const HINTS: &[(&str, &str, &str)] = &[
     (
         "PANE_GONE",
         "the worker's pane is dead or gone (its session survives): worker.py resume --name <n>, or worker.py stop --name <n> when it is finished",
-        "the worker's pane is dead or gone (its session survives): worker_start with resume=true and its name, or worker_stop when it is finished",
+        "the worker's pane is dead or gone (its session survives): worker_start with resume=true and its name, or worker_stop (with a summary of what it did) when it is finished",
     ),
     (
         "VIEWER_OPENED",

@@ -268,7 +268,7 @@ impl Manager {
         self.items.lock().unwrap().0
     }
 
-    /// `{"ev":"items","focus","items":[...],"legacy":N,"unreadable":bool}`, also the attach reply's `"items"` (without `ev`).
+    /// `{"ev":"items","focus","items":[...],"legacy":N,"unreadable":bool,"done":[...]}`, also the attach reply's `"items"` (without `ev`).
     pub fn items_event(&self, v: &BoardItems) -> Value {
         let mut ev = serde_json::to_value(v).unwrap_or_else(|_| json!({}));
         ev["ev"] = "items".into();

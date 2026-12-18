@@ -7,6 +7,7 @@ pub mod copymode;
 pub mod dashboard;
 pub mod dots;
 pub mod keys;
+pub mod infobox;
 pub mod layout;
 pub mod openurl;
 pub mod outertty;

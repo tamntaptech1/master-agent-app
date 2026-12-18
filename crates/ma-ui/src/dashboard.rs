@@ -114,11 +114,22 @@ impl ItemCard {
     }
 }
 
-/// Which card the cursor is on: a worker by pane id, an item by item id.
+/// A worker that was stopped with a summary and has no pane any more, as the Done column draws it (`Card::ended`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedCard {
+    pub name: String,
+    /// time since it ended
+    pub age_ms: u64,
+    /// what the master said it did; the card shows the first line
+    pub summary: String,
+}
+
+/// Which card the cursor is on: a worker by pane id, an item by item id, an ended worker (no pane) by name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Cursor {
     Worker(u32),
     Item(String),
+    Ended(String),
 }
 
 /// A card ready to draw (the model of a worker or of an item).
@@ -154,6 +165,19 @@ impl Card {
         }
     }
 
+    pub fn ended(e: &EndedCard) -> Card {
+        Card {
+            key: Cursor::Ended(e.name.clone()),
+            glyph: '✓',
+            glyph_color: Color::Green,
+            name: e.name.clone(),
+            word: "",
+            right: board::age(e.age_ms),
+            alert: false,
+            line2: e.summary.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string(),
+        }
+    }
+
     pub fn item(i: &ItemCard) -> Card {
         Card {
             key: Cursor::Item(i.id.clone()),
@@ -180,15 +204,27 @@ pub struct Model {
     pub legacy: usize,
     /// `items.json` could not be read (the Items lane says so)
     pub unreadable: bool,
+    /// ended workers (panes and records) the Done column does not show: older than the last ten
+    pub done_hidden: usize,
 }
 
 impl Model {
     /// `last_lines[i]` is the last output line of `workers[i]` ("" when not read); the Done cap and the worker order are `board::lanes`.
-    pub fn build(workers: &[Worker], last_lines: &[String], items: &[ItemCard], legacy: usize, unreadable: bool) -> Model {
-        let placed = board::lanes(workers);
-        let mut m = Model { legacy, unreadable, ..Model::default() };
+    pub fn build(workers: &[Worker], last_lines: &[String], items: &[ItemCard], ended: &[EndedCard], legacy: usize, unreadable: bool) -> Model {
+        let times: Vec<(&str, u64)> = ended.iter().map(|e| (e.name.as_str(), e.age_ms)).collect();
+        let placed = board::lanes_with(workers, &times);
+        let mut m = Model { legacy, unreadable, done_hidden: placed.done_total - placed.done_order.len(), ..Model::default() };
         m.lanes[0] = items.iter().map(Card::item).collect();
-        for lane in [Lane::Working, Lane::NeedsYou, Lane::Idle, Lane::Done] {
+        let worker_card = |i: usize| Card::worker(&workers[i], last_lines.get(i).map(String::as_str).unwrap_or(""));
+        m.lanes[ix(Lane::Done)] = placed
+            .done_order
+            .iter()
+            .map(|d| match *d {
+                board::DoneRef::Worker(i) => worker_card(i),
+                board::DoneRef::Ended(j) => Card::ended(&ended[j]),
+            })
+            .collect();
+        for lane in [Lane::Working, Lane::NeedsYou, Lane::Idle] {
             m.lanes[ix(lane)] = placed
                 .of(lane)
                 .iter()
@@ -854,7 +890,7 @@ mod tests {
 
     fn scene_model() -> Model {
         let (ws, lines, items) = scene();
-        Model::build(&ws, &lines, &items, 0, false)
+        Model::build(&ws, &lines, &items, &[], 0, false)
     }
 
     /// The window of the plan's mocks: split (master left, board right) from 120 columns, else a tab bar and the board full width.
@@ -1034,7 +1070,7 @@ mod tests {
     fn done_never_scrolls_at_13_rows() {
         // the Done cap is 10: 10 cards, header and borders need 13 body rows at the most
         let ws: Vec<Worker> = (0..14).map(|i| Worker { id: i, name: format!("w{i}"), dead: true, exit_status: Some(0), ended_ms: Some(1000 * (i as u64 + 1)), ..Worker::default() }).collect();
-        let m = Model::build(&ws, &[], &[], 0, false);
+        let m = Model::build(&ws, &[], &[], &[], 0, false);
         assert_eq!(m.cards(Lane::Done).len(), board::DONE_MAX);
         for (w, h) in [(80, 24), (120, 40), (200, 50), (79, 16)] {
             let a = arrange(board_area(w, h), &m, &Scroll::default());
@@ -1174,7 +1210,7 @@ mod tests {
         assert_eq!(at(&one, Move::Next, Some(&key(4, 0))), Moved::Leave);
         // workers and items are told apart by their key, not by the name
         let (ws, lines, items) = scene();
-        let m = Model::build(&ws, &lines, &items, 0, false);
+        let m = Model::build(&ws, &lines, &items, &[], 0, false);
         assert_eq!(m.locate(&Cursor::Worker(4)), Some((2, 0)));
         assert_eq!(m.locate(&Cursor::Item("i8".into())), Some((0, 2)));
         assert_eq!(m.locate(&Cursor::Item("r01".into())), None);
@@ -1320,7 +1356,7 @@ mod tests {
         }
         let lines: Vec<String> = ["日本語日本語日本語日本語日本語", "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀", "plain ascii line that is far too long", "❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}❤\u{fe0f}"].map(String::from).to_vec();
         let items = vec![ItemCard::new("日本", "ask", "予定を確認する予定を確認する", "12-19", false), ItemCard::new("i😀", "wait", "😀😀😀😀😀😀😀😀😀😀", "17:00", true)];
-        let m = Model::build(&ws, &lines, &items, 0, false);
+        let m = Model::build(&ws, &lines, &items, &[], 0, false);
         for (width, height) in [(80, 24), (79, 12), (120, 40), (60, 20), (200, 50)] {
             let (buf, a) = window(width, height, &m, &Scroll::default(), Some(&Cursor::Worker(1)));
             for v in &a.lanes {
@@ -1364,15 +1400,15 @@ mod tests {
         insta::assert_snapshot!("dashboard_empty", dump(&buf));
         // the legacy line and an unreadable items file
         let (ws, lines, items) = scene();
-        let m2 = Model::build(&ws, &lines, &items, 4, false);
+        let m2 = Model::build(&ws, &lines, &items, &[], 4, false);
         let (buf, _) = window(80, 24, &m2, &Scroll::default(), None);
         insta::assert_snapshot!("dashboard_legacy_rows", dump(&buf));
-        let m3 = Model::build(&ws[..2], &lines, &[], 2, true);
+        let m3 = Model::build(&ws[..2], &lines, &[], &[], 2, true);
         let (buf, _) = window(80, 24, &m3, &Scroll::default(), None);
         insta::assert_snapshot!("dashboard_items_unreadable", dump(&buf));
         // a busy lane: 1-row cards, scrolled, with the hidden counts on the borders
         let many: Vec<Worker> = (0..40).map(|i| worker(i, &format!("w{i:02}"), "busy", 1000 * i as u64)).collect();
-        let mm = Model::build(&many, &[], &items, 0, false);
+        let mm = Model::build(&many, &[], &items, &[], 0, false);
         let sc = Scroll([0, 7, 0, 0, 0]);
         let (buf, _) = window(80, 24, &mm, &sc, Some(&Cursor::Worker(10)));
         insta::assert_snapshot!("dashboard_80x24_scrolled", dump(&buf));
@@ -1389,7 +1425,7 @@ mod tests {
     fn render_16color_styles() {
         let (ws, lines, mut items) = scene();
         items[0].overdue = true;
-        let m = Model::build(&ws, &lines, &items, 0, false);
+        let m = Model::build(&ws, &lines, &items, &[], 0, false);
         let find = |buf: &Buffer, needle: &str| -> Vec<(u16, u16)> {
             let mut out = vec![];
             for y in 0..buf.area.height {
@@ -1475,5 +1511,30 @@ mod tests {
         assert_eq!(r(&w, 15), ("reviewer".into(), "12s".into()));
         assert_eq!(r(&w, 11), ("revi…".into(), "12s".into()));
         assert_eq!(r(&w, 8), ("revie…".into(), String::new()));
+    }
+
+    // ---- cards of workers stopped with a summary ---------------------------------------------------------------------
+
+    #[test]
+    fn an_ended_worker_is_a_done_card_with_the_first_line_of_its_summary_and_the_cursor_walks_through_it() {
+        let ws = vec![worker(1, "ana", "idle", 5_000), Worker { id: 2, name: "fin".into(), dead: true, exit_status: Some(0), ended_ms: Some(30_000), quiet_ms: 30_000, ..Worker::default() }];
+        let ended = vec![
+            EndedCard { name: "api".into(), age_ms: 90_000, summary: "Fixed the parser.\nAll 12 tests pass.".into() },
+            EndedCard { name: "web".into(), age_ms: 10_000, summary: "Shipped it.".into() },
+        ];
+        let m = Model::build(&ws, &["".into(), "".into()], &[], &ended, 0, false);
+        let done: Vec<(&str, &str, &str, char)> = m.cards(Lane::Done).iter().map(|c| (c.name.as_str(), c.line2.as_str(), c.right.as_str(), c.glyph)).collect();
+        assert_eq!(done, [("web", "Shipped it.", "10s", '✓'), ("fin", "ended (status 0)", "30s", '✓'), ("api", "Fixed the parser.", "1m", '✓')]);
+        assert_eq!(m.cards(Lane::Done)[0].key, Cursor::Ended("web".into()));
+        assert_eq!(m.cards(Lane::Done)[0].glyph_color, Color::Green);
+        assert_eq!(m.done_hidden, 0);
+        // Down inside Done and Tab out of Idle reach the record cards like any others
+        assert_eq!(m.step(Some(&Cursor::Worker(2)), Move::Down), Moved::To(Cursor::Ended("api".into())));
+        assert_eq!(m.step(Some(&Cursor::Worker(1)), Move::Next), Moved::To(Cursor::Ended("web".into())));
+        assert_eq!(m.locate(&Cursor::Ended("api".into())), Some((4, 2)));
+        // twelve records: ten shown, the count that is not says so
+        let many: Vec<EndedCard> = (0..12).map(|i| EndedCard { name: format!("r{i}"), age_ms: i * 1000, summary: "s".into() }).collect();
+        let m = Model::build(&[], &[], &[], &many, 0, false);
+        assert_eq!((m.cards(Lane::Done).len(), m.done_hidden), (10, 2));
     }
 }

@@ -4,8 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- A worker the master closes keeps a card in the dashboard's Done column. `worker_stop` now needs a `summary` (1-3 sentences: what the worker did and the result; `keep=true`, which only disowns a running pane, needs none): a stop without it is refused and says so, and the pane is left alone. The summary is kept with the worker's name, end time and how it ended in `focus/<id>/done.json` of the notes (so a window restart, a detach and a second window see the same; the newest 10 are kept, one per name), and the card shows its first line. A `job` worker's stop records its report as the summary. A click, Enter or Space on a Done card that has a summary opens an info box like an open item's: the whole summary, when and how it ended, `[ full ]` when a pane of that name still exists (`f`), `[ x ]`, Esc, any key or a click outside to close. Done still shows the 10 that ended last, panes that ended by themselves and stopped workers together. See docs/dashboard.
+
 ### Changed
+- Dashboard: the board is always there, also with no worker, open item or ended worker, so it can be used at once (the grid still shows the master alone until a worker starts; `prefix c` hides the column).
 - Dashboard: a click, Enter or Space on a worker's card (every lane) opens a quick look instead of the fullscreen: the session as a small live pane over the board. It has the keyboard (Esc too) and the mouse like any pane; the session is resized to it while it is open and back when it is dismissed. `[ full ]` makes it fullscreen, `[ x ]`, `prefix x` or a click outside dismiss it. `prefix z` on a card still goes fullscreen at once; item cards are unchanged.
+- The master's instructions and the `worker_stop` tool say to pass a `summary` when it stops a worker.
 
 ### Fixed
 - A worker that ended with status 0 (or was stopped on purpose) is a check mark and `(done)` in the status bar, the pane headers and the narrow tab bar, as on its card; it was a red cross and `(dead)` there. A crash stays a cross and `(dead)`.
