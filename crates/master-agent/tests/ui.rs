@@ -5379,17 +5379,20 @@ fn ui_a_click_on_the_status_bar_never_reaches_the_pane_below() {
     o.wait_for("○ master");
     let mut c = o.ctl();
     let sink = o.dir.join("sink.bin");
-    let script = format!("stty raw -echo; printf '\\033[?1000h\\033[?1006h'; exec cat >> {}", sink.display());
+    let script = format!("stty raw -echo; printf '\\033[?1000h\\033[?1006h'; echo sinkready; exec cat >> {}", sink.display());
     let r = c.call(json!({"op": "spawn", "name": "sink", "cwd": o.dir, "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap()}, "argv": ["sh", "-c", script]}));
     assert_eq!(r["ok"], true, "{r}");
     let sink_id = r["pane"].as_u64().unwrap();
+    // (the shell has run its stty and printf when its marker is on the screen: the window has seen the mode switch, and a click is a report from then on)
+    o.wait_for("sinkready");
     let got = || std::fs::read(&sink).unwrap_or_default();
     c.call(json!({"op": "layout", "action": "focus", "pane": sink_id}));
     let i = wait_info(&mut c, "sink focused", |i| i["focus"] == json!(sink_id));
     let content = i["panes"].as_array().unwrap().iter().find(|p| p["pane"] == json!(sink_id)).unwrap()["content"].clone();
     let (cx, cy) = (content["x"].as_u64().unwrap() + 2, content["y"].as_u64().unwrap() + 2);
     click(&mut o, cx, cy);
-    until("the click inside the pane is reported to it", 10, || !got().is_empty());
+    // (press and release: the control is both reports, whole; the release comes a moment after the press)
+    until("the click inside the pane is reported to it", 10, || got().last() == Some(&b'm'));
     let control = got();
     assert!(String::from_utf8_lossy(&control).contains("\x1b[<0;"), "an SGR report: {control:?}");
     // every cell of the bar that is no item: click, drag, wheel
