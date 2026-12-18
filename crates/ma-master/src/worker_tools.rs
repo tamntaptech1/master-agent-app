@@ -1,5 +1,6 @@
 //! The commands behind the tools: worker.py start / send / read / stop / viewer / resume and focus.py own / move / claim, on the
 //! Manager (the window's panes) instead of worker.py's socket client. Names of functions follow worker_tui.py.
+use crate::done::clean_summary;
 use crate::worker::{Inner, Out};
 use crate::worker_files::*;
 use crate::worker_redact::redact;
@@ -673,6 +674,7 @@ impl Inner {
         let pane = self.spawn(ctx, &meta, false, &account)?;
         meta["pane"] = json!(pane);
         write_meta(d, &meta)?;
+        self.forget_ended(ctx, &meta, name);
         o.out(&["STARTED", name, &sid, "tui", &pane.to_string()]);
         self.register(ctx, o, &sid, name)?; // before the brief: the worker's first Stop is then `stop`, never `unowned`
         self.first_message(o, name, d, &meta, brief)
@@ -743,6 +745,7 @@ impl Inner {
             d,
             &[("pane", json!(pane)), ("sock", json!(sock)), ("focus", json!(focus)), ("stopped", json!(false)), ("buffered", json!(false)), ("account", json!(acct))],
         )?;
+        self.forget_ended(ctx, &meta, name);
         o.out(&["STARTED", name, meta["session_id"].as_str().unwrap_or(""), "tui", &pane.to_string()]);
         // `stop` took the worker out of its focus: a resumed one is owned again
         match self.register(ctx, o, meta["session_id"].as_str().unwrap_or(""), name) {
@@ -769,11 +772,58 @@ impl Inner {
             o.out(&["NOTICE", &format!("worker {name} left its focus; its pane keeps running (`focus` own takes it back)")]);
             return Ok(());
         }
+        // a stop closes the pane for good: the board's Done column keeps the worker by what the master says it did
+        let summary = clean_summary(&redact(&clean_summary(sarg(a, "summary").unwrap_or(""))));
+        if summary.is_empty() {
+            return Err(BErr(format!(
+                "worker_stop needs summary: 1-3 sentences on what worker {name} did and the result (the Done column shows it); to only drop ownership of a running pane pass keep=true instead"
+            )));
+        }
+        let info = self.pane_info(&meta);
+        let (how, status) = match &info {
+            Some(i) if i["proc"] == "dead" => ("ended", i["exit_status"].as_i64()),
+            _ => ("stopped", None),
+        };
+        if let Err(e) = self.record_ended(ctx, &meta, name, &summary, how, status) {
+            o.out(&["NOTICE", &format!("worker {name}: its summary is not kept for the board: {}", e.0)]);
+        }
         self.kill_pane(&meta);
         update_meta(&d, &[("stopped", json!(true))])?;
         o.out(&["WORKER_STOPPED", name, sid]);
         self.disown(ctx, o, &meta);
         Ok(())
+    }
+
+    /// The focus a worker's ended record is kept in: the one it was started in, else the caller's.
+    fn done_focus(&self, ctx: &CallCtx, meta: &Value) -> R<String> {
+        match meta["focus"].as_str().filter(|s| !s.is_empty()) {
+            Some(f) => Ok(f.to_string()),
+            None => self.my_focus(ctx),
+        }
+    }
+
+    /// Keep a stopped worker for the board (focus/<id>/done.json) and tell the board's watch.
+    fn record_ended(&self, ctx: &CallCtx, meta: &Value, name: &str, summary: &str, how: &str, status: Option<i64>) -> R<()> {
+        let fid = self.done_focus(ctx, meta)?;
+        let ended_ms = (unix_now() * 1000.0) as u64;
+        crate::done::record(&self.root(), &fid, ma_proto::EndedWorker { name: name.to_string(), summary: summary.to_string(), ended_ms, how: how.to_string(), status })?;
+        self.nudge();
+        Ok(())
+    }
+
+    /// A worker that runs again is no ended one any more.
+    fn forget_ended(&self, ctx: &CallCtx, meta: &Value, name: &str) {
+        if let Ok(fid) = self.done_focus(ctx, meta) {
+            if crate::done::forget(&self.root(), &fid, name).unwrap_or(false) {
+                self.nudge();
+            }
+        }
+    }
+
+    fn nudge(&self) {
+        if let Some(n) = &self.nudge {
+            n();
+        }
     }
 
     // -- worker_read ---------------------------------------------------------------------------------------------------------
@@ -937,9 +987,13 @@ impl Inner {
         let Ok(meta) = update_meta(&d, &[("job_done", json!(true))]) else { return };
         self.events.job_report(name, &redact(&result.0), result.1);
         if !truthy(&meta["job_keep"]) {
+            let ctx = CallCtx { role: ma_proto::tool::Role::Master, pane: self.m.master.load(std::sync::atomic::Ordering::SeqCst) };
+            // nobody calls worker_stop for a job: its report is what the board's Done column shows for it
+            let report = clean_summary(&redact(&clean_summary(&result.0)));
+            let summary = if report.is_empty() { "(the job's report was empty)" } else { report.as_str() };
+            let _ = self.record_ended(&ctx, &meta, name, summary, "stopped", None);
             let _ = update_meta(&d, &[("stopped", json!(true))]);
             self.kill_pane(&meta);
-            let ctx = CallCtx { role: ma_proto::tool::Role::Master, pane: self.m.master.load(std::sync::atomic::Ordering::SeqCst) };
             self.disown(&ctx, &mut Out::new(self.cfg.words), &meta);
         }
     }

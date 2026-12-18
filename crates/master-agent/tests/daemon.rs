@@ -1162,7 +1162,7 @@ fn after_a_sigkill_the_home_screen_resumes_the_master_and_the_workers_and_contin
         let mut st = |n: &str| pane_named(c, n).map(|p| p["ui"].as_str().unwrap_or("").to_string()).unwrap_or_default();
         st("ana") == "idle" && st("cy") == "busy" && st("dee") == "trust" && st("eve") == "idle"
     });
-    tool(&mut c, "worker_stop", json!({"name": "eve"}));
+    tool(&mut c, "worker_stop", json!({"name": "eve", "summary": "did the job: all green"}));
     // text typed into the master's input box and not sent: the state may say that there is a draft, never what it says
     let r = c.call(json!({"op": "input", "pane": 1, "data": base64::engine::general_purpose::STANDARD.encode("SECRET-DRAFT-123")}));
     assert_eq!(r["ok"], true, "{r}");

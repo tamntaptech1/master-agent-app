@@ -194,7 +194,7 @@
       "name": "worker_read"
     },
     {
-      "description": "Stop a worker's pane, or just disown it (keep).",
+      "description": "Stop a worker's pane for good (pass summary: what it did and the result, which the window's Done column shows), or just disown a running one (keep).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -208,6 +208,10 @@
           },
           "name": {
             "description": "worker name",
+            "type": "string"
+          },
+          "summary": {
+            "description": "1-3 sentences: what the worker did and how it ended. Required to stop the pane (a stop without it is refused); not needed with keep",
             "type": "string"
           },
           "user_quote": {

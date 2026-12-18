@@ -122,6 +122,8 @@ pub(crate) struct Inner {
     pub gate: Arc<dyn QuoteGate>,
     pub events: Arc<dyn WorkerEvents>,
     pub cfg: WorkerCfg,
+    /// something the board shows just changed (an ended worker was recorded): look at once, not at the next poll
+    pub nudge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -131,7 +133,7 @@ impl WorkerLayer {
     pub const TOOLS: &'static [&'static str] = TOOLS;
 
     pub fn new(m: Arc<Manager>, notes: Arc<dyn WorkerNotes>) -> WorkerLayer {
-        WorkerLayer(Arc::new(Inner { m, notes, gate: Arc::new(AnyQuote), events: Arc::new(NoEvents), cfg: WorkerCfg::default() }))
+        WorkerLayer(Arc::new(Inner { m, notes, gate: Arc::new(AnyQuote), events: Arc::new(NoEvents), cfg: WorkerCfg::default(), nudge: None }))
     }
 
     fn rebuild(self, f: impl FnOnce(&mut Inner)) -> WorkerLayer {
@@ -196,6 +198,11 @@ impl WorkerLayer {
 
     pub fn with_events(self, events: Arc<dyn WorkerEvents>) -> WorkerLayer {
         self.rebuild(|i| i.events = events)
+    }
+
+    /// Called when a stop recorded an ended worker for the board (the items watch's nudge).
+    pub fn with_nudge(self, nudge: Arc<dyn Fn() + Send + Sync>) -> WorkerLayer {
+        self.rebuild(|i| i.nudge = Some(nudge))
     }
 
     pub fn with_cfg(self, cfg: WorkerCfg) -> WorkerLayer {

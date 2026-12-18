@@ -5829,7 +5829,7 @@ fn ui_the_saved_state_follows_every_change_of_the_work() {
     saved_until(&rx, "ana started", |v| worker_names(v) == ["ana"]);
     let bob = rx_worker(&mut c, &rx, "bob", "hello bob");
     saved_until(&rx, "bob started", |v| worker_names(v) == ["ana", "bob"]);
-    tool_call(&mut c, "worker_stop", json!({"name": "bob"}));
+    tool_call(&mut c, "worker_stop", json!({"name": "bob", "summary": "did the job: all green"}));
     saved_until(&rx, "bob stopped: not in the state", |v| worker_names(v) == ["ana"]);
     let r = tool_call(&mut c, "worker_start", json!({"name": "bob", "resume": true}));
     assert!(r.contains(&bob), "{r}");

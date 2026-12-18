@@ -173,6 +173,20 @@ pub struct OpenItem {
     pub due: String,
 }
 
+/// A worker that was stopped with `worker_stop` (and a summary): what the Done column shows for it after its pane is gone. `ended_ms` is the
+/// unix time in milliseconds; `how` is "stopped" (the pane ran until the tool stopped it) or "ended" (it had ended by itself, `status` says how).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndedWorker {
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub ended_ms: u64,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub status: Option<i64>,
+}
+
 /// The open items of the focus the master is attached to: the `{"ev":"items",...}` event and the `"items"` field of the attach reply.
 /// `focus` is None while the master holds no focus (or there is no notes folder yet): no items, nothing to read.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -187,6 +201,9 @@ pub struct BoardItems {
     /// items.json exists but cannot be read
     #[serde(default)]
     pub unreadable: bool,
+    /// the workers of this focus that were stopped with a summary, newest first (focus/<id>/done.json): the Done column's cards without a pane
+    #[serde(default)]
+    pub done: Vec<EndedWorker>,
 }
 
 pub fn ok(id: &Value, mut fields: Value) -> Value {

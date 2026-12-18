@@ -93,7 +93,7 @@ fn a_running_name_is_refused_and_a_stopped_one_may_be_reused() {
     h.start("api", "the brief");
     let t = h.refused("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "b"}));
     assert!(t.contains("is running"), "{t}");
-    h.ok("worker_stop", json!({"name": "api"}));
+    h.ok("worker_stop", json!({"name": "api", "summary": "did the job: all green"}));
     assert_eq!(fields(&h.start("api", "again"), "STARTED")[0][1], "api");
     assert_eq!(h.typed(), ["the brief", "again"]);
     assert!(h.refused("worker_start", json!({"name": "x", "cwd": "relative", "brief": "b"})).contains("--cwd must be an absolute path"));
@@ -253,7 +253,7 @@ fn stop_removes_the_pane_keeps_the_session_says_nothing_to_the_owner_and_resume_
     let sid = sid_of(&h.start("api", "b"));
     h.settle("api");
     let pane = h.pane("api");
-    let out = h.ok("worker_stop", json!({"name": "api"}));
+    let out = h.ok("worker_stop", json!({"name": "api", "summary": "did the job: all green"}));
     assert_eq!(out, [format!("REMOVED\tcli_{sid}\t{FOCUS}"), format!("WORKER_STOPPED\tapi\t{sid}")]);
     assert!(h.m.pane(pane).is_err());
     assert!(h.notes.workers_of(FOCUS).is_empty());
@@ -369,7 +369,7 @@ fn taken_along_lists_alive_dialog_dead_workers_not_stopped_or_gone() {
     let repo = h.repo.display().to_string();
     h.start("api", "alive one");
     h.start("old", "to be stopped");
-    h.ok("worker_stop", json!({"name": "old"}));
+    h.ok("worker_stop", json!({"name": "old", "summary": "did the job: all green"}));
     h.start("died", "its process ends");
     h.m.kill(h.pane("died") as u32, false, true).unwrap(); // the process ends, the pane stays: "dead"
     h.start("vanished", "its pane is removed");
@@ -555,4 +555,105 @@ fn a_finished_turn_has_no_cut_key_and_a_stale_one_is_skipped() {
     assert_eq!(h.layer.snapshot_workers()[0].cut, None);
     assert_eq!(h.layer.continue_cut("api", "line0", "CONTINUE-NOW"), ma_master::Continued::Skipped("the turn is not cut any more".into()));
     assert!(!h.typed().iter().any(|t| t == "CONTINUE-NOW"));
+}
+
+
+// ---- the ended record: a worker stopped with a summary stays on the board's Done column ----------------------------------------------
+
+fn done_file(h: &H) -> std::path::PathBuf {
+    h.notes_dir().join("focus").join(FOCUS).join("done.json")
+}
+
+fn done_records(h: &H) -> Vec<serde_json::Value> {
+    let t = std::fs::read_to_string(done_file(h)).unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&t).map(|v| v["done"].as_array().cloned().unwrap_or_default()).unwrap_or_default()
+}
+
+#[test]
+fn stopping_without_a_summary_is_refused_and_touches_nothing_while_keep_needs_none() {
+    let h = H::new();
+    h.start("api", "b");
+    h.settle("api");
+    let pane = h.pane("api");
+    for args in [json!({"name": "api"}), json!({"name": "api", "summary": ""}), json!({"name": "api", "summary": "  \n\t "}), json!({"name": "api", "keep": false})] {
+        let t = h.refused("worker_stop", args.clone());
+        assert!(t.contains("summary") && t.contains("worker_stop"), "the error tells the caller to pass a summary: {t}");
+        assert_eq!(h.state("api")["proc"], "alive", "{args}: the pane runs on");
+        assert!(h.m.pane(pane).is_ok(), "{args}: the pane is still there");
+        assert_ne!(h.meta("api")["stopped"], true, "{args}");
+        assert!(done_records(&h).is_empty(), "{args}");
+    }
+    // keep only drops ownership of a running pane: no summary, no record
+    let out = h.ok("worker_stop", json!({"name": "api", "keep": true}));
+    assert!(out.iter().any(|l| l.starts_with("NOTICE\t")), "{out:?}");
+    assert_eq!(h.state("api")["proc"], "alive");
+    assert!(done_records(&h).is_empty());
+}
+
+#[test]
+fn stopping_with_a_summary_keeps_an_ended_record_the_done_column_reads() {
+    let h = H::new();
+    h.start("api", "b");
+    h.settle("api");
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // the summary is redacted, control characters go, a long one is cut; its first line is what the card shows
+    let long = "x".repeat(5000);
+    let out = h.ok("worker_stop", json!({"name": "api", "summary": format!("Fixed the parser.\u{1b}[31m\nAll 12 tests pass. token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAA {long}")}));
+    assert!(out.iter().any(|l| l.starts_with("WORKER_STOPPED\tapi\t")), "{out:?}");
+    let recs = done_records(&h);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let r = &recs[0];
+    assert_eq!((r["name"].as_str(), r["how"].as_str(), r["status"].clone()), (Some("api"), Some("stopped"), serde_json::Value::Null), "{r}");
+    let s = r["summary"].as_str().unwrap();
+    assert!(s.starts_with("Fixed the parser.") && s.contains("\nAll 12 tests pass."), "{s}");
+    assert!(!s.contains('\u{1b}') && !s.contains("sk-ant-api03-AAAA"), "no control characters, no secret: {s}");
+    assert!(s.chars().count() <= 2000, "{}", s.chars().count());
+    let at = r["ended_ms"].as_u64().unwrap();
+    assert!(at >= before && at < before + 20_000, "{at} vs {before}");
+    // the pane itself is gone: the record is all the board has of it
+    assert!(h.m.pane(h.pane("api")).is_err());
+    // written whole, privately
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(done_file(&h)).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_pane_that_had_already_ended_is_recorded_with_its_exit_status() {
+    let h = H::new();
+    h.start("died", "its process ends");
+    h.m.kill(h.pane("died"), false, true).unwrap(); // the process ends, the pane stays: "dead"
+    h.until("dead", || h.state("died")["proc"] == "dead");
+    h.ok("worker_stop", json!({"name": "died", "summary": "Gave up: the build never finished."}));
+    let r = &done_records(&h)[0];
+    assert_eq!((r["name"].as_str(), r["how"].as_str()), (Some("died"), Some("ended")), "{r}");
+}
+
+#[test]
+fn the_record_list_is_newest_first_one_per_name_and_at_most_ten() {
+    let h = H::new();
+    for n in 0..12 {
+        let name = format!("w{n:02}");
+        h.start(&name, "b");
+        h.ok("worker_stop", json!({"name": name, "summary": format!("summary {n}")}));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let names: Vec<String> = done_records(&h).iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, (2..12).rev().map(|n| format!("w{n:02}")).collect::<Vec<_>>(), "the ten that ended last, newest first");
+    // the same name again replaces its record (and moves it to the front)
+    h.ok("worker_start", json!({"name": "w05", "cwd": h.repo, "brief": "again", "resume": true}));
+    assert!(done_records(&h).iter().all(|r| r["name"] != "w05"), "a worker that runs again has no ended record");
+    h.ok("worker_stop", json!({"name": "w05", "summary": "second round"}));
+    let recs = done_records(&h);
+    assert_eq!((recs[0]["name"].as_str(), recs[0]["summary"].as_str(), recs.len()), (Some("w05"), Some("second round"), 10), "{recs:?}");
+    assert_eq!(recs.iter().filter(|r| r["name"] == "w05").count(), 1);
+}
+
+#[test]
+fn a_job_that_is_stopped_after_its_report_leaves_the_report_as_its_summary() {
+    let h = H::new();
+    h.ok("worker_start", json!({"name": "api", "cwd": h.repo, "brief": "do it", "job": true}));
+    h.until("the report", || !h.rec.jobs.lock().unwrap().is_empty());
+    h.until("the record", || !done_records(&h).is_empty());
+    let r = &done_records(&h)[0];
+    assert_eq!((r["name"].as_str(), r["summary"].as_str(), r["how"].as_str()), (Some("api"), Some("all done"), Some("stopped")), "{r}");
 }
