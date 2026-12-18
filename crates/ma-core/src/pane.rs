@@ -88,6 +88,9 @@ fn child_env(cfg: &Config, spec: &SpawnReq, id: u32) -> std::collections::BTreeM
     if cfg.truecolor {
         env.insert("COLORTERM".into(), cfg.colorterm.clone().unwrap_or_else(|| "truecolor".into()));
     }
+    if cfg.hyperlinks {
+        env.entry("FORCE_HYPERLINK".into()).or_insert_with(|| "1".into());
+    }
     env.insert("MASTER_AGENT_PANE".into(), id.to_string());
     if let Some(s) = &cfg.sock {
         env.insert("MASTER_AGENT_SOCK".into(), s.display().to_string());
@@ -696,6 +699,22 @@ fn unfinished_tail(prev: Vec<u8>, data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::unfinished_tail as tail;
+
+    fn env_of(cfg: &crate::config::Config, spec_env: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        let spec = ma_proto::SpawnReq { env: spec_env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ..ma_proto::SpawnReq::default() };
+        super::child_env(cfg, &spec, 3)
+    }
+
+    /// claude shows its OSC 8 links only when it believes the terminal has them, and the terminal-identity variables that tell it are dropped
+    /// from a pane's environment: so a window whose terminal passes links on says so with FORCE_HYPERLINK. Nothing is added otherwise, and a
+    /// value the user set is theirs.
+    #[test]
+    fn a_pane_is_told_to_show_links_only_when_the_window_passes_them_on_and_the_user_has_not_said_otherwise() {
+        let on = crate::config::Config { hyperlinks: true, ..crate::config::Config::default() };
+        assert_eq!(env_of(&on, &[("TERM_PROGRAM", "iTerm.app")]).get("FORCE_HYPERLINK").map(String::as_str), Some("1"));
+        assert_eq!(env_of(&on, &[("FORCE_HYPERLINK", "0")]).get("FORCE_HYPERLINK").map(String::as_str), Some("0"), "the user's own value wins");
+        assert_eq!(env_of(&crate::config::Config::default(), &[]).get("FORCE_HYPERLINK"), None, "off: nothing invented");
+    }
 
     fn t(prev: &[u8], data: &[u8]) -> Vec<u8> {
         tail(prev.to_vec(), data)

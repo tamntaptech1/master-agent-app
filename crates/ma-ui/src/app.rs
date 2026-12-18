@@ -1172,6 +1172,7 @@ impl App {
             _ => {}
         }
         self.status(buf);
+        crate::hyperlink::finish(buf);
         // the real cursor of the focused pane (the terminal's IME preedit appears there)
         if matches!(self.mode, Mode::Normal) && self.typing_pane() == Some(self.focus) && self.scroll.get(&self.focus).copied().unwrap_or(0) == 0 {
             if let (Some(pr), Ok(p)) = (self.layout.panes.iter().find(|p| p.id == self.focus), self.m.pane(self.focus)) {
@@ -2118,8 +2119,8 @@ impl App {
         }
     }
 
-    /// The web link under a pane cell (column, row), as the pane shows it now (scrolled back or not): opened in the browser, with a banner saying
-    /// what was opened (the text of an OSC 8 link can say one thing and point at another). False when there is no link there.
+    /// The link under a pane cell (column, row), as the pane shows it now (scrolled back or not): a web link in the browser, a folder in the file manager,
+    /// with a banner saying what was opened, or why not (the text of an OSC 8 link can say one thing and point at another). False when there is no link there.
     fn open_link_at(&mut self, pane: u32, (col, row): (u16, u16)) -> bool {
         let Ok(p) = self.m.pane(pane) else { return false };
         let url = {
@@ -2136,10 +2137,9 @@ impl App {
         };
         let Some(url) = url else { return false };
         let shown: String = if url.chars().count() > 90 { url.chars().take(89).chain(std::iter::once('…')).collect() } else { url.clone() };
-        if openurl::open(&url) {
-            self.banner(format!("opened {shown}"));
-        } else {
-            self.banner(format!("could not open {shown} (no open / xdg-open?)"));
+        match openurl::open(&url) {
+            Ok(()) => self.banner(format!("opened {shown}")),
+            Err(why) => self.banner(format!("not opened {shown}: {why}")),
         }
         true
     }
