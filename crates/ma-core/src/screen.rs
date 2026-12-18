@@ -60,6 +60,8 @@ pub trait Screen: Send {
     /// the visible rows as plain text, trailing spaces trimmed (like tmux capture-pane -p)
     fn rows(&self) -> Vec<String>;
     fn cell(&self, row: u16, col: u16) -> Option<CellView>;
+    /// the web link (http or https) under a cell: the target of an OSC 8 link the child printed over that text, else a plain URL in the text
+    fn link_at(&self, row: u16, col: u16) -> Option<String>;
     fn cursor(&self) -> (u16, u16);
     fn cursor_hidden(&self) -> bool;
     fn modes(&self) -> Modes;
@@ -88,9 +90,43 @@ pub fn text_with_scrollback(s: &mut dyn Screen, max_lines: usize) -> Vec<String>
     out
 }
 
+/// How many OSC 8 links a screen remembers (the newest).
+const MAX_LINKS: usize = 64;
+
 #[derive(Default)]
 struct Cb {
     events: Vec<ScreenEvent>,
+    /// The OSC 8 links the child printed, oldest first: (the text it showed, its target). vt100 keeps no link per cell, so a click finds
+    /// the link again by the text under it (which also follows the text when the screen scrolls, and forgets it when it is repainted).
+    links: Vec<(String, String)>,
+    /// the OSC 8 link being printed: its target, the cursor where its text starts and the scrollback length then
+    open: Option<(String, (u16, u16), usize)>,
+}
+
+impl Cb {
+    /// the link being printed ends here: remember its text
+    fn close_link(&mut self, s: &vt100::Screen) {
+        let Some((uri, (r0, c0), sb0)) = self.open.take() else { return };
+        let (r1, c1) = s.cursor_position();
+        // a link that made the screen scroll started that many rows higher
+        let r0 = r0.saturating_sub(s.scrollback_len().saturating_sub(sb0).min(u16::MAX as usize) as u16);
+        let label: String = s.contents_between(r0, c0, r1, c1).chars().filter(|c| *c != '\n').collect();
+        let label = label.trim().to_string();
+        if label.chars().count() < 2 || !is_web(&uri) {
+            return;
+        }
+        self.links.retain(|(l, u)| !(*l == label && *u == uri));
+        self.links.push((label, uri));
+        if self.links.len() > MAX_LINKS {
+            self.links.remove(0);
+        }
+    }
+}
+
+/// A target a click may open: http or https, no spaces or control characters.
+pub fn is_web(url: &str) -> bool {
+    let l = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    (l.starts_with("http://") || l.starts_with("https://")) && url.len() <= 4096 && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 impl vt100::Callbacks for Cb {
@@ -103,10 +139,51 @@ impl vt100::Callbacks for Cb {
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
         self.events.push(ScreenEvent::Clipboard(String::from_utf8_lossy(data).into_owned()));
     }
+    /// OSC 8: `8;params;target` starts a link, an empty target ends it (a ';' inside the target splits it into more params)
+    fn unhandled_osc(&mut self, s: &mut vt100::Screen, params: &[&[u8]]) {
+        if params.len() < 3 || params[0] != b"8" {
+            return;
+        }
+        self.close_link(s);
+        let uri = String::from_utf8_lossy(&params[2..].join(&b';')).into_owned();
+        if !uri.is_empty() {
+            self.open = Some((uri, s.cursor_position(), s.scrollback_len()));
+        }
+    }
 }
 
 pub struct Vt100Screen {
     p: vt100::Parser<Cb>,
+}
+
+/// The plain http(s) URL that covers byte `at` of the text. Ends before whitespace, quotes, angle brackets and box-drawing characters
+/// (a pane's border), and without the punctuation or closing bracket that belongs to the sentence around it.
+fn url_at(text: &str, at: usize) -> Option<String> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\bhttps?://[^\s<>"'`\x{2500}-\x{257F}]+"#).unwrap());
+    for m in re.find_iter(text) {
+        let mut url = m.as_str();
+        loop {
+            let Some(last) = url.chars().last() else { break };
+            let open = match last {
+                ')' => Some('('),
+                ']' => Some('['),
+                '}' => Some('{'),
+                _ => None,
+            };
+            let unbalanced = open.is_some_and(|o| url.matches(last).count() > url.matches(o).count());
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') || unbalanced {
+                url = &url[..url.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        if m.start() <= at && at < m.start() + url.len() && is_web(url) {
+            return Some(url.to_string());
+        }
+    }
+    None
 }
 
 fn nz(n: u16) -> NonZeroU16 {
@@ -156,6 +233,44 @@ impl Screen for Vt100Screen {
             wide: c.is_wide(),
             cont: c.is_wide_continuation(),
         })
+    }
+    fn link_at(&self, row: u16, col: u16) -> Option<String> {
+        let s = self.p.screen();
+        // the screen as text, the blanks at the end of every row cut: where each cell starts in it, and the text of every row
+        // joined (a) as it is, for the OSC 8 texts (claude wraps a long URL itself and links each row) and (b) with a line break
+        // after every row the terminal did not wrap, for plain URLs
+        let (rows, cols) = self.size();
+        let (mut glued, mut lines, mut at) = (String::new(), String::new(), None);
+        for r in 0..rows {
+            let mut cells = Vec::new();
+            for c in 0..cols {
+                let Some(cell) = s.cell(r, c) else { continue };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                cells.push((c, if cell.has_contents() { cell.contents().to_string() } else { " ".to_string() }));
+            }
+            while cells.last().is_some_and(|(_, t)| t == " ") {
+                cells.pop();
+            }
+            for (c, t) in cells {
+                // a wide glyph's second cell is the same position
+                if r == row && (c == col || (c + 1 == col && s.cell(r, c).is_some_and(|x| x.is_wide()))) {
+                    at = Some((glued.len(), lines.len()));
+                }
+                glued.push_str(&t);
+                lines.push_str(&t);
+            }
+            if !s.row_wrapped(r) {
+                lines.push('\n');
+            }
+        }
+        let (g, l) = at?;
+        let cb = self.p.callbacks();
+        if let Some(uri) = cb.links.iter().rev().find(|(label, _)| glued.match_indices(label.as_str()).any(|(i, _)| i <= g && g < i + label.len())).map(|(_, u)| u) {
+            return Some(uri.clone());
+        }
+        url_at(&lines, l)
     }
     fn cursor(&self) -> (u16, u16) {
         self.p.screen().cursor_position()

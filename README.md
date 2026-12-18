@@ -87,7 +87,7 @@ Prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), then:
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 
-Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. In the dashboard a click on a worker's card opens a small live pane over the board (the quick look): `[ full ]` makes it fullscreen, `[ x ]` or a click outside dismisses it. Under 100 columns the window becomes a tab bar. In the status bar a click on a session's tab focuses it, and `q quit`, `R restart`, `? help` and (fullscreen) `z back` do what their keys do.
+Mouse: click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. In the dashboard a click on a worker's card opens a small live pane over the board (the quick look): `[ full ]` makes it fullscreen, `[ x ]` or a click outside dismisses it. A click on a link (an OSC 8 link the program printed, or a plain `http(s)://` URL, also one wrapped over rows) opens it in the browser, and the status bar says what was opened; when the program reads the mouse (claude does) hold Shift for it. Only http and https open. Under 100 columns the window becomes a tab bar. In the status bar a click on a session's tab focuses it, and `q quit`, `R restart`, `? help` and (fullscreen) `z back` do what their keys do.
 
 ## How it works
 
