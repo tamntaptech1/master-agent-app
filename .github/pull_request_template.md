@@ -8,7 +8,7 @@
 
 ## Checklist
 
-- [ ] `cargo build --workspace` and `cargo test --workspace` pass
+- [ ] `cargo build --workspace` and `cargo test --workspace --locked` pass locally (Actions does not run on pull requests)
 - [ ] New behaviour has a test
 - [ ] No personal data (paths, usernames, emails, tokens) in code, tests, fixtures or docs
 - [ ] Docs / CHANGELOG updated if users see the change

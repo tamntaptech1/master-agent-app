@@ -1,9 +1,10 @@
 name: CI
 
+# Not run on pull requests or pushes: the suite takes ~11 minutes on a macOS runner and development should not wait for it.
+# The release workflow (release.yml) runs this same suite on every v* tag before it builds or publishes anything.
+# Run it by hand on any branch or PR:  gh workflow run CI --ref <branch>
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

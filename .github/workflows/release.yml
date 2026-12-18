@@ -14,8 +14,32 @@ env:
 #   master-agent-<tag>-<target>.tar.gz   holding  master-agent-<tag>-<target>/{master-agent,LICENSE,README.md,CHANGELOG.md}
 #   master-agent-<tag>-<target>.tar.gz.sha256   (shasum -a 256 output)
 # Add targets, never rename. A binary built without MA_RELEASE_TARGET never updates itself.
+# The suite runs first and gates everything: a red suite means no archive is built and no release is published (the tag stays; see docs/update/README.md).
+# Not covered here: the real-claude ship check (scripts/ship-check.sh) needs a logged-in claude and a person; run it by hand before tagging.
 jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The tag is the crate version
+        # first and cheap: a wrong tag fails in seconds, before the suite
+        run: |
+          set -eu
+          crate="$(cargo pkgid -p master-agent | sed 's/.*[#@]//')"
+          if [ "v$crate" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the crate version $crate: the updater would install a binary that does not say the version it was released as" >&2
+            exit 1
+          fi
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --locked
+
   build:
+    needs: test
     strategy:
       fail-fast: true
       matrix:
@@ -28,14 +52,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - name: The tag is the crate version
-        run: |
-          set -eu
-          crate="$(cargo pkgid -p master-agent | sed 's/.*[#@]//')"
-          if [ "v$crate" != "$GITHUB_REF_NAME" ]; then
-            echo "tag $GITHUB_REF_NAME does not match the crate version $crate: the updater would install a binary that does not say the version it was released as" >&2
-            exit 1
-          fi
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p master-agent
       - name: Sign (ad hoc) and check the signature
