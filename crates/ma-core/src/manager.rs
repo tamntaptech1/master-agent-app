@@ -4,7 +4,7 @@ use crate::pane::Snap;
 use crate::screen::ScreenEvent;
 use crate::tap::{Frame, Remote, Tap};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use ma_proto::{code, SpawnReq};
+use ma_proto::{code, BoardItems, SpawnReq};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -64,6 +64,8 @@ pub struct Manager {
     update: Mutex<Option<Value>>,
     /// The report of the last restart's restore (what came back, what did not), for master_status; None when this process was not started by one.
     restore_report: Mutex<Option<String>>,
+    /// The open items of the master's focus (see `set_items`), and how often they changed.
+    items: Mutex<(u64, BoardItems)>,
     /// The process that owns the tool layer installs this; the UI's requests reach the updater through it.
     pub update_hook: Mutex<Option<UpdateFn>>,
     /// The process that owns the tool layer installs this; the home screen's "Resume the last work" reaches it through the control socket.
@@ -106,6 +108,7 @@ impl Manager {
             ui_state: Mutex::new(None),
             update: Mutex::new(None),
             restore_report: Mutex::new(None),
+            items: Mutex::new((0, BoardItems::default())),
             update_hook: Mutex::new(None),
             resume_hook: Mutex::new(None),
             quit_hook: Mutex::new(None),
@@ -227,6 +230,49 @@ impl Manager {
 
     pub fn restore_report(&self) -> Option<String> {
         self.restore_report.lock().unwrap().clone()
+    }
+
+    /// The master's open items changed: remember them (a UI that attaches later gets them in the attach reply), tell the attached UI, and
+    /// redraw the in-process one. Same items as before: nothing happens.
+    pub fn set_items(&self, v: BoardItems) {
+        {
+            let mut g = self.items.lock().unwrap();
+            if g.1 == v {
+                return;
+            }
+            *g = (g.0 + 1, v.clone());
+        }
+        self.broadcast(self.items_event(&v));
+        let _ = self.tx.try_send(UiEvent::Dirty(self.master.load(Ordering::SeqCst)));
+    }
+
+    /// UI side of an attach: the daemon's items arrived (no broadcast, there is nobody behind us).
+    pub fn mirror_items(&self, v: BoardItems) {
+        {
+            let mut g = self.items.lock().unwrap();
+            if g.1 == v {
+                return;
+            }
+            *g = (g.0 + 1, v);
+        }
+        let _ = self.tx.try_send(UiEvent::Dirty(self.master.load(Ordering::SeqCst)));
+    }
+
+    /// The open items of the master's focus (empty until the first `set_items`).
+    pub fn board_items(&self) -> BoardItems {
+        self.items.lock().unwrap().1.clone()
+    }
+
+    /// How many times the items changed: a drawing that cached them knows when to read again.
+    pub fn items_generation(&self) -> u64 {
+        self.items.lock().unwrap().0
+    }
+
+    /// `{"ev":"items","focus","items":[...],"legacy":N,"unreadable":bool}`, also the attach reply's `"items"` (without `ev`).
+    pub fn items_event(&self, v: &BoardItems) -> Value {
+        let mut ev = serde_json::to_value(v).unwrap_or_else(|_| json!({}));
+        ev["ev"] = "items".into();
+        ev
     }
 
     pub fn update_status(&self) -> Option<Value> {

@@ -132,6 +132,9 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
     if reply["update"].is_object() {
         m.mirror_update(reply["update"].clone());
     }
+    if let Ok(items) = serde_json::from_value::<ma_proto::BoardItems>(reply["items"].clone()) {
+        m.mirror_items(items);
+    }
     let master = reply["master"].as_u64().unwrap_or(0) as u32;
     let ask_master = reply["ask_master"].as_bool().unwrap_or(false);
     let m2 = m.clone();
@@ -178,6 +181,11 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
                     let _ = tx.try_send(UiEvent::Notify { pane: v["pane"].as_u64().map(|x| x as u32), text: v["text"].as_str().unwrap_or("").into(), level: v["level"].as_str().unwrap_or("").into() });
                 }
                 "update" => m2.mirror_update(v.clone()),
+                "items" => {
+                    if let Ok(items) = serde_json::from_value::<ma_proto::BoardItems>(v.clone()) {
+                        m2.mirror_items(items);
+                    }
+                }
                 "layout" => {
                     let rid = v["rid"].as_u64().unwrap_or(0);
                     let r = match m2.layout.lock().unwrap().as_ref() {

@@ -144,7 +144,7 @@ fn retire(rec: &mut Value, now: &str, mut worker: Value) {
 }
 
 /// Table rows (without headers) and unticked tasks of a markdown file.
-fn count_rows(text: Option<&str>) -> usize {
+pub(crate) fn count_rows(text: Option<&str>) -> usize {
     let Some(text) = text else { return 0 };
     let (mut count, mut in_body) = (0, false);
     for line in crate::pyutil::universal_newlines(text)

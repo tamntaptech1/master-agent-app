@@ -32,6 +32,8 @@ pub struct MasterLayer {
     ledger: Option<Arc<dyn ma_guard::PromptLedger>>,
     /// extra `TAG\t...` lines of master_status (the window's updater: UPDATE), empty when there is nothing to say
     status_extra: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+    /// run after master_start and items: the window's board looks at the open items now instead of at its next poll
+    nudge: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// The `UPDATE` line of master_status for the updater's status (the `update` event's fields): only while a new binary waits for a restart
@@ -90,7 +92,12 @@ impl MasterLayer {
     pub const TOOLS: &'static [&'static str] = TOOLS;
 
     pub fn new(ad: Arc<NotesAdapter>, workers: WorkerLayer, gate: Arc<dyn QuoteGate>) -> MasterLayer {
-        MasterLayer { ad, workers, gate, events: None, layers: vec![], ledger: None, status_extra: None }
+        MasterLayer { ad, workers, gate, events: None, layers: vec![], ledger: None, status_extra: None, nudge: None }
+    }
+
+    pub fn with_nudge(mut self, f: Arc<dyn Fn() + Send + Sync>) -> MasterLayer {
+        self.nudge = Some(f);
+        self
     }
 
     pub fn with_events(mut self, e: Arc<dyn PendingEvents>) -> MasterLayer {
@@ -325,13 +332,19 @@ impl MasterLayer {
 
 impl ToolLayer for MasterLayer {
     fn call(&self, ctx: &CallCtx, name: &str, args: &Value) -> ToolOut {
-        match name {
+        let out = match name {
             "master_start" => self.start(ctx, args),
             "master_status" => self.status(ctx),
             "memory" => self.memory(ctx, args),
             "items" => self.items(ctx, args),
-            other => fail(format!("{other}: not a master tool of this layer")),
+            other => return fail(format!("{other}: not a master tool of this layer")),
+        };
+        if matches!(name, "master_start" | "items") {
+            if let Some(n) = &self.nudge {
+                n();
+            }
         }
+        out
     }
 
     /// The master's turns keep its focus alive (focus.py heartbeat): a skill master sees it attached, and TAKEN_OVER when another has it.

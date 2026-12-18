@@ -54,17 +54,38 @@ impl NotesAdapter {
         if let Some(n) = c.as_ref() {
             return Ok(n.clone());
         }
-        let mut n = match &self.explicit {
+        let n = match &self.explicit {
             Some(a) => Notes::open_or_create(a),
             None => Notes::for_project(&self.project, true),
         }
-        .map_err(refusal)?
-        .with_folder(&self.project);
+        .map_err(refusal)?;
+        let n = self.finish(n);
+        *c = Some(n.clone());
+        Ok(n)
+    }
+
+    fn finish(&self, n: Notes) -> Notes {
+        let mut n = n.with_folder(&self.project);
         if let Some(cmd) = &self.claude_cmd {
             n.claude_cmd = cmd.clone();
         }
+        n
+    }
+
+    /// The notes folder if there is one already; never makes one (what a timer or a window reads with: a fresh project gets no folder from it).
+    pub fn notes_existing(&self) -> Option<Notes> {
+        let mut c = self.cache.lock().unwrap();
+        if let Some(n) = c.as_ref() {
+            return Some(n.clone());
+        }
+        let n = match &self.explicit {
+            Some(a) => Notes::open(a),
+            None => Notes::for_project(&self.project, false),
+        }
+        .ok()?;
+        let n = self.finish(n);
         *c = Some(n.clone());
-        Ok(n)
+        Some(n)
     }
 
     /// The session id claude reported for this pane (hook payload), else the name of its transcript file.

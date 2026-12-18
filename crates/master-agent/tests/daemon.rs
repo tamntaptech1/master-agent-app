@@ -1283,3 +1283,75 @@ fn outer_tty_stays_raw_through_daemon_start_take_over_and_restart() {
     win2.prefixed(b"R");
     win2.wait_for("restart?");
 }
+
+/// The open items of the master's focus reach an attached window: in the attach reply, and as an {"ev":"items"} event when they change.
+#[test]
+fn open_items_reach_an_attached_window_in_the_reply_and_as_events() {
+    let w = World::new("items");
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&w.dir).status().unwrap().success()); // the notes live in the project's repository
+    let win = w.attach(160, 40, true);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    c.until("the master's session id", |c| c.state(1)["session_id"].as_str().map_or(false, |s| !s.is_empty()));
+    tool(&mut c, "master_start", json!({"title": "items test"}));
+    tool(&mut c, "items", json!({"action": "add", "text": "ask: who pays", "due": "2026-12-20 10:00"}));
+    // a protocol client that takes the window's place: the reply carries the items (the watcher may need a moment: attach again until it has them)
+    let st = w.state();
+    let (mut r, mut ws, reply) = {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut ws = s;
+            let mut line = String::new();
+            writeln!(ws, "{}", json!({"id": 0, "op": "hello", "proto": 1, "token": st["token"]})).unwrap();
+            r.read_line(&mut line).unwrap();
+            writeln!(ws, "{}", json!({"id": 1, "op": "attach"})).unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["items"]["items"].as_array().map_or(false, |a| !a.is_empty()) || Instant::now() > end {
+                break (r, ws, reply);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let it = &reply["items"];
+    assert!(it["focus"].as_str().map_or(false, |f| f.starts_with("items-test-")), "{reply}");
+    assert_eq!((it["items"][0]["id"].as_str(), it["items"][0]["kind"].as_str(), it["items"][0]["text"].as_str(), it["items"][0]["due"].as_str()), (Some("i1"), Some("ask"), Some("who pays"), Some("2026-12-20 10:00")), "{it}");
+    assert_eq!((it["legacy"].as_u64(), it["unreadable"].as_bool()), (Some(0), Some(false)));
+    // a change streams to the attached window within a second or so
+    ws.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut next = |want: usize| -> Value {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["ev"] == "items" && v["items"].as_array().map_or(false, |a| a.len() == want) {
+                return v;
+            }
+            assert!(Instant::now() < end, "no items event with {want} items");
+        }
+    };
+    tool(&mut c, "items", json!({"action": "add", "text": "wait: second"}));
+    let ev = next(2);
+    assert_eq!((ev["items"][1]["text"].as_str(), ev["items"][1]["kind"].as_str()), (Some("second"), Some("wait")), "{ev}");
+    tool(&mut c, "items", json!({"action": "done", "id": "i1"}));
+    let ev = next(1);
+    assert_eq!(ev["items"][0]["id"], "i2", "{ev}");
+    let _ = &mut ws;
+    // the window's own side (what ma-ui reads): the mirror manager has the items from the attach reply, and follows the events
+    let mirror = ma_core::mirror::attach(Path::new(st["sock"].as_str().unwrap()), st["token"].as_str().unwrap(), ma_core::Config::default()).expect("attach");
+    let m = mirror.manager;
+    let texts = |m: &ma_core::Manager| m.board_items().items.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&m), ["second"], "from the attach reply");
+    let gen = m.items_generation();
+    tool(&mut c, "items", json!({"action": "add", "text": "ask: third"}));
+    let end = Instant::now() + Duration::from_secs(10);
+    while texts(&m) != ["second", "third"] && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(texts(&m), ["second", "third"], "from the items event");
+    assert!(m.items_generation() > gen);
+}

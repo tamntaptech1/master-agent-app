@@ -333,7 +333,7 @@ fn attach_session(m: &Arc<Manager>, id: &Value, out: &mut UnixStream) {
             i
         })
         .collect();
-    let reply = ok(id, json!({"proto": PROTO, "panes": panes, "master": m.master.load(std::sync::atomic::Ordering::SeqCst), "ask_master": m.ask_master.load(std::sync::atomic::Ordering::SeqCst), "update": m.update_status()}));
+    let reply = ok(id, json!({"proto": PROTO, "panes": panes, "master": m.master.load(std::sync::atomic::Ordering::SeqCst), "ask_master": m.ask_master.load(std::sync::atomic::Ordering::SeqCst), "update": m.update_status(), "items": serde_json::to_value(m.board_items()).unwrap_or_default()}));
     if writeln!(out, "{reply}").is_err() {
         m.detach(&tap);
         return;

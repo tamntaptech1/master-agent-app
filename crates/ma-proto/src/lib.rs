@@ -155,6 +155,40 @@ pub enum Ui {
     Held,
 }
 
+/// One open item of the master's focus, as the board shows it. `kind`: ask (waits on the user), wait (waits on something else), later (parked).
+/// `session` is the worker id of the focus ("cli_<sid>", or empty); `worker` is that worker's name in focus.json (empty when it has none).
+/// `since` is ISO local time; `due` is "YYYY-MM-DD" or "YYYY-MM-DD HH:MM", or empty.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenItem {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub worker: String,
+    #[serde(default)]
+    pub since: String,
+    #[serde(default)]
+    pub due: String,
+}
+
+/// The open items of the focus the master is attached to: the `{"ev":"items",...}` event and the `"items"` field of the attach reply.
+/// `focus` is None while the master holds no focus (or there is no notes folder yet): no items, nothing to read.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardItems {
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub items: Vec<OpenItem>,
+    /// rows of the hand-written open-items.legacy.md (counted, not listed)
+    #[serde(default)]
+    pub legacy: u32,
+    /// items.json exists but cannot be read
+    #[serde(default)]
+    pub unreadable: bool,
+}
+
 pub fn ok(id: &Value, mut fields: Value) -> Value {
     if let Value::Object(m) = &mut fields {
         m.insert("id".into(), id.clone());

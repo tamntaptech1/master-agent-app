@@ -80,6 +80,9 @@ pub struct Assembled {
     /// The prompts the user typed in the master pane. LANE D: call `record_tui_text(master pane, text)` BEFORE typing an envelope or a nudge
     /// into the master pane, or the hook that follows would count it as the user's words.
     pub ledger: Arc<ma_guard::MemLedger>,
+    /// The open items of the master's focus for the window's board. Not started here (a test of the tools would get a thread): the process that owns
+    /// the window calls `items.start()`.
+    pub items: Arc<crate::ItemsWatch>,
 }
 
 /// Build the daemon's tool layer. `fallback` answers the tools nobody routed (events, notify_user until lane D).
@@ -112,9 +115,12 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
         ("gates".to_string(), "ok".to_string()),
     ];
     let update_m = m.clone();
+    let items = crate::ItemsWatch::new(&m, notes.clone());
+    let nudge = items.clone();
     let mut master = MasterLayer::new(notes.clone(), workers.clone(), gate)
         .with_layers(layers)
         .with_ledger(ledger.clone())
+        .with_nudge(Arc::new(move || nudge.nudge()))
         .with_status_extra(Arc::new(move || {
             let restore = update_m.restore_report().map(|r| format!("RESTORE\t{r}"));
             update_m.update_status().and_then(|u| crate::master_tools::update_line(&u)).into_iter().chain(restore).collect()
@@ -140,5 +146,5 @@ pub fn assemble(m: Arc<Manager>, opts: MasterOpts, slots: Slots, fallback: Arc<d
     for h in slots.hooks {
         router = router.hook(h);
     }
-    Assembled { router: router.fallback(fallback), notes, workers, master, ledger }
+    Assembled { router: router.fallback(fallback), notes, workers, master, ledger, items }
 }
