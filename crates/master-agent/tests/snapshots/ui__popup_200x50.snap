@@ -1,6 +1,6 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: snap_dash(&o)
+expression: snap_popup(&o)
 ---
  ○ master  idle Ns                                                                                    [ full ]│╭───────────────╮ ╭───────────────╮ ╭───────────────╮ ╭───────────────╮ ╭───────────────╮
  ▐▛███▛█   Claude Code v2.1.348 (fake)                                                                        ││● Open items  3│ │● Working     1│ │● Needs you   2│ │● Idle        1│ │● Done        1│

@@ -3682,6 +3682,27 @@ fn peek_scene(name: &str) -> (Outer, Ctl, Vec<u64>) {
     (o, c, pane)
 }
 
+/// snap_dash with the popup's title row made stable: the age in it ("9s", "10s") is masked by `norm` to the same text but the frame has one dash
+/// fewer once it is a digit wider; the spaces and dashes after the age become one space and dashes up to the same column.
+fn snap_popup(o: &Outer) -> String {
+    snap_dash(o)
+        .lines()
+        .map(|l| {
+            let c: Vec<char> = l.chars().collect();
+            let Some(top) = l.find("╭─ ").map(|b| l[..b].chars().count()) else { return l.to_string() };
+            let Some(n) = (top..c.len().saturating_sub(2)).find(|&i| c[i] == 'N' && matches!(c[i + 1], 's' | 'm' | 'h')) else { return l.to_string() };
+            let span = c[n + 2..].iter().take_while(|ch| **ch == ' ' || **ch == '─').count();
+            let keep = usize::from(c[n + 1 + span] == ' '); // the space before "[ full ]" is the frame's, not the age's
+            let mut out: String = c[..n + 2].iter().collect();
+            out.push(' ');
+            out.extend(std::iter::repeat('─').take((span - keep).saturating_sub(1)));
+            out.extend(c[n + 2 + span - keep..].iter());
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane() {
     // Pass: a click on a card of each lane (working, needs you x2, idle, done) opens a popup over the board on that session's pane: its name, [ full ]
@@ -3964,7 +3985,7 @@ fn ui_popup_snapshots_80x24_120x40_200x50() {
                 break;
             }
         }
-        insta::assert_snapshot!(format!("popup_{cols}x{rows}"), snap_dash(&o));
+        insta::assert_snapshot!(format!("popup_{cols}x{rows}"), snap_popup(&o));
         o.send(PREFIX);
         o.send(b"x");
         wait_info(&mut c, "closed", |i| i["popup"].is_null());
@@ -4000,7 +4021,7 @@ fn ui_popup_16color_draws_only_the_16_theme_colours() {
     assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
     let inside: Vec<&str> = styles.lines().filter(|l| l[..2].trim().parse::<u64>().is_ok_and(|row| row >= y0 && row < y1)).collect();
     assert!(inside.iter().any(|l| l.contains("bold inverse") && l.contains("\"full\"")), "the frame is reverse video, its buttons bold:\n{styles}");
-    insta::assert_snapshot!("popup_16color", format!("{}\n--- styles inside the box (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, inside.join("\n"))));
+    insta::assert_snapshot!("popup_16color", format!("{}\n--- styles inside the box (row col-col style text) ---\n{}", snap_popup(&o), dir_placeholder(&o, inside.join("\n"))));
 }
 
 #[test]

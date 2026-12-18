@@ -1,6 +1,6 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) ---\\n{}\",\nsnap_dash(&o), dir_placeholder(&o, inside.join(\"\\n\")))"
+expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) ---\\n{}\",\nsnap_popup(&o), dir_placeholder(&o, inside.join(\"\\n\")))"
 ---
  ○ master  ▦ board
 ╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
