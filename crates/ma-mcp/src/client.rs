@@ -5,6 +5,24 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Connect to the window's socket, trying again every 50 ms until `budget` is spent when it is not there (yet): the daemon may be between two
+/// lives of its socket. Only a failed connect is retried (nothing was sent), so a request is never delivered twice by this.
+pub fn connect_retry(sock: &std::path::Path, budget: Duration) -> std::io::Result<UnixStream> {
+    let end = std::time::Instant::now() + budget;
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(s) => return Ok(s),
+            Err(e) if std::time::Instant::now() + Duration::from_millis(50) < end && matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// How long a hook or an MCP call waits for a socket that is not there (the hook has 2 s in all).
+pub const CONNECT_BUDGET: Duration = Duration::from_millis(1200);
+
 pub struct Client {
     sock: PathBuf,
     conn: Option<(UnixStream, BufReader<UnixStream>)>,
@@ -32,7 +50,7 @@ impl Client {
 
     fn connect(&mut self) -> Result<(), String> {
         if self.conn.is_none() {
-            let s = UnixStream::connect(&self.sock).map_err(|e| format!("cannot reach the window at {}: {e}", self.sock.display()))?;
+            let s = connect_retry(&self.sock, CONNECT_BUDGET).map_err(|e| format!("cannot reach the window at {}: {e}", self.sock.display()))?;
             s.set_read_timeout(Some(self.timeout)).ok();
             s.set_write_timeout(Some(Duration::from_secs(10))).ok();
             let r = BufReader::new(s.try_clone().map_err(|e| e.to_string())?);
@@ -73,4 +91,42 @@ impl Client {
 /// The error text of a failed reply: `code: message`.
 pub fn reply_error(v: &Value) -> String {
     format!("{}: {}", v["code"].as_str().unwrap_or("error"), v["error"].as_str().unwrap_or("failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call made while the window's socket is briefly absent (its daemon between two lives of the socket) lands once it is back.
+    #[test]
+    fn a_request_made_while_the_socket_is_briefly_absent_still_lands() {
+        let dir = std::env::temp_dir().join(format!("ma-mcp-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("late.sock");
+        let s2 = sock.clone();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let l = std::os::unix::net::UnixListener::bind(&s2).unwrap();
+            let (conn, _) = l.accept().unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let mut w = conn;
+            writeln!(w, "{}", json!({"id": 1, "ok": true, "echo": line.trim()})).unwrap();
+        });
+        let mut c = Client::new(&sock);
+        let r = c.request("whoami", json!({})).expect("the request landed after the socket came back");
+        assert_eq!(r["ok"], true, "{r}");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no socket at all the wait is bounded and the error names the socket.
+    #[test]
+    fn no_socket_at_all_fails_within_the_budget() {
+        let started = std::time::Instant::now();
+        let e = Client::new("/tmp/ma-no-such-socket-xyz").request("whoami", json!({})).unwrap_err();
+        assert!(e.contains("cannot reach the window") && started.elapsed() < Duration::from_secs(4), "{e} {:?}", started.elapsed());
+    }
 }

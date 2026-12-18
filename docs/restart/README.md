@@ -7,7 +7,7 @@ own `--resume`) and the same notes / focus. `Ctrl-] q` then `y` ends everything 
 | Keys (after the prefix, default Ctrl-]) | |
 | --- | --- |
 | `q`, then `y` | quit: ends the master and every worker; worker sessions stay on disk (`worker_start` with `resume` continues them) |
-| `R` (Shift-r), then `y` | restart (below). `r` is unchanged: it restarts a master pane that has ended |
+| `R` (Shift-r), then `y` | restart (below). In attach mode `y` restarts only the window and `e` restarts everything. `r` is unchanged: it restarts a master pane that has ended |
 | `d` | detach (attach mode): the panes keep running |
 | ctl | `{"op":"shutdown"}` quits (both modes); `{"op":"layout","action":"restart"}` restarts without the box |
 
@@ -17,7 +17,44 @@ started or sent (tools say "window restarting after current turns"; the daemon h
 the first moment no pane is busy; Esc cancels; after 10 minutes (`MASTER_AGENT_RESTART_WAIT_S` for tests) it gives up and says so. The status bar says
 `prefix: Ctrl-]  q quit  R restart  ? help` (the old `prefix: Ctrl-]  ? help` under 64 columns).
 
-## Restart flow
+## Attach mode: R restarts the window, the panes keep running
+
+Pass condition: in `master-agent attach`, `Ctrl-] R` then `y` runs the new binary in the same terminal (same pid, same tty) and attaches it to the SAME daemon: the daemon pid, every pane pid and
+each pane's child processes (tool subprocesses) are the ones they were, a turn that was running goes on (it is not cut, no "continue" is typed), unsent text and the scrollback are still
+there, no pane is started again, and the window has the focus / fullscreen / column / divider it had. The banner says `window restarted; the daemon and every pane kept running (daemon <version>)`.
+
+| In the restart box of an attach window | |
+| --- | --- |
+| `y` | restart the window only (above). No busy / unsent-text warning: nothing is touched |
+| `e` | restart everything: the flow below (daemon ends, manifest, `--resume`), for when the daemon's own code must change |
+| `w` (with busy panes) | wait for idle, then restart everything |
+| ctl | `{"op":"layout","action":"restart_window"}` = `y`; `{"op":"layout","action":"restart"}` = `e` (unchanged); `restart_window` in standalone is refused ("needs attach mode") |
+
+```
+prefix R -> y   preflight (<current_exe> --version, as below)
+   window: ui loop ends, the layout goes to restart-ui-<window pid>.json (0600), the daemon is told nothing
+   exec current_exe + the same argv, env MASTER_AGENT_RESTART_UI=<file>, MASTER_AGENT_WINDOW_RESTART=1      (pid and tty stay)
+   new window: ensure_daemon finds daemon.json / daemon.sock (fixed names), hello, attach: the snapshot is rebuilt from scrollback + screen state;
+   the layout is applied by pane name as the panes appear
+```
+
+What is keyed by a pid, and why nothing else was needed: the layout file by the WINDOW pid (stable across an exec); `shim-<daemon pid>/` (the home-screen master's PATH shim and choice
+file), `daemon.sock` / `daemon.json`, hook / MCP sockets and the manifest belong to the daemon, which does not change. What does not update: the daemon keeps its old code until a
+restart of everything (`e`); an update installed meanwhile changes the window only.
+
+Version check: the hello of a window carries `version`; the daemon's reply carries its own. A window of another version than the daemon says `daemon is 0.5.0, window is 0.5.1: restart
+everything to update the daemon (prefix R, then e)` (a daemon that reports no version: `daemon is older than 0.5.0 ...`) and works, as long as PROTO is the same; a different PROTO is
+refused with both versions named. `MASTER_AGENT_TEST_DAEMON_VERSION` makes a daemon report another version (tests).
+
+Hook and MCP: both wait up to 1.2 s (50 ms steps, only while the connect fails, so nothing is sent twice) for a socket that is not there yet; the hook ends within its 2 s and still never fails.
+
+Tests: `daemon.rs::r_in_attach_mode_restarts_only_the_window_and_keeps_the_daemon_its_panes_and_their_children` (pids, children, no new start, scrollback, draft, busy turn, focus / fullscreen /
+column / divider; three restarts in a row), `::the_attach_restart_box_names_what_it_keeps_and_e_restarts_everything`, `::a_window_of_another_version_than_its_daemon_says_so_and_still_works`,
+`::a_hook_sent_while_the_socket_is_briefly_absent_still_lands`, `::a_hook_with_no_socket_gives_up_within_its_budget_and_exits_0`, `ma-mcp client::tests::a_request_made_while_the_socket_is_briefly_absent_still_lands`,
+`ma-core mirror::tests::a_daemon_of_another_version_is_named_plainly_and_the_same_version_says_nothing`, `ui.rs::ui_standalone_restart_box_is_unchanged_and_restart_window_is_refused`.
+The tests of the full restart (`restart_in_attach_mode_*`, `restart_restores_twenty_workers_in_order`) are unchanged: `layout restart` and `e` are that restart.
+
+## Restart flow (standalone: prefix R, y; attach: `e` or ctl `restart`)
 
 ```
 prefix R -> box "restart?" -> y

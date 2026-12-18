@@ -52,7 +52,13 @@ pub struct SpawnReq {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Hello { proto: u32, token: Option<String> },
+    /// `version`: the client's binary version (0.5.0 daemons ignore it: no deny_unknown_fields); None from a client that does not send it
+    Hello {
+        proto: u32,
+        token: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
     Spawn(SpawnReq),
     Respawn { pane: u32, argv: Vec<String>, env: Option<BTreeMap<String, String>>, cwd: Option<String> },
     State { pane: u32 },

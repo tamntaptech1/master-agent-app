@@ -56,21 +56,37 @@ impl Remote for Conn {
     }
 }
 
-fn hello(s: &mut UnixStream, r: &mut BufReader<UnixStream>, token: &str) -> Result<(), String> {
-    writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": PROTO, "token": token})).map_err(|e| e.to_string())?;
+/// What to tell the user when the daemon was built from another version than this window (None: the same). The protocol is the same
+/// (a different PROTO is refused at hello), so everything works; what the daemon runs is old (or new) code until it is restarted.
+pub fn version_skew(daemon: Option<&str>, window: &str) -> Option<String> {
+    match daemon {
+        Some(d) if d == window => None,
+        Some(d) => Some(format!("daemon is {d}, window is {window}: restart everything to update the daemon (prefix R, then e)")),
+        None => Some(format!("daemon is older than 0.5.0 (it does not say), window is {window}: restart everything to update the daemon (prefix R, then e)")),
+    }
+}
+
+/// The binary version of this window.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The hello reply's fields (the daemon's version, pid) when it accepted us.
+fn hello(s: &mut UnixStream, r: &mut BufReader<UnixStream>, token: &str) -> Result<Value, String> {
+    writeln!(s, "{}", json!({"id": 0, "op": "hello", "proto": PROTO, "token": token, "version": VERSION})).map_err(|e| e.to_string())?;
     let mut line = String::new();
     r.read_line(&mut line).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&line).map_err(|e| format!("bad hello reply: {e}"))?;
     if v["ok"] != true {
         return Err(format!("the daemon refused: {}", v["error"].as_str().unwrap_or("?")));
     }
-    Ok(())
+    Ok(v)
 }
 
 pub struct Attached {
     pub manager: Arc<Manager>,
     pub master: u32,
     pub ask_master: bool,
+    /// the daemon's binary version from its hello (None: a daemon that does not report one)
+    pub daemon_version: Option<String>,
 }
 
 fn make_pane(m: &Arc<Manager>, remote: &Arc<dyn Remote>, p: &Value) -> Arc<Pane> {
@@ -93,7 +109,8 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
     // 1. the request connection
     let mut rs = UnixStream::connect(sock).map_err(|e| format!("cannot reach the daemon at {}: {e}", sock.display()))?;
     let mut rr = BufReader::new(rs.try_clone().map_err(|e| e.to_string())?);
-    hello(&mut rs, &mut rr, token)?;
+    let hello_reply = hello(&mut rs, &mut rr, token)?;
+    let daemon_version = hello_reply["version"].as_str().map(String::from);
     let (tx, rx) = unbounded::<Value>();
     std::thread::spawn(move || {
         while let Ok(v) = rx.recv() {
@@ -208,5 +225,20 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
         }
         let _ = tx.send(UiEvent::Detached(why));
     });
-    Ok(Attached { manager: m, master, ask_master })
+    Ok(Attached { manager: m, master, ask_master, daemon_version })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_skew;
+
+    #[test]
+    fn a_daemon_of_another_version_is_named_plainly_and_the_same_version_says_nothing() {
+        assert_eq!(version_skew(Some("0.5.1"), "0.5.1"), None);
+        assert_eq!(
+            version_skew(Some("0.5.0"), "0.5.1").as_deref(),
+            Some("daemon is 0.5.0, window is 0.5.1: restart everything to update the daemon (prefix R, then e)")
+        );
+        assert!(version_skew(None, "0.5.1").unwrap().starts_with("daemon is older than 0.5.0"));
+    }
 }

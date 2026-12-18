@@ -16,6 +16,8 @@ pub const ENV_MANIFEST: &str = "MASTER_AGENT_RESTART";
 pub const ENV_RESUME_LINE: &str = "MASTER_AGENT_RESUME_LINE";
 /// Set along with ENV_MANIFEST: the window's layout of the old window (restart-ui-<pid>.json).
 pub const ENV_UI: &str = "MASTER_AGENT_RESTART_UI";
+/// Set by a window-only restart (attach mode, prefix R): the new window says that the panes kept running. Removed at once by the new process.
+pub const ENV_WINDOW: &str = "MASTER_AGENT_WINDOW_RESTART";
 /// `master-agent --restore <manifest>`: the manifest is taken whatever its age.
 pub const ENV_NO_TTL: &str = "MASTER_AGENT_RESTART_ANY_AGE";
 /// A manifest older than this is not ours any more (a crash between the write and the exec).
@@ -258,6 +260,21 @@ pub fn preflight() -> Result<(), String> {
 
 /// Run this binary again with the same arguments, in this process. Returns only when that failed.
 pub fn exec_again(manifest: Option<&Path>, ui: Option<&Path>) -> anyhow::Error {
+    exec_with(manifest, ui, false)
+}
+
+/// Attach mode, prefix R: only the window runs again (the new binary, the same arguments, the same pid and terminal) and attaches to the
+/// daemon that is still running. No manifest: nothing was ended.
+pub fn exec_window(ui: Option<&Path>) -> anyhow::Error {
+    exec_with(None, ui, true)
+}
+
+/// True once, when this process is the new window of a window-only restart.
+pub fn take_window_restart() -> bool {
+    std::env::var_os(ENV_WINDOW).map(|_| std::env::remove_var(ENV_WINDOW)).is_some()
+}
+
+fn exec_with(manifest: Option<&Path>, ui: Option<&Path>, window: bool) -> anyhow::Error {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return anyhow::anyhow!("restart failed: cannot find the executable: {e}"),
@@ -269,6 +286,9 @@ pub fn exec_again(manifest: Option<&Path>, ui: Option<&Path>) -> anyhow::Error {
     }
     if let Some(u) = ui {
         c.env(ENV_UI, u);
+    }
+    if window {
+        c.env(ENV_WINDOW, "1");
     }
     let e = std::os::unix::process::CommandExt::exec(&mut c);
     anyhow::anyhow!("restart failed: cannot run {}: {e}{}", exe.display(), manifest.map_or(String::new(), |m| format!(" (restart manifest: {})", m.display())))
