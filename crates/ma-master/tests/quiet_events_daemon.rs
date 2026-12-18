@@ -60,7 +60,6 @@ fn the_masters_memory_add_and_edit_are_no_events_and_another_sessions_note_is_on
         .unwrap()
         .id;
     m.master.store(master, std::sync::atomic::Ordering::SeqCst);
-    events.start();
     let mctx = CallCtx { role: Role::Master, pane: master };
     until("the master pane has its session", || m.pane(master).unwrap().state()["session_id"].is_string() && m.pane(master).unwrap().state()["ui"] == "idle");
     let call = |tool: &str, args: Value| {
@@ -69,6 +68,9 @@ fn the_masters_memory_add_and_edit_are_no_events_and_another_sessions_note_is_on
         o.text
     };
     let started = call("master_start", json!({"title": "web"}));
+    // (the watch of the notes takes its baseline at its first look once the master has a session: started before master_start has written notes.md, it
+    // would take the empty file as the baseline and tell the new file's "## Log" as a MEMORY event of someone else's)
+    events.start();
     let notes = repo.join(".claude/session-bridge-notes/notes.md");
     let sleep_mtime = || std::thread::sleep(Duration::from_millis(1100)); // the mtime has a resolution
     let master_got = || texts(&root.join("master.log"));
