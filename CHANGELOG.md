@@ -5,6 +5,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Fixed
+- claude 2.1.353's folder-trust dialog ("Trust this folder?") is recognised whichever option the cursor is on: it was only seen while the cursor was on "No, exit", so a worker that had been moved down to "Yes, I trust this folder" read as idle while the dialog was still on screen.
 - The home screen no longer redraws twice a second while nothing changes: the window read that steady writing as a pane repainting and kept calling it idle after its claude had exited, so "no claude" never showed.
 
 ## [0.5.0] - 2026-12-19

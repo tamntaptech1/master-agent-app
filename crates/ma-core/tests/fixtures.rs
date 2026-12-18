@@ -76,8 +76,12 @@ fn verdict(name: &str, s1: &S1, quiet_ms: u64) -> (Ui, bool, bool) {
 #[test]
 fn fixtures_ui_state_and_draft() {
     let none = S1::default();
-    let table: [(&str, Ui, bool); 15] = [
+    let table: [(&str, Ui, bool); 19] = [
         ("trust", Ui::Trust, false),
+        ("trust_2_1_352_no", Ui::Trust, false),
+        ("trust_2_1_352_yes", Ui::Trust, false),
+        ("trust_2_1_353_no", Ui::Trust, false),
+        ("trust_2_1_353_yes", Ui::Trust, false),
         ("permission", Ui::Permission, false),
         ("idle", Ui::Idle, false),
         ("done", Ui::Idle, false),
@@ -97,6 +101,58 @@ fn fixtures_ui_state_and_draft() {
     for (n, ui, draft) in table {
         let (got_ui, got_draft, _) = verdict(n, &none, 1000);
         assert_eq!((got_ui, got_draft), (ui, draft), "fixture {n}");
+    }
+}
+
+/// The folder-trust dialog is a dialog whichever of its two options the cursor is on: claude 2.1.353 titles it "Trust this folder?",
+/// 2.1.352 and before "Quick safety check: ...", and the cursor starts on "No, exit" and moves with Down/Up. A master that pressed Down
+/// must not read the worker as idle while the dialog is still there (real_claude_trust_dialog_of_a_worker_is_answered_through_worker_keys).
+#[test]
+fn trust_dialog_is_recognised_with_the_cursor_on_either_option() {
+    for (n, on) in [
+        ("trust", "No, exit"),
+        ("trust_2_1_352_no", "No, exit"),
+        ("trust_2_1_352_yes", "Yes, I trust this folder"),
+        ("trust_2_1_353_no", "No, exit"),
+        ("trust_2_1_353_yes", "Yes, I trust this folder"),
+    ] {
+        let s = load(n);
+        let rows = s.rows();
+        assert!(rows.iter().any(|r| r.trim() == format!("❯ {on}")), "{n}: the fixture has its cursor on {on}");
+        assert_eq!(detect::dialog_kind(&rows), Some(Ui::Trust), "{n} (cursor on {on}) dialog_kind");
+        assert!(!detect::prompt_shown(&rows), "{n} (cursor on {on}): a dialog is not the input box");
+        assert!(!detect::dialog_title(&rows).is_empty() || detect::trust_options(&rows), "{n} (cursor on {on}) dialog seen");
+        let (ui, draft, _) = verdict(n, &S1::default(), 5000);
+        assert_eq!((ui, draft), (Ui::Trust, false), "{n} (cursor on {on}) ui after a long quiet");
+    }
+}
+
+/// The 2.1.353 title is what names the dialog: its options alone (no question above them on screen) also say it.
+#[test]
+fn trust_options_alone_are_a_trust_dialog_on_either_cursor_position() {
+    for rows in [
+        [" ❯ No, exit", "   Yes, I trust this folder", "", " enter to confirm · esc to cancel"],
+        ["   No, exit", " ❯ Yes, I trust this folder", "", " enter to confirm · esc to cancel"],
+    ] {
+        let rows: Vec<String> = rows.iter().map(|s| s.to_string()).collect();
+        assert!(detect::trust_options(&rows), "{rows:?}");
+        assert_eq!(detect::dialog_kind(&rows), Some(Ui::Trust), "{rows:?}");
+        assert!(!detect::prompt_shown(&rows), "{rows:?}");
+    }
+}
+
+/// No false positive: an idle input box is not a dialog, also when the conversation above it quotes the trust options (cursor on either).
+#[test]
+fn idle_screens_are_not_a_trust_dialog() {
+    for n in ["idle", "done", "draft", "busy", "permission"] {
+        assert_ne!(detect::dialog_kind(&load(n).rows()), Some(Ui::Trust), "{n}");
+        assert!(!detect::trust_options(&load(n).rows()), "{n}");
+    }
+    for quoted in [[" ❯ No, exit", "   Yes, I trust this folder"], ["   No, exit", " ❯ Yes, I trust this folder"]] {
+        let mut rows: Vec<String> = quoted.iter().map(|s| s.to_string()).collect();
+        rows.extend(load("idle").rows());
+        assert_eq!(detect::dialog_kind(&rows), None, "{quoted:?} quoted above the input box");
+        assert!(detect::prompt_shown(&rows), "{quoted:?}: the input box is still the prompt");
     }
 }
 

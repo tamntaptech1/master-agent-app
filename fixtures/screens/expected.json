@@ -76,6 +76,34 @@
   "prompt_shown": false,
   "trust_shown": true
  },
+ "trust_2_1_352_no": {
+  "busy_shown": false,
+  "dialog_shown": true,
+  "dialog_title": "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source",
+  "prompt_shown": false,
+  "trust_shown": true
+ },
+ "trust_2_1_352_yes": {
+  "busy_shown": false,
+  "dialog_shown": true,
+  "dialog_title": "Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source",
+  "prompt_shown": false,
+  "trust_shown": true
+ },
+ "trust_2_1_353_no": {
+  "busy_shown": false,
+  "dialog_shown": true,
+  "dialog_title": "Trust this folder?",
+  "prompt_shown": false,
+  "trust_shown": true
+ },
+ "trust_2_1_353_yes": {
+  "busy_shown": false,
+  "dialog_shown": true,
+  "dialog_title": "Trust this folder?",
+  "prompt_shown": false,
+  "trust_shown": true
+ },
  "vn_draft": {
   "busy_shown": false,
   "dialog_shown": false,
