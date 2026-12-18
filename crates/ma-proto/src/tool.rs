@@ -340,7 +340,7 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "focus",
             roles: M,
-            description: "Claims and ownership inside the focus: claim or release paths, own a worker, move a worker to another focus, join, prune.",
+            description: "Claims and ownership inside the focus: claim or release paths, own a worker (pr and docs_pr record its PR or MR numbers when its own gh / glab command was missed), move a worker to another focus, join, prune.",
             schema: || {
                 obj(
                     vec![
@@ -348,6 +348,8 @@ pub fn defs() -> &'static [ToolDef] {
                         ("name", s("worker name")),
                         ("claim", arr("paths or areas (claim / release)")),
                         ("to", s("target focus (move / join)")),
+                        ("pr", arr("PR or MR numbers of the worker, as 12, #12 or !12 (own)")),
+                        ("docs_pr", arr("PR or MR numbers of its docs change (own)")),
                         ("user_quote", s("the user's own words that allow moving another focus's worker")),
                     ],
                     &["action"],

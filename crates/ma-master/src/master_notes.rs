@@ -148,6 +148,11 @@ impl WorkerNotes for NotesAdapter {
         self.lines(|n, me| n.own(me, &a), ctx)
     }
 
+    fn own_prs(&self, ctx: &CallCtx, worker: &str, name: Option<&str>, prs: &[i64], docs_prs: &[i64]) -> NotesResult {
+        let a = OwnArgs { worker: worker.into(), name: name.map(String::from), pr: prs.to_vec(), docs_pr: docs_prs.to_vec(), ..OwnArgs::default() };
+        self.lines(|n, me| n.own(me, &a), ctx)
+    }
+
     fn claim(&self, ctx: &CallCtx, name: &str, paths: &[String]) -> NotesResult {
         self.lines(|n, me| n.claim(me, name, paths), ctx)
     }

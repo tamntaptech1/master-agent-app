@@ -874,6 +874,46 @@ impl Notes {
         Ok(out)
     }
 
+    /// A worker opened (or readied, merged) PRs by its own tool call: add them to the worker's `prs` in the focus that holds it, so the PR lane
+    /// can tell whose they are. `ids` are the forms of its id (`cli_<session>`, `<session>`). `branch` and `worktree` fill only what is empty: one
+    /// the master set by hand stays. The worker's focus is found by the worker, not by the master (a hook has no master): a worker no focus
+    /// holds changes nothing. Idempotent; the focus id when the worker was found.
+    pub fn record_worker_pr(&self, ids: &[&str], prs: &[i64], branch: Option<&str>, worktree: Option<&str>) -> Result<Option<String>> {
+        let _g = self.focus_lock()?;
+        let mut records = self.load_all()?;
+        let Some(fid) = records
+            .values()
+            .find(|r| list(r, "workers").iter().any(|w| ids.contains(&gs(w, "id"))))
+            .map(|r| rid(r).to_string())
+        else {
+            return Ok(None);
+        };
+        let rec = records.get_mut(&fid).unwrap();
+        let worker = arr(rec, "workers").iter_mut().find(|w| ids.contains(&gs(w, "id"))).unwrap();
+        let before = worker.clone();
+        let mut all: Vec<i64> = list(worker, "prs")
+            .iter()
+            .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .chain(prs.iter().cloned())
+            .collect();
+        all.sort();
+        all.dedup();
+        if list(worker, "prs").iter().map(|v| v.as_i64()).collect::<Vec<_>>() != all.iter().map(|n| Some(*n)).collect::<Vec<_>>() {
+            set(worker, "prs", json!(all));
+        }
+        for (key, val) in [("branch", branch), ("worktree", worktree)] {
+            if let Some(v) = val.filter(|v| !v.is_empty()) {
+                if gs(worker, key).is_empty() {
+                    set(worker, key, json!(v));
+                }
+            }
+        }
+        if *worker != before {
+            self.save_record(rec)?;
+        }
+        Ok(Some(fid))
+    }
+
     /// Hand a worker and its claims to another focus.
     pub fn move_worker(&self, _me: &Me, worker: &str, to: &str) -> Result<Lines> {
         let _g = self.focus_lock()?;

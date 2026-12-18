@@ -17,6 +17,8 @@ pub trait WorkerNotes: Send + Sync {
     fn owner_of(&self, worker: &str) -> Option<String>;
     /// `focus.py own --worker W [--name N] [--remove]`: OWNED / REMOVED (+ EARLIER_STOP) lines.
     fn own(&self, ctx: &CallCtx, worker: &str, name: Option<&str>, remove: bool) -> NotesResult;
+    /// `focus.py own --worker W --name N --pr N… --docs-pr N…`: as `own`, and the PR numbers are added to the worker's record (idempotent).
+    fn own_prs(&self, ctx: &CallCtx, worker: &str, name: Option<&str>, prs: &[i64], docs_prs: &[i64]) -> NotesResult;
     /// `focus.py claim --name N --path P…`: CLAIMED, then OVERLAP focus holder theirs ours, then USE_WORKTREE. Warns, never refuses.
     fn claim(&self, ctx: &CallCtx, name: &str, paths: &[String]) -> NotesResult;
     /// `focus.py release --name N`: RELEASED lines.
@@ -46,6 +48,9 @@ struct Fake {
     claims: Vec<(String, String, String, Vec<String>)>,
     inbox: Vec<(String, Value)>,
     names: Vec<(String, String)>,
+    /// (worker, PR number), (worker, docs PR number)
+    prs: Vec<(String, i64)>,
+    docs_prs: Vec<(String, i64)>,
 }
 
 fn overlaps(one: &str, other: &str) -> bool {
@@ -84,6 +89,19 @@ impl FakeNotes {
 
     pub fn inbox(&self) -> Vec<(String, Value)> {
         self.st.lock().unwrap().inbox.clone()
+    }
+
+    /// The PR numbers recorded for a worker, sorted.
+    pub fn prs_of(&self, worker: &str) -> Vec<i64> {
+        let mut v: Vec<i64> = self.st.lock().unwrap().prs.iter().filter(|(w, _)| w == worker).map(|(_, n)| *n).collect();
+        v.sort();
+        v
+    }
+
+    pub fn docs_prs_of(&self, worker: &str) -> Vec<i64> {
+        let mut v: Vec<i64> = self.st.lock().unwrap().docs_prs.iter().filter(|(w, _)| w == worker).map(|(_, n)| *n).collect();
+        v.sort();
+        v
     }
 
     pub fn name_of(&self, worker: &str) -> Option<String> {
@@ -127,6 +145,22 @@ impl WorkerNotes for FakeNotes {
             }
         }
         Ok(vec![format!("OWNED\t{worker}\t{mine}")])
+    }
+
+    fn own_prs(&self, ctx: &CallCtx, worker: &str, name: Option<&str>, prs: &[i64], docs_prs: &[i64]) -> NotesResult {
+        let out = self.own(ctx, worker, name, false)?;
+        let mut s = self.st.lock().unwrap();
+        for n in prs {
+            if !s.prs.contains(&(worker.to_string(), *n)) {
+                s.prs.push((worker.to_string(), *n));
+            }
+        }
+        for n in docs_prs {
+            if !s.docs_prs.contains(&(worker.to_string(), *n)) {
+                s.docs_prs.push((worker.to_string(), *n));
+            }
+        }
+        Ok(out)
     }
 
     fn claim(&self, _: &CallCtx, name: &str, paths: &[String]) -> NotesResult {

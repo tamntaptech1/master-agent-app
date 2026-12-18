@@ -154,7 +154,7 @@ Callable by: master.
 
 ## focus
 
-Claims and ownership inside the focus: claim or release paths, own a worker, move a worker to another focus, join, prune.
+Claims and ownership inside the focus: claim or release paths, own a worker (pr and docs_pr record its PR or MR numbers when its own gh / glab command was missed), move a worker to another focus, join, prune.
 
 Callable by: master.
 
@@ -162,7 +162,9 @@ Callable by: master.
 | --- | --- | --- | --- |
 | `action` | one of `claim`, `release`, `own`, `move`, `join`, `prune` | yes | what to do |
 | `claim` | array of string | no | paths or areas (claim / release) |
+| `docs_pr` | array of string | no | PR or MR numbers of its docs change (own) |
 | `name` | string | no | worker name |
+| `pr` | array of string | no | PR or MR numbers of the worker, as 12, #12 or !12 (own) |
 | `to` | string | no | target focus (move / join) |
 | `user_quote` | string | no | the user's own words that allow moving another focus's worker |
 

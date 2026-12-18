@@ -114,6 +114,22 @@ fn flag(a: &Value, k: &str) -> bool {
 fn list(a: &Value, k: &str) -> Vec<String> {
     a.get(k).and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()
 }
+/// PR or MR numbers of an argument: a list (or one value) of integers or strings like "12", "#12", "!12".
+fn numbers(a: &Value, k: &str) -> R<Vec<i64>> {
+    let items: Vec<&Value> = match a.get(k) {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(v)) => v.iter().collect(),
+        Some(v) => vec![v],
+    };
+    items
+        .into_iter()
+        .map(|v| {
+            let n = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().trim_start_matches(['#', '!']).parse().ok()));
+            n.filter(|n| *n > 0).ok_or_else(|| BErr(format!("{k}: {v} is not a PR number (use the number: 12, #12 or !12)")))
+        })
+        .collect()
+}
+
 pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -1074,7 +1090,9 @@ impl Inner {
                 }
                 let worker = [format!("cli_{sid}"), sid.to_string()].into_iter().find(|w| self.notes.owner_of(w).is_some()).unwrap_or(format!("cli_{sid}"));
                 if action == "own" {
-                    return notes(self.notes.own(ctx, &worker, Some(name), false), o);
+                    // by hand, when the hooks missed a PR (worker_prs.rs records the ones a worker's own gh / glab command opened)
+                    let (prs, docs) = (numbers(a, "pr")?, numbers(a, "docs_pr")?);
+                    return notes(self.notes.own_prs(ctx, &worker, Some(name), &prs, &docs), o);
                 }
                 let to = req(a, "to").map_err(|_| BErr::new("move needs to: the focus to hand the worker to"))?;
                 if let Some(src) = self.notes.owner_of(&worker) {

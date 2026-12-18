@@ -228,9 +228,12 @@ impl ToolLayer for WorkerLayer {
     }
 
     /// A worker's Stop ends a `job`: its report goes to the events lane and its pane is stopped (unless it was started with keep).
-    fn on_hook(&self, ctx: &CallCtx, event: &str, _payload: &Value) -> Option<HookReply> {
-        if event == "Stop" {
-            self.0.job_stop(ctx.pane);
+    fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) -> Option<HookReply> {
+        match event {
+            "Stop" => self.0.job_stop(ctx.pane),
+            // a worker's own gh / glab command that opened a PR: recorded, so the PR lane knows whose it is and the RESULT names it
+            "PostToolUse" if ctx.role == ma_proto::tool::Role::Worker => self.0.pr_hook(ctx, payload),
+            _ => {}
         }
         None
     }

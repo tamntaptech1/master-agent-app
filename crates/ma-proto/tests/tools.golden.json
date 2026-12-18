@@ -326,7 +326,7 @@
       "name": "items"
     },
     {
-      "description": "Claims and ownership inside the focus: claim or release paths, own a worker, move a worker to another focus, join, prune.",
+      "description": "Claims and ownership inside the focus: claim or release paths, own a worker (pr and docs_pr record its PR or MR numbers when its own gh / glab command was missed), move a worker to another focus, join, prune.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -349,9 +349,23 @@
             },
             "type": "array"
           },
+          "docs_pr": {
+            "description": "PR or MR numbers of its docs change (own)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "description": "worker name",
             "type": "string"
+          },
+          "pr": {
+            "description": "PR or MR numbers of the worker, as 12, #12 or !12 (own)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "to": {
             "description": "target focus (move / join)",
