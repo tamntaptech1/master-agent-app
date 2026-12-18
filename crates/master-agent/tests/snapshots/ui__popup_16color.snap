@@ -31,7 +31,7 @@ expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) -
 │                    │ │                   │ │                   │ │                   │ │                   │
 │                    │ │                   │ │                   │ │                   │ │                   │
 ╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
- ○master  ●api  !dlg(trust)  ✗fin(dead)  ✗bad(dead) [○ana]  prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+ ○master  ●api  !dlg(trust)  ✓fin(done)  ✗bad(dead) [○ana]  prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
 --- styles inside the box (row col-col style text) ---
  3  14-16  bold inverse             "ana"
  3  19-22  bold inverse             "idle"
