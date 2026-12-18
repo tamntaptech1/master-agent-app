@@ -31,7 +31,7 @@ expression: "format!(\"{}\\n--- styles (row col-col style text) ---\\n{}\", snap
 │                    │ │                   │ │                   │ │                   │ │                   │
 │                    │ │                   │ │                   │ │                   │ │                   │
 ╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
- ○master [●api] !dlg(trust)  ✗fin(dead)  ✗bad(dead)  ○ana   prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+ ○master [●api] !dlg(trust)  ✓fin(done)  ✗bad(dead)  ○ana   prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
 --- styles (row col-col style text) ---
  0   1-1   bold inverse             "○"
  0   3-8   dim inverse              "master"
@@ -77,8 +77,8 @@ expression: "format!(\"{}\\n--- styles (row col-col style text) ---\\n{}\", snap
 29  14-15  inverse                  "]"
 29  16-16  bg=1 bold inverse        "!"
 29  17-28  inverse                  "dlg(trust)"
-29  29-29  bg=1 bold inverse        "✗"
-29  30-40  inverse                  "fin(dead)"
+29  29-29  bold inverse             "✓"
+29  30-40  inverse                  "fin(done)"
 29  41-41  bg=1 bold inverse        "✗"
 29  42-52  inverse                  "bad(dead)"
 29  53-53  bold inverse             "○"

@@ -1,14 +1,14 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: snap_dash(&o)
+expression: calm_dash(&o)
 ---
  ○ master  idle Ns              [ full ]│╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
  ▐▛███▛█   Claude Code v2.1.348 (fake)  ││● Items     0│ │● Working   1│ │● Needs you 2│ │● Idle      1│ │● Done      1│
 ▝▜██████▀  Sonnet 5.5 with high effort  ││none open    │ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│
  ▝▝   ▝▝   <dir>                        ││             │ ││● busy   Ns││ ││! dlg    Ns││ ││○ calm   Ns││ ││✓ fin    Ns││
                                         ││             │ ││▝▝   ▝▝   …││ ││trust this…││ ││▝▝   ▝▝   …││ ││ended (sta…││
-                                        ││             │ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│
-                                        ││             │ │             │ │╭───────────╮│ │             │ │             │
+❯ [master-agent events: from the window ││             │ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│
+⏺ answered N lines                      ││             │ │             │ │╭───────────╮│ │             │ │             │
                                         ││             │ │             │ ││✗ bad    Ns││ │             │ │             │
                                         ││             │ │             │ ││ended (sta…││ │             │ │             │
                                         ││             │ │             │ │╰───────────╯│ │             │ │             │
@@ -41,4 +41,4 @@ expression: snap_dash(&o)
   v2.1.348  ◇ Concise                   ││             │ │             │ │             │ │             │ │             │
   ⏵⏵ bypass permissions on (shift+tab t ││             │ │             │ │             │ │             │ │             │
                                         │╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
- bad ended                                                            prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+[○master] ●busy  !dlg(trust)  ✓fin(done)  ✗bad(dead)  ○calm           prefix: Ctrl-]  q quit  R restart  ? help [ dash ]

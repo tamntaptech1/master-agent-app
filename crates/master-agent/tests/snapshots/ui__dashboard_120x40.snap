@@ -41,4 +41,4 @@ expression: snap_dash(&o)
   v2.1.348  ◇ Concise                   ││             │ │             │ │             │ │             │ │             │
   ⏵⏵ bypass permissions on (shift+tab t ││             │ │             │ │             │ │             │ │             │
                                         │╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-[○master] ●api  !dlg(trust)  ✗fin(dead)  ✗bad(dead)  ○ana             prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+[○master] ●api  !dlg(trust)  ✓fin(done)  ✗bad(dead)  ○ana             prefix: Ctrl-]  q quit  R restart  ? help [ dash ]

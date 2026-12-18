@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- A worker that ended with status 0 (or was stopped on purpose) is a check mark and `(done)` in the status bar, the pane headers and the narrow tab bar, as on its card; it was a red cross and `(dead)` there. A crash stays a cross and `(dead)`.
+- The status bar never draws half a session name (`✗bad(dea`) next to the key hint: sessions that do not fit whole are left out, so a gap stays before it.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

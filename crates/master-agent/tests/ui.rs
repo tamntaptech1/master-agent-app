@@ -976,7 +976,7 @@ fn ui_inside_tmux() {
     assert!(contains(&raw, "\x1b[200~dòng một\nkhác\x1b[201~".as_bytes()), "tmux's bracketed paste is forwarded whole to claude");
     // resize follows
     t.run(&["resize-window", "-t", "ma", "-x", "90", "-y", "30"]);
-    t.wait("narrow after resize-window", |s| !s.contains('│') && s.lines().next().map_or(false, |l| l.contains("ana")));
+    t.wait("narrow after resize-window", |s| !s.contains('│') && s.lines().next().map_or(false, |l| l.contains("board")));
     t.run(&["resize-window", "-t", "ma", "-x", "160", "-y", "40"]);
     t.wait("wide again", |s| s.contains('│') && !s.contains('◌'));
     // copy mode (prefix [): select the first line and copy: tmux gets an OSC 52 and holds it in a buffer
@@ -1508,10 +1508,9 @@ fn ui_home_long_menu_scrolls_in_a_short_pane() {
     let mut o = fx.launch_wait("a", 60, 14, "master-agent");
     for i in 1..=16 {
         o.send(DOWN);
-        std::thread::sleep(Duration::from_millis(120));
-        let t = o.text();
         let want = if i <= 13 { format!("▸ agent-{:02}", i + 1) } else { ["▸ New command…", "▸ Run a one-off command…", "▸ Quit"][i - 14].to_string() };
-        assert!(t.contains(&want), "after {i} downs {want:?} is the selected row:\n{t}");
+        // (the frame of a busy machine can be late, never wrong: a key that moved twice or not at all never shows this row, and the wait fails)
+        o.wait(&format!("after {i} downs {want:?} is the selected row"), |t| t.contains(&want));
     }
     let _ = o.child.kill();
 }
@@ -2058,8 +2057,38 @@ fn ui_fullscreen_other_panes_keep_running_and_dialogs_show() {
     let dlg = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "dlg").unwrap()["pane"].as_u64().unwrap();
     let r = c.call(json!({"op": "kill", "pane": dlg, "remove": false}));
     assert_eq!(r["ok"], true, "{r}");
-    o.wait("ended banner or dead flag", |t| t.contains("dlg ended") || t.contains("dlg(dead)"));
-    o.wait_for("dlg(dead)");
+    // (ended on purpose, so done: the check mark and "(done)" its card has too; a crash is "(dead)", see ui_status_bar_shows_a_clean_exit_as_done_…)
+    o.wait("ended banner or done flag", |t| t.contains("dlg ended") || t.contains("dlg(done)"));
+    o.wait_for("dlg(done)");
+}
+
+/// Pass: in the status bar a worker that ended with status 0 is a check mark and "(done)", as on its card (a crash keeps the red cross and
+/// "(dead)"); and when the sessions are more than the bar has room for (100 columns), the last one drawn is whole (no "✗bad(dea") and two
+/// spaces stay between it and the key hint.
+#[test]
+fn ui_status_bar_shows_a_clean_exit_as_done_and_never_cuts_a_session_in_the_middle() {
+    let o = Outer::launch("barstate", 100, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let fin = c.worker("fin", "idle", &[]);
+    let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    c.worker("dlg", "trust", &[]);
+    c.worker("ana", "idle", &[]);
+    o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ ana") && t.contains("○ fin") && t.contains("○ bad"));
+    for p in [fin, bad] {
+        let r = c.call(json!({"op": "send", "pane": p, "text": "/exit"}));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // (the "<name> ended" banner covers the sessions for 4 s: wait for the bar itself)
+    let t = o.wait("the status bar with both ended workers", |t| t.lines().last().is_some_and(|l| l.contains("fin(") && l.contains("bad(") && l.contains("prefix:")));
+    let bar = t.lines().last().unwrap().to_string();
+    assert!(bar.contains("✓fin(done)") && !bar.contains("fin(dead)"), "a clean exit is done, as on its card: {bar}");
+    assert!(bar.contains("✗bad(dead)"), "a crash stays a cross: {bar}");
+    let (tabs, hint) = bar.split_once("prefix:").unwrap();
+    assert!(tabs.ends_with("  "), "a gap before the key hint: {bar:?}");
+    let last = tabs.trim_end();
+    assert!(["[○master]", "✓fin(done)", "✗bad(dead)", "!dlg(trust)", "○ana"].iter().any(|w| last.ends_with(w)), "the last session is whole: {bar:?}");
+    assert!(hint.contains("? help"), "{bar:?}");
 }
 
 #[test]
@@ -2581,6 +2610,62 @@ fn wait_info(c: &mut Ctl, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
+/// The status bar with the sessions in it. "<name> ended" and the other notices cover them for 4 s (and tell their own time: how long the window took
+/// to see the worker end), and a snapshot or a Tab test is of the bar, not of a notice.
+fn wait_status_bar(o: &Outer) -> String {
+    o.wait("the status bar, not a notice", |t| t.lines().last().is_some_and(|l| l.contains("prefix:") && !l.contains(" ended ")))
+}
+
+/// The dashboard as a snapshot is to see it: no notice on the status bar, the screen still, and the master idle. (The master types the window's events
+/// on a clock of its own, again every 10 s for an overdue item; the screen of a turn half way is not the scene, and which turn it was is not the test's.)
+fn calm_dash(o: &Outer) -> String {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        wait_status_bar(o);
+        o.settle();
+        let s = snap_dash(o);
+        if s.lines().last().is_some_and(|l| l.contains("[○master]")) {
+            return s;
+        }
+        assert!(Instant::now() < end, "the master was never idle on a still screen:\n{s}");
+    }
+}
+
+/// The worker's turn has started for real: its UserPromptSubmit hook came and the screen says so. (The window counts a pane as busy for 2 s after
+/// a send, whatever it answers: on a slow machine the hook can take longer, and the card would be seen Working, then Idle, then Working again.)
+fn wait_worker_busy(c: &mut Ctl, pane: u64) {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let s = c.call(json!({"op": "state", "pane": pane}));
+        if s["signals"]["s1_busy"] == json!(true) && s["signals"]["s3_busy"] == json!(true) {
+            return;
+        }
+        assert!(Instant::now() < end, "timeout waiting for the worker's turn (hook and screen): {s}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Every pane is idle and has been quiet for 1.2 s. A claude that repaints (after a resize or a zoom) reads "starting" for 0.3 s, and the board follows
+/// the panes with a refresh of up to 1.1 s: for that time a card can sit in Working, and the next key would walk from there.
+fn wait_panes_calm(c: &mut Ctl, panes: &[u64]) {
+    until("every pane idle and quiet for 1.2 s", 30, || {
+        panes.iter().all(|p| {
+            let s = c.call(json!({"op": "state", "pane": p}));
+            s["ui"] == json!("idle") && s["signals"]["quiet_ms"].as_u64().is_some_and(|q| q >= 1200)
+        })
+    });
+}
+
+/// The master has nothing going on and nothing coming: idle, no turn open, quiet for 3 s (the window types the events it has gathered 1.5 s after the
+/// last, and the master's hooks, which carry its session id, come after each turn).
+fn wait_master_quiet(c: &mut Ctl) {
+    until("the master quiet for 3 s", 40, || {
+        let s = c.call(json!({"op": "state", "pane": 1}));
+        let g = &s["signals"];
+        s["ui"] == json!("idle") && g["s1_busy"] == json!(false) && g["submits"] == g["stops"] && g["quiet_ms"].as_u64().is_some_and(|q| q >= 3000)
+    });
+}
+
 /// The cards of one lane of the dashboard (worker name or item id), top to bottom, as the window says it placed them.
 fn lane_cards(i: &Value, lane: &str) -> Vec<String> {
     if i["lanes"].as_array().is_some_and(|l| l.is_empty()) {
@@ -2794,7 +2879,9 @@ fn ui_dashboard_columns_by_state_120x40() {
     let o = Outer::launch("cardstates", 120, 40, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
-    let busy = c.worker("busy", "idle", &[("FAKE_WORK_S", "600")]);
+    // (a card's pane is narrow: without FAKE_BUSY_FOOTER the screen of the busy worker does not say "esc to interrupt" where the window looks, and it is
+    // healed to idle after 2 s of silence, whatever its hooks say)
+    let busy = c.worker("busy", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
     c.worker("dlg", "trust", &[]);
     let fin = c.worker("fin", "idle", &[]);
     let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
@@ -2813,8 +2900,10 @@ fn ui_dashboard_columns_by_state_120x40() {
     let t = o.wait("every card state", |t| t.contains("● busy") && t.contains("! dlg") && t.contains("✓ fin") && t.contains("✗ bad") && t.contains("ended (sta") && t.contains("○ calm"));
     assert!(t.contains("trust this"), "the dialog's own text is the card's second line: {t}");
     assert_eq!(i["done_hidden"], json!(0), "{i}");
-    o.settle();
-    insta::assert_snapshot!("dashboard_states_120x40", snap_dash(&o));
+    // the scene is still: the busy worker is in its turn (not only just sent to), the master has answered the window's events, no notice is on the bar
+    wait_worker_busy(&mut c, busy);
+    o.wait("the master has answered the window's events", |t| t.contains("○ master  idle") && t.contains("answered"));
+    insta::assert_snapshot!("dashboard_states_120x40", calm_dash(&o));
 }
 
 #[test]
@@ -3075,8 +3164,10 @@ fn ui_dashboard_keyboard_only() {
     let pane = spawn_workers(&mut c, &all);
     tool_call(&mut c, "items", json!({"action": "add", "text": "ask: pick me", "due": "2099-01-01"}));
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
-    let i = wait_info(&mut c, "12 idle workers and an item", |i| lane_cards(i, "Idle").len() == 12 && lane_cards(i, "Open items") == ["i1"]);
-    assert_eq!(i["chip"]["w"], json!(8), "{i}");
+    wait_info(&mut c, "12 idle workers and an item", |i| lane_cards(i, "Idle").len() == 12 && lane_cards(i, "Open items") == ["i1"]);
+    wait_panes_calm(&mut c, &pane);
+    let i = info(&mut c);
+    assert_eq!((lane_cards(&i, "Idle").len(), i["chip"]["w"].clone()), (12, json!(8)), "{i}");
     let cur = |w: &str, id: Value| json!({"kind": w, "id": id});
     // the master has the keys; prefix Tab hands them to the board, on its first card (the item)
     o.send(PREFIX);
@@ -3105,8 +3196,10 @@ fn ui_dashboard_keyboard_only() {
         o.send(PREFIX);
         o.send(b"z");
         // (the worker repaints after the resize and may show as Working for a moment: the next Tab walks the settled board)
-        let i = wait_info(&mut c, "back", |i| i["zoom"] == json!(false) && lane_cards(i, "Idle").len() == 12);
-        assert_eq!((i["cursor"].clone(), i["board_focus"].clone()), (cur("worker", json!(p)), json!(true)), "{i}");
+        wait_info(&mut c, "back", |i| i["zoom"] == json!(false) && lane_cards(i, "Idle").len() == 12);
+        wait_panes_calm(&mut c, &pane);
+        let i = info(&mut c);
+        assert_eq!((lane_cards(&i, "Idle").len(), i["cursor"].clone(), i["board_focus"].clone()), (12, cur("worker", json!(p)), json!(true)), "{i}");
     }
     for p in pane.iter().rev().skip(1) {
         o.send(b"\x1b[Z");
@@ -3332,6 +3425,7 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     });
     // the master has answered the window's events and the worker is at work: the scene is still
     o.wait("the scene is still", |t| t.contains("○ master  idle") && t.contains("● api") && t.contains("answered"));
+    wait_worker_busy(&mut c, busy);
     for (cols, rows) in [(120, 40), (80, 24), (200, 50)] {
         o.resize(cols, rows);
         wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
@@ -3341,8 +3435,7 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
             o.send(b"\t");
             o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
         }
-        o.settle();
-        insta::assert_snapshot!(format!("dashboard_{cols}x{rows}"), snap_dash(&o));
+        insta::assert_snapshot!(format!("dashboard_{cols}x{rows}"), calm_dash(&o));
         if cols < 120 {
             o.send(PREFIX);
             o.send(b"1");
@@ -3601,7 +3694,7 @@ fn ui_restart_restores_every_session_with_the_same_names_and_order() {
     o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
     let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
     assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
-    o.wait("eve dead", |t| t.contains("eve(dead)"));
+    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("eve(done)"));
     let before = pane_order(&mut c);
     assert_eq!(before.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["master", "ana", "bob", "cy", "dee", "eve"]);
     until("six starts logged", 10, || argv_starts(&o).len() == 6);
@@ -4197,7 +4290,7 @@ fn ui_update_then_restart_resumes_every_session_with_the_new_binary() {
     o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
     let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
     assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
-    o.wait("eve dead", |t| t.contains("eve(dead)"));
+    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("eve(done)"));
     o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
     assert_eq!(fake::says(&uw.bin), "master-agent 99.0.0", "the update is on disk");
     until("six starts logged", 10, || argv_starts(&o).len() == 6);
@@ -5192,11 +5285,15 @@ fn ui_the_saved_state_follows_every_change_of_the_work() {
     assert_eq!(r["ok"], true, "{r}");
     let v = saved_until(&rx, "ana's pane ended: saved as dead", |v| v["workers"][0]["state"] == "dead");
     assert_eq!(worker_names(&v), ["ana", "bob"], "a dead worker is still resumable");
-    // the session of the master changes (a /clear): the new id
+    // the session of the master changes (a /clear): the new id. (A hook of the old session that is still on its way would take the id back, as a hook
+    // of any session does; the fake claude goes on with its own id, a real one reports the new id from here on: so no turn of the master may be open)
+    wait_master_quiet(&mut c);
     let r = c.call(json!({"op": "hook", "pane": 1, "event": "SessionStart", "payload": {"session_id": "NEW-MASTER-SID", "source": "clear"}}));
     assert_eq!(r["ok"], true, "{r}");
     saved_until(&rx, "the new master session", |v| v["master"]["sid"] == "NEW-MASTER-SID");
     // the master's claude ends, the home screen is back: the session stays resumable; another command is chosen: its line is saved
+    // (typed into a master that is writing the window's events, "/exit" would not be a line of its own)
+    wait_master_quiet(&mut c);
     o.send(b"/exit\r");
     o.wait_for(HOME);
     // the fake claude's own SessionEnd hook (its own id, not the injected one) may reach the window just before or after the injected id was saved: real claude
