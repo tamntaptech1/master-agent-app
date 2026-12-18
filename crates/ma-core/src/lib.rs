@@ -1,5 +1,6 @@
 pub mod config;
 pub mod detect;
+pub mod handoff;
 pub mod keys;
 pub mod manager;
 pub mod palette;

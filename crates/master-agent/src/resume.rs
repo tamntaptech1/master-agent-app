@@ -151,6 +151,8 @@ pub struct Saver {
     dir: PathBuf,
     path: PathBuf,
     owner: Owner,
+    /// the pid of the window this process took its panes from (a standalone restart that handed them over): its state file is ours to write
+    takeover: Option<u32>,
     st: Mutex<St>,
 }
 
@@ -158,7 +160,7 @@ static SAVER: OnceLock<Arc<Saver>> = OnceLock::new();
 
 /// Start keeping the state of this window's folder (home-screen mode only). \`seed\`: the manifest of the restart this process came from, whose
 /// workers are not back yet.
-pub fn start(m: &Arc<Manager>, shim: PathBuf, seed: Option<&Manifest>) {
+pub fn start(m: &Arc<Manager>, shim: PathBuf, seed: Option<&Manifest>, takeover: Option<u32>) {
     let folder = current_folder();
     let dir = state_dir(&env_get);
     let owner = Owner { pid: std::process::id(), sock: m.cfg.sock.as_ref().map(|s| s.display().to_string()).unwrap_or_default() };
@@ -170,7 +172,7 @@ pub fn start(m: &Arc<Manager>, shim: PathBuf, seed: Option<&Manifest>) {
         allowed: None,
         done: false,
     };
-    let s = Arc::new(Saver { m: m.clone(), shim, path: state_path(&dir, &folder), folder, dir, owner, st: Mutex::new(st) });
+    let s = Arc::new(Saver { m: m.clone(), shim, path: state_path(&dir, &folder), folder, dir, owner, takeover, st: Mutex::new(st) });
     if SAVER.set(s.clone()).is_err() {
         return;
     }
@@ -186,6 +188,17 @@ pub fn start(m: &Arc<Manager>, shim: PathBuf, seed: Option<&Manifest>) {
         }
         s.write(false);
     });
+}
+
+/// What this process knows that a process taking over its work needs (the master's session while its claude is not running, the workers
+/// not back yet): the seed of `start` there.
+pub fn export_seed() -> Option<Manifest> {
+    let s = SAVER.get()?;
+    let st = s.st.lock().unwrap();
+    if st.sticky.is_none() && st.carry.is_empty() {
+        return None;
+    }
+    Some(Manifest { at: restart::now(), sid: st.sticky.as_ref().map(|(sid, _)| sid.clone()), line: st.sticky.as_ref().and_then(|(_, l)| l.clone()), workers: st.carry.clone(), ..Default::default() })
 }
 
 /// The workers a resume or restart was bringing back are back (or will not come): the file follows what really runs.
@@ -250,7 +263,7 @@ impl Saver {
     /// Another live window wrote this file last: it has the work, this one leaves it alone.
     fn foreign_owner(&self) -> bool {
         let Ok(text) = std::fs::read_to_string(&self.path) else { return false };
-        restart::parse_manifest(&text, restart::now(), None).and_then(|mf| mf.owner).map_or(false, |o| o.pid != self.owner.pid && owner_alive(&o))
+        restart::parse_manifest(&text, restart::now(), None).and_then(|mf| mf.owner).map_or(false, |o| o.pid != self.owner.pid && Some(o.pid) != self.takeover && owner_alive(&o))
     }
 
     /// One look: write when something changed (or the last write is old). \`last\`: the window is ending, this is the final state.

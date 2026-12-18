@@ -7,7 +7,7 @@ own `--resume`) and the same notes / focus. `Ctrl-] q` then `y` ends everything 
 | Keys (after the prefix, default Ctrl-]) | |
 | --- | --- |
 | `q`, then `y` | quit: ends the master and every worker; worker sessions stay on disk (`worker_start` with `resume` continues them) |
-| `R` (Shift-r), then `y` | restart (below). In attach mode `y` restarts only the window and `e` restarts everything. `r` is unchanged: it restarts a master pane that has ended |
+| `R` (Shift-r), then `y` | restart. `y` = the new binary runs in this terminal and the panes KEEP RUNNING (standalone: they are handed to a daemon, below; attach: the window restarts, below). `e` = restart everything (the flow at the end). `r` is unchanged: it restarts a master pane that has ended |
 | `d` | detach (attach mode): the panes keep running |
 | ctl | `{"op":"shutdown"}` quits (both modes); `{"op":"layout","action":"restart"}` restarts without the box |
 
@@ -28,7 +28,7 @@ there, no pane is started again, and the window has the focus / fullscreen / col
 | `y` | restart the window only (above). No busy / unsent-text warning: nothing is touched |
 | `e` | restart everything: the flow below (daemon ends, manifest, `--resume`), for when the daemon's own code must change |
 | `w` (with busy panes) | wait for idle, then restart everything |
-| ctl | `{"op":"layout","action":"restart_window"}` = `y`; `{"op":"layout","action":"restart"}` = `e` (unchanged); `restart_window` in standalone is refused ("needs attach mode") |
+| ctl | `{"op":"layout","action":"restart_window"}` = `y` (standalone: the handoff below); `{"op":"layout","action":"restart"}` = `e` (unchanged) |
 
 ```
 prefix R -> y   preflight (<current_exe> --version, as below)
@@ -48,16 +48,73 @@ refused with both versions named. `MASTER_AGENT_TEST_DAEMON_VERSION` makes a dae
 
 Hook and MCP: both wait up to 1.2 s (50 ms steps, only while the connect fails, so nothing is sent twice) for a socket that is not there yet; the hook ends within its 2 s and still never fails.
 
-Tests: `daemon.rs::r_in_attach_mode_restarts_only_the_window_and_keeps_the_daemon_its_panes_and_their_children` (pids, children, no new start, scrollback, draft, busy turn, focus / fullscreen /
+Tests (attach): `daemon.rs::r_in_attach_mode_restarts_only_the_window_and_keeps_the_daemon_its_panes_and_their_children` (pids, children, no new start, scrollback, draft, busy turn, focus / fullscreen /
 column / divider; three restarts in a row), `::the_attach_restart_box_names_what_it_keeps_and_e_restarts_everything`, `::a_window_of_another_version_than_its_daemon_says_so_and_still_works`,
 `::a_hook_sent_while_the_socket_is_briefly_absent_still_lands`, `::a_hook_with_no_socket_gives_up_within_its_budget_and_exits_0`, `ma-mcp client::tests::a_request_made_while_the_socket_is_briefly_absent_still_lands`,
-`ma-core mirror::tests::a_daemon_of_another_version_is_named_plainly_and_the_same_version_says_nothing`, `ui.rs::ui_standalone_restart_box_is_unchanged_and_restart_window_is_refused`.
+`ma-core mirror::tests::a_daemon_of_another_version_is_named_plainly_and_the_same_version_says_nothing`.
 The tests of the full restart (`restart_in_attach_mode_*`, `restart_restores_twenty_workers_in_order`) are unchanged: `layout restart` and `e` are that restart.
 
-## Restart flow (standalone: prefix R, y; attach: `e` or ctl `restart`)
+## Standalone: R, y hands the panes to a daemon and they keep running
+
+Pass condition (`ui.rs::standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running`, real run in tmux: `.local/qa-evidence/restart-handoff/`): in a plain `master-agent` window, `Ctrl-] R`, `y`:
+the window process (same pid, same tty) becomes a client of a NEW daemon; the pid of every pane, every tool subprocess (`sleep 1000` under a pane), every screen, every unsent draft
+and a turn that was running are unchanged (no "continue" is typed, nothing is started again); `daemon.json` exists with a pid that is not the window's; a second `R`, `y` is the attach-mode
+window restart above; `kill -9` of the window afterwards leaves the daemon and every pane running (`master-agent attach` returns to them).
 
 ```
-prefix R -> box "restart?" -> y
+window (owns the PTY master fds)                    daemon: master-agent adopt --fd N   (hidden; new session; log: daemon.log)
+ 1 freeze: wait for requests in flight (<= 8 s), park every pane's reader between two reads, refuse writes (pane.handed)
+ 2 spawn adopt over a socketpair ───────────────────▶ 3 receives, SCM_RIGHTS: [control listener, master fd of every live pane]
+                                                        + one JSON line: pane snapshots (scrollback + screen state + hold / busy / title / ages), ids, token, sock, seed
+                                                      4 builds the panes AROUND the fds (screen replayed, reader + pid watcher), replies {"ok", pid}
+ 5 sends "go"  ───────────────────────────────────────▶ 6 tool layer, serves the SAME listener, writes daemon.json, replies {"live"}
+ 7 exec: master-agent attach ...  (pid, tty stay; env MASTER_AGENT_RESTART_NOTE, MASTER_AGENT_REAP_PIDS)
+```
+
+Nothing is closed until step 6: the window's fds close only by the exec, after the daemon says it serves. Any failure before (a timeout, a refusal, the adopt process dying, a live
+`daemon.json` already answering in this `MASTER_AGENT_DIR`) sends `abort`, kills and waits for the adopt process, thaws the window and **falls back to `e`**: SIGTERM, manifest, `--resume`.
+The banner says why: `panes not kept: <reason>` (then the usual `restored N/N` report). Nothing is lost silently. If the window dies before `go`, the daemon notices (EOF) and carries on with the panes.
+
+What stays the same (the daemon takes them over): pane ids and names, the control socket path and token (`<window pid>.sock`; panes' `MASTER_AGENT_SOCK` and hook commands keep working), the shim dir, worker
+`meta.json`, the saved state ("Resume the last work": the daemon becomes its owner), the master's session.
+
+**Hooks during the gap**: a request that arrives while the window is frozen waits in the socket's queue and the daemon serves it; one the window had already accepted gets `code: "handoff"` ("send it again") and
+the hook binary and the MCP client send it again (nothing was looked at, so nothing runs twice). Measured gap (debug build, 4 panes): window frozen to daemon serving ≈ 90 ms
+(`handoff: froze in 88 ms, daemon pid .. serving after 94 ms` in the window's stderr); a loop of 150 hooks across the handoff lost none (`::standalone_r_y_...`, "spam" pane).
+
+**Exit status of a pane that ends later.** The new daemon is not the parent of the children (the old window process, which keeps its pid through the exec, is), so it cannot `waitpid`. It polls the process table instead
+(macOS: `sysctl KERN_PROC_PID`; Linux: `/proc/<pid>/stat`, untested): a zombie shows its wait status, which becomes the exit code (a signal: 1, as before). The window's `reap` thread
+waits for the child 1.5 s after the daemon could see the zombie, so none is left. If the old window is gone (killed), launchd / init reaps the child and the status is **unknown (-1)**.
+On the board unknown means *Needs you* / "(dead)", not Done: `board.rs` treats `dead && !stopped && exit_status != Some(0)` as a crash, and "(done)" needs `Some(0)` or a stop through the window.
+Tests: `::standalone_r_y_...` (exit 0 and exit 3 after the handoff), `::a_kill_9_of_the_old_window_...` (-1).
+
+**Behaviour change:** after `y` the window is an attach client, so closing the terminal leaves the daemon and the panes running (`master-agent attach` returns); `q` still ends everything. The daemon runs the binary at
+`current_exe`, so an update installed on disk is applied to the window AND the daemon in one `y` (the panes' own claude processes are untouched).
+
+| Box key (standalone) | |
+| --- | --- |
+| `y` | hand over, as above; falls back to `e` with the reason |
+| `e` | restart everything (the flow below): every pane is ended and resumed with `--resume` |
+| `w` (busy panes only) | wait for no busy pane, then restart everything (unchanged) |
+| ctl | `restart_window` = `y`, `restart` = `e` |
+
+Honest limits: bytes a child writes while its reader is parked wait in the kernel's pty buffer (a child that fills it blocks for the ~90 ms: not lost); a half-written escape sequence is carried in the
+snapshot (`partial`); terminal queries a claude sends in the gap (cursor position, colours) go unanswered, so claude may wait for its own timeout; the **busy flag and held text** travel in the snapshot, but a `Stop` hook
+that fires between freeze and `go` is served late; the in-memory state of the tool layer does not travel: the events already told to the master (`told`), the pending SESSION ask and the **user-quote ledger** (a
+`worker_start` that quotes an earlier user prompt may be refused until the user types again). One handed-over daemon per `MASTER_AGENT_DIR`. Tool calls still running after 8 s turn the handoff into the fallback.
+Not verified: real claude (fake claude only), Linux.
+
+Code: `ma-core/src/handoff.rs` (snapshot types, SCM_RIGHTS), `pty.rs` (`adopt`, `Gate`, `proc_state`), `pane.rs` (`freeze`, `snapshot`, `Pane::adopt`), `manager.rs` (`handoff_freeze`, `adopt`, `try_enter`),
+`master-agent/src/handoff.rs` (`hand_over`, `adopt_cmd`), `reap.rs`, `restart::exec_attach`.
+
+Tests: `ui.rs::standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running`, `::a_handoff_that_fails_falls_back_to_the_restart_and_says_why` (refusal and a daemon that never answers),
+`::a_kill_9_of_the_old_window_after_the_handoff_does_not_end_the_panes`, `::the_home_screen_master_survives_the_handoff_and_quit_cleans_up_the_daemon`, `::after_a_handoff_e_restarts_everything_and_the_sessions_resume`,
+`::ui_standalone_restart_box_names_y_and_e_and_ctl_restart_window_is_the_handoff`; `ma-core/tests/handoff.rs` (3), `pty.rs` and `handoff.rs` unit tests.
+
+## Restart flow (standalone: prefix R, `e`; attach: `e` or ctl `restart`)
+
+```
+prefix R -> box "restart?" -> e
    preflight: <current_exe> --version in 3 s, exit 0         fail => banner "restart aborted: <why>", nothing touched
    standalone                                   attach (window = client, the daemon owns the panes)
    ui loop ends (panes still running)           client sends {"op":"shutdown","restart":true}

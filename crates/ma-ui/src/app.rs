@@ -1143,18 +1143,28 @@ impl App {
                 render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             Mode::Restart => {
+                // standalone: y hands the panes to a daemon and runs the new binary here (they keep running); e ends them and resumes every session
                 let n = self.workers().len();
-                let mut l = vec!["Ends every pane, then starts master-agent again here.".to_string(), format!("The master resumes its session; {n} worker(s) resume.")];
+                let mut l = vec![
+                    "The new binary runs here; the panes go on in a daemon: turns, text, tool processes.".to_string(),
+                    "Closing this terminal then leaves them running (master-agent attach).".to_string(),
+                    "If they cannot be handed over: as with e, and you are told why.".to_string(),
+                    String::new(),
+                    format!("e  restart everything: ends every pane; the master + {n} worker(s) resume."),
+                ];
                 let busy = self.busy_names();
                 if !busy.is_empty() {
-                    l.push(format!("Busy: {} (their turn is cut, then continued once with a fixed message).", busy.join(", ")));
+                    l.push(format!("   Busy: {} (their turn is cut, then continued once with a fixed message).", busy.join(", ")));
                 }
                 let drafts = self.draft_names();
                 if !drafts.is_empty() {
-                    l.push(format!("Unsent text in: {}. It is NOT kept: send or clear it first.", drafts.join(", ")));
+                    l.push(format!("   Unsent text in: {}. It is NOT kept: send or clear it first.", drafts.join(", ")));
                 }
                 l.push(String::new());
-                l.push(if busy.is_empty() { "y  restart   any other key  stay".into() } else { "y  restart   w  wait for the busy ones   any other key  stay".into() });
+                l.push("y  window only, panes keep running   e  restart everything   any other key  stay".into());
+                if !busy.is_empty() {
+                    l.push("w  wait for the busy ones, then restart everything".into());
+                }
                 render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
             }
             Mode::RestartWait(_) => {
@@ -1672,10 +1682,9 @@ impl App {
             Mode::Restart => {
                 self.mode = Mode::Normal;
                 match k.code {
-                    // attach mode: y restarts the window only, e everything (the daemon too); standalone: y restarts the one process
-                    KeyCode::Char('y') | KeyCode::Char('Y') if self.m.remote().is_some() => self.begin_restart_window(),
-                    KeyCode::Char('y') | KeyCode::Char('Y') => self.begin_restart(),
-                    KeyCode::Char('e') | KeyCode::Char('E') if self.m.remote().is_some() => self.begin_restart(),
+                    // y: the window only, the panes keep running (attach mode: in their daemon; standalone: handed to a new one); e: everything
+                    KeyCode::Char('y') | KeyCode::Char('Y') => self.begin_restart_window(),
+                    KeyCode::Char('e') | KeyCode::Char('E') => self.begin_restart(),
                     KeyCode::Char('w') | KeyCode::Char('W') if !self.busy_names().is_empty() => match self.can_restart.as_ref().map_or(Ok(()), |f| f()) {
                         Ok(()) => {
                             self.set_drain(true);
@@ -1851,7 +1860,7 @@ impl App {
         }
     }
 
-    /// Attach mode: leave to run the window again, nothing else (same preflight: the new binary must start).
+    /// Leave to run the window again, nothing else is ended (same preflight: the new binary must start).
     fn begin_restart_window(&mut self) {
         match self.can_restart.as_ref().map_or(Ok(()), |f| f()) {
             Ok(()) => {
@@ -2306,7 +2315,7 @@ const HELP: &[&str] = &[
     "  p           paste the in-app register (last copy)",
     "  r           restart the master pane when it has ended",
     "  q           quit: ends the master and every worker (asks first)",
-    "  R           restart the app, asks first: master + workers resume. Attach: window only (e: all)",
+    "  R           restart the app, asks first. y: new binary here, panes keep running; e: all resume",
     "  u           update: what is installed, check now, restart to apply, auto-update on / off",
     "  d           detach (attach mode): panes keep running     ?  this help",
     "",
@@ -2445,13 +2454,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         let cv = column_visible.clone();
         let ij = info_json.clone();
         let can_restart = opts.can_restart.clone();
-        let attached = m.remote().is_some();
         *m.layout.lock().unwrap() = Some(Box::new(move |action, pane| {
             if action == "info" {
                 return Ok(ij.lock().unwrap().clone());
-            }
-            if action == "restart_window" && !attached {
-                return Err("restart_window needs attach mode (master-agent attach): this window owns the panes, restart restarts them all".into());
             }
             if action == "restart" || action == "restart_window" {
                 can_restart.as_ref().map_or(Ok(()), |f| f()).map_err(|e| format!("restart aborted: {e}"))?;

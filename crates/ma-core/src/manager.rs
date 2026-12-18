@@ -7,8 +7,11 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use ma_proto::{code, BoardItems, SpawnReq};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use crate::handoff::ManagerSnap;
+use std::os::fd::{OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// What the UI (or any in-process client) hears about; the headless server drops them.
 #[derive(Debug, Clone)]
@@ -76,6 +79,31 @@ pub struct Manager {
     pub quit_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// UI side: this manager mirrors a daemon
     remote: Option<Arc<dyn Remote>>,
+    /// requests being answered, and whether new ones wait (a handoff of the panes to another process is under way)
+    reqs: Mutex<(bool, usize)>,
+    reqs_cv: Condvar,
+    /// the control socket's listener (set by `server::serve_with`): it goes along with a handoff
+    pub listener_fd: AtomicI32,
+}
+
+/// A request in progress (see `Manager::enter`).
+pub struct ReqGuard<'a>(&'a Manager);
+
+impl Drop for ReqGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.reqs.lock().unwrap();
+        g.1 -= 1;
+        self.0.reqs_cv.notify_all();
+    }
+}
+
+/// The manager as it was frozen for a handoff: what travels, and what to undo if it does not.
+pub struct Frozen {
+    pub snap: ManagerSnap,
+    /// the master fds of the running panes, in the order the snapshot names them (ours: the receiver gets copies)
+    pub fds: Vec<RawFd>,
+    panes: Vec<Arc<Pane>>,
+    was_draining: bool,
 }
 
 impl Manager {
@@ -116,7 +144,144 @@ impl Manager {
             resume_hook: Mutex::new(None),
             quit_hook: Mutex::new(None),
             remote,
+            reqs: Mutex::new((false, 0)),
+            reqs_cv: Condvar::new(),
+            listener_fd: AtomicI32::new(-1),
         })
+    }
+
+    // ---- handoff of the panes to another process --------------------------------------------------------------------
+
+    /// A request of the control socket is answered while the guard lives; waits while the manager is frozen.
+    pub fn enter(&self) -> ReqGuard<'_> {
+        let mut g = self.reqs.lock().unwrap();
+        while g.0 {
+            g = self.reqs_cv.wait(g).unwrap();
+        }
+        g.1 += 1;
+        ReqGuard(self)
+    }
+
+    /// Like `enter`, but None while frozen: the caller answers "send it again" (code `handoff`) instead of waiting for a process that is about to be replaced.
+    pub fn try_enter(&self) -> Option<ReqGuard<'_>> {
+        let mut g = self.reqs.lock().unwrap();
+        if g.0 {
+            return None;
+        }
+        g.1 += 1;
+        Some(ReqGuard(self))
+    }
+
+    /// New connections and requests wait (a handoff is under way).
+    pub fn frozen(&self) -> bool {
+        self.reqs.lock().unwrap().0
+    }
+
+    /// Freeze this manager for a handoff: no new request starts, no message is typed, every reader is parked and nothing is written to a pane
+    /// from here on. Waits up to `timeout` for what is in flight. Err (nothing changed): why not.
+    pub fn handoff_freeze(&self, timeout: Duration) -> Result<Frozen, String> {
+        let end = Instant::now() + timeout;
+        let was_draining = self.draining.swap(true, Ordering::SeqCst);
+        let undo = |m: &Manager, panes: &[Arc<Pane>], msg: String| {
+            for p in panes {
+                p.thaw();
+            }
+            m.reqs.lock().unwrap().0 = false;
+            m.reqs_cv.notify_all();
+            m.draining.store(was_draining, Ordering::SeqCst);
+            Err(msg)
+        };
+        {
+            let mut g = self.reqs.lock().unwrap();
+            g.0 = true;
+            while g.1 > 0 {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    drop(g);
+                    return undo(self, &[], "a tool call is still running".into());
+                }
+                g = self.reqs_cv.wait_timeout(g, left).unwrap().0;
+            }
+        }
+        let panes = self.panes();
+        while let Some(p) = panes.iter().find(|p| p.is_sending()) {
+            if Instant::now() >= end {
+                return undo(self, &[], format!("a message is being typed into {}", p.name));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // park the readers in parallel (each notices within one poll timeout)
+        let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+        let results: Vec<bool> = std::thread::scope(|s| {
+            let hs: Vec<_> = panes.iter().map(|p| s.spawn(move || p.freeze(left))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+        });
+        if let Some(i) = results.iter().position(|ok| !ok) {
+            return undo(self, &panes, format!("the output of {} could not be paused", panes[i].name));
+        }
+        let mut fds = vec![];
+        let mut snaps = vec![];
+        for p in &panes {
+            let alive = p.st.lock().unwrap().proc == ma_proto::Proc::Alive;
+            let fd = if alive { p.master_fd() } else { None };
+            if alive && fd.is_none() {
+                return undo(self, &panes, format!("{} has no master fd to hand over", p.name));
+            }
+            let idx = fd.map(|f| {
+                fds.push(f);
+                fds.len() - 1
+            });
+            snaps.push(p.snapshot(idx));
+        }
+        let snap = ManagerSnap {
+            v: crate::handoff::HANDOFF_V,
+            next: self.next.load(Ordering::SeqCst),
+            master: self.master.load(Ordering::SeqCst),
+            ask_master: self.ask_master.load(Ordering::SeqCst),
+            master_account: self.master_account.lock().unwrap().clone(),
+            restore_report: self.restore_report(),
+            panes: snaps,
+        };
+        Ok(Frozen { snap, fds, panes, was_draining })
+    }
+
+    /// The handoff failed: everything goes on as it was.
+    pub fn handoff_thaw(&self, f: Frozen) {
+        for p in &f.panes {
+            p.thaw();
+        }
+        self.reqs.lock().unwrap().0 = false;
+        self.reqs_cv.notify_all();
+        self.draining.store(f.was_draining, Ordering::SeqCst);
+    }
+
+    /// The other side: this (new) manager takes over the panes of a frozen one. `fds` are the master fds in the order the snapshot names them.
+    pub fn adopt(&self, snap: ManagerSnap, fds: Vec<OwnedFd>) -> Result<(), String> {
+        if snap.v != crate::handoff::HANDOFF_V {
+            return Err(format!("the snapshot is version {}, this binary reads version {}", snap.v, crate::handoff::HANDOFF_V));
+        }
+        let mut fds: Vec<Option<OwnedFd>> = fds.into_iter().map(Some).collect();
+        let mut made = vec![];
+        for ps in snap.panes {
+            let fd = ps.fd.and_then(|i| fds.get_mut(i).and_then(Option::take));
+            let id = ps.id;
+            let pane = Pane::adopt(ps, fd, self.cfg.clone(), self.tx.clone()).map_err(|e| format!("pane {id}: {}", e.msg))?;
+            made.push(pane);
+        }
+        let mut panes = self.panes.lock().unwrap();
+        let top = made.iter().map(|p| p.id).max().unwrap_or(0);
+        for p in made {
+            panes.insert(p.id, p);
+        }
+        drop(panes);
+        self.next.store(snap.next.max(top + 1), Ordering::SeqCst);
+        self.master.store(snap.master, Ordering::SeqCst);
+        self.ask_master.store(snap.ask_master, Ordering::SeqCst);
+        *self.master_account.lock().unwrap() = snap.master_account;
+        if let Some(r) = snap.restore_report {
+            self.set_restore_report(r);
+        }
+        Ok(())
     }
 
     pub fn remote(&self) -> Option<&Arc<dyn Remote>> {

@@ -18,6 +18,10 @@ pub const ENV_RESUME_LINE: &str = "MASTER_AGENT_RESUME_LINE";
 pub const ENV_UI: &str = "MASTER_AGENT_RESTART_UI";
 /// Set by a window-only restart (attach mode, prefix R): the new window says that the panes kept running. Removed at once by the new process.
 pub const ENV_WINDOW: &str = "MASTER_AGENT_WINDOW_RESTART";
+/// A line for the new window's status bar (the handoff of the panes worked, or why it did not): set by the old process for the exec, removed at once.
+pub const ENV_NOTE: &str = "MASTER_AGENT_RESTART_NOTE";
+/// The pids of the panes' children the old window handed to a daemon: the new window is still their parent and waits for them (reap.rs).
+pub const ENV_REAP: &str = "MASTER_AGENT_REAP_PIDS";
 /// `master-agent --restore <manifest>`: the manifest is taken whatever its age.
 pub const ENV_NO_TTL: &str = "MASTER_AGENT_RESTART_ANY_AGE";
 /// A manifest older than this is not ours any more (a crash between the write and the exec).
@@ -103,14 +107,17 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
 
 /// Written 0600 (the folder is 0700), whole or not at all.
 pub fn write_manifest(path: &Path, m: &Manifest) -> Result<()> {
+    write_private(path, &manifest_value(m).to_string())
+}
+
+pub fn manifest_value(m: &Manifest) -> Value {
     let w = |w: &WorkerSnap| {
         json!({"name": w.name, "cwd": w.cwd, "sid": w.sid, "pane": w.pane, "state": w.state, "busy": w.cut.is_some(), "cut": w.cut,
                "dialog": w.dialog, "held": w.held, "draft": w.draft, "account": w.account, "claim": w.claim, "backend": w.backend, "focus": w.focus})
     };
-    let v = json!({"v": 1, "at": m.at, "master": {"sid": m.sid, "line": m.line, "busy": m.master_cut, "draft": m.master_draft},
-                   "folder": m.folder, "owner": m.owner.as_ref().map(|o| json!({"pid": o.pid, "sock": o.sock})),
-                   "workers": m.workers.iter().map(w).collect::<Vec<_>>()});
-    write_private(path, &v.to_string())
+    json!({"v": 1, "at": m.at, "master": {"sid": m.sid, "line": m.line, "busy": m.master_cut, "draft": m.master_draft},
+           "folder": m.folder, "owner": m.owner.as_ref().map(|o| json!({"pid": o.pid, "sock": o.sock})),
+           "workers": m.workers.iter().map(w).collect::<Vec<_>>()})
 }
 
 pub fn write_ui(path: &Path, ui: &Value) -> Result<()> {
@@ -269,6 +276,29 @@ pub fn exec_window(ui: Option<&Path>) -> anyhow::Error {
     exec_with(None, ui, true)
 }
 
+/// Standalone, prefix R, y: the panes live in a daemon now; this process becomes its window (`attach`, same pid and terminal). `note` is the
+/// banner, `reap` the pids of the children it keeps waiting for.
+pub fn exec_attach(ui: Option<&Path>, args: Vec<std::ffi::OsString>, note: &str, reap: &str) -> anyhow::Error {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return anyhow::anyhow!("the panes are in a daemon now, but this window cannot start again: cannot find the executable: {e}"),
+    };
+    let mut c = std::process::Command::new(&exe);
+    c.args(args).env(ENV_NOTE, note).env(ENV_REAP, reap);
+    if let Some(u) = ui {
+        c.env(ENV_UI, u);
+    }
+    let e = std::os::unix::process::CommandExt::exec(&mut c);
+    anyhow::anyhow!("the panes are in a daemon now and keep running, but this window cannot start again: cannot run {}: {e} (master-agent attach opens a window on them)", exe.display())
+}
+
+/// The note the old process left for this window's status bar (once).
+pub fn take_note() -> Option<String> {
+    let n = std::env::var(ENV_NOTE).ok().filter(|n| !n.is_empty());
+    std::env::remove_var(ENV_NOTE);
+    n
+}
+
 /// True once, when this process is the new window of a window-only restart.
 pub fn take_window_restart() -> bool {
     std::env::var_os(ENV_WINDOW).map(|_| std::env::remove_var(ENV_WINDOW)).is_some()
@@ -289,6 +319,9 @@ fn exec_with(manifest: Option<&Path>, ui: Option<&Path>, window: bool) -> anyhow
     }
     if window {
         c.env(ENV_WINDOW, "1");
+    }
+    if let Some(p) = crate::reap::export() {
+        c.env(ENV_REAP, p);
     }
     let e = std::os::unix::process::CommandExt::exec(&mut c);
     anyhow::anyhow!("restart failed: cannot run {}: {e}{}", exe.display(), manifest.map_or(String::new(), |m| format!(" (restart manifest: {})", m.display())))

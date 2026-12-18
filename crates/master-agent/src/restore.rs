@@ -41,10 +41,17 @@ struct Slot {
     retried: bool,
 }
 
+/// Why a standalone restart that was to keep the panes running ended them instead (the handoff failed): said first in the banner and the event.
+pub static NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// After the master pane started: bring the workers back, say so to the master (RESTARTED event) and the user (a banner that stays).
 pub fn after_boot(m: Arc<Manager>, mf: Manifest, mode: Mode) {
     std::thread::spawn(move || {
-        let (full, short) = run(&m, &mf, mode);
+        let (mut full, mut short) = run(&m, &mf, mode);
+        if let Some(n) = NOTE.get() {
+            full = format!("{n}; {full}");
+            short = format!("{n}; {short}");
+        }
         crate::resume::restored();
         m.set_restore_report(full.clone()); // master_status keeps it (RESTORE) until the next restart
         if let Some(t) = TOOLS.get() {

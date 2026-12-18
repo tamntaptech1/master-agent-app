@@ -124,15 +124,24 @@ pub fn serve(m: Arc<Manager>, listener: UnixListener) {
 
 /// [serve] with the tool layer that answers the `tool` op and the hook replies.
 pub fn serve_with(m: Arc<Manager>, listener: UnixListener, tools: Arc<dyn ToolLayer>) {
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(conn) = conn else { continue };
-            if !peer_is_me(&conn) {
-                continue;
-            }
-            let (m, tools) = (m.clone(), tools.clone());
-            std::thread::spawn(move || client(m, tools, conn));
+    m.listener_fd.store(listener.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || loop {
+        // frozen (the panes are being handed to another process): nothing is accepted here; connections wait in the socket's queue, which the
+        // new owner of the listener reads
+        if m.frozen() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
         }
+        let mut p = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut p, 1, 100) } <= 0 {
+            continue;
+        }
+        let Ok((conn, _)) = listener.accept() else { continue };
+        if !peer_is_me(&conn) {
+            continue;
+        }
+        let (m, tools) = (m.clone(), tools.clone());
+        std::thread::spawn(move || client(m, tools, conn));
     });
 }
 
@@ -157,6 +166,13 @@ fn client(m: Arc<Manager>, tools: Arc<dyn ToolLayer>, conn: UnixStream) {
                     attach_session(&m, &env.id, &mut out);
                     return;
                 }
+                // frozen (the panes are being handed to another process): the request was not looked at; the client sends it again to the new owner
+                let Some(_answering) = m.try_enter() else {
+                    if writeln!(out, "{}", err(&env.id, ma_proto::code::HANDOFF, "the window is handing its panes to a daemon: send it again")).is_err() {
+                        break;
+                    }
+                    continue;
+                };
                 handle(&m, &*tools, peer, &env.id, env.req, &mut authed)
             }
         };

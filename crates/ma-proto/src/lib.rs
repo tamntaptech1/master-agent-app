@@ -12,6 +12,8 @@ pub const PROTO: u32 = 1;
 pub mod code {
     pub const BAD_REQUEST: &str = "bad_request";
     pub const UNAUTHORIZED: &str = "unauthorized";
+    /// The request was NOT looked at: the window is handing its panes to a daemon; the client sends it again (it reaches the daemon).
+    pub const HANDOFF: &str = "handoff";
     pub const PROTO_MISMATCH: &str = "proto_mismatch";
     pub const NO_PANE: &str = "no_pane";
     pub const DEAD: &str = "dead";

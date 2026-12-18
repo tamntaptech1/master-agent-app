@@ -26,7 +26,7 @@ Running several agents is easy. Knowing which one is waiting for you is not.
 | 🧭 **One place to talk** | Tell the master what you need. It starts each worker in its own pane and folder, with a brief. |
 | 🚦 **One column to watch** | A worker that stops at a question moves to **Needs you**. Open it, answer, go back. |
 | 🖥️ **Real sessions, not a wrapper** | Every worker is an ordinary Claude Code session. Click into any pane and type. |
-| 🔁 **Survives a restart** | Detach, restart or update: the master and its workers come back with their sessions. |
+| 🔁 **Survives a restart** | Detach, restart or update: the panes keep running, or the master and its workers come back with their sessions. |
 | 🔒 **Hands off your config** | Nothing is written to `~/.claude`. Secrets are redacted in what workers send to the master. |
 
 Master Agent only manages sessions. How you plan, approve and verify work stays in your own `CLAUDE.md` and skills.
@@ -119,7 +119,7 @@ The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), the
 | `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
 | `t` | clean transcript of the focused session |
 | `d` | detach (attach mode) |
-| `R`, then `y` | restart the app: same binary again, master and workers resume their sessions. In attach mode only the window restarts and the panes keep running; `e` in the box restarts everything (daemon too) |
+| `R`, then `y` | restart the app, asks first. `y`: the new binary runs in this terminal and the panes keep running (turns, unsent text, tool processes; standalone hands them to a daemon, so closing the terminal then leaves them running); `e`: restart everything, the master and workers resume their sessions |
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 

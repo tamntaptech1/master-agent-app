@@ -21,7 +21,7 @@ expression: snap(&o)
                             │   p           paste the in-app register (last copy)                                                  │
                             │   r           restart the master pane when it has ended                                              │
                             │   q           quit: ends the master and every worker (asks first)                                    │
-                            │   R           restart the app, asks first: master + workers resume. Attach: window only (e: all)     │
+                            │   R           restart the app, asks first. y: new binary here, panes keep running; e: all resume     │
                             │   u           update: what is installed, check now, restart to apply, auto-update on / off           │
                             │   d           detach (attach mode): panes keep running     ?  this help                              │
                             │                                                                                                      │
