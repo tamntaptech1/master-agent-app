@@ -8,6 +8,7 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_RAW        every byte read from stdin, appended (proves nothing was typed into a dialog)
      FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (asks before answering)
      FAKE_WORK_S     seconds a turn takes (default 1)
+     FAKE_ANIMATE=1  repaint twice a second while a turn runs (a silent busy pane is healed to idle after 2 s)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
      FAKE_SOURCE=x   the "source" of the SessionStart hook (default: resume with --resume / --continue, else startup)
      FAKE_IGNORE_INITIAL=1  a SessionStart hook's initialUserMessage starts no turn (what the real 2.1.352 does when interactive)
@@ -38,6 +39,7 @@ fd = sys.stdin.fileno()
 tty.setraw(fd)
 MODE = os.environ.get("FAKE_MODE", "idle")
 WORK = float(os.environ.get("FAKE_WORK_S", "1"))
+ANIMATE = bool(os.environ.get("FAKE_ANIMATE"))  # while a turn runs, repaint twice a second (the PTY is never silent, as with claude's spinner)
 if os.environ.get("FAKE_CFG_DIR"):
     try:
         with open(os.path.join(os.environ["FAKE_CFG_DIR"], os.path.basename(os.getcwd()) + ".json")) as _f:
@@ -289,6 +291,9 @@ while True:
         on_bytes(b"", final=True)
     if state["busy_until"] and time.time() >= state["busy_until"]:
         finish_turn()
+        state["dirty"] = True
+    elif ANIMATE and state["busy_until"] and time.time() - state.get("anim", 0.0) >= 0.5:  # like claude's spinner: a busy claude keeps painting
+        state["anim"] = time.time()
         state["dirty"] = True
     if state["dirty"]:
         state["dirty"] = False

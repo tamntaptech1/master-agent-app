@@ -3427,7 +3427,7 @@ fn diag(c: &mut Ctl, name: &str) -> String {
 
 /// A worker that is in the middle of a turn.
 fn busy_worker(o: &Outer, c: &mut Ctl, name: &str) {
-    let p = c.worker(name, "idle", &[("FAKE_WORK_S", "120")]);
+    let p = c.worker(name, "idle", &[("FAKE_WORK_S", "120"), ("FAKE_ANIMATE", "1")]);
     o.wait(&format!("{name} idle"), |t| t.contains(&format!("○ {name}")));
     let r = c.call(json!({"op": "send", "pane": p, "text": "work"}));
     assert_eq!(r["ok"], true, "{r}");
