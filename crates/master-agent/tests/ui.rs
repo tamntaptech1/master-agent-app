@@ -2057,8 +2057,38 @@ fn ui_fullscreen_other_panes_keep_running_and_dialogs_show() {
     let dlg = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "dlg").unwrap()["pane"].as_u64().unwrap();
     let r = c.call(json!({"op": "kill", "pane": dlg, "remove": false}));
     assert_eq!(r["ok"], true, "{r}");
-    o.wait("ended banner or dead flag", |t| t.contains("dlg ended") || t.contains("dlg(dead)"));
-    o.wait_for("dlg(dead)");
+    // (ended on purpose, so done: the check mark and "(done)" its card has too; a crash is "(dead)", see ui_status_bar_shows_a_clean_exit_as_done_…)
+    o.wait("ended banner or done flag", |t| t.contains("dlg ended") || t.contains("dlg(done)"));
+    o.wait_for("dlg(done)");
+}
+
+/// Pass: in the status bar a worker that ended with status 0 is a check mark and "(done)", as on its card (a crash keeps the red cross and
+/// "(dead)"); and when the sessions are more than the bar has room for (100 columns), the last one drawn is whole (no "✗bad(dea") and two
+/// spaces stay between it and the key hint.
+#[test]
+fn ui_status_bar_shows_a_clean_exit_as_done_and_never_cuts_a_session_in_the_middle() {
+    let o = Outer::launch("barstate", 100, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let fin = c.worker("fin", "idle", &[]);
+    let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
+    c.worker("dlg", "trust", &[]);
+    c.worker("ana", "idle", &[]);
+    o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ ana") && t.contains("○ fin") && t.contains("○ bad"));
+    for p in [fin, bad] {
+        let r = c.call(json!({"op": "send", "pane": p, "text": "/exit"}));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // (the "<name> ended" banner covers the sessions for 4 s: wait for the bar itself)
+    let t = o.wait("the status bar with both ended workers", |t| t.lines().last().is_some_and(|l| l.contains("fin(") && l.contains("bad(") && l.contains("prefix:")));
+    let bar = t.lines().last().unwrap().to_string();
+    assert!(bar.contains("✓fin(done)") && !bar.contains("fin(dead)"), "a clean exit is done, as on its card: {bar}");
+    assert!(bar.contains("✗bad(dead)"), "a crash stays a cross: {bar}");
+    let (tabs, hint) = bar.split_once("prefix:").unwrap();
+    assert!(tabs.ends_with("  "), "a gap before the key hint: {bar:?}");
+    let last = tabs.trim_end();
+    assert!(["[○master]", "✓fin(done)", "✗bad(dead)", "!dlg(trust)", "○ana"].iter().any(|w| last.ends_with(w)), "the last session is whole: {bar:?}");
+    assert!(hint.contains("? help"), "{bar:?}");
 }
 
 #[test]
@@ -3664,7 +3694,7 @@ fn ui_restart_restores_every_session_with_the_same_names_and_order() {
     o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
     let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
     assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
-    o.wait("eve dead", |t| t.contains("eve(dead)"));
+    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("eve(done)"));
     let before = pane_order(&mut c);
     assert_eq!(before.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["master", "ana", "bob", "cy", "dee", "eve"]);
     until("six starts logged", 10, || argv_starts(&o).len() == 6);
@@ -4260,7 +4290,7 @@ fn ui_update_then_restart_resumes_every_session_with_the_new_binary() {
     o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
     let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
     assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
-    o.wait("eve dead", |t| t.contains("eve(dead)"));
+    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("eve(done)"));
     o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
     assert_eq!(fake::says(&uw.bin), "master-agent 99.0.0", "the update is on disk");
     until("six starts logged", 10, || argv_starts(&o).len() == 6);

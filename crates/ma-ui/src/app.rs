@@ -215,10 +215,22 @@ struct App {
     out: std::io::Stdout,
 }
 
-/// The state of a session's dot (glyph, colour and animation: dots.rs). `cards`: done (ended with status 0 or stopped on purpose) is a check
-/// mark; elsewhere every death stays a cross.
-fn dot_state(i: &Info, cards: bool) -> dots::State {
-    dots::State::of(&i.ui, i.dead, cards && (i.stopped || i.exit_status == Some(0)))
+/// The state of a session's dot (glyph, colour and animation: dots.rs), the same in the status bar, the pane headers and the cards: done (ended
+/// with status 0 or stopped on purpose) is a check mark, every other death a cross.
+fn dot_state(i: &Info) -> dots::State {
+    dots::State::of(&i.ui, i.dead, i.stopped || i.exit_status == Some(0))
+}
+
+/// What the status bar writes after a session's name: "(done)" for one that ended well (its dot is the check mark), "(dead)" for the others that
+/// ended, the dialog it is stuck at.
+fn tab_extra(i: &Info) -> String {
+    if i.dead {
+        if i.stopped || i.exit_status == Some(0) { "(done)" } else { "(dead)" }.to_string()
+    } else if matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held") {
+        format!("({})", i.ui)
+    } else {
+        String::new()
+    }
 }
 
 fn bar_act_name(a: BarAct) -> String {
@@ -384,13 +396,13 @@ impl App {
         dots::Anim { frame: self.clock.frame, motion: self.caps.motion, color: self.caps.color, depth: self.caps.depth }
     }
 
-    fn dot(&self, i: &Info, cards: bool) -> dots::Dot {
-        dots::dot(dot_state(i, cards), self.anim())
+    fn dot(&self, i: &Info) -> dots::Dot {
+        dots::dot(dot_state(i), self.anim())
     }
 
     /// A timer tick: true when the screen has to be drawn for the dots (one is animated and its frame changed).
     fn tick_dots(&mut self, elapsed: Duration) -> bool {
-        let animated = dots::animated(self.all().iter().filter_map(|id| self.info.get(id)).map(|i| dot_state(i, true)), self.caps.motion);
+        let animated = dots::animated(self.all().iter().filter_map(|id| self.info.get(id)).map(dot_state), self.caps.motion);
         self.clock.tick(elapsed, animated)
     }
 
@@ -980,7 +992,7 @@ impl App {
                 let rev = buf[(x, y)].modifier & Modifier::REVERSED;
                 buf[(x, y)].set_style(Style::reset());
                 let base = Style::default().add_modifier(rev);
-                dots::put(buf, x, y, x + 1, base, &self.dot(i, true));
+                dots::put(buf, x, y, x + 1, base, &self.dot(i));
             }
         }
     }
@@ -1000,7 +1012,7 @@ impl App {
                 TabId::Pane(id) => {
                     let i = self.info.get(&id).cloned().unwrap_or_default();
                     let mut x = render::put(buf, r.x + x0, r.y, r.x + x1, " ", st);
-                    x = dots::put(buf, x, r.y, r.x + x1, st, &self.dot(&i, false));
+                    x = dots::put(buf, x, r.y, r.x + x1, st, &self.dot(&i));
                     render::put(buf, x, r.y, r.x + x1, &format!(" {} ", i.name), st);
                 }
                 TabId::Board => {
@@ -1080,7 +1092,7 @@ impl App {
         let btn = self.button_rect(r);
         let end = btn.map_or(r.x + r.width, |b| b.x.saturating_sub(1));
         let x = render::put(buf, r.x, r.y, end, " ", base);
-        let x = dots::put(buf, x, r.y, end, base, &self.dot(&i, false));
+        let x = dots::put(buf, x, r.y, end, base, &self.dot(&i));
         render::put(buf, x, r.y, end, &t, base);
         if let Some(b) = btn {
             render::put(buf, b.x, b.y, b.x + b.width, button_label(self.lopts.zoom), base.add_modifier(Modifier::BOLD));
@@ -1123,8 +1135,7 @@ impl App {
             .iter()
             .zip(infos)
             .map(|(id, i)| {
-                let extra = if i.dead { "(dead)".to_string() } else if matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held") { format!("({})", i.ui) } else { String::new() };
-                dots::Tab { name: &i.name, extra, state: dot_state(i, false), focused: *id == self.focus }
+                dots::Tab { name: &i.name, extra: tab_extra(i), state: dot_state(i), focused: *id == self.focus }
             })
             .collect()
     }
@@ -1215,7 +1226,7 @@ impl App {
         let name = if id == self.focus { base.add_modifier(Modifier::BOLD) } else { base };
         let state = if i.dead { "ended".to_string() } else { format!("{} {}", i.ui, ago(i.since_ms)) };
         let mut x = render::put(buf, r.x, r.y, end, " ", base);
-        x = dots::put(buf, x, r.y, end, base, &self.dot(&i, true));
+        x = dots::put(buf, x, r.y, end, base, &self.dot(&i));
         x = render::put(buf, x, r.y, end, &format!(" {}", i.name), name);
         render::put(buf, x, r.y, end, &format!("  {state}"), dim);
         if r.height >= 2 {
@@ -2298,6 +2309,36 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         let _ = h.join();
     }
     Ok(Exit::Quit)
+}
+
+#[cfg(test)]
+mod session_state_tests {
+    use super::*;
+
+    fn ended(status: Option<i64>, stopped: bool) -> Info {
+        Info { dead: true, exit_status: status, stopped, ..Info::default() }
+    }
+
+    #[test]
+    fn a_session_that_ended_well_is_done_and_the_others_that_ended_are_dead_in_the_bar_as_on_the_cards() {
+        for (i, state, extra) in [
+            (ended(Some(0), false), dots::State::Done, "(done)"),
+            (ended(None, true), dots::State::Done, "(done)"), // stopped on purpose
+            (ended(Some(1), false), dots::State::Dead, "(dead)"),
+            (ended(None, false), dots::State::Dead, "(dead)"), // killed by a signal
+        ] {
+            assert_eq!((dot_state(&i), tab_extra(&i).as_str()), (state, extra), "dead {} status {:?} stopped {}", i.dead, i.exit_status, i.stopped);
+        }
+    }
+
+    #[test]
+    fn a_session_that_is_running_says_nothing_but_the_dialog_it_waits_at() {
+        let at = |ui: &str| Info { ui: ui.into(), ..Info::default() };
+        assert_eq!(tab_extra(&at("idle")), "");
+        assert_eq!(tab_extra(&at("busy")), "");
+        assert_eq!(tab_extra(&at("trust")), "(trust)");
+        assert_eq!(tab_extra(&at("permission")), "(permission)");
+    }
 }
 
 #[cfg(test)]

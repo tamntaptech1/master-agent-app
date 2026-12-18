@@ -142,20 +142,37 @@ impl Tab<'_> {
     }
 }
 
-/// Where each tab of `tabs` is drawn: (x0, x1) of its cells, cut at `max_x` (a tab that does not fit has fewer cells, or none). Clicks are tested by this.
+/// How many of `tabs` are drawn from `x` to `max_x`: the ones that fit whole, counting the blank cell that ends each (so a gap stays before whatever
+/// is right of `max_x`). A name is never cut in the middle; only when not even the first fits, it is drawn as far as it goes.
+fn shown(x: u16, max_x: u16, tabs: &[Tab]) -> usize {
+    let mut end = x;
+    for (n, t) in tabs.iter().enumerate() {
+        end = end.saturating_add(t.width());
+        if end > max_x && n > 0 {
+            return n;
+        }
+    }
+    tabs.len()
+}
+
+/// Where each tab of `tabs` is drawn: (x0, x1) of its cells; a tab that is left out (it does not fit whole) has none. Clicks are tested by this.
 pub fn tab_spans(mut x: u16, max_x: u16, tabs: &[Tab]) -> Vec<(u16, u16)> {
+    let shown = shown(x, max_x, tabs);
     tabs.iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(n, t)| {
             let x0 = x.min(max_x);
-            x = x.saturating_add(t.width());
+            if n < shown {
+                x = x.saturating_add(t.width());
+            }
             (x0, x.min(max_x))
         })
         .collect()
 }
 
-/// The status bar's session list: ` ●name ` for each, `[●name]` for the focused one. Returns the next x.
+/// The status bar's session list: ` ●name ` for each, `[●name]` for the focused one; the ones that do not fit whole are left out. Returns the next x.
 pub fn tabs(buf: &mut Buffer, mut x: u16, y: u16, max_x: u16, bar: Style, tabs: &[Tab], a: Anim) -> u16 {
-    for t in tabs {
+    for t in &tabs[..shown(x, max_x, tabs)] {
         let name = if t.focused { bar.add_modifier(Modifier::BOLD) } else { bar };
         x = render::put(buf, x, y, max_x, if t.focused { "[" } else { " " }, bar);
         x = put(buf, x, y, max_x, bar, &dot(t.state, a));
@@ -428,6 +445,32 @@ mod tests {
         assert_eq!(tab_spans(0, 30, &tabs[..2]), vec![(0, 9), (9, 18)]);
         assert_eq!(end, 18);
         assert_eq!(text(&b).chars().take(9).collect::<String>(), "[○master]");
+    }
+
+    #[test]
+    fn a_session_that_does_not_fit_is_left_out_whole_not_cut_in_the_middle() {
+        let t = |name: &'static str, extra: &str, state, focused| Tab { name, extra: extra.into(), state, focused };
+        let tabs = [t("master", "", State::Idle, true), t("fin", "(done)", State::Done, false), t("bad", "(dead)", State::Dead, false), t("ana", "", State::Idle, false)];
+        let alone = |tab: &Tab| {
+            let mut b = row(40);
+            super::tabs(&mut b, 0, 0, 40, bar(), std::slice::from_ref(tab), A0);
+            text(&b).chars().take(tab.width() as usize).collect::<String>()
+        };
+        let whole: Vec<String> = (0..=tabs.len()).map(|k| tabs[..k].iter().map(alone).collect::<String>().trim_end().to_string()).collect();
+        // (the focused tab is bracketed and the others are padded: what each draws alone, joined, is what a wide bar shows)
+        for max_x in 9..=50u16 {
+            let mut b = row(60);
+            let a = b.area;
+            render::fill(&mut b, a, bar());
+            let end = super::tabs(&mut b, 0, 0, max_x, bar(), &tabs, A0);
+            let drawn = text(&b).trim_end().to_string();
+            let k = (1..=tabs.len()).take_while(|k| tabs[..*k].iter().map(Tab::width).sum::<u16>() <= max_x).count().max(1);
+            assert_eq!(drawn, whole[k], "max_x {max_x}: the tabs that fit whole, and nothing of the next one");
+            assert!(end <= max_x, "max_x {max_x}: drawing ends at {end}");
+            let spans = tab_spans(0, max_x, &tabs);
+            let shown = spans.iter().filter(|(a, z)| z > a).count();
+            assert_eq!(shown, k, "max_x {max_x}: the clickable cells are those of the tabs drawn: {spans:?}");
+        }
     }
 
     #[test]
