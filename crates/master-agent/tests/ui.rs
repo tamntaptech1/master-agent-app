@@ -6405,6 +6405,23 @@ fn ui_done_snapshots_80x24_120x40_200x50() {
     }
 }
 
+/// The runs of a card's age: "9s" is one column narrower than "10s" and the age is right-aligned, so the run starts a column later, and its masked text has
+/// one space less. A scene that takes 10 s on a loaded machine (not 9) must give the run of the 9 s one.
+fn mask_age_runs(styles: &str) -> String {
+    styles
+        .lines()
+        .map(|l| {
+            let (Some((head, text)), true) = (l.split_once(" \""), l.contains(" dim ")) else { return l.to_string() };
+            let Some(rest) = text.strip_prefix("Ns \u{2502}").or_else(|| text.strip_prefix("Ns │")) else { return l.to_string() };
+            let (row, cols) = (head[..2].trim(), head[3..10].trim().split_once('-'));
+            let Some((c0, c1)) = cols.and_then(|(a, b)| Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))) else { return l.to_string() };
+            let style = head[11..].trim();
+            format!("{row:>2} {:>3}-{c1:<3} {style:<24} \"Ns│{rest}", c0 + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn ui_done_snapshot_16color() {
     // Pass: on a 16-colour terminal the Done cards and the open box draw only the 16 theme colours: a ✓ in green, the box in reverse video.
@@ -6426,7 +6443,7 @@ fn ui_done_snapshot_16color() {
     let raw = String::from_utf8_lossy(&o.raw.lock().unwrap()).to_string();
     assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
     assert!(styles.lines().any(|l| l.contains("\"✓") && l.contains("fg=2")), "the ✓ of a Done card is green:\n{styles}");
-    insta::assert_snapshot!("done_box_16color", format!("{text}\n--- styles (row col-col style text) ---\n{}", dir_placeholder(&o, mask_ended(&styles))));
+    insta::assert_snapshot!("done_box_16color", format!("{text}\n--- styles (row col-col style text) ---\n{}", dir_placeholder(&o, mask_ended(&mask_age_runs(&styles)))));
 }
 
 
