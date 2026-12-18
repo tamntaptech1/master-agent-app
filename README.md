@@ -47,6 +47,12 @@ Use `install`, not `cp`: a `cp` over the running binary kills the re-exec of Res
 
 Homebrew: `brew install trmquang93/tap/master-agent` (coming soon).
 
+### Updating
+
+Release builds update themselves: 20 seconds after the window starts, and every 6 hours, the window looks for a newer release on GitHub, checks it (sha256, archive, CPU, signature, `--version`) and puts it next to the old one. Nothing running is touched: a chip `↻ v0.2.0` in the status bar says it is ready, and `Ctrl-] R` applies it (the master and every worker come back). `Ctrl-] u` opens the update panel; `master-agent update` checks by hand, `master-agent update --rollback` goes back one version. Turn it off with `MASTER_AGENT_NO_UPDATE=1`, `--no-auto-update`, or `master-agent update auto off`. A binary you built yourself, or installed by Homebrew, never replaces itself (it tells you the command). See [docs/update](docs/update/README.md).
+
+The first release with the updater has to be installed by hand once (0.1.0 cannot update itself).
+
 ## Quick start
 
 ```sh
@@ -100,7 +106,7 @@ More: [restart](docs/restart/README.md), [worker grid](docs/grid/README.md), [ho
 
 **Can the master edit my files?** By default yes: it is a normal Claude Code session. `master-agent --guard-master` (or `MASTER_AGENT_GUARD_MASTER=1`) denies the edit tools and Bash writes outside temp dirs and git writes, so it can only delegate.
 
-**Does it send data anywhere?** No. Master Agent makes no network calls; the `claude` sessions it hosts talk to Anthropic as they always do.
+**Does it send data anywhere?** One thing: the update check asks `api.github.com` for the latest release (GitHub sees your IP and `User-Agent: master-agent/<version>`; nothing else is sent) and downloads it from `github.com` when there is one. [Turn it off](#updating) if you do not want that. A build you compiled yourself never does it. The `claude` sessions it hosts talk to Anthropic as they always do.
 
 **Does it work with Codex CLI, Gemini CLI, OpenCode, Aider?** Not yet; see the [roadmap](docs/ROADMAP.md).
 

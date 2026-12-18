@@ -10,30 +10,82 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# The asset names and the MA_RELEASE_TARGET marker are a contract with the updater of every installed copy (crates/ma-update):
+#   master-agent-<tag>-<target>.tar.gz   holding  master-agent-<tag>-<target>/{master-agent,LICENSE,README.md,CHANGELOG.md}
+#   master-agent-<tag>-<target>.tar.gz.sha256   (shasum -a 256 output)
+# Add targets, never rename. A binary built without MA_RELEASE_TARGET never updates itself.
 jobs:
-  macos-arm64:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
     timeout-minutes: 45
+    env:
+      MA_RELEASE_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
-        run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin && rustup default stable
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: The tag is the crate version
+        run: |
+          set -eu
+          crate="$(cargo pkgid -p master-agent | sed 's/.*[#@]//')"
+          if [ "v$crate" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the crate version $crate: the updater would install a binary that does not say the version it was released as" >&2
+            exit 1
+          fi
       - name: Build
-        run: cargo build --release --locked --target aarch64-apple-darwin -p master-agent
+        run: cargo build --release --locked --target ${{ matrix.target }} -p master-agent
+      - name: Sign (ad hoc) and check the signature
+        # the linker signs arm64 output; a cross-built x86_64 binary is unsigned until here. The updater refuses a binary whose signature does not verify.
+        run: |
+          set -eu
+          bin="target/${{ matrix.target }}/release/master-agent"
+          codesign --force --sign - "$bin"
+          codesign --verify --strict "$bin"
       - name: Package
         run: |
           set -eu
-          name="master-agent-${GITHUB_REF_NAME}-aarch64-apple-darwin"
+          name="master-agent-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          cp target/aarch64-apple-darwin/release/master-agent LICENSE README.md CHANGELOG.md "$name/"
+          cp "target/${{ matrix.target }}/release/master-agent" LICENSE README.md CHANGELOG.md "$name/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           cat "$name.tar.gz.sha256"
+          # exactly the members the updater accepts, and (arm64 runner) a binary that says the version it is released as
+          test "$(tar -tzf "$name.tar.gz" | LC_ALL=C sort | tr '\n' ' ')" = "$name/ $name/CHANGELOG.md $name/LICENSE $name/README.md $name/master-agent "
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
+            test "$("$name/master-agent" --version)" = "master-agent ${GITHUB_REF_NAME#v}"
+          fi
           echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" \
+          set -eu
+          # a tag with a suffix (v0.2.0-rc1) is a pre-release: "latest" (what the updater reads) never points at it
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* $pre --repo "$GITHUB_REPOSITORY" \
             --title "Master Agent $GITHUB_REF_NAME" \
-            --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Verify with: shasum -a 256 -c $ASSET.sha256"
+            --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Each archive has its sha256 beside it: shasum -a 256 -c <archive>.sha256"
