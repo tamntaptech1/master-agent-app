@@ -1675,6 +1675,17 @@ fn session_msgs(o: &Outer) -> Vec<(String, String)> {
     typed(o).into_iter().filter(|t| t.1.contains("do SESSION:")).collect()
 }
 
+/// Pass: the home screen writes nothing while nothing changes. (Its redraw wrote the cursor again every 0.5 s; the window reads a pane that keeps writing as one
+/// that repaints and kept calling the pane "idle" after claude had exited: ui_home_claude_gets_hooks_then_home_is_no_claude_again under load.)
+#[test]
+fn ui_home_screen_is_quiet_while_nothing_changes() {
+    let o = home_window("homequiet", &[("plain", "claude")], &[]);
+    let mut c = o.ctl();
+    std::thread::sleep(Duration::from_millis(2500));
+    let q = c.call(json!({"op": "state", "pane": 1}))["signals"]["quiet_ms"].as_u64().unwrap();
+    assert!(q >= 2000, "the home screen wrote {q} ms ago, with nothing to say:\n{}", o.text());
+}
+
 /// Pass: whatever saved command the user picks (plain, another CLAUDE_CONFIG_DIR, a shell function), the claude it starts gets ONE message from the
 /// window, once it shows its input box, that tells it to call master_start; nothing is typed again later, and a second claude (home screen
 /// again, another choice) is a new master session with its own message.
@@ -3746,6 +3757,12 @@ fn open_popup(o: &mut Outer, c: &mut Ctl, name: &str) -> Value {
     click(o, x, y);
     let i = wait_info(c, &format!("the popup of {name}"), |i| i["popup"]["pane"] == json!(pane));
     wait_pty(c, pane, rows_cols(&i["popup"]["inner"]));
+    // (the layout info is written when the window lays out, before the frame is drawn: under load the screen can still be the board for a while)
+    let end = Instant::now() + Duration::from_secs(20);
+    while !screen_in(o, &i["popup"]["rect"]).lines().next().is_some_and(|top| top.contains(name) && top.contains("[ x ]")) {
+        assert!(Instant::now() < end, "the popup of {name} is in the layout but never on the screen:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     i
 }
 
@@ -3867,8 +3884,8 @@ fn ui_popup_click_dismiss_button_closes_it_and_restores_the_size() {
     std::thread::sleep(Duration::from_millis(300));
     let w = winch(&o);
     assert_eq!((w.len() - base, w.last().cloned()), (2, Some(format!("{} {}", was.0, was.1))), "the second resize puts the size back: {w:?}");
-    let t = o.text();
-    assert!(!t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Idle"), "the board is back, no popup:\n{t}");
+    // (the board is drawn after the layout says the popup is gone: wait for the screen, then say what it must be)
+    o.wait("the board is back, no popup", |t| !t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Idle"));
     // the other two panes were never resized
     assert_eq!(["ana", "cy"].iter().map(|n| winches(&o, n)).collect::<Vec<_>>(), others, "ana and cy were not touched");
 }
@@ -5362,17 +5379,20 @@ fn ui_a_click_on_the_status_bar_never_reaches_the_pane_below() {
     o.wait_for("○ master");
     let mut c = o.ctl();
     let sink = o.dir.join("sink.bin");
-    let script = format!("stty raw -echo; printf '\\033[?1000h\\033[?1006h'; exec cat >> {}", sink.display());
+    let script = format!("stty raw -echo; printf '\\033[?1000h\\033[?1006h'; echo sinkready; exec cat >> {}", sink.display());
     let r = c.call(json!({"op": "spawn", "name": "sink", "cwd": o.dir, "env": {"PATH": std::env::var("PATH").unwrap(), "HOME": std::env::var("HOME").unwrap()}, "argv": ["sh", "-c", script]}));
     assert_eq!(r["ok"], true, "{r}");
     let sink_id = r["pane"].as_u64().unwrap();
+    // (the shell has run its stty and printf when its marker is on the screen: the window has seen the mode switch, and a click is a report from then on)
+    o.wait_for("sinkready");
     let got = || std::fs::read(&sink).unwrap_or_default();
     c.call(json!({"op": "layout", "action": "focus", "pane": sink_id}));
     let i = wait_info(&mut c, "sink focused", |i| i["focus"] == json!(sink_id));
     let content = i["panes"].as_array().unwrap().iter().find(|p| p["pane"] == json!(sink_id)).unwrap()["content"].clone();
     let (cx, cy) = (content["x"].as_u64().unwrap() + 2, content["y"].as_u64().unwrap() + 2);
     click(&mut o, cx, cy);
-    until("the click inside the pane is reported to it", 10, || !got().is_empty());
+    // (press and release: the control is both reports, whole; the release comes a moment after the press)
+    until("the click inside the pane is reported to it", 10, || got().last() == Some(&b'm'));
     let control = got();
     assert!(String::from_utf8_lossy(&control).contains("\x1b[<0;"), "an SGR report: {control:?}");
     // every cell of the bar that is no item: click, drag, wheel
@@ -5845,9 +5865,13 @@ fn ui_the_saved_state_follows_every_change_of_the_work() {
     wait_master_quiet(&mut c);
     let r = c.call(json!({"op": "hook", "pane": 1, "event": "SessionStart", "payload": {"session_id": "NEW-MASTER-SID", "source": "clear"}}));
     assert_eq!(r["ok"], true, "{r}");
+    let submits = c.call(json!({"op": "state", "pane": 1}))["signals"]["submits"].as_u64().unwrap();
     saved_until(&rx, "the new master session", |v| v["master"]["sid"] == "NEW-MASTER-SID");
     // the master's claude ends, the home screen is back: the session stays resumable; another command is chosen: its line is saved
-    // (typed into a master that is writing the window's events, "/exit" would not be a line of its own)
+    // (typed into a master that is writing the window's events, "/exit" would not be a line of its own; and an event typed after the exit would be typed
+    // into the home screen and choose a command). The new session is an event of its own: the window gathers it for 1.5 s, then types it as a turn. The
+    // master is quiet from before the hook, so wait_master_quiet alone returns before that turn has even started: wait for the turn, then for its end.
+    until("the window typed the new session to the master", 30, || c.call(json!({"op": "state", "pane": 1}))["signals"]["submits"].as_u64().unwrap() > submits);
     wait_master_quiet(&mut c);
     o.send(b"/exit\r");
     o.wait_for(HOME);
@@ -6384,6 +6408,23 @@ fn ui_done_snapshots_80x24_120x40_200x50() {
     }
 }
 
+/// The runs of a card's age: "9s" is one column narrower than "10s" and the age is right-aligned, so the run starts a column later, and its masked text has
+/// one space less. A scene that takes 10 s on a loaded machine (not 9) must give the run of the 9 s one.
+fn mask_age_runs(styles: &str) -> String {
+    styles
+        .lines()
+        .map(|l| {
+            let (Some((head, text)), true) = (l.split_once(" \""), l.contains(" dim ")) else { return l.to_string() };
+            let Some(rest) = text.strip_prefix("Ns \u{2502}").or_else(|| text.strip_prefix("Ns │")) else { return l.to_string() };
+            let (row, cols) = (head[..2].trim(), head[3..10].trim().split_once('-'));
+            let Some((c0, c1)) = cols.and_then(|(a, b)| Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))) else { return l.to_string() };
+            let style = head[11..].trim();
+            format!("{row:>2} {:>3}-{c1:<3} {style:<24} \"Ns│{rest}", c0 + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn ui_done_snapshot_16color() {
     // Pass: on a 16-colour terminal the Done cards and the open box draw only the 16 theme colours: a ✓ in green, the box in reverse video.
@@ -6405,7 +6446,7 @@ fn ui_done_snapshot_16color() {
     let raw = String::from_utf8_lossy(&o.raw.lock().unwrap()).to_string();
     assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
     assert!(styles.lines().any(|l| l.contains("\"✓") && l.contains("fg=2")), "the ✓ of a Done card is green:\n{styles}");
-    insta::assert_snapshot!("done_box_16color", format!("{text}\n--- styles (row col-col style text) ---\n{}", dir_placeholder(&o, mask_ended(&styles))));
+    insta::assert_snapshot!("done_box_16color", format!("{text}\n--- styles (row col-col style text) ---\n{}", dir_placeholder(&o, mask_ended(&mask_age_runs(&styles)))));
 }
 
 

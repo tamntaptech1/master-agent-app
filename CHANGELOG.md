@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- The home screen no longer redraws twice a second while nothing changes: the window read that steady writing as a pane repainting and kept calling it idle after its claude had exited, so "no claude" never showed.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

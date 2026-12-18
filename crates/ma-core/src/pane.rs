@@ -835,7 +835,8 @@ mod tests {
         assert_eq!(ui_after(&p, 0), "starting");
         p.feed(&fixture("idle"));
         assert_eq!(ui_after(&p, 0), "starting", "no idle yet, so nothing to hold");
-        assert_eq!(ui_after(&p, 299), "starting");
+        // 250, not 299: the state is read a moment after the clock is set, and a stalled runner (CI) can add the missing millisecond
+        assert_eq!(ui_after(&p, 250), "starting");
         assert_eq!(ui_after(&p, 300), "idle");
     }
 
