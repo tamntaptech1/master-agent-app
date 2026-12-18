@@ -3746,6 +3746,12 @@ fn open_popup(o: &mut Outer, c: &mut Ctl, name: &str) -> Value {
     click(o, x, y);
     let i = wait_info(c, &format!("the popup of {name}"), |i| i["popup"]["pane"] == json!(pane));
     wait_pty(c, pane, rows_cols(&i["popup"]["inner"]));
+    // (the layout info is written when the window lays out, before the frame is drawn: under load the screen can still be the board for a while)
+    let end = Instant::now() + Duration::from_secs(20);
+    while !screen_in(o, &i["popup"]["rect"]).lines().next().is_some_and(|top| top.contains(name) && top.contains("[ x ]")) {
+        assert!(Instant::now() < end, "the popup of {name} is in the layout but never on the screen:\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     i
 }
 
@@ -3867,8 +3873,8 @@ fn ui_popup_click_dismiss_button_closes_it_and_restores_the_size() {
     std::thread::sleep(Duration::from_millis(300));
     let w = winch(&o);
     assert_eq!((w.len() - base, w.last().cloned()), (2, Some(format!("{} {}", was.0, was.1))), "the second resize puts the size back: {w:?}");
-    let t = o.text();
-    assert!(!t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Idle"), "the board is back, no popup:\n{t}");
+    // (the board is drawn after the layout says the popup is gone: wait for the screen, then say what it must be)
+    o.wait("the board is back, no popup", |t| !t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Idle"));
     // the other two panes were never resized
     assert_eq!(["ana", "cy"].iter().map(|n| winches(&o, n)).collect::<Vec<_>>(), others, "ana and cy were not touched");
 }
