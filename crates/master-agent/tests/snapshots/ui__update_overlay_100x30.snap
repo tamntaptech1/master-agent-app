@@ -1,0 +1,34 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ○ master  idle Ns
+ ▐▛███▛█   Claude Code v2.1.348 (fake)
+▝▜██████▀  Sonnet 5.5 with high effort
+ ▝▝   ▝▝   <dir>
+
+
+
+
+
+
+
+      update
+      master-agent 0.1.0 (running)
+      installed: v99.0.0, restart to apply
+      auto-update: on    last check: just now
+
+      [R] restart now   [c] check now   [a] turn auto-update off   [x] dismiss   [Esc] close
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Try "edit <filepath> to…"
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high
+  v2.1.348  ◇ Concise
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+
+[○master]                                      prefix: Ctrl-]  q quit  R restart  ? help  ↻ v99.0.0

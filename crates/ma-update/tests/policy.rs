@@ -132,3 +132,30 @@ fn check_only_looks_and_installs_nothing() {
     assert_eq!((s.phase, s.version.as_deref(), s.note.as_deref()), (Phase::Notice, Some("0.2.0"), Some("available")), "{s:?}");
     assert_eq!((e.server.downloads(""), e.says().as_str()), (0, "master-agent 0.1.0"));
 }
+
+#[test]
+fn an_install_waiting_for_a_restart_is_shown_even_when_updating_is_off_but_never_on_a_dev_build() {
+    let e = Env::new();
+    ma_update::state::State { installed: Some("0.3.0".into()), ..Default::default() }.save(&e.state).unwrap();
+    ma_update::settings::set(&e.settings, "auto_update", "false").unwrap();
+    let s = e.updater().status();
+    assert_eq!((s.phase, s.version.as_deref(), s.auto), (Phase::Installed, Some("0.3.0"), false), "the file on disk is newer whatever the setting says");
+    let mut c = e.cfg();
+    c.env_off = true;
+    assert_eq!(Updater::new(c).status().phase, Phase::Installed);
+    let mut c = e.cfg();
+    c.test_api = false;
+    c.target = String::new();
+    assert_eq!(Updater::new(c).status().phase, Phase::Disabled, "a build that is not a release says nothing");
+}
+
+#[test]
+fn the_toggle_moves_the_status_between_disabled_and_idle_without_a_restart() {
+    let e = Env::new();
+    let u = e.updater();
+    assert_eq!((u.status().phase, u.status().auto), (Phase::Idle, true));
+    u.set_auto(false).unwrap();
+    assert_eq!((u.status().phase, u.status().auto), (Phase::Disabled, false));
+    u.set_auto(true).unwrap();
+    assert_eq!((u.status().phase, u.status().auto), (Phase::Idle, true));
+}

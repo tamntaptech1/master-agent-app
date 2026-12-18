@@ -167,7 +167,7 @@ impl Updater {
             spawned: AtomicBool::new(false),
         };
         let h = Handle(Arc::new(u));
-        h.0.refresh(false);
+        h.0.refresh();
         h
     }
 
@@ -201,7 +201,7 @@ impl Updater {
     /// `auto_update` on/off, written key-preserving to the settings file.
     pub fn set_auto(&self, on: bool) -> std::io::Result<()> {
         settings::set(&self.cfg.settings_path, "auto_update", if on { "true" } else { "false" })?;
-        self.refresh(true);
+        self.refresh();
         Ok(())
     }
 
@@ -274,33 +274,38 @@ impl Updater {
         }
     }
 
-    /// The status that needs no network: the opt-out state, and an install that waits for a restart.
-    fn refresh(&self, manual: bool) {
+    /// The status that needs no network: the opt-out state, and an install that waits for a restart (shown even when updating is off: the file on
+    /// disk is newer whatever the setting says; a build that is not a release shows nothing).
+    fn refresh(&self) {
         let auto = settings::auto_update(&self.cfg.settings_path);
-        let decision = self.decision(manual);
+        let decision = self.decision(false);
         let st = State::load(&self.cfg.state_dir);
         let running = Version::parse(&self.cfg.running);
         let pending = st.installed.as_deref().and_then(Version::parse).filter(|v| Some(*v) > running);
+        let c = &self.cfg;
+        let dev = matches!(policy::decide(&policy::Input { optout: Optout::default(), manual: false, marker: c.marker.as_deref(), running: &c.running, exe: &c.exe, home: c.home.as_deref(), test_api: c.test_api }), Decision::DevBuild(_));
         self.set(|s| {
             s.auto = auto;
             s.last_check = st.last_check;
             s.error = st.last_error.clone();
-            match &decision {
-                Decision::Disabled(why) | Decision::DevBuild(why) => {
+            let pending = pending.filter(|_| !dev);
+            match (&decision, pending) {
+                (_, Some(v)) => {
+                    s.phase = Phase::Installed;
+                    s.version = Some(v.to_string());
+                    s.note = None;
+                    s.dismissed = st.dismissed.as_deref() == Some(&v.to_string());
+                }
+                (Decision::Disabled(why) | Decision::DevBuild(why), None) => {
                     s.phase = Phase::Disabled;
                     s.note = Some(why.clone());
                     s.version = None;
                     s.cmd = None;
                 }
-                _ => {
+                (_, None) => {
                     if s.phase == Phase::Disabled {
                         s.phase = Phase::Idle;
                         s.note = None;
-                    }
-                    if let Some(v) = pending {
-                        s.phase = Phase::Installed;
-                        s.version = Some(v.to_string());
-                        s.dismissed = st.dismissed.as_deref() == Some(&v.to_string());
                     }
                 }
             }
@@ -349,7 +354,7 @@ impl Updater {
     /// Returns the status afterwards; every error is in it (nothing is printed here).
     pub fn check(&self, manual: bool, install: bool) -> Status {
         let Ok(_run) = self.run.try_lock() else { return self.status() };
-        self.refresh(manual);
+        self.refresh();
         if !matches!(self.decision(manual), Decision::Go | Decision::NotWritable | Decision::Managed { .. }) {
             return self.status();
         }

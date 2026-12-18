@@ -22,6 +22,7 @@ expression: snap(&o)
                                 r           restart the master pane when it has ended
                                 q           quit: ends the master and every worker (asks first)
                                 R           restart the app: same binary again, master + workers resume (asks first)
+                                u           update: what is installed, check now, restart to apply, auto-update on / off
                                 d           detach (attach mode): panes keep running     ?  this help
 
                               mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies
@@ -33,7 +34,6 @@ expression: snap(&o)
                               OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.
 
 
-                                                                                        │
 ─────────────────────────────────────────────────────────────────────────────────────── │
 ❯ Try "edit <filepath> to…"                                                             │
 ─────────────────────────────────────────────────────────────────────────────────────── │

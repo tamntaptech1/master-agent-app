@@ -61,6 +61,8 @@ enum Mode {
     Help,
     Quit,
     Restart,
+    /// `u`, or a click on the update chip: what is installed, check now, restart to apply, auto-update on / off
+    Update,
     /// `w` in the restart box: the restart happens when no pane is busy any more (Esc cancels)
     RestartWait(Instant),
 }
@@ -105,6 +107,10 @@ struct App {
     mode: Mode,
     prefix_pending: bool,
     banner: Option<(String, Instant)>,
+    /// how long the banner stays (4 s; the "Updated to" line 8 s)
+    banner_ttl: Duration,
+    /// (state, version) of the last `update` event: a change to "installed" is announced once
+    update_seen: Option<(String, Option<String>)>,
     /// the banner stays until a key (the restart report: a failure must not scroll away in 4 s)
     sticky: bool,
     restore: Option<Restore>,
@@ -208,7 +214,122 @@ impl App {
 
     fn banner(&mut self, s: impl Into<String>) {
         self.banner = Some((s.into(), Instant::now()));
+        self.banner_ttl = Duration::from_secs(4);
         self.sticky = false;
+    }
+
+    /// A banner that stays a little longer (news the user should read, not an acknowledgement).
+    fn banner_long(&mut self, s: impl Into<String>) {
+        self.banner(s);
+        self.banner_ttl = Duration::from_secs(8);
+    }
+
+    /// The updater's status, as the manager holds it (the daemon's, in attach mode).
+    fn update_now(&self) -> Option<Upd> {
+        self.m.update_status().map(|v| Upd::from(&v))
+    }
+
+    /// The chip at the right end of the status bar, left of the layout chip: `↻ v0.2.0` (installed, restart to apply) or `↑ v0.2.0` (on offer, this
+    /// install cannot take it by itself); the glyph alone in a narrow bar. Hidden once dismissed (until the next version).
+    fn update_chip(&self) -> Option<(Rect, String)> {
+        let u = self.update_now().filter(|u| !u.dismissed)?;
+        let glyph = match u.state.as_str() {
+            "installed" => '↻',
+            "notice" => '↑',
+            _ => return None,
+        };
+        let s = self.layout.status;
+        let label = if s.width < 64 { format!(" {glyph} ") } else { format!(" {glyph} v{} ", u.version.as_deref()?) };
+        let w = label.chars().count() as u16;
+        let layout_chip = self.chip_rect().map_or(0, |c| c.width);
+        (s.width >= 40 + w + layout_chip).then(|| (Rect { x: s.x + s.width - layout_chip - w, width: w, ..s }, label))
+    }
+
+    fn update_do(&mut self, action: &str) {
+        if let Err(e) = self.m.update_action(action) {
+            self.banner(format!("update: {e}"));
+        }
+    }
+
+    /// An `update` event: announce a new install once; the state itself is read from the manager when drawn.
+    fn on_update_event(&mut self, v: &serde_json::Value) {
+        let state = v["state"].as_str().unwrap_or("").to_string();
+        let version = v["version"].as_str().map(String::from);
+        let prev = self.update_seen.replace((state.clone(), version.clone()));
+        if v["first_run"] == true {
+            self.banner(format!("Auto-update is on. {} u to change.", prefix_name(self.prefix)));
+        }
+        // the first event is the state the window started with (an update an earlier window installed is not news): only a change is
+        if state == "installed" && prev.as_ref().map_or(false, |p| *p != (state.clone(), version.clone())) {
+            self.banner_long(format!("Updated to v{}. Restart to apply ({} R).", version.unwrap_or_default(), prefix_name(self.prefix)));
+        }
+    }
+
+    /// The lines of the update overlay.
+    fn update_lines(&self) -> Vec<String> {
+        let Some(u) = self.update_now() else { return vec!["No updater in this window.".into(), String::new(), "Esc  close".into()] };
+        let ver = u.version.as_deref().unwrap_or("?");
+        let mut l = vec![format!("master-agent {} (running)", u.running)];
+        l.push(match u.state.as_str() {
+            "installed" => format!("installed: v{ver}, restart to apply"),
+            "notice" => match (&u.cmd, &u.note) {
+                (Some(_), _) => format!("v{ver} is out; this install cannot take it by itself"),
+                (None, Some(n)) => format!("v{ver} is out ({n})"),
+                _ => format!("v{ver} is out"),
+            },
+            "checking" => "checking for a newer release...".into(),
+            "downloading" => format!("downloading v{ver}..."),
+            "failed" => format!("the last check failed: {}", u.error.as_deref().unwrap_or("?")),
+            "disabled" => format!("off: {}", u.note.as_deref().unwrap_or("")),
+            _ => "up to date".into(),
+        });
+        l.push(format!("auto-update: {}    last check: {}", if u.auto { "on" } else { "off" }, last_check_text(u.last_check)));
+        if let Some(c) = &u.cmd {
+            l.push(format!("run: {c}"));
+        }
+        l.push(String::new());
+        let mut keys = vec![];
+        if u.state == "installed" {
+            keys.push("R restart now");
+        }
+        if u.state != "disabled" || u.auto == false {
+            keys.push("c check now");
+        }
+        keys.push(if u.auto { "a turn auto-update off" } else { "a turn auto-update on" });
+        if matches!(u.state.as_str(), "installed" | "notice") && !u.dismissed {
+            keys.push("x dismiss");
+        }
+        if u.cmd.is_some() {
+            keys.push("Enter copy the command");
+        }
+        keys.push("Esc close");
+        l.push(keys.iter().map(|k| format!("[{}] {}", k.split_once(' ').unwrap().0, k.split_once(' ').unwrap().1)).collect::<Vec<_>>().join("   "));
+        l
+    }
+
+    fn on_update_key(&mut self, k: KeyEvent) {
+        let u = self.update_now();
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Char('R') if u.as_ref().map_or(false, |u| u.state == "installed") => self.mode = Mode::Restart,
+            KeyCode::Char('c') => self.update_do("check"),
+            KeyCode::Char('a') => {
+                let on = u.as_ref().map_or(true, |u| u.auto);
+                self.update_do(if on { "auto_off" } else { "auto_on" });
+            }
+            KeyCode::Char('x') if u.as_ref().map_or(false, |u| matches!(u.state.as_str(), "installed" | "notice")) => {
+                self.update_do("dismiss");
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => {
+                if let Some(c) = u.and_then(|u| u.cmd) {
+                    self.mode = Mode::Normal;
+                    let f = self.focus;
+                    self.copy_text(&c, f);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn pane_named(&self, name: &str) -> Option<u32> {
@@ -342,13 +463,14 @@ impl App {
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::RestartWait(_) => "restart_wait" },
+            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect), "selected": c.selected})).collect::<Vec<_>>(),
             "rules": self.layout.rules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "hrules": self.layout.hrules.iter().map(|r| rect(*r)).collect::<Vec<_>>(),
             "chip": self.chip_rect().map(rect),
+            "update_chip": self.update_chip().map(|(r, label)| serde_json::json!({"rect": rect(r), "label": label})),
         });
         let now = Instant::now();
         for pr in self.layout.panes.clone() {
@@ -418,6 +540,10 @@ impl App {
                 render::overlay_view(buf, body, o);
             }
             Mode::Help => render::text_box(buf, body, "master-agent keys", HELP),
+            Mode::Update => {
+                let l = self.update_lines();
+                render::text_box(buf, body, "update", &l.iter().map(String::as_str).collect::<Vec<_>>());
+            }
             Mode::Quit => {
                 let n = self.workers().len();
                 let mut l = vec![format!("Ends the master and {n} worker(s) now.")];
@@ -524,7 +650,8 @@ impl App {
         let bar = Style::default().add_modifier(Modifier::REVERSED);
         render::fill(buf, r, bar);
         let chip = self.chip_rect();
-        let end = r.x + r.width - chip.map_or(0, |c| c.width);
+        let uchip = self.update_chip();
+        let end = r.x + r.width - chip.map_or(0, |c| c.width) - uchip.as_ref().map_or(0, |(c, _)| c.width);
         let mut x = r.x;
         let right = if self.prefix_pending {
             " PREFIX: Tab pane · 1-9 · z fullscreen · [ copy · t log · c col · q quit · R restart · ? help ".to_string()
@@ -559,6 +686,9 @@ impl App {
             }
         }
         render::put(buf, left_max, r.y, end, &right, bar);
+        if let Some((c, label)) = uchip {
+            render::put(buf, c.x, c.y, c.x + c.width, &label, bar.add_modifier(Modifier::BOLD));
+        }
         if let Some(c) = chip {
             render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", arrange_name(self.lopts.arrange)), bar.add_modifier(Modifier::BOLD));
         }
@@ -717,6 +847,10 @@ impl App {
                 self.mode = Mode::Normal;
                 return;
             }
+            Mode::Update => {
+                self.on_update_key(k);
+                return;
+            }
             Mode::Quit => {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     self.quit = true;
@@ -817,6 +951,7 @@ impl App {
             KeyCode::Char('q') => self.mode = Mode::Quit,
             KeyCode::Char('R') => self.mode = Mode::Restart,
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('u') => self.mode = Mode::Update,
             KeyCode::Char('r') => {
                 let dead = self.info.get(&self.focus).map_or(false, |i| i.dead);
                 if dead && self.focus == self.master {
@@ -904,6 +1039,10 @@ impl App {
         }
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
             let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+            if self.update_chip().map_or(false, |(r, _)| at(r)) {
+                self.mode = Mode::Update;
+                return;
+            }
             if self.chip_rect().map_or(false, at) {
                 self.toggle_arrange();
                 return;
@@ -1047,7 +1186,10 @@ impl App {
         match e {
             UiEvent::Dirty(_) | UiEvent::Added(_) => true,
             // the updater's status is read from the manager when it is drawn
-            UiEvent::Update(_) => true,
+            UiEvent::Update(v) => {
+                self.on_update_event(&v);
+                true
+            }
             UiEvent::Removed(id) => {
                 self.scroll.remove(&id);
                 self.pending.remove(&id);
@@ -1156,6 +1298,7 @@ const HELP: &[&str] = &[
     "  r           restart the master pane when it has ended",
     "  q           quit: ends the master and every worker (asks first)",
     "  R           restart the app: same binary again, master + workers resume (asks first)",
+    "  u           update: what is installed, check now, restart to apply, auto-update on / off",
     "  d           detach (attach mode): panes keep running     ?  this help",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
@@ -1167,6 +1310,35 @@ const HELP: &[&str] = &[
     "OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.",
     "",
 ];
+
+/// The updater's status (the `update` event's fields).
+struct Upd {
+    state: String,
+    version: Option<String>,
+    cmd: Option<String>,
+    note: Option<String>,
+    error: Option<String>,
+    auto: bool,
+    running: String,
+    last_check: u64,
+    dismissed: bool,
+}
+
+impl Upd {
+    fn from(v: &serde_json::Value) -> Upd {
+        let s = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+        Upd { state: s("state").unwrap_or_default(), version: s("version"), cmd: s("cmd"), note: s("note"), error: s("error"), auto: v["auto"].as_bool().unwrap_or(true), running: s("running").unwrap_or_default(), last_check: v["last_check"].as_u64().unwrap_or(0), dismissed: v["dismissed"].as_bool().unwrap_or(false) }
+    }
+}
+
+fn last_check_text(at: u64) -> String {
+    if at == 0 {
+        return "never".into();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let s = now.saturating_sub(at);
+    if s < 60 { "just now".into() } else if s < 3600 { format!("{} min ago", s / 60) } else if s < 86400 { format!("{} h ago", s / 3600) } else { format!("{} d ago", s / 86400) }
+}
 
 fn prefix_name(p: u8) -> String {
     if p < 0x20 { format!("Ctrl-{}", (p + 0x40) as char) } else { (p as char).to_string() }
@@ -1284,6 +1456,8 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         mode: Mode::Normal,
         prefix_pending: false,
         banner: None,
+        banner_ttl: Duration::from_secs(4),
+        update_seen: None,
         sticky: false,
         restore: None,
         register: String::new(),
@@ -1341,7 +1515,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
         if last_tick.elapsed() >= Duration::from_millis(100) {
             last_tick = Instant::now();
-            if !app.sticky && app.banner.as_ref().map_or(false, |(_, t)| t.elapsed() > Duration::from_secs(4)) {
+            if !app.sticky && app.banner.as_ref().map_or(false, |(_, t)| t.elapsed() > app.banner_ttl) {
                 app.banner = None;
                 dirty = true;
             }

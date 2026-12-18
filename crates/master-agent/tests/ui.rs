@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../../ma-update/tests/common/mod.rs"]
+mod fake;
+
 const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
 
 #[derive(Default)]
@@ -73,8 +76,10 @@ impl Outer {
         std::fs::write(&wrapper, format!("#!/bin/sh\nexec {body} \"$@\"\n")).unwrap();
         std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let pty = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
+        // MA_TEST_BIN=<path>: run another copy of the binary (the update tests replace the file they run from, never the cargo-built one)
+        let bin = env.iter().find(|(k, _)| *k == "MA_TEST_BIN").map_or(BIN.to_string(), |(_, v)| v.to_string());
         let mut cmd = CommandBuilder::new("/bin/sh");
-        cmd.args(["-c", &format!("exec {BIN} --state-file {d}/state.json {tail} 2>{d}/stderr.txt", d = dir.display(), tail = if master_cmd { format!("-- {}", wrapper.display()) } else { String::new() })]);
+        cmd.args(["-c", &format!("exec {bin} --state-file {d}/state.json {tail} 2>{d}/stderr.txt", d = dir.display(), tail = if master_cmd { format!("-- {}", wrapper.display()) } else { String::new() })]);
         cmd.cwd(&dir);
         cmd.env_clear();
         for (k, v) in [("PATH", std::env::var("PATH").unwrap()), ("HOME", std::env::var("HOME").unwrap()), ("TERM", "xterm-256color".into()),
@@ -2994,4 +2999,178 @@ fn restore_flag_without_a_manifest_says_so_and_exits_2() {
     let out = std::process::Command::new(BIN).args(["--restore", "/nonexistent/restart-1.json"]).env_clear().env("PATH", std::env::var("PATH").unwrap()).env("MASTER_AGENT_DIR", &d).env("TERM", "xterm-256color").env("LANG", "en_US.UTF-8").output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- auto-update: the chip, the overlay, the notice (docs/update/README.md) ---------------------------------------------------------------------
+
+/// A private world for the updater: a fake GitHub on loopback, a copy of the binary to run (and a second one for the replacement to exec),
+/// a private state folder. The window runs the copy with MASTER_AGENT_UPDATE_API pointing at the fake server, so it checks 300 ms after it starts.
+struct UpdWorld {
+    root: tempfile::TempDir,
+    srv: fake::Server,
+    /// the file the window runs, and the update replaces
+    bin: PathBuf,
+}
+
+impl UpdWorld {
+    fn new(cellar: bool) -> UpdWorld {
+        let root = tempfile::tempdir().unwrap();
+        let r = std::fs::canonicalize(root.path()).unwrap();
+        let bin = if cellar { r.join("opt/homebrew/Cellar/master-agent/0.1.0/bin/master-agent") } else { r.join("bin/master-agent") };
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::copy(BIN, &bin).unwrap();
+        std::fs::create_dir_all(r.join("real")).unwrap();
+        std::fs::copy(BIN, r.join("real/master-agent")).unwrap();
+        UpdWorld { root, srv: fake::Server::start(), bin }
+    }
+
+    fn path(&self) -> PathBuf {
+        std::fs::canonicalize(self.root.path()).unwrap()
+    }
+
+    /// What the release ships as its binary: answers --version 99.0.0 and otherwise runs the real copy (logging its arguments).
+    fn replacement(&self) -> Vec<u8> {
+        format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo master-agent 99.0.0; exit 0; fi\necho \"$@\" >> {r}/wrapper.log\nexec {r}/real/master-agent \"$@\"\n", r = self.path().display()).into_bytes()
+    }
+
+    fn publish(&self) {
+        self.srv.publish("99.0.0").says("99.0.0").payload(self.replacement()).send();
+    }
+
+    fn launch(&self, name: &str, cols: u16, rows: u16) -> Outer {
+        let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
+        let (sock_dir, argv) = (format!("{d}/ma"), format!("{d}/argv.log"));
+        let (state, bin) = (self.path().join("state").display().to_string(), self.bin.display().to_string());
+        Outer::launch(name, cols, rows, &[("MASTER_AGENT_DIR", &sock_dir), ("FAKE_ARGV", &argv), ("MASTER_AGENT_UPDATE_API", &self.srv.base), ("MASTER_AGENT_UPDATE_FIRST_DELAY_MS", "300"), ("XDG_STATE_HOME", &state), ("MA_TEST_BIN", &bin)])
+    }
+}
+
+fn last_line(o: &Outer) -> String {
+    o.text().lines().last().unwrap_or("").trim_end().to_string()
+}
+
+fn open_update_overlay(o: &mut Outer) {
+    o.send(PREFIX);
+    o.wait_for("PREFIX:");
+    o.send(b"u");
+    o.wait_for("[Esc] close");
+}
+
+#[test]
+fn ui_update_installs_in_the_background_and_restart_applies_it() {
+    let uw = UpdWorld::new(false);
+    uw.publish();
+    let mut o = uw.launch("upd1", 120, 30);
+    o.wait_for("○ master");
+    o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
+    o.wait_for("Updated to v99.0.0. Restart to apply (Ctrl-] R).");
+    // the file on disk is the new one; nothing was typed into the master and nothing was restarted
+    assert_eq!(fake::says(&uw.bin), "master-agent 99.0.0");
+    let win = o.child.process_id();
+    let mut c = o.ctl();
+    let status = tool_call(&mut c, "master_status", json!({}));
+    assert!(status.contains("UPDATE\tinstalled 99.0.0; takes effect when the user restarts the window (Ctrl-] R). Do not restart it yourself."), "{status}");
+    std::thread::sleep(Duration::from_millis(800));
+    let typed = std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default();
+    assert!(!typed.contains("99.0.0") && !typed.to_lowercase().contains("update"), "the master was not told in its pane: {typed}");
+    // a click on the chip opens the overlay
+    let i = info(&mut c);
+    let chip = i["update_chip"]["rect"].clone();
+    click(&mut o, chip["x"].as_u64().unwrap() + 2, chip["y"].as_u64().unwrap());
+    let t = o.wait_for("[Esc] close");
+    for want in ["master-agent 0.1.0 (running)", "installed: v99.0.0, restart to apply", "auto-update: on", "[R] restart now", "[c] check now", "[a] turn auto-update off", "[x] dismiss"] {
+        assert!(t.contains(want), "{want:?} missing:\n{t}");
+    }
+    // a turns auto-update off (the file keeps its other keys), again on; c asks again at once
+    o.send(b"a");
+    o.wait_for("auto-update: off");
+    assert_eq!(std::fs::read_to_string(o.dir.join("ui.toml")).unwrap(), "auto_update = false\n");
+    o.send(b"a");
+    o.wait_for("auto-update: on");
+    assert_eq!(std::fs::read_to_string(o.dir.join("ui.toml")).unwrap(), "auto_update = true\n");
+    let asked = uw.srv.api_requests().len();
+    o.send(b"c");
+    until("the check asked the server", 10, || uw.srv.api_requests().len() > asked);
+    // x hides the chip for this version; the master's line stays (a restart is still pending)
+    o.send(b"x");
+    o.wait("the overlay closed and the chip is gone", |t| !t.contains("[Esc] close") && !t.lines().last().unwrap_or("").contains("↻"));
+    assert!(tool_call(&mut c, "master_status", json!({})).contains("UPDATE\tinstalled 99.0.0"));
+    // R in the overlay is the restart box: y re-execs the file the update put there, in the same process
+    open_update_overlay(&mut o);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    until("the replacement ran (the same binary path, with the window's arguments)", 20, || std::fs::read_to_string(uw.path().join("wrapper.log")).map_or(false, |l| l.contains("--state-file")));
+    o.wait_for("○ master");
+    assert!(o.exited(0).is_none() && o.child.process_id() == win, "the window process is the same one");
+}
+
+#[test]
+fn ui_update_chip_and_overlay_snapshots() {
+    let uw = UpdWorld::new(false);
+    uw.publish();
+    let mut o = uw.launch("upd2", 100, 30);
+    o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
+    o.wait("the banner went", |t| !t.contains("Updated to v99.0.0"));
+    o.settle();
+    insta::assert_snapshot!("update_chip_100x30", last_line(&o));
+    open_update_overlay(&mut o);
+    o.settle();
+    insta::assert_snapshot!("update_overlay_100x30", snap(&o));
+    // Esc closes it
+    o.send(b"\x1b");
+    o.wait("closed", |t| !t.contains("[Esc] close"));
+}
+
+#[test]
+fn ui_update_chip_in_a_narrow_bar_is_the_glyph_alone() {
+    let uw = UpdWorld::new(false);
+    uw.publish();
+    let o = uw.launch("upd3", 60, 24);
+    o.wait("the chip", |t| t.lines().last().unwrap_or("").trim_end().ends_with("↻"));
+    assert!(!last_line(&o).contains("99.0.0") || o.text().contains("Updated to"), "{}", o.text());
+}
+
+#[test]
+fn ui_update_notice_only_install_shows_the_command_and_enter_copies_it() {
+    let uw = UpdWorld::new(true); // under .../Cellar/: a package manager owns the file
+    uw.publish();
+    let mut o = uw.launch("upd4", 120, 30);
+    o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↑ v99.0.0"));
+    assert!(fake::says(&uw.bin).ends_with("0.1.0"), "the file was not replaced");
+    assert_eq!(uw.srv.downloads(".tar.gz"), 0);
+    open_update_overlay(&mut o);
+    let t = o.text();
+    for want in ["v99.0.0 is out; this install cannot take it by itself", "run: brew upgrade master-agent", "[Enter] copy the command"] {
+        assert!(t.contains(want), "{want:?} missing:\n{t}");
+    }
+    assert!(!t.contains("[R] restart now"), "nothing is installed, nothing to restart into:\n{t}");
+    o.send(b"\r");
+    o.wait_for("copied 25 chars");
+    assert!(o.term.lock().unwrap().callbacks().clip.iter().any(|c| !c.is_empty()), "the command went to the clipboard path");
+}
+
+#[test]
+fn ui_update_first_run_line_is_given_once() {
+    let uw = UpdWorld::new(false); // no release: nothing else to say
+    let o = uw.launch("upd5", 120, 30);
+    o.wait_for("Auto-update is on. Ctrl-] u to change.");
+    drop(o);
+    let o2 = uw.launch("upd6", 120, 30);
+    o2.wait_for("○ master");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!o2.text().contains("Auto-update is on"), "{}", o2.text());
+}
+
+#[test]
+fn ui_update_dev_build_has_no_chip_and_no_u_overlay_noise() {
+    // the cargo-built binary, no test API: the updater is off, the chip never shows, u says so
+    let mut o = Outer::launch("upd7", 100, 30, &[]);
+    o.wait_for("○ master");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!last_line(&o).contains('↻') && !last_line(&o).contains('↑'));
+    open_update_overlay(&mut o);
+    let t = o.text();
+    assert!(t.contains("off: this binary was not built by the release workflow"), "{t}");
+    assert!(!t.contains("[c] check now") && t.contains("[a] turn auto-update off"), "{t}");
 }
