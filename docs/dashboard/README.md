@@ -2,6 +2,10 @@
 
 A board with one column per state replaces the old rail. `prefix l` or the `[ grid ]` / `[ dash ]` chip switches between grid and dashboard; `ui.toml` keeps the choice (`arrange = "dashboard"`, written only by the user's key or click; a saved `"rail"` reads as dashboard and is not rewritten).
 
+## Home screen: no board
+
+While the master pane shows the home screen (no claude started yet, or its claude ended and the home screen is back) the board is not drawn: the home screen has the whole window, with no divider, tab bar or chip, at every size. The board is there as soon as a claude runs in the master pane (any state of it, idle at its prompt included), with or without workers, and goes again when that claude exits and the home screen returns; workers that are still running stay on the status bar and `prefix 2-9`, and the board shows them again with the next claude. Zoom, `prefix c` and the resize keys act as before once the board is there. The window knows the home screen by the title (OSC 2, `ma_core::HOME_TITLE`) the master pane's prompt script sets before it shows it and replaces before it runs the chosen command; a master started with `-- <cmd>` has no home screen and always has the board.
+
 ## Columns
 
 | Column | Holds |
@@ -72,6 +76,7 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | Test | Proves |
 | --- | --- |
 | ma-ui board::*, dashboard::* | column mapping is total, item links and sort, Done keeps 10, density ladder, scroll, cursor moves, split rule |
+| ui_dashboard_has_no_board_while_the_master_pane_is_at_the_home_screen, ma-ui layout::dashboard_has_no_board_at_the_home_screen | home screen alone at 80x24, 120x40, 200x50; the board once a command runs; gone again after claude exits |
 | ui_dashboard_columns_by_state_120x40 | each state lands in its column (info and snapshot) |
 | ui_done_a_summary_opens_the_box_and_a_live_worker_or_a_pane_without_one_opens_the_quick_look | one board: a live card and an ended pane without a record open the quick look, a stopped worker's card opens the box |
 | ui_dashboard_click_opens_fullscreen_and_back | click (quick look), `[ full ]`, `[ back ]`, `prefix z` |

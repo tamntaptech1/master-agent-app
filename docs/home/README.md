@@ -2,6 +2,7 @@
 
 Pass condition: started without `-- <cmd>`, the master pane shows a logo, the name and version and a menu of saved start commands; a choice runs
 through `$SHELL -ic <line>` in the folder master-agent was started from, and the home screen is back when it ends. Nothing starts until a choice.
+The dashboard's board is not drawn beside the home screen (it has the whole window); it appears when the chosen claude starts and goes when the home screen is back (see docs/dashboard).
 
 | | |
 | --- | --- |

@@ -12,5 +12,9 @@ pub mod server;
 pub mod tap;
 pub mod mirror;
 
+/// The title (OSC 2) the master pane's prompt script sets while the home screen is up (and sets back to something else before it runs a command):
+/// the window reads it to know that the master pane is the home screen, with no claude in it yet or any more.
+pub const HOME_TITLE: &str = "master-agent: home";
+
 pub use config::Config;
 pub use manager::{Manager, UiEvent};

@@ -34,11 +34,13 @@ pub struct Opts {
     pub items: usize,
     /// dashboard, window too narrow to split: show the board (else the master pane); one of the two, behind a tab bar
     pub board_view: bool,
+    /// the master pane is the home screen (no claude in it): the dashboard has no board then, the master pane has the window
+    pub home: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false }
+        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false, home: false }
     }
 }
 
@@ -261,8 +263,10 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     let dash = o.arrange == Arrange::Dashboard;
     // nothing to put beside the master: no workers in the grid. The dashboard's board is always there (empty lanes too), so it can be used at once
     let empty = workers.is_empty() && !dash;
-    if o.zoom || empty || !o.column {
-        let id = if workers.is_empty() || (!o.zoom && !o.column) { master } else { focus };
+    // ... except at the home screen: no claude yet (or any more), so nothing to put beside it
+    let home = o.home && dash && !o.zoom;
+    if o.zoom || empty || !o.column || home {
+        let id = if workers.is_empty() || home || (!o.zoom && !o.column) { master } else { focus };
         l.panes.push(pane(id, body));
         return l;
     }
@@ -577,6 +581,30 @@ mod tests {
         assert!(items_only.board.is_some() && items_only.dashboard && items_only.panes.len() == 1);
         let grid_items = compute(r(160, 40), 1, &[], 1, &Opts { items: 2, ..Opts::default() });
         assert!(grid_items.board.is_none() && !grid_items.dashboard, "the grid has no board");
+    }
+
+    #[test]
+    fn dashboard_has_no_board_at_the_home_screen() {
+        // the master pane is the home screen: it has the whole window, at every size, whatever else there is (no tabs, no divider, no board)
+        for (w, h) in [(80, 24), (120, 40), (200, 50)] {
+            for n in [0, 3] {
+                let l = compute(r(w, h), 1, &ws(n), 1, &Opts { home: true, ..dash(0) });
+                assert_eq!((l.panes.len(), l.board, l.divider, l.tabbed, l.dashboard), (1, None, None, false, false), "{n} workers at {w}x{h}");
+                assert_eq!((l.panes[0].id, l.panes[0].header.width, l.panes[0].content.height), (1, w, h - 2));
+                // a worker the focus is on (kept by a window that had them) does not take the window from the home screen
+                let l = compute(r(w, h), 1, &ws(n), 1 + n as u32, &Opts { home: true, ..dash(0) });
+                assert_eq!(l.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [1], "{n} workers at {w}x{h}");
+            }
+        }
+        // the board is there the moment it is not the home screen, as before (with or without a worker)
+        for n in [0, 3] {
+            assert!(compute(r(120, 40), 1, &ws(n), 1, &Opts { home: false, ..dash(0) }).board.is_some());
+        }
+        // zoom still shows the focused worker, and the grid is not the dashboard: both as before
+        let z = compute(r(160, 40), 1, &ws(3), 3, &Opts { home: true, zoom: true, ..dash(0) });
+        assert_eq!(z.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [3]);
+        let g = compute(r(160, 40), 1, &ws(3), 1, &Opts { home: true, ..Opts::default() });
+        assert_eq!(g.panes.len(), 4);
     }
 
     #[test]

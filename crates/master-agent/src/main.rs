@@ -341,6 +341,8 @@ while :; do
   n=$(stty size 2>/dev/null | cut -d' ' -f1); i=0; n=$(( ${n:-50} * 2 ))
   while [ "$i" -lt "$n" ]; do printf '\n'; i=$((i+1)); done; printf '\033[H'
   rm -f "$3"
+  # the window reads this title to know the home screen is up (ma_core::HOME_TITLE); a restart's saved line skips the home screen
+  [ -n "$MASTER_AGENT_RESUME_LINE" ] || printf '\033]2;master-agent: home\007'
   if [ -n "$MASTER_AGENT_RESUME_LINE" ]; then
     # a restart: the command the old window ran (with --resume), once, without asking
     cmd=$MASTER_AGENT_RESUME_LINE; unset MASTER_AGENT_RESUME_LINE
@@ -356,6 +358,7 @@ while :; do
     IFS= read -r cmd || { r=$?; [ "$r" -gt 128 ] && continue; exit 0; }
     [ -n "$cmd" ] || continue
   fi
+  printf '\033]2;master-agent\007'
   "$1" -ic "$4$cmd"
   "$2" hook SessionEnd </dev/null
 done"#;
@@ -719,6 +722,9 @@ mod tests {
         assert!(s.find("home --out").unwrap() < s.find("-ic").unwrap() && s.contains("[ -n \"$cmd\" ] || continue"), "{s}");
         // a restart's saved line runs first, once, without the home screen; it is the only other way to a command
         assert!(s.find("MASTER_AGENT_RESUME_LINE").unwrap() < s.find("home --out").unwrap() && s.contains("unset MASTER_AGENT_RESUME_LINE"), "{s}");
+        // the window knows the home screen by its title: set before the home screen (not for a restart's saved line), and something else before the command
+        let (home, run) = (s.find(&format!("2;{}", ma_core::HOME_TITLE)).expect("the home title is set"), s.find("\\033]2;master-agent\\007'\n  \"$1\" -ic").expect("and replaced right before the command runs"));
+        assert!(s[..home].ends_with("[ -n \"$MASTER_AGENT_RESUME_LINE\" ] || printf '\\033]") && home < s.find("home --out").unwrap() && s.find("home --out").unwrap() < run, "{s}");
     }
 
     /// The shutdown flag is up (the worker watchers stay quiet) and the restart manifest is on disk BEFORE the first pane has ended:

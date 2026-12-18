@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `master-agent hook` and the MCP server wait up to 1.2 s for a socket that is not there yet (nothing is sent before it connects, so nothing is delivered twice) instead of dropping the event or failing at once; the hook still ends within its 2 s.
 
 ### Fixed
+- Dashboard: the board is no longer drawn beside the home screen; it shows once a claude runs in the master pane and goes again when that claude exits and the home screen returns.
 - The first message of a new master session names the full tool (`mcp__master__master_start`, and `tools.mcp__master__master_start` from a REPL script) and says once that every master tool is `mcp__master__<name>`, so a claude that reaches its tools from a script no longer fails on `tools.master_start`; the instructions say the same.
 
 ## [0.5.1] - 2026-12-19
