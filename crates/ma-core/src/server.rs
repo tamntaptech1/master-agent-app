@@ -345,7 +345,8 @@ fn attach_session(m: &Arc<Manager>, id: &Value, out: &mut UnixStream) {
                     Frame::Out(pane, bytes) => json!({"ev": "out", "pane": pane, "b64": b64(&bytes)}),
                     Frame::Json(v) => v,
                 };
-                if writeln!(out, "{line}").is_err() || line["ev"] == "bye" {
+                // "quit" is the last frame too: the daemon ends right behind it and waits for it to be written (daemon() in main.rs)
+                if writeln!(out, "{line}").is_err() || line["ev"] == "bye" || line["ev"] == "quit" {
                     break;
                 }
             }

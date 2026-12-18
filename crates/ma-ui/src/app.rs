@@ -311,7 +311,7 @@ impl App {
         let u = self.update_now();
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
-            KeyCode::Char('R') if u.as_ref().map_or(false, |u| u.state == "installed") => self.mode = Mode::Restart,
+            KeyCode::Char('R') if u.as_ref().map_or(false, |u| u.state == "installed") => self.open_restart_box(),
             KeyCode::Char('c') => self.update_do("check"),
             KeyCode::Char('a') => {
                 let on = u.as_ref().map_or(true, |u| u.auto);
@@ -377,6 +377,12 @@ impl App {
         if let Some(r) = self.m.remote() {
             r.drain(on);
         }
+    }
+
+    /// The restart box lists busy panes and unsent drafts: it is drawn from the state as of now, not from the last refresh (up to a second old).
+    fn open_restart_box(&mut self) {
+        self.info_at = Instant::now() - Duration::from_secs(10);
+        self.mode = Mode::Restart;
     }
 
     fn busy_names(&self) -> Vec<String> {
@@ -949,7 +955,7 @@ impl App {
                 }
             }
             KeyCode::Char('q') => self.mode = Mode::Quit,
-            KeyCode::Char('R') => self.mode = Mode::Restart,
+            KeyCode::Char('R') => self.open_restart_box(),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('u') => self.mode = Mode::Update,
             KeyCode::Char('r') => {

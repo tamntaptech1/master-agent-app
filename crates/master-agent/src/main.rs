@@ -561,6 +561,12 @@ fn daemon(claude: Vec<String>, no_update: bool) -> Result<()> {
     if let Some(s) = shim {
         let _ = std::fs::remove_dir_all(s);
     }
+    // The window's "quit" frame may still sit in its queue behind pane output a slow window has not read yet; ending the process now would drop it,
+    // and the window would report a lost connection for a deliberate Quit. The attach thread detaches itself once the frame is written.
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while m.attached() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 

@@ -2544,8 +2544,9 @@ fn ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it() {
     let mut c = o.ctl();
     let all = names("tw", 12);
     let pane = spawn_workers(&mut c, &all);
-    o.wait("tab bar", |t| t.lines().next().unwrap_or("").contains("tw01"));
-    let first = o.text().lines().next().unwrap().to_string();
+    // every tab is drawn with its name once the window has the panes' info: until then a tab is a bare glyph and the bar is not cut yet
+    let t = o.wait("tab bar cut on the right", |t| t.lines().next().unwrap_or("").contains("tw01") && t.lines().next().unwrap_or("").contains('›'));
+    let first = t.lines().next().unwrap().to_string();
     assert!(first.contains('›') && !first.contains('‹') && !first.contains("tw12"), "tabs are cut on the right: {first}");
     // a click on a tab focuses its pane
     let x = first.find("tw01").map(|b| first[..b].chars().count()).unwrap() as u64;
@@ -2900,7 +2901,8 @@ fn ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it() {
     wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "draft"}));
     start_worker(&mut c, &o, "ana", "hello ana");
-    o.wait("ana idle", |t| t.contains("○ ana"));
+    // idle again after the brief's turn (a pane is "○" for a moment before the brief is typed, and a busy pane gets the busy box, not the draft warning)
+    o.wait("ana idle after the brief", |t| t.contains("○ ana") && t.contains("answered"));
     // the user types in ana's pane (focus it, type, no Enter)
     let ana = pane_order(&mut c).into_iter().find(|p| p.0 == "ana").unwrap().1;
     assert_eq!(c.call(json!({"op": "layout", "action": "focus", "pane": ana}))["ok"], true);

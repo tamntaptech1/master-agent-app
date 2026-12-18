@@ -31,7 +31,8 @@ struct World {
 
 impl World {
     fn new(name: &str) -> World {
-        let dir = PathBuf::from(format!("/tmp/ma-d-{name}"));
+        // per process: copies of the suite (another checkout, another run) can run side by side without killing each other's daemons
+        let dir = PathBuf::from(format!("/tmp/ma-d-{}-{name}", std::process::id()));
         // a leftover daemon of an earlier run of this test would answer instead of a fresh one
         if let Ok(s) = std::fs::read_to_string(dir.join("daemon.json")) {
             if let Some(pid) = serde_json::from_str::<Value>(&s).ok().and_then(|v| v["pid"].as_i64()) {
@@ -512,7 +513,7 @@ fn window_resizes_reach_the_panes_in_the_daemon() {
 fn the_master_pane_in_the_daemon_gets_the_daemons_socket_and_token_and_they_work() {
     let w = World::new("masterenv");
     let script = w.dir.join("dump-env");
-    std::fs::write(&script, format!("#!/bin/sh\nenv > {}/master.env\nsleep 120\n", w.dir.display())).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\nenv > {d}/master.env.tmp && mv {d}/master.env.tmp {d}/master.env\nsleep 120\n", d = w.dir.display())).unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let _win = w.attach_cmd(120, 30, Some(script));
     let st = w.state();
@@ -557,11 +558,13 @@ fn the_home_screen_runs_through_the_daemon_and_quit_ends_everything() {
     let mut win = w.attach_cmd(120, 30, None);
     win.wait_for("Start an agent in this");
     win.send(b"\r");
-    let end = Instant::now() + Duration::from_secs(10);
-    while !w.dir.join("runs.txt").exists() && Instant::now() < end {
+    // the shell creates runs.txt before it writes the line: wait for the whole line, not for the file
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut runs = String::new();
+    while !runs.ends_with('\n') && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
+        runs = std::fs::read_to_string(w.dir.join("runs.txt")).unwrap_or_default();
     }
-    let runs = std::fs::read_to_string(w.dir.join("runs.txt")).unwrap();
     assert!(runs.starts_with("-ic claude | "), "{runs}");
     std::thread::sleep(Duration::from_millis(800));
     win.wait_for("Start an agent in this"); // back at the home screen
@@ -578,6 +581,52 @@ fn the_home_screen_runs_through_the_daemon_and_quit_ends_everything() {
     assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
 }
 
+
+/// A window that is slow to read still gets the daemon's "quit" before the connection closes: it ends without an error (the daemon used to exit
+/// with the frame still in its queue behind pane output, and a loaded machine showed "the daemon ended or the connection dropped" for a deliberate Quit).
+#[test]
+fn a_deliberate_quit_reaches_a_window_that_is_behind_on_pane_output() {
+    let w = World::new("quitflush");
+    let win = w.attach(120, 30, true);
+    win.wait_for("Claude Code");
+    let mut c = w.ctl();
+    // a pane that floods its output once told to (the go file), more than the socket and the pipe hold
+    let flood = "while [ ! -e go ]; do sleep 0.05; done; head -c 1500000 /dev/zero | tr '\\0' x | fold -w 100; sleep 120";
+    let r = c.call(json!({"op": "spawn", "name": "flood", "cwd": w.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", flood]}));
+    assert_eq!(r["ok"], true, "{r}");
+    // a bare protocol client takes the window's place and does not read the stream yet
+    let st = w.state();
+    let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut ws = s;
+    let mut line = String::new();
+    writeln!(ws, "{}", json!({"id": 0, "op": "hello", "proto": 1, "token": st["token"]})).unwrap();
+    r.read_line(&mut line).unwrap();
+    writeln!(ws, "{}", json!({"id": 1, "op": "attach"})).unwrap();
+    line.clear();
+    r.read_line(&mut line).unwrap();
+    std::fs::write(w.dir.join("go"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(800)); // the daemon's writes to this client are blocked by now
+    assert_eq!(c.call(json!({"op": "shutdown"}))["ok"], true);
+    let pid = w.daemon_pid();
+    // the client catches up: every frame up to the end of the connection
+    ws.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let mut last = String::new();
+    loop {
+        line.clear();
+        match r.read_line(&mut line) {
+            Ok(n) if n > 0 => last = line.clone(),
+            _ => break,
+        }
+    }
+    assert!(last.contains("\"ev\":\"quit\""), "the last frame is the quit, got: {}", &last[..last.len().min(200)]);
+    let end = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon ended");
+}
 
 #[test]
 fn fullscreen_button_works_through_attach() {
