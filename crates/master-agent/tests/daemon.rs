@@ -1631,3 +1631,22 @@ fn a_hook_with_no_socket_gives_up_within_its_budget_and_exits_0() {
     let st = child.wait().unwrap();
     assert!(st.success() && started.elapsed() < Duration::from_millis(2500), "{st:?} {:?}", started.elapsed());
 }
+
+/// Pass: the home-screen master keeps its shim dir (PATH shim for claude, the choice file) across the window-only restart: it belongs to the
+/// daemon (named by its pid), which is still the same one, and the home screen is still the master's.
+#[test]
+fn the_window_only_restart_keeps_the_home_screen_masters_shim_dir() {
+    let w = World::new("keepshim");
+    let mut win = w.attach_cmd(160, 40, None); // no -- <cmd>: the home screen, with its shim dir
+    win.wait_for("Start an agent in this folder.");
+    let daemon1 = w.daemon_pid();
+    let shim = w.dir.join(format!("shim-{daemon1}"));
+    assert!(shim.join("claude").exists(), "the shim of the home-screen master: {}", shim.display());
+    let master_pid = pane_pids(&mut w.ctl())["master"].0;
+    restart_window_by_keys(&mut win);
+    win.wait_for("window restarted");
+    win.wait_for("Start an agent in this folder.");
+    assert_eq!(w.daemon_pid(), daemon1);
+    assert!(shim.join("claude").exists(), "the shim dir is still there");
+    assert_eq!(pane_pids(&mut w.ctl())["master"].0, master_pid, "the master pane is the same process");
+}
