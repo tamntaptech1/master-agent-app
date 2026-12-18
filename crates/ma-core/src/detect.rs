@@ -21,11 +21,11 @@ const TRUST_OPTION: &str = r"(?:No, exit|Yes, I trust this folder)";
 
 fn dialog_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode|Another Claude session sent a message)")
+    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|Trust this folder\?|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode|Another Claude session sent a message)")
 }
 fn trust_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files)")
+    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|Trust this folder\?)")
 }
 fn permission_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -43,9 +43,10 @@ fn no_exit_cursor() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(&R, r"(?i)^[❯>]\s*No, exit$")
 }
-fn yes_trust() -> &'static Regex {
+/// "No, exit" / "Yes, I trust this folder", with the cursor in front of it or not (capture 1) and the option text (capture 2)
+fn trust_option_line() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^Yes, I trust this folder$")
+    re(&R, r"(?i)^([❯>]\s*)?(No, exit|Yes, I trust this folder)$")
 }
 
 fn strip_box(l: &str) -> &str {
@@ -61,10 +62,15 @@ fn live_lines(rows: &[String]) -> Vec<&str> {
     tail_of(rows, LIVE_LINES).into_iter().map(strip_box).collect()
 }
 
+/// The folder-trust question's two options, "No, exit" then "Yes, I trust this folder", with the cursor on either one (it starts on
+/// "No, exit" and Down/Up moves it; claude 2.1.353 no longer prints the "Quick safety check" question the old rule also looked for),
+/// and nothing but a list or a footer below them (a transcript that quotes the options has the input box below).
 pub fn trust_options(rows: &[String]) -> bool {
     let tail = live_lines(rows);
     for i in 0..tail.len().saturating_sub(1) {
-        if no_exit_cursor().is_match(tail[i]) && yes_trust().is_match(tail[i + 1]) {
+        let (Some(no), Some(yes)) = (trust_option_line().captures(tail[i]), trust_option_line().captures(tail[i + 1])) else { continue };
+        let (no_cursor, yes_cursor) = (no.get(1).is_some(), yes.get(1).is_some());
+        if no[2].eq_ignore_ascii_case("No, exit") && yes[2].to_lowercase().starts_with("yes") && (no_cursor != yes_cursor) {
             return tail[i + 2..].iter().all(|l| list_or_footer().is_match(l));
         }
     }
