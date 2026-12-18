@@ -141,7 +141,7 @@ flowchart TB
 2. The master pane runs your own `claude` command through a shim on `PATH`; the shim adds an inline `--mcp-config` and `--settings` (hooks), so nothing is written to `~/.claude`.
 3. The MCP server (`master-agent mcp`) turns the master's tool calls into daemon requests: start a worker pane, type into it, read its screen or transcript (secrets redacted), stop it.
 4. Claude Code hooks (`master-agent hook <event>`) tell the daemon when a worker stops, asks or ends; that arrives at the master as a message starting with `[master-agent events`, which is data, never the user.
-5. Notes (focus, claims, open items, memory) are plain files under `.claude/session-bridge-notes` in the project, so a restart or a new master picks up where the last one stopped.
+5. Notes (focus, claims, open items, memory) are plain files under `.claude/session-bridge-notes` in the project, so a restart or a new master picks up where the last one stopped. The notes hold the master's rules too: every master session, also after a compaction, starts with the rules it was given (never from the conversation summary), and rotation never archives one. `notes.md` keeps a size budget: over it the master must rewrite it shorter before adding more, and a rewrite may not drop a rule without the user's agreement.
 
 ## Updating
 

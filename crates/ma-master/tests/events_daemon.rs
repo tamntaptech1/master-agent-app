@@ -88,7 +88,7 @@ fn the_daemons_real_layers_deliver_worker_events_questions_and_answer_events_and
     call(&mctx, "worker_start", json!({"name": "api", "cwd": repo, "brief": "do it"}));
     let envelopes = || texts(&root.join("master.log")).into_iter().filter(|t| t.starts_with(HEADER)).collect::<Vec<_>>();
     // a new session is told to call master_start through its SessionStart hook (claude's initialUserMessage), never typed: at startup and
-    // after /clear, not on resume or compact, and only for the master's pane
+    // after /clear (resume and compact only get the RULES_SOURCE context), and only for the master's pane
     let first = |ctx: &CallCtx, source: &str| router.on_hook(ctx, "SessionStart", &json!({"source": source})).and_then(|r| r.stdout);
     let said = first(&mctx, "startup").expect("a fresh master session gets a reply");
     let said: Value = serde_json::from_str(&said).unwrap();
@@ -96,7 +96,11 @@ fn the_daemons_real_layers_deliver_worker_events_questions_and_answer_events_and
     let msg = said["hookSpecificOutput"]["initialUserMessage"].as_str().unwrap();
     assert!(msg.starts_with(HEADER) && msg.contains("SESSION\tstartup") && msg.contains("do SESSION:") && msg.contains("master_start"), "{msg}");
     assert!(first(&mctx, "clear").unwrap().contains("SESSION\\tclear"), "/clear starts a session without a focus");
-    assert!(first(&mctx, "resume").is_none() && first(&mctx, "compact").is_none(), "a session that keeps its context is not told to start");
+    for source in ["resume", "compact"] {
+        let said: Value = serde_json::from_str(&first(&mctx, source).expect("every master session gets the rules statement")).unwrap();
+        assert!(said["hookSpecificOutput"]["initialUserMessage"].is_null(), "a session that keeps its context is not told to start ({source})");
+        assert!(said["hookSpecificOutput"]["additionalContext"].as_str().unwrap().starts_with("RULES_SOURCE\t"), "{said}");
+    }
     let wctx0 = CallCtx { role: Role::Worker, pane: master + 1 };
     assert!(first(&wctx0, "startup").is_none(), "a worker's hook has no reply");
     std::thread::sleep(Duration::from_millis(800));

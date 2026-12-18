@@ -173,6 +173,14 @@ impl WorkerNotes for NotesAdapter {
         self.lines(|n, me| n.prune(me, &SessionsArg::Auto), ctx)
     }
 
+    fn rules(&self, ctx: &CallCtx) -> Vec<String> {
+        // never makes a notes folder: a project without one has no rules
+        let Some(n) = self.notes_existing() else { return vec![] };
+        let _ = n.migrate_archived_rules();
+        let focus = self.me(ctx).ok().and_then(|me| n.my_record(&me).ok()).and_then(|r| r.get("id").and_then(|v| v.as_str()).map(String::from));
+        n.rules_for(focus.as_deref()).unwrap_or_default()
+    }
+
     fn append_inbox(&self, focus: &str, record: &Value) {
         let Ok(n) = self.notes() else { return };
         if !ma_notes::focus::valid_focus_id(focus) {

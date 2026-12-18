@@ -163,6 +163,9 @@ impl MasterLayer {
         if let Some(id) = held {
             let root = notes.root.display();
             lines.push(format!("NEXT\tread {root}/notes.md (top) and {root}/focus/{id}/open-items.md"));
+            // the rules this master holds, as the SessionStart context lists them (a /clear or a new session comes back through here)
+            let _ = notes.migrate_archived_rules();
+            lines.extend(notes.rules_for(Some(&id)).unwrap_or_default().into_iter().map(|r| format!("RULE\t{r}")));
         }
         ToolOut::ok(lines.join("\n"))
     }
@@ -277,14 +280,14 @@ impl MasterLayer {
                 let (Some(old), Some(new)) = (a.get("old").and_then(Value::as_str).filter(|s| !s.is_empty()), a.get("new").and_then(Value::as_str)) else {
                     return fail("memory edit needs old (the text to replace) and new (its replacement)");
                 };
-                self.edit(&notes, &me, &path, old, new)
+                self.edit(&notes, &me, &path, old, new, sarg(a, "agreed"))
             }
             other => fail(format!("memory action must be add, read or edit: {other:?}")),
         }
     }
 
     /// memory.py lock, change notes.md, memory.py unlock --changed: other masters' adds queue meanwhile and are written at the unlock.
-    fn edit(&self, notes: &Notes, me: &ma_notes::Me, path: &std::path::Path, old: &str, new: &str) -> ToolOut {
+    fn edit(&self, notes: &Notes, me: &ma_notes::Me, path: &std::path::Path, old: &str, new: &str, agreed: Option<&str>) -> ToolOut {
         let mut lines = match notes.memory_lock(me) {
             Ok(l) => l,
             Err(e) => return ToolOut::err(e.lines().join("\n")),
@@ -303,7 +306,13 @@ impl MasterLayer {
             std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
         })();
         let changed = squash(new).chars().take(120).collect::<String>();
-        let unlock = notes.memory_unlock(me, result.is_ok().then_some(changed.as_str()));
+        let unlock = notes.memory_unlock_agreed(me, result.is_ok().then_some(changed.as_str()), agreed);
+        if let (Err(e), Some(b), true) = (&unlock, &before, result.is_ok()) {
+            // a rule line would go without the user's agreement: the file is put back and the lock released
+            let _ = std::fs::write(path, b);
+            let _ = notes.memory_unlock(me, None);
+            return ToolOut::err(e.lines().join("\n"));
+        }
         if let Err(msg) = result {
             return fail(msg);
         }
