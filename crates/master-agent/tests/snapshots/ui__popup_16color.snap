@@ -1,0 +1,54 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) ---\\n{}\",\nsnap_popup(&o), dir_placeholder(&o, inside.join(\"\\n\")))"
+---
+ ○ master  ▦ board
+╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
+│● Open items       3│ │● Working         1│ │● Needs you       2│ │● Idle            1│ │● Done            1│
+│╭─────────╭─ ana  idle Ns ────────────────────────────────────────────────────── [ full ] [ x ] ─╮─────────╮│
+││? i3 you │ ▐▛███▛█   Claude Code v2.1.348 (fake)                                                │       Ns││
+││reply to │▝▜██████▀  Sonnet 5.5 with high effort                                                │tatus 0) ││
+│╰─────────│ ▝▝   ▝▝   <dir>                                                                      │─────────╯│
+│╭─────────│                                                                                      │          │
+││? i1 you │                                                                                      │          │
+││ship 0.3 │                                                                                      │          │
+│╰─────────│                                                                                      │          │
+│╭─────────│                                                                                      │          │
+││~ i2 wait│                                                                                      │          │
+││CI fix on│                                                                                      │          │
+│╰─────────│                                                                                      │          │
+│          │                                                                                      │          │
+│          │                                                                                      │          │
+│          │                                                                                      │          │
+│          │───────────────────────────────────────────────────────────────────────────────────── │          │
+│          │❯ Try "edit <filepath> to…"                                                           │          │
+│          │───────────────────────────────────────────────────────────────────────────────────── │          │
+│          │  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                               │          │
+│          │  v2.1.348  ◇ Concise                                                                 │          │
+│          │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                        │          │
+│          │                                                                                      │          │
+│          ╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────────────╯          │
+│                    │ │                   │ │                   │ │                   │ │                   │
+│                    │ │                   │ │                   │ │                   │ │                   │
+╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
+ ○master  ●api  !dlg(trust)  ✓fin(done)  ✗bad(dead) [○ana]  prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+--- styles inside the box (row col-col style text) ---
+ 3  14-16  bold inverse             "ana"
+ 3  19-22  bold inverse             "idle"
+ 3  24-25  bold inverse             "Ns"
+ 3  82-82  bold inverse             "["
+ 3  84-87  bold inverse             "full"
+ 3  89-89  bold inverse             "]"
+ 3  91-91  bold inverse             "["
+ 3  93-93  bold inverse             "x"
+ 3  95-95  bold inverse             "]"
+ 4   2-2   fg=6                     "?"
+ 4 106-109 dim                      "Ns││"
+ 5   2-9   dim                      "reply to"
+ 5  99-109 dim                      "tatus 0) ││"
+ 8   2-2   fg=6                     "?"
+ 9   2-9   dim                      "ship 0.3"
+12   2-2   fg=6                     "~"
+13   2-10  dim                      "CI fix on"
+19  14-38  dim                      "Try \"edit <filepath> to…\""
+25  11-98  inverse                  "╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────────────╯"

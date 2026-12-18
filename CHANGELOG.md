@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- Dashboard: a click, Enter or Space on a worker's card (every lane) opens a quick look instead of the fullscreen: the session as a small live pane over the board. It has the keyboard (Esc too) and the mouse like any pane; the session is resized to it while it is open and back when it is dismissed. `[ full ]` makes it fullscreen, `[ x ]`, `prefix x` or a click outside dismiss it. `prefix z` on a card still goes fullscreen at once; item cards are unchanged.
+
 ### Fixed
 - A worker that ended with status 0 (or was stopped on purpose) is a check mark and `(done)` in the status bar, the pane headers and the narrow tab bar, as on its card; it was a red cross and `(dead)` there. A crash stays a cross and `(dead)`.
 - The status bar never draws half a session name (`✗bad(dea`) next to the key hint: sessions that do not fit whole are left out, so a gap stays before it.

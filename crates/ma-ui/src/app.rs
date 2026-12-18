@@ -181,6 +181,8 @@ struct App {
     pending: HashMap<u32, ((u16, u16), Instant)>,
     sized: std::collections::HashSet<u32>,
     drag: Option<Drag>,
+    /// the quick look on a worker's card (see `Popup`)
+    popup: Option<Popup>,
     quit: bool,
     /// leaving ends every pane (false: a detach, the daemon's panes keep running)
     quit_all: bool,
@@ -264,6 +266,48 @@ fn ago(ms: u64) -> String {
 const BUTTON_W: u16 = 8;
 const BUTTON_MIN_HEADER: u16 = 24;
 
+/// The quick look: a worker's pane in a smaller window over the board (a click or Enter on its card). While it is open it is a pane of the
+/// layout like any other: its pty has the size of the window's content, keys and mouse are the pane's, and a click outside closes it.
+struct Popup {
+    pane: u32,
+    /// the pty's (rows, cols) before it opened: put back when the popup is dismissed (not when it goes fullscreen: that is a size of its own)
+    restore: (u16, u16),
+}
+
+/// Where the quick look is drawn: the frame (the title row is its top edge, the hint its bottom edge), the pane's content inside it, and the two
+/// buttons in the top edge (empty when the frame is too narrow to keep a title next to them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PopupGeom {
+    frame: Rect,
+    content: Rect,
+    full: Rect,
+    close: Rect,
+}
+
+const POPUP_MAX: (u16, u16) = (102, 38);
+const POPUP_MIN: (u16, u16) = (36, 10);
+const CLOSE_LABEL: &str = "[ x ]";
+
+/// The box over `body`: four fifths of it, at most POPUP_MAX, centred. None when the body cannot hold a frame with a row inside.
+fn popup_geom(body: Rect) -> Option<PopupGeom> {
+    if body.width < 4 || body.height < 3 {
+        return None;
+    }
+    let w = (body.width * 4 / 5).clamp(POPUP_MIN.0.min(body.width), POPUP_MAX.0);
+    let h = (body.height * 4 / 5).clamp(POPUP_MIN.1.min(body.height), POPUP_MAX.1);
+    let frame = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
+    let content = Rect { x: frame.x + 1, y: frame.y + 1, width: w - 2, height: h - 2 };
+    let (bw, cw) = (BUTTON_W, CLOSE_LABEL.len() as u16);
+    // " [ full ] [ x ] " ends one cell before the corner's neighbour; a frame under 30 wide keeps its title instead
+    let (full, close) = if w >= 30 {
+        let close = Rect { x: frame.right() - 8, y: frame.y, width: cw, height: 1 };
+        (Rect { x: close.x - 1 - bw, y: frame.y, width: bw, height: 1 }, close)
+    } else {
+        (Rect::default(), Rect::default())
+    };
+    Some(PopupGeom { frame, content, full, close })
+}
+
 fn button_label(zoom: bool) -> &'static str {
     if zoom { "[ back ]" } else { "[ full ]" }
 }
@@ -302,12 +346,15 @@ impl App {
 
     /// The board has the keys: dashboard on screen, not fullscreen, keyboard on the board.
     fn board_keys(&self) -> bool {
-        self.layout.dashboard && !self.lopts.zoom && self.board_focus
+        self.layout.dashboard && !self.lopts.zoom && self.board_focus && self.popup.is_none()
     }
 
     /// The pane that gets unprefixed keys, pastes and `prefix ]`. None: the board has the keyboard, or the focused worker is not on screen
     /// (a card is not a pane: nothing is ever typed into a worker you cannot see).
     fn typing_pane(&self) -> Option<u32> {
+        if let Some(p) = &self.popup {
+            return Some(p.pane); // the quick look is a pane: it gets the keys
+        }
         if self.board_keys() || (self.layout.dashboard && !self.lopts.zoom && self.focus != self.master) {
             return None;
         }
@@ -348,16 +395,60 @@ impl App {
         self.focus_pane(m);
     }
 
-    /// Enter or Space on a card, or a click: a worker opens fullscreen (the same call as `[ full ]`); an item opens its worker, or a read-only box.
-    fn open_cursor(&mut self) {
+    /// Enter or Space on a card, or a click: a worker opens in the quick look (`fullscreen`: fullscreen at once, `prefix z`); an item opens its
+    /// worker fullscreen, or a read-only box.
+    fn open_cursor(&mut self, fullscreen: bool) {
         match self.cursor.clone() {
             Some(Cursor::Worker(id)) => {
                 self.board_focus = true;
-                self.toggle_zoom(Some(id));
+                if fullscreen {
+                    self.toggle_zoom(Some(id));
+                } else {
+                    self.open_popup(id);
+                }
             }
             Some(Cursor::Item(id)) => self.open_item(&id),
             None => {}
         }
+    }
+
+    /// The quick look on a worker: its pane in a smaller window over the board. The pty is resized to that window by the next layout.
+    fn open_popup(&mut self, id: u32) {
+        let Ok(p) = self.m.pane(id) else { return };
+        if !self.all().contains(&id) || id == self.master || popup_geom(self.body()).is_none() {
+            return;
+        }
+        let restore = p.st.lock().unwrap().screen.size();
+        self.focus_pane(id);
+        self.popup = Some(Popup { pane: id, restore });
+    }
+
+    /// Dismiss the quick look: the pty gets the size it had before (at once: the layout no longer knows this pane).
+    fn close_popup(&mut self) {
+        let Some(p) = self.popup.take() else { return };
+        self.pending.remove(&p.pane);
+        if let Ok(pane) = self.m.pane(p.pane) {
+            if pane.st.lock().unwrap().screen.size() != p.restore {
+                pane.resize(p.restore.0, p.restore.1);
+            }
+        }
+    }
+
+    /// The quick look's pane fullscreen (the pty takes the fullscreen size; there is nothing to put back).
+    fn popup_fullscreen(&mut self) {
+        let Some(p) = self.popup.take() else { return };
+        self.pending.remove(&p.pane);
+        self.board_focus = true;
+        self.toggle_zoom(Some(p.pane));
+    }
+
+    /// The body of the window: everything above the status bar.
+    fn body(&self) -> Rect {
+        Rect { x: self.layout.status.x, y: 0, width: self.layout.status.width, height: self.layout.status.y }
+    }
+
+    fn popup_geom(&self) -> Option<PopupGeom> {
+        self.popup.as_ref().and_then(|_| popup_geom(self.body()))
     }
 
     fn open_item(&mut self, id: &str) {
@@ -697,6 +788,15 @@ impl App {
         // narrow window: the tab the keyboard is on is the one shown
         self.lopts.board_view = self.board_focus;
         self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
+        // the quick look is a pane of the layout, first (the one under the pointer); it goes when what it needs goes (fullscreen, grid, the pane)
+        if let Some(pane) = self.popup.as_ref().map(|p| p.pane) {
+            match self.popup_geom() {
+                Some(g) if self.layout.dashboard && !self.lopts.zoom && ws.contains(&pane) => {
+                    self.layout.panes.insert(0, layout::PaneRect { id: pane, header: Rect { height: 0, ..g.frame }, content: g.content });
+                }
+                _ => self.close_popup(),
+            }
+        }
         if !self.layout.dashboard && !self.lopts.zoom {
             self.board_focus = false;
         } else if self.layout.dashboard && !self.lopts.zoom && !self.board_focus && self.focus != self.master {
@@ -713,6 +813,10 @@ impl App {
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
             "board": self.layout.board.map(rect),
             "board_focus": self.board_keys(),
+            "popup": match (&self.popup, self.popup_geom()) {
+                (Some(p), Some(g)) => serde_json::json!({"pane": p.pane, "rect": rect(g.frame), "inner": rect(g.content), "full": rect(g.full), "close": rect(g.close)}),
+                _ => serde_json::Value::Null,
+            },
             "cursor": match &self.cursor {
                 Some(Cursor::Worker(id)) => serde_json::json!({"kind": "worker", "id": id}),
                 Some(Cursor::Item(id)) => serde_json::json!({"kind": "item", "id": id}),
@@ -867,24 +971,14 @@ impl App {
             self.tab_bar(buf, row);
         }
         for pr in &self.layout.panes {
+            if self.popup.as_ref().is_some_and(|p| p.pane == pr.id) {
+                continue; // drawn over the board, below
+            }
             let focused = pr.id == self.focus && !self.board_keys();
             if !self.layout.tabbed {
                 self.header(buf, pr.header, pr.id, focused);
             }
-            match &self.mode {
-                Mode::Copy(c, id) if *id == pr.id => render::copy_view(buf, pr.content, c),
-                _ => {
-                    if let Ok(p) = self.m.pane(pr.id) {
-                        let mut st = p.st.lock().unwrap();
-                        let off = self.scroll.get(&pr.id).copied().unwrap_or(0);
-                        let sel = match &self.drag {
-                            Some(Drag::Select { pane, from, to }) if *pane == pr.id => Some((*from, *to)),
-                            _ => None,
-                        };
-                        render::pane_cells(buf, pr.content, &mut *st.screen, off, &self.caps, sel);
-                    }
-                }
-            }
+            self.pane_content(buf, pr.id, pr.content);
         }
         // the master divider and the rules between grid panes: one dim line, joined where they meet
         for (x, y, g) in layout::rule_glyphs(&self.layout) {
@@ -908,6 +1002,9 @@ impl App {
         if self.layout.more > 0 {
             let m = self.layout.more_row;
             render::put(buf, m.x, m.y, m.x + m.width, &format!(" +{} more: Tab", self.layout.more), Style::default().add_modifier(Modifier::DIM));
+        }
+        if let (Some(pu), Some(g)) = (&self.popup, self.popup_geom()) {
+            self.draw_popup(buf, pu, &g);
         }
         let body = Rect { height: self.layout.status.y.saturating_sub(area.y), ..area };
         match &self.mode {
@@ -975,6 +1072,45 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A pane's cells (or its copy mode) into `content`.
+    fn pane_content(&self, buf: &mut ratatui::buffer::Buffer, id: u32, content: Rect) {
+        match &self.mode {
+            Mode::Copy(c, cid) if *cid == id => render::copy_view(buf, content, c),
+            _ => {
+                if let Ok(p) = self.m.pane(id) {
+                    let mut st = p.st.lock().unwrap();
+                    let off = self.scroll.get(&id).copied().unwrap_or(0);
+                    let sel = match &self.drag {
+                        Some(Drag::Select { pane, from, to }) if *pane == id => Some((*from, *to)),
+                        _ => None,
+                    };
+                    render::pane_cells(buf, content, &mut *st.screen, off, &self.caps, sel);
+                }
+            }
+        }
+    }
+
+    /// The quick look over the board: the pop-up frame (name, state and age in its top edge, with the two buttons), the live pane inside it, and the
+    /// keys that are the window's own in its bottom edge.
+    fn draw_popup(&self, buf: &mut ratatui::buffer::Buffer, pu: &Popup, g: &PopupGeom) {
+        let i = self.info.get(&pu.pane).cloned().unwrap_or_default();
+        let title = format!("{}  {}", i.name, if i.dead { format!("ended (status {})", i.exit_status.unwrap_or(-1)) } else { format!("{} {}", i.ui, ago(i.since_ms)) });
+        render::popup_frame(buf, g.frame, &title);
+        let st = render::popup_style();
+        let right = g.frame.right();
+        if g.full.width > 0 {
+            render::put(buf, g.full.x - 1, g.frame.y, right - 1, " ", st);
+            render::put(buf, g.close.x - 1, g.frame.y, g.close.x, " ", st);
+            render::put(buf, g.full.x, g.frame.y, g.full.right(), button_label(false), st.add_modifier(Modifier::BOLD));
+            render::put(buf, g.close.x, g.frame.y, g.close.right() + 1, CLOSE_LABEL, st.add_modifier(Modifier::BOLD));
+            render::put(buf, g.close.right(), g.frame.y, right - 1, " ", st);
+        }
+        let p = prefix_name(self.prefix);
+        render::put(buf, g.frame.x + 2, g.frame.bottom() - 1, right - 1, &format!(" {p} x close · {p} z full screen "), st);
+        render::clear(buf, g.content);
+        self.pane_content(buf, pu.pane, g.content);
     }
 
     /// The glyph of every worker card is the state dot of the status bar and the headers (same colours, same spinner and blink), on the card's own
@@ -1482,7 +1618,7 @@ impl App {
         }
         let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match k.code {
-            KeyCode::Enter | KeyCode::Char(' ') if plain => self.open_cursor(),
+            KeyCode::Enter | KeyCode::Char(' ') if plain => self.open_cursor(false),
             KeyCode::Esc => self.to_master(),
             _ => {}
         }
@@ -1517,6 +1653,16 @@ impl App {
         let all = self.all();
         let idx = all.iter().position(|i| *i == self.focus).unwrap_or(0);
         let board = self.layout.dashboard && !self.lopts.zoom;
+        if self.popup.is_some() {
+            match k.code {
+                // the quick look's own keys (Esc and every other key belong to its session)
+                KeyCode::Char('x') => return self.close_popup(),
+                KeyCode::Char('z') => return self.popup_fullscreen(),
+                // moving to another pane or card leaves it
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('o') | KeyCode::Char('n') | KeyCode::Char('1'..='9') => self.close_popup(),
+                _ => {}
+            }
+        }
         match k.code {
             KeyCode::Tab | KeyCode::Char('o') | KeyCode::Char('n') if board => self.dash_cycle(false),
             KeyCode::BackTab if board => self.dash_cycle(true),
@@ -1528,7 +1674,7 @@ impl App {
                 }
             }
             // fullscreen: the card under the board's cursor (its worker), else the focused pane; again: back
-            KeyCode::Char('z') if board && self.board_focus => self.open_cursor(),
+            KeyCode::Char('z') if board && self.board_focus => self.open_cursor(true),
             KeyCode::Char('z') => self.toggle_zoom(None),
             KeyCode::Char('l') => self.toggle_arrange(),
             KeyCode::Char('c') => {
@@ -1650,6 +1796,28 @@ impl App {
                 _ => return,
             }
         }
+        // the quick look: its buttons, and a click outside it dismisses it (and goes no further)
+        if let (Some(g), MouseEventKind::Down(MouseButton::Left)) = (self.popup_geom(), m.kind) {
+            let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+            if at(g.full) {
+                self.popup_fullscreen();
+                self.drag = Some(Drag::Swallow);
+                return;
+            }
+            if at(g.close) || !at(g.frame) {
+                self.close_popup();
+                self.drag = Some(Drag::Swallow);
+                return;
+            }
+        }
+        // the frame's own cells (border, title, hint) belong to nobody: they lie over the master's pane and the board, which must not see them
+        if let Some(g) = self.popup_geom() {
+            let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+            let press_or_wheel = matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight);
+            if press_or_wheel && at(g.frame) && !at(g.content) {
+                return;
+            }
+        }
         // divider drag
         if let Some(Drag::Divider) = self.drag {
             match m.kind {
@@ -1687,7 +1855,7 @@ impl App {
             }
         }
         // the board: a card opens (worker: fullscreen, like [ full ]), the wheel scrolls the lane under it
-        if let Some(b) = self.layout.board.filter(|b| m.column >= b.x && m.column < b.x + b.width && m.row >= b.y && m.row < b.y + b.height) {
+        if let Some(b) = self.layout.board.filter(|b| self.popup.is_none() && m.column >= b.x && m.column < b.x + b.width && m.row >= b.y && m.row < b.y + b.height) {
             let (hit, lane) = match &self.arranged {
                 Some(a) => (a.hit(&self.model, m.column, m.row), a.lanes.iter().find(|v| m.column >= v.rect.x && m.column < v.rect.x + v.rect.width).map(|v| v.lane)),
                 None => (dashboard::Hit::None, None),
@@ -1697,9 +1865,9 @@ impl App {
                     self.board_focus = true;
                     if let dashboard::Hit::Card(c) = hit {
                         self.set_cursor(c);
-                        self.open_cursor();
-                        if self.lopts.zoom {
-                            self.drag = Some(Drag::Swallow);
+                        self.open_cursor(false);
+                        if self.lopts.zoom || self.popup.is_some() {
+                            self.drag = Some(Drag::Swallow); // the release belongs to nobody: the window changed under the pointer
                         }
                     }
                 }
@@ -1715,7 +1883,8 @@ impl App {
         }
         let hit = self.pane_at(m.column, m.row);
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-            if self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
+            let under_popup = self.popup_geom().is_some_and(|g| m.column >= g.frame.x && m.column < g.frame.right() && m.row >= g.frame.y && m.row < g.frame.bottom());
+            if !under_popup && self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
                 self.drag = Some(Drag::Divider);
                 return;
             }
@@ -1731,7 +1900,7 @@ impl App {
                 if id != self.focus {
                     self.focus_pane(id);
                 }
-                if self.layout.dashboard && !self.lopts.zoom {
+                if self.layout.dashboard && !self.lopts.zoom && self.popup.is_none() {
                     self.board_focus = false;
                 }
             }
@@ -1953,9 +2122,9 @@ impl App {
 const HELP: &[&str] = &[
     "prefix (default Ctrl-]) then:",
     "  Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)",
-    "  z           fullscreen the focused pane or the card's worker (again: back)",
+    "  z           fullscreen the focused pane / the card's worker / the quick look (again: back)",
     "  l           layout: grid of panes / dashboard board (or click the chip)",
-    "  dashboard:  arrows Home End move · Tab / Shift-Tab card · Enter or Space open · Esc master",
+    "  dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master",
     "  c           show / hide the worker column",
     "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
     "  t           transcript of the focused session (clean history)",
@@ -1968,7 +2137,7 @@ const HELP: &[&str] = &[
     "  d           detach (attach mode): panes keep running     ?  this help",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
-    "       click [ full ] in a pane header = fullscreen ([ back ] = restore)",
+    "       click [ full ] (header, quick look) = fullscreen ([ back ] = restore) · [ x ] closes it",
     "       click a session in the status bar = focus it; its q / R / ? / z items = those keys",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
     "other keys go to the focused pane unchanged.",
@@ -2149,6 +2318,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         pending: HashMap::new(),
         sized: Default::default(),
         drag: None,
+        popup: None,
         quit: false,
         quit_all: true,
         restart: false,
@@ -2281,6 +2451,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
             dirty = false;
         }
     }
+    app.close_popup(); // a quick look still open: its worker gets its own size back before the window lets go of it
     if app.restart && app.lost.is_none() {
         app.info_at = Instant::now() - Duration::from_secs(10);
         app.refresh_info();
@@ -2369,5 +2540,34 @@ mod fullscreen_button_tests {
         assert_eq!(button_label(true), "[ back ]");
         assert_eq!(button_label(false).len() as u16, BUTTON_W);
         assert_eq!(button_label(true).len() as u16, BUTTON_W);
+    }
+}
+
+#[cfg(test)]
+mod popup_geom_tests {
+    use super::*;
+
+    fn body(w: u16, h: u16) -> Rect {
+        Rect { x: 0, y: 0, width: w, height: h }
+    }
+
+    #[test]
+    fn the_box_is_centred_inside_the_body_at_every_size_and_its_buttons_sit_in_the_top_edge() {
+        for (w, h) in [(80, 23), (120, 39), (200, 49), (60, 19), (36, 10)] {
+            let g = popup_geom(body(w, h)).unwrap();
+            let b = body(w, h);
+            assert!(g.frame.x + g.frame.width <= b.width && g.frame.y + g.frame.height <= b.height, "{w}x{h}: {g:?}");
+            assert_eq!(g.content, Rect { x: g.frame.x + 1, y: g.frame.y + 1, width: g.frame.width - 2, height: g.frame.height - 2 }, "{w}x{h}");
+            assert!(g.frame.width <= POPUP_MAX.0 && g.frame.height <= POPUP_MAX.1, "{w}x{h}: {g:?}");
+            assert_eq!((g.full.y, g.close.y, g.full.width, g.close.width), (g.frame.y, g.frame.y, BUTTON_W, 5), "{w}x{h}");
+            assert!(g.full.right() < g.close.x && g.close.right() < g.frame.right() - 1 && g.full.x > g.frame.x + 8, "{w}x{h}: both buttons inside the top edge, apart, with room for a title: {g:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_too_small_for_a_frame_has_no_box_and_a_narrow_frame_keeps_its_title_instead_of_buttons() {
+        assert!(popup_geom(body(3, 20)).is_none() && popup_geom(body(80, 2)).is_none());
+        let g = popup_geom(body(20, 8)).unwrap();
+        assert!(g.frame.width < 30 && g.full.width == 0 && g.close.width == 0, "{g:?}");
     }
 }
