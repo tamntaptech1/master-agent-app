@@ -3417,6 +3417,14 @@ fn dot_samples(o: &Outer, name: &str, n: usize, gap_ms: u64) -> Vec<Dot> {
         .collect()
 }
 
+/// What the fake claude of a worker saw and what the window knows about it: for a failure message (CI runs slower than a desk machine).
+fn diag(c: &mut Ctl, name: &str) -> String {
+    let read = |ext: &str| std::fs::read(c.dir.join(format!("{name}.{ext}"))).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let (raw, log) = (read("raw"), read("log"));
+    let list = c.call(json!({"op": "list"}));
+    format!("input the worker got: {raw:?}\nits log: {log}\nthe window's panes: {list}")
+}
+
 /// A worker that is in the middle of a turn.
 fn busy_worker(o: &Outer, c: &mut Ctl, name: &str) {
     let p = c.worker(name, "idle", &[("FAKE_WORK_S", "120")]);
@@ -3444,7 +3452,7 @@ fn ui_status_dots_are_coloured_glyphs_on_the_bar_and_a_busy_one_spins_in_place()
     busy_worker(&o, &mut c, "cy");
     let (busy, idle) = (dot_samples(&o, "cy", 30, 50), dot_samples(&o, "ana", 30, 50));
     let frames: std::collections::BTreeSet<&str> = busy.iter().map(|d| d.glyph.as_str()).collect();
-    assert!(frames.len() >= 4 && frames.iter().all(|g| g.chars().all(|c| SPINNER.contains(&c))), "spinner frames over 1.5 s: {frames:?}");
+    assert!(frames.len() >= 4 && frames.iter().all(|g| g.chars().all(|c| SPINNER.contains(&c))), "spinner frames over 1.5 s: {frames:?}\n{}", diag(&mut c, "cy"));
     for d in &busy {
         assert_eq!((d.inverse, d.fg, d.bg), (true, DEFAULT, BUSY), "busy: amber glyph on the bar's background, no block: {d:?}");
     }
@@ -3480,7 +3488,7 @@ fn ui_reduced_motion_keeps_the_dots_still_and_no_color_keeps_them_uncoloured() {
     let mut c = o.ctl();
     busy_worker(&o, &mut c, "cy");
     let s = dot_samples(&o, "cy", 24, 50);
-    assert!(s.iter().all(|d| d.glyph == "●" && d.bg == BUSY && d.inverse && d.fg == DEFAULT), "busy: still and lit: {s:?}");
+    assert!(s.iter().all(|d| d.glyph == "●" && d.bg == BUSY && d.inverse && d.fg == DEFAULT), "busy: still and lit: {s:?}\n{}", diag(&mut c, "cy"));
     c.worker("dlg", "trust", &[]);
     o.wait_for("! dlg");
     let s = dot_samples(&o, "dlg(trust)", 24, 50);
@@ -3700,7 +3708,7 @@ fn ui_status_bar_tab_cells_do_not_move_while_a_dot_spins_and_a_click_on_the_dot_
     let cy = first[2].clone();
     assert_eq!(first[1].0, format!("focus:{ana}"), "master, ana, cy");
     let dot = cells_at(&o, cy.1 + 1, cy.2, 1);
-    assert!(dot == "●" || SPINNER.contains(&dot.chars().next().unwrap()), "the dot is in the tab's second cell: {dot:?}");
+    assert!(dot == "●" || SPINNER.contains(&dot.chars().next().unwrap()), "the dot is in the tab's second cell: {dot:?}\n{}", diag(&mut c, "cy"));
     cells_are(&o, cy.1 + 2, cy.2, cy.3 - 3, "cy"); // the name in the cells after the dot
     click(&mut o, cy.1 + 1, cy.2);
     wait_info(&mut c, "cy focused by a click on its spinning dot", |i| format!("focus:{}", i["focus"]) == cy.0);
