@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `master_status` keeps the report of the last restart as a `RESTORE` line (what came back, what did not) until the next restart, and has an `UPDATE` line while an update waits for the user's restart. The master's instructions say to tell the user about an update once and never to update or restart the window itself.
+- `master-agent --restore [manifest]` brings every session back from the manifest a failed exec left, however old it is. See docs/restart.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

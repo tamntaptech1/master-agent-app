@@ -100,6 +100,7 @@ never change; a target can be added. The first release that has the updater cann
 | the status reaches `master_status` and an attached client (attach reply, event, `Request::Update`, a bad action refused); a dev daemon says nothing | `daemon.rs::update_status_reaches_the_master_status_and_an_attached_client`, `::a_daemon_of_a_dev_build_says_nothing_about_updates` |
 | the master line says only what it may and never tells it to act | `ma-master` `tests/master.rs::the_update_line_says_only_what_the_master_may_know_and_never_tells_it_to_act` |
 | in a PTY on a copy of the binary: installs in the background, chip + banner, nothing typed into the master, click opens the overlay, `a` / `c` / `x`, `R` then `y` re-execs the replaced file in the same process | `ui.rs::ui_update_installs_in_the_background_and_restart_applies_it` |
+| the update, then `Ctrl-] R y`: the restart runs the file the updater put there, and master + five workers (idle, cut turn, trust dialog, dead) come back under their own `--resume`; `master_status` has the `RESTORE` line | `ui.rs::ui_update_then_restart_resumes_every_session_with_the_new_binary` |
 | chip and overlay look (snapshots), narrow bar, notice-only + `Enter` copies, first-run line once, dev build says so | `ui.rs::ui_update_chip_and_overlay_snapshots` (`update_chip_100x30`, `update_overlay_100x30`), `::ui_update_chip_in_a_narrow_bar_is_the_glyph_alone`, `::ui_update_notice_only_install_shows_the_command_and_enter_copies_it`, `::ui_update_first_run_line_is_given_once`, `::ui_update_dev_build_has_no_chip_and_no_u_overlay_noise` |
 
 ## Deviations from the plan
@@ -109,23 +110,3 @@ never change; a target can be added. The first release that has the updater cann
 - `Updater::spawn` takes a `Config` with an `on_change` callback instead of a `Handle::subscribe`; `ma-core` stays free of `ma-update` and stores the status as plain JSON (`Manager::set_update`).
 - `dismiss` keeps the master's `UPDATE` line for an installed version (a restart is still pending) and drops it for a dismissed notice.
 - The workflow lives in this repository's `.github/workflows/release.yml`; the public repository (the one that tags and releases) needs the same file.
-
-## Text for CHANGELOG.md (Unreleased) and instructions.md
-
-CHANGELOG.md and instructions.md were not edited by the lane that built this (they had uncommitted changes in the main checkout). Paste:
-
-```
-### Added
-- Auto-update from GitHub Releases: the window checks 20 s after it starts and then every 6 hours, downloads a newer release, verifies it (sha256 twice, archive
-  layout, Mach-O of the right CPU, code signature, `--version`) and replaces the binary by `rename`; running work is not touched. A chip in the status bar
-  (`↻ v0.2.0`) says "restart to apply"; `Ctrl-] R` applies it and every session comes back. `Ctrl-] u` opens the update overlay (check now, restart,
-  dismiss, auto-update on/off). `master-agent update [--check | --rollback | auto on|off]`. Off with `MASTER_AGENT_NO_UPDATE=1`, `--no-auto-update`
-  or `auto_update = false` in `ui.toml`. Builds that did not come from a release (cargo build / install) and Homebrew installs never replace themselves.
-- `master_status` has an `UPDATE` line while an update waits for the user's restart.
-### Changed
-- The window now makes one network request of its own: the update check (`api.github.com`, then `github.com` for the download). Nothing but a
-  `User-Agent: master-agent/<version>` is sent. See SECURITY.md.
-- `ui.toml` writes keep the lines they do not own.
-```
-
-instructions.md, in the Notes of the master: `master_status` may print `UPDATE ...`: tell the user in one line at a calm moment; never restart or update the window yourself (there is no tool for it).

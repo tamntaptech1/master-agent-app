@@ -86,6 +86,8 @@ Code: `crates/master-agent/src/restart.rs` (manifest, `with_resume`, preflight, 
 | a worker of another window is not taken along; pane order, not name order | `workers.rs::taken_along_ignores_workers_of_another_window`, `::the_snapshot_lists_workers_in_pane_order_with_their_session_ids` |
 | a 0.1.0 manifest, unknown fields, a newer `v`, garbage: read as far as readable, never a panic; the layout file 0600, once, expires; the report text | `restart::tests::a_0_1_0_manifest_still_loads`, `::unknown_future_fields_and_a_newer_version_are_read_as_far_as_they_go`, `::the_layout_file_is_0600_taken_once_and_expires`, `restore::tests::the_report_names_what_came_back_and_what_did_not` |
 | `--restore` without a manifest says so, exit 2 | `ui.rs::restore_flag_without_a_manifest_says_so_and_exits_2` |
+| a failed exec leaves the manifest; `--restore` (no path: the newest) brings master and workers back under their own `--resume`, however old the file is, and deletes it | `ui.rs::restore_flag_reads_the_manifest_a_failed_exec_left` |
+| `master_status` keeps the report as a `RESTORE` line until the next restart | `ui.rs::ui_restart_restores_every_session_with_the_same_names_and_order` |
 | exact workers taken along | `ma-master/tests/workers.rs::taken_along_lists_alive_dialog_dead_workers_not_stopped_or_gone` |
 | box text, any other key stays, no pane touched | `ui.rs::ui_prefix_R_shows_the_restart_box_and_any_other_key_stays` (snapshots `prefix_hint_100x30`, `restart_box_100x30`, `help`) |
 | same pid, master `--resume <sid>` with the hooks flags, banner, alternate screen | `ui.rs::ui_restart_re_execs_in_place_and_resumes_the_master_session` |
@@ -173,10 +175,10 @@ typed text in the file, mode 0644 -> the daemon test and the unit tests.
 - The layout of the window is its own file (`restart-ui-<pid>.json`) in both modes instead of a `ui` object in the manifest and in `shutdown`: the
   daemon does not own the screen, and one mechanism serves both.
 - The report on the banner leaves the list of names out (it must fit one line and stays until a key); the RESTARTED event has the names.
-- `master_status` has no `RESTORE` line yet (the report reaches the master as the RESTARTED event).
+- `master_status` keeps the report as a `RESTORE` line (in memory: it ends with the process, so it lasts until the next restart).
 - A worker waiting at a dialog is "resumed" as soon as its pane runs: it has no session id to report before the user answers.
-- The fake claudes got `FAKE_SESSIONS` / `FAKE_CFG_DIR` / `FAKE_BUSY_FOOTER` and a uuid on every transcript record; `--restore` is checked for
-  its refusal only (a failed exec cannot be staged without a second binary).
+- The fake claudes got `FAKE_SESSIONS` / `FAKE_CFG_DIR` / `FAKE_BUSY_FOOTER` and a uuid on every transcript record. A failed exec is staged by replacing the
+  file at the binary's path with a stub that passes `--version` and then exits.
 
 - The code lives in `restart.rs` (a new module) instead of `main.rs`, to keep `main.rs` hunks small; the manifest has no `argv` field (the
   new process has the same argv: it re-applies `with_resume` to it).
