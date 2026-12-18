@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- The first message of a new master session names the full tool (`mcp__master__master_start`, and `tools.mcp__master__master_start` from a REPL script) and says once that every master tool is `mcp__master__<name>`, so a claude that reaches its tools from a script no longer fails on `tools.master_start`; the instructions say the same.
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed

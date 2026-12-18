@@ -53,6 +53,12 @@ fn every_tool_the_instructions_name_exists_in_defs() {
     }
 }
 
+/// Pass: the instructions tell the master the full tool name and its REPL form (the bare `tools.master_start` is not a function there).
+#[test]
+fn the_instructions_name_the_full_tool_and_the_repl_form() {
+    assert!(INSTRUCTIONS.contains("mcp__master__<name>") && INSTRUCTIONS.contains("tools.mcp__master__<name>"), "{INSTRUCTIONS}");
+}
+
 #[test]
 fn every_tool_of_defs_is_mentioned_in_the_instructions() {
     let ticks: BTreeSet<&str> = backticked(INSTRUCTIONS).into_iter().collect();

@@ -478,6 +478,18 @@ fn a_workers_stop_after_it_asked_the_master_or_reported_the_same_text_repeats_th
     assert_eq!(stops(), base + 2);
 }
 
+/// Pass: the SESSION message (the hook's first message, and the same words typed as a fallback) names the full tool, and says once how every master
+/// tool is reached from a REPL script, where the bare `tools.master_start` is not a function.
+#[test]
+fn the_session_message_names_the_full_tool_and_the_repl_form_once() {
+    let text = envelope(&[ev(0, "SESSION", &["startup"]), ev(1, "RESTARTED", &["a"]), ev(2, "NEEDS_USER", &["api", "dialog"])]);
+    let hint = text.lines().find(|l| l.starts_with("do SESSION:")).expect("a SESSION hint");
+    assert!(hint.contains("Call master_start now (the tool is mcp__master__master_start; from a REPL script call it as tools.mcp__master__master_start)"), "{hint}");
+    assert!(hint.contains("mcp__master__<name>") && hint.contains("tools.mcp__master__<name>"), "all master tools, once: {hint}");
+    assert!(hint.contains("no arguments lists the focuses"), "{hint}");
+    assert_eq!(text.matches("mcp__master__<name>").count(), 2, "the general hint is said once (in its two forms), not in every line: {text}");
+}
+
 #[test]
 fn a_session_message_is_typed_even_when_only_notices_are_held_and_carries_them() {
     let e = E::new();
