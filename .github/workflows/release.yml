@@ -15,7 +15,7 @@ env:
 #   master-agent-<tag>-<target>.tar.gz.sha256   (shasum -a 256 output)
 # Add targets, never rename. A binary built without MA_RELEASE_TARGET never updates itself.
 # The suite runs first and gates everything: a red suite means no archive is built and no release is published (the tag stays; see docs/update/README.md).
-# Not covered here: the real-claude ship check (scripts/ship-check.sh) needs a logged-in claude and a person; run it by hand before tagging.
+# Not covered here: the real-claude ship check (scripts/ship-check.sh) needs a logged-in claude and a person. It is optional: scripts/ship-needed.sh says whether to run it before tagging (docs/release).
 jobs:
   test:
     runs-on: macos-latest
