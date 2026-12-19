@@ -3,6 +3,10 @@
 # (no tmux, no python3, no skill folder, no iTerm), runs the 6.5 e2e: a real interactive claude master (haiku) + fake workers, and the
 # hostile-rc test: a master chosen from the home screen under a zsh rc that puts the real claude's folder first still gets the MCP tools.
 #
+# OPTIONAL: scripts/ship-needed.sh says whether it is RECOMMENDED for a release (docs/release). It needs a quiet machine: when it fails under load
+# (many claude sessions, a busy CPU), rerun it quiet before suspecting the code. From a master-agent window put the real claude first on PATH
+# (the window's shim is the first claude there and does not run outside it).
+#
 #   scripts/ship-check.sh            build (release + the test binary), then run
 #   scripts/ship-check.sh --no-build reuse what is built
 #

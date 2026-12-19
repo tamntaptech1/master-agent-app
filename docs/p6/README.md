@@ -39,6 +39,8 @@ Each lane fills its own rows: claim, test name (`file::test`), result (`pass` / 
 
 `scripts/ship-check.sh` (needs `CLAUDE_CONFIG_DIR`, builds with `CARGO_TARGET_DIR`): makes a throwaway HOME and a PATH that holds symlinks to only the release `master-agent`, `claude`, `sh env git ls cat security` (it checks that tmux, python3, python, node are not found and that the HOME has no `.claude`), then runs the 6.5 test from that environment with `env -i`.
 
+The check is optional for a release: `scripts/ship-needed.sh` says whether it is recommended (a path it covers changed, or claude is not the version it last passed with); see [docs/release](../release/README.md). If it fails under load, rerun it on a quiet machine before suspecting the code.
+
 Accepted decision: the Keychains-symlink variant below is the ship check (a fresh `/login` is not required).
 
 Gaps, stated plainly:

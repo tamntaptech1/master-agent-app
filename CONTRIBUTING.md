@@ -27,6 +27,10 @@ Some tests compare against the original Python implementation and skip themselve
 - Commit source only: no recordings, screenshots, logs or generated reports; do not commit QA or build output.
 - Commit messages: a short line saying what changed and why.
 
+## Releasing (maintainers)
+
+`scripts/release.sh X.Y.Z` from a clean `development`, then the commands it prints; the real-claude `scripts/ship-check.sh` is optional (`scripts/ship-needed.sh` says when). See [docs/release](docs/release/README.md).
+
 ## Layout
 
 | Crate | Role |

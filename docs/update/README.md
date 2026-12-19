@@ -65,6 +65,8 @@ available; 1: failed; 2: nothing done because of the build or a setting (dev bui
 
 ## Releasing (the contract)
 
+The version commit, the release build and the test run are `scripts/release.sh X.Y.Z`; it prints the push and tag commands. See [docs/release](../release/README.md).
+
 `.github/workflows/release.yml`: a matrix of `aarch64-apple-darwin` and `x86_64-apple-darwin` (cross-built on the arm runner), each with
 `MA_RELEASE_TARGET` set (that is what makes a binary updatable), ad-hoc signed and verified, packaged as above, then one `publish` job creates the
 release (`--prerelease` when the tag has a suffix, so `latest` never points at `v0.2.0-rc1`). The tag must equal the crate version (checked first). The workflow's `test` job (the whole suite, `cargo test --workspace --locked`) runs before the build matrix and gates it: Actions does not test pull requests or `main`, so the tag is the first time the suite runs on a runner. If it fails, nothing is built or published, but the tag already exists: delete it (`git push origin :refs/tags/vX.Y.Z`, `git tag -d vX.Y.Z`), fix, tag again. Asset names
