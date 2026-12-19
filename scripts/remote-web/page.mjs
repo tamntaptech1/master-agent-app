@@ -5,8 +5,7 @@
 // usage: node page.mjs <evidence-dir> [markdown|scroll|images ...]
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
-import { startMA, spawnPane, chromium, until, sleep } from './harness.mjs';
+import { startMA, spawnPane, chromium, until, sleep, png } from './harness.mjs';
 const OUT = path.resolve(process.argv[2] || '.local/qa-evidence/remote-web-phone/page');
 const PARTS = process.argv.slice(3).length ? process.argv.slice(3) : ['markdown', 'scroll', 'images'];
 fs.mkdirSync(OUT, { recursive: true });
@@ -34,15 +33,6 @@ export const MD = [
 ].join('\n');
 const userRec = (text) => JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: text } });
 const asstRec = (text) => JSON.stringify({ type: 'assistant', uuid: crypto.randomUUID(), message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
-export function png(w, h, rgb = [200, 60, 60]) { // a real PNG the browser can decode
-  const raw = Buffer.alloc((w * 3 + 1) * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const o = y * (w * 3 + 1) + 1 + x * 3; raw[o] = rgb[0] ^ (x & 31); raw[o + 1] = rgb[1] ^ (y & 31); raw[o + 2] = rgb[2]; }
-  const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
-  const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
-  const chunk = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([l, td, c]); };
-  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
-}
-
 async function window_(name, env = {}) {
   const ma = await startMA(name);
   const tpath = path.join(ma.dir, 'chat.jsonl'); fs.writeFileSync(tpath, '');
