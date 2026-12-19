@@ -4784,7 +4784,9 @@ fn ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it() {
     o.send(PREFIX);
     o.send(b"R");
     let t = o.wait_for("restart?");
-    assert!(t.contains("Unsent text in: ana. It is NOT kept: send or clear it first."), "{t}");
+    // ana is named and told it is not kept; the master may be listed too (an event the window typed into its input line is a draft for that instant)
+    let warned = t.split("Unsent text in: ").nth(1).and_then(|r| r.split_once(". It is NOT kept: send or clear it first.")).map(|(names, _)| names);
+    assert!(warned.is_some_and(|names| names.split(", ").any(|n| n == "ana")), "{t}");
     o.send(b"e");
     o.wait_for("restored 2/2");
     // ana is named (a master mid-redraw at that instant may be listed too: the draft the test types is ana's)
