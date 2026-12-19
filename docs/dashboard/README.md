@@ -37,8 +37,8 @@ The info box is the open item's box (a reverse-video pop-up, centred, wrapped to
 | Window | Result |
 | --- | --- |
 | 120 columns or more | master left (40 cells at 120, growing with the window), board right, never under 79 cells; the divider drag is clamped to 79 |
-| 79 to 119 | the board takes the window; tab bar `master | board`; `prefix Tab` or `prefix 1` switch |
-| under 79 | the columns stack as bands |
+| 100 to 119 | one view at a time behind a tab bar `master | board`; `prefix Tab` or `prefix 1` switch |
+| under 100 | the board takes the whole window and the master pane is hidden (`MASTER_HIDDEN_BELOW` in `layout.rs`). The first row says `▦ board  master hidden: prefix 1`; the status bar keeps the master's tab with its state dot (`!master(trust)` when it needs you). `prefix 1` (or a click on the master in the status bar) shows the master full width behind the tab bar, `prefix Tab` brings the board back. The window puts the keyboard on the board when it gets under 100 columns (a resize, the start, a switch to the dashboard), and leaves it where the user put it until it leaves and comes back. Under 79 columns the lanes stack as bands |
 
 Cards shrink 4-row bordered, 2-row, 1-row; a lane that still overflows scrolls with exact `▲ N` / `▼ N` counts. No paging.
 
@@ -92,10 +92,14 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | ui_dashboard_overflow_scrolls_inside_the_lane | 60 workers at 80x24 and 120x40, every name reachable |
 | ui_dashboard_done_shows_the_last_10 | Done cap, newest first, crashed workers stay in Needs you |
 | ui_dashboard_zero_sigwinch | switching grid / dashboard resizes no worker pty |
-| ui_dashboard_narrow_tab_and_master | tab bar and chip under 120 columns |
+| ui_dashboard_narrow_tab_and_master | tab bar and chip from 100 to 119 columns |
+| ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back | 80x24: board full width, hint on row 1, `prefix 1` master full width, `prefix Tab` and a click on the status bar |
+| ui_dashboard_small_window_status_bar_chip_shows_the_masters_state | the hidden master's trust dialog is `!master(trust)` on the status bar |
+| ui_dashboard_resize_across_100_columns_switches_live_and_keeps_the_focus_sensible | 120, 99, 100, 90, 95, 110: focus goes to the board when the master gets hidden, stays where the user put it |
+| ma-ui layout::dashboard_hides_the_master_below_100_columns | the constant, 99 vs 100, home / zoom / column / grid unchanged |
 | ui_dashboard_items_live | items added, done, hand-edited, unreadable, linked, unlinked |
 | ui_dashboard_draws_and_takes_keys_in_every_terminal | silent, legacy and kitty terminals |
-| ui_dashboard_snapshots_80x24_120x40_200x50 | the same scene at three sizes |
+| ui_dashboard_snapshots_80x24_120x40_200x50 | the same scene at 80x24 and 99x30 (master hidden), 100x30 (tabs), 120x40 and 200x50 (split) |
 | ma-master workers::stopping_without_a_summary_is_refused_and_touches_nothing_while_keep_needs_none, ::stopping_with_a_summary_keeps_an_ended_record_the_done_column_reads, ::a_pane_that_had_already_ended_is_recorded_with_its_exit_status, ::the_record_list_is_newest_first_one_per_name_and_at_most_ten, ::a_job_that_is_stopped_after_its_report_leaves_the_report_as_its_summary | the refusal, the record, its cleaning, the cap, the job |
 | ma-master items_watch::a_worker_stopped_with_a_summary_reaches_the_board_at_once_and_a_window_that_starts_later_reads_it_from_the_files | the board gets it at once; the file is what a later window reads |
 | ma-ui board::records_and_ended_panes_share_one_cap_of_ten_ordered_by_the_end_time, ::a_record_stands_for_the_ended_pane_of_its_name_and_gives_way_to_a_pane_that_lives_or_crashed, dashboard::an_ended_worker_is_a_done_card_with_the_first_line_of_its_summary_and_the_cursor_walks_through_it, infobox::* | the merge, the card, the box text and buttons |

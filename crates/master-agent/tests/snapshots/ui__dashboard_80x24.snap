@@ -2,7 +2,7 @@
 source: crates/master-agent/tests/ui.rs
 expression: snap_dash(&o)
 ---
- ○ master  ▦ board
+ ▦ board  master hidden: prefix 1
 ╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
 │● Open items 3│ │● Working   1│ │● Needs you 2│ │● Idle      1│ │● Done      1│
 │┏━━━━━━━━━━━━┓│ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│
