@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-19
+
 ### Added
 - Standalone: `Ctrl-] R`, then `y` no longer ends the panes. The window hands its pty master fds, child processes and pane state (screens, scrollback, unsent text, running turns) to a freshly started daemon and becomes its client (attach mode), so claude processes and their tool subprocesses keep their pids and keep working; every later restart is the window-only restart. If the handoff cannot be done (timeout, refusal, a daemon already running there) nothing is lost silently: it falls back to restarting everything and the banner says why (`panes not kept: ...`). `e` in the box is the old restart everything; `w` still waits for idle first. After `y` closing the terminal leaves the panes running (`master-agent attach` returns); a pane that ends after the handoff has its exit status read from the process table (unknown after a kill of the old window, shown as Needs you, not Done). Hooks and MCP calls that arrive during the ~100 ms gap wait or are sent again. Limits: the tool layer's in-memory state (events already told, the user-quote ledger) restarts empty; one handed-over daemon per `MASTER_AGENT_DIR`. See docs/restart.
 - Attach mode: `Ctrl-] R`, then `y` restarts only the window. The new binary runs in the same terminal and attaches to the daemon that is still running: its panes, their claude processes and tool subprocesses, running turns, screens, scrollback and unsent text are untouched (nothing is cut, nothing is "continued"), and the window comes back with the same focus, fullscreen, column and divider. `e` in the same box restarts everything (the daemon too, every session resumes with `--resume`: the old restart) for when the daemon's own code has to change; the ctl action `layout restart` still means everything and the new `layout restart_window` is the window-only one. Standalone (plain `master-agent`): see the next entry. See docs/restart.
@@ -106,6 +108,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.5.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.2
 [0.5.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.1
 [0.5.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.0
 [0.4.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.4.0
