@@ -81,6 +81,7 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | ui_done_a_summary_opens_the_box_and_a_live_worker_or_a_pane_without_one_opens_the_quick_look | one board: a live card and an ended pane without a record open the quick look, a stopped worker's card opens the box |
 | ui_dashboard_click_opens_fullscreen_and_back | click (quick look), `[ full ]`, `[ back ]`, `prefix z` |
 | ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane | a click on a card of each lane opens the quick look; the pty is the box's size; dismissing puts it back |
+| ma-ui popup_geom_tests::the_box_is_70_percent_of_the_body_with_a_floor_*, ui_popup_is_70_percent_of_the_body_and_the_pty_has_its_content_while_it_is_open | the box is 70% of the body (rounded), at least 80x24, at most the body, no other cap, centred; at 200x50 and 120x40 the pty is the box's content while it is open and gets its old size back on close |
 | ui_popup_click_full_screen_zooms_the_pane_as_the_click_did_before | `[ full ]` in the box: the fullscreen, for a live and an ended pane |
 | ui_popup_click_dismiss_button_closes_it_and_restores_the_size | `[ x ]`; one SIGWINCH on open, one on close, nobody else touched |
 | ui_popup_click_outside_closes_it_and_a_click_inside_does_not | outside (master pane, row above, status bar) dismisses and goes no further |

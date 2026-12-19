@@ -4037,6 +4037,35 @@ fn ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane() {
 }
 
 #[test]
+fn ui_popup_is_70_percent_of_the_body_and_the_pty_has_its_content_while_it_is_open() {
+    // Pass: on a big window the popup is 70% of the body (the status bar is not in it), centred, not capped at 102 x 38; the pty of the pane is the
+    // box's content (the frame minus its border) while it is open and has the size it had before once it is closed. 200x50 (body 200x49): 140x34;
+    // 120x40 (body 120x39): 84x27 (27.3, rounded).
+    let mut o = restorable("popup70", 120, 40, &[]);
+    let mut c = o.ctl();
+    dash_scene(&o, &mut c);
+    for (cols, rows, (w, h)) in [(200u64, 50u64, (140u64, 34u64)), (120, 40, (84, 27))] {
+        o.resize(cols as u16, rows as u16);
+        wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
+        o.settle();
+        sizes_match(&mut c);
+        let pane = card_pane(&info(&mut c), "ana");
+        let was = pane_size(&mut c, pane);
+        let i = open_popup(&mut o, &mut c, "ana");
+        let r = i["popup"]["rect"].clone();
+        let g = |k: &str| r[k].as_u64().unwrap();
+        assert_eq!((g("w"), g("h")), (w, h), "{cols}x{rows}: 70% of the body: {r}");
+        assert_eq!((g("x"), g("y")), ((cols - w) / 2, (rows - 1 - h) / 2), "{cols}x{rows}: centred in the body: {r}");
+        assert_eq!(rows_cols(&i["popup"]["inner"]), (h - 2, w - 2), "{cols}x{rows}: the content is the frame minus its border: {i}");
+        assert_eq!(pane_size(&mut c, pane), (h - 2, w - 2), "{cols}x{rows}: the pty has the content's size while the popup is open");
+        o.send(PREFIX);
+        o.send(b"x");
+        wait_info(&mut c, "closed", |i| i["popup"].is_null());
+        wait_pty(&mut c, pane, was);
+    }
+}
+
+#[test]
 fn ui_popup_click_full_screen_zooms_the_pane_as_the_click_did_before() {
     // Pass: [ full ] in the popup is the fullscreen the card click used to give (focus, cursor, [ back ], the board on return), for a live pane and for
     // one that has ended (Done lane); the pty is the fullscreen size (not the popup's).
@@ -4165,7 +4194,10 @@ fn ui_popup_click_on_a_link_opens_it_like_in_a_pane_and_the_frame_stays_inert() 
     let (x, y) = at_text(&o, "the docs");
     click(&mut o, x as u64 + 4, y as u64);
     assert_eq!(wait_opened(&bin, 1), ["https://example.com/docs"]);
-    let (x, y) = at_text(&o, "wrapped/url");
+    // (the card behind the box can show the same last line above the box: look inside the box's content only)
+    let (ix, iy) = (inner["x"].as_u64().unwrap() as usize, inner["y"].as_u64().unwrap() as usize);
+    let (x, y) = o.text().lines().enumerate().skip(iy).find_map(|(y, l)| l.chars().skip(ix).collect::<String>().find("wrapped/url").map(|b| (ix + b, y))).expect("the second row of the wrapped link is in the box");
+    let (x, y) = (x as u16, y as u16);
     click(&mut o, x as u64 + 2, y as u64);
     assert_eq!(wait_opened(&bin, 2)[1], "https://example.com/long/hard/wrapped/url");
     assert_eq!(info(&mut c)["popup"]["pane"], json!(pane), "the popup is still open");

@@ -4,51 +4,56 @@ expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) -
 ---
  ○ master  ▦ board
 ╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
-│● Open items       3│ │● Working         1│ │● Needs you       2│ │● Idle            1│ │● Done            1│
-│╭─────────╭─ ana  idle Ns ────────────────────────────────────────────────────── [ full ] [ x ] ─╮─────────╮│
-││? i3 you │ ▐▛███▛█   Claude Code v2.1.348 (fake)                                                │       Ns││
-││reply to │▝▜██████▀  Sonnet 5.5 with high effort                                                │tatus 0) ││
-│╰─────────│ ▝▝   ▝▝   <dir>                                                                      │─────────╯│
-│╭─────────│                                                                                      │          │
-││? i1 you │                                                                                      │          │
-││ship 0.3 │                                                                                      │          │
-│╰─────────│                                                                                      │          │
-│╭─────────│                                                                                      │          │
-││~ i2 wait│                                                                                      │          │
-││CI fix on│                                                                                      │          │
-│╰─────────│                                                                                      │          │
-│          │                                                                                      │          │
-│          │                                                                                      │          │
-│          │                                                                                      │          │
-│          │───────────────────────────────────────────────────────────────────────────────────── │          │
-│          │❯ Try "edit <filepath> to…"                                                           │          │
-│          │───────────────────────────────────────────────────────────────────────────────────── │          │
-│          │  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                               │          │
-│          │  v2.1.348  ◇ Concise                                                                 │          │
-│          │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                        │          │
-│          │                                                                                      │          │
-│          ╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────────────╯          │
+│● Open items  ╭─ ana  idle Ns ────────────────────────────────────────────── [ full ] [ x ] ─╮e            1│
+│╭─────────────│ ▐▛███▛█   Claude Code v2.1.348 (fake)                                        │─────────────╮│
+││? i3 you     │▝▜██████▀  Sonnet 5.5 with high effort                                        │n          Ns││
+││reply to Nort│ ▝▝   ▝▝   <dir>                                                              │d (status 0) ││
+│╰─────────────│                                                                              │─────────────╯│
+│╭─────────────│                                                                              │              │
+││? i1 you     │                                                                              │              │
+││ship 0.3 note│                                                                              │              │
+│╰─────────────│                                                                              │              │
+│╭─────────────│                                                                              │              │
+││~ i2 wait    │                                                                              │              │
+││CI fix on mai│                                                                              │              │
+│╰─────────────│                                                                              │              │
+│              │                                                                              │              │
+│              │                                                                              │              │
+│              │                                                                              │              │
+│              │───────────────────────────────────────────────────────────────────────────── │              │
+│              │❯ Try "edit <filepath> to…"                                                   │              │
+│              │───────────────────────────────────────────────────────────────────────────── │              │
+│              │  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                       │              │
+│              │  v2.1.348  ◇ Concise                                                         │              │
+│              │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                │              │
+│              │                                                                              │              │
+│              ╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────╯              │
 │                    │ │                   │ │                   │ │                   │ │                   │
 │                    │ │                   │ │                   │ │                   │ │                   │
 ╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
  ○master  ●api  !dlg(trust)  ✓fin(done)  ✗bad(dead) [○ana]  prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
 --- styles inside the box (row col-col style text) ---
- 3  14-16  bold inverse             "ana"
- 3  19-22  bold inverse             "idle"
- 3  24-25  bold inverse             "Ns"
- 3  82-82  bold inverse             "["
- 3  84-87  bold inverse             "full"
- 3  89-89  bold inverse             "]"
- 3  91-91  bold inverse             "["
- 3  93-93  bold inverse             "x"
- 3  95-95  bold inverse             "]"
+ 2   1-1   fg=6                     "●"
+ 2   3-12  bold                     "Open items"
+ 2  18-20  bold inverse             "ana"
+ 2  23-26  bold inverse             "idle"
+ 2  28-29  bold inverse             "Ns"
+ 2  78-78  bold inverse             "["
+ 2  80-83  bold inverse             "full"
+ 2  85-85  bold inverse             "]"
+ 2  87-87  bold inverse             "["
+ 2  89-89  bold inverse             "x"
+ 2  91-91  bold inverse             "]"
+ 2  95-95  dim                      "e"
+ 2 108-109 dim                      "1│"
  4   2-2   fg=6                     "?"
+ 4  95-95  dim                      "n"
  4 106-109 dim                      "Ns││"
- 5   2-9   dim                      "reply to"
- 5  99-109 dim                      "tatus 0) ││"
+ 5   2-14  dim                      "reply to Nort"
+ 5  95-109 dim                      "d (status 0) ││"
  8   2-2   fg=6                     "?"
- 9   2-9   dim                      "ship 0.3"
+ 9   2-14  dim                      "ship 0.3 note"
 12   2-2   fg=6                     "~"
-13   2-10  dim                      "CI fix on"
-19  14-38  dim                      "Try \"edit <filepath> to…\""
-25  11-98  inverse                  "╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────────────╯"
+13   2-14  dim                      "CI fix on mai"
+19  18-42  dim                      "Try \"edit <filepath> to…\""
+25  15-94  inverse                  "╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────╯"
