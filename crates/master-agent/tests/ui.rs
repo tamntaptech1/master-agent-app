@@ -195,9 +195,11 @@ impl Outer {
     }
 
     fn ctl(&self) -> Ctl {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !self.dir.join("state.json").exists() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
+        // the discovery file is written once the socket is bound: a poll with a deadline a loaded machine cannot reach
+        let end = Instant::now() + Duration::from_secs(60);
+        while !self.dir.join("state.json").exists() {
+            assert!(Instant::now() < end, "no state.json after 60 s; stderr:\n{}\nouter screen:\n{}", std::fs::read_to_string(self.dir.join("stderr.txt")).unwrap_or_default(), self.text());
+            std::thread::sleep(Duration::from_millis(20));
         }
         let st: Value = serde_json::from_str(&std::fs::read_to_string(self.dir.join("state.json")).unwrap()).unwrap();
         let s = UnixStream::connect(st["sock"].as_str().unwrap()).unwrap();
@@ -3605,7 +3607,8 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     o.wait("workers up", |t| t.contains("ana") && t.contains("bob"));
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
     let i = wait_info(&mut c, "the board, master hidden", |i| i["master_hidden"] == json!(true));
-    let t = o.wait("the board with its hint", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    o.wait("the board with its hint", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    let t = o.settle(); // (not a frame half way: the master's rows are still on a screen the board has not repainted)
     assert!(!t.contains("Claude Code"), "the master pane is not drawn: {t}");
     assert_eq!((i["board"]["x"].clone(), i["board"]["w"].clone(), i["board_focus"].clone(), i["tabbed"].clone()), (json!(0), json!(80), json!(true), json!(false)), "{i}");
     assert!(t.lines().next().unwrap().contains("master hidden: prefix 1"), "the hint is the first row, not a banner over the board: {t}");
@@ -3613,7 +3616,8 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     // prefix 1: the master, full width (like a zoom of it); the board is hidden then, the hint is gone
     o.send(PREFIX);
     o.send(b"1");
-    let t = o.wait("the master", |t| t.contains("Claude Code") && !t.contains("Working"));
+    o.wait("the master", |t| t.contains("Claude Code") && !t.contains("Working"));
+    let t = o.settle();
     let i = wait_info(&mut c, "the master in front", |i| i["master_hidden"] == json!(false) && i["board_focus"] == json!(false));
     assert_eq!((i["panes"][0]["content"]["w"].clone(), i["focus"].clone()), (json!(80), i["panes"][0]["pane"].clone()), "{i}");
     assert!(!t.contains("master hidden"), "{t}");
@@ -3638,7 +3642,9 @@ fn ui_dashboard_small_window_status_bar_chip_shows_the_masters_state() {
     let mut c = o.ctl();
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
     wait_info(&mut c, "the board, master hidden", |i| i["master_hidden"] == json!(true));
-    let t = o.wait("the board", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    o.wait("the board", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    // (the hint on the first row and the lanes arrive before the rest of the frame: a half-drawn screen still has the dialog's rows in it)
+    let t = o.settle();
     let bar = t.lines().last().unwrap();
     assert!(bar.contains("!master(trust)"), "the bar shows the master needs the user: {t}");
     assert!(!t.to_lowercase().contains("trust the files") && !t.contains("Claude Code"), "the dialog is behind the hidden pane: {t}");

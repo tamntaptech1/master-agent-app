@@ -385,9 +385,19 @@ fn serve_headless_binary() {
         .args(["serve", "--headless", "--sock", sock.to_str().unwrap(), "--state-file", state.to_str().unwrap()])
         .spawn()
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    while !state.exists() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(50));
+    // the state file is written (atomically) once the socket is bound: wait for that, with a deadline that a loaded machine cannot reach, and
+    // say so if the server died instead of leaving a bare unwrap
+    let end = Instant::now() + Duration::from_secs(60);
+    while !state.exists() {
+        if let Some(code) = child.try_wait().unwrap() {
+            panic!("master-agent serve exited ({code}) before it wrote its state file");
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no state file {} after 60 s", state.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
     let st: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     use std::os::unix::fs::PermissionsExt;
