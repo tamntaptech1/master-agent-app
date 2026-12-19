@@ -6,7 +6,8 @@ Bracketed paste on; a "❯<NBSP>" input box (dim placeholder when empty, cursor 
 
 Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbytes": N}
      FAKE_RAW        every byte read from stdin, appended (proves nothing was typed into a dialog)
-     FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (asks before answering)
+     FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (every message works FAKE_WORK_S, then opens the numbered "Do you want to proceed?" dialog;
+                     arrows move, a digit or Enter answers, Esc is "No"; the answer is one line {"dialog": "permission", "choice": N} in FAKE_LOG)
      FAKE_WORK_S     seconds a turn takes (default 1)
      FAKE_ANIMATE=1  repaint twice a second while a turn runs (a silent busy pane is healed to idle after 2 s)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
@@ -119,6 +120,7 @@ def log_raw(data):
             f.write(data)
 
 
+PERM_OPTS = ["Yes", "Yes, and always allow access to " + os.getcwd() + " from this project", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"]
 state = {"mode": "trust" if MODE == "trust" else "idle", "choice": 0, "busy_until": 0.0, "last": [], "note": "", "dirty": True}
 draft = b""
 
@@ -158,6 +160,19 @@ def draw():
     for line in state["last"]:
         put(r, line)
         r += 1
+    if state["mode"] == "permission":
+        top = rows - 11
+        put(top, "─" * cols)
+        put(top + 1, " Bash command")
+        put(top + 2, " " + state.get("perm_text", "")[:60])
+        put(top + 4, " Do you want to proceed?")
+        for i, o in enumerate(PERM_OPTS):
+            put(top + 5 + i, " " + ("❯ " if state["choice"] == i else "  ") + "%d. %s" % (i + 1, o))
+        put(top + 10, " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel")
+        out.append("\x1b[?2026l")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        return
     text = draft.decode("utf-8", "replace")
     if len(draft) > 2000:
         shown = ["[Pasted text +%d lines]" % (text.count("\r") + text.count("\n") + 1)]
@@ -211,13 +226,31 @@ def submit():
     state["busy_until"] = time.time() + WORK
     state["pending_answer"] = len(text.split("\n"))
     state["note"] = ""
+    if MODE == "permission":  # the turn works for a moment, then the tool call needs the user's yes (the dialog opens when the work time is up)
+        state["perm_pending"] = text.split("\n")[0]
+
+
+def answer_permission():
+    c = state["choice"]
+    if os.environ.get("FAKE_LOG"):
+        with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"dialog": "permission", "choice": c + 1}) + "\n")
+    state["mode"] = "idle"
+    if c < len(PERM_OPTS) - 1:
+        state["busy_until"] = time.time() + WORK
+    else:
+        state["last"].append("⎿  Interrupted · What should Claude do instead?")
 
 
 def finish_turn():
     state["busy_until"] = 0.0
     state["last"].append("⏺ answered %d lines" % state.pop("pending_answer", 1))
-    if TRANSCRIPT and os.environ.get("FAKE_SESSIONS"):
+    if TRANSCRIPT and (os.environ.get("FAKE_SESSIONS") or os.environ.get("FAKE_TOOLS")):
         with open(TRANSCRIPT, "a") as f:
+            if os.environ.get("FAKE_TOOLS"):  # a turn as claude writes it: some words and a tool call, the tool's result, then the answer
+                tid = "toolu_" + uuid.uuid4().hex[:12]
+                f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "Let me look at the folder."}, {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": "ls -la src", "description": "list the sources"}}]}}) + "\n")
+                f.write(json.dumps({"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "total 8\nmain.rs\nlib.rs\nAPI_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"}]}}) + "\n")
             f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}) + "\n")
     hook("Stop")
 
@@ -242,6 +275,8 @@ def on_bytes(data, final=False):
         elif pending.startswith(b"\x1b[B") or pending.startswith(b"\x1b[A"):
             if state["mode"] == "trust":
                 state["choice"] = 1 if pending[2:3] == b"B" else 0
+            elif state["mode"] == "permission":
+                state["choice"] = min(len(PERM_OPTS) - 1, state["choice"] + 1) if pending[2:3] == b"B" else max(0, state["choice"] - 1)
             pending = pending[3:]
         else:
             ch, pending = pending[:1], pending[1:]
@@ -252,6 +287,16 @@ def on_bytes(data, final=False):
                         sys.exit(1)
                     state["mode"] = "idle"
                     session_start()
+                continue
+            if state["mode"] == "permission":
+                if ch == b"\x1b" and not pasting:
+                    state["choice"] = len(PERM_OPTS) - 1
+                    answer_permission()
+                elif ch.isdigit() and 1 <= int(ch) <= len(PERM_OPTS):
+                    state["choice"] = int(ch) - 1
+                    answer_permission()
+                elif ch == b"\r" and not pasting:
+                    answer_permission()
                 continue
             busy = time.time() < state["busy_until"]
             if ch == b"\x1b" and not pasting:
@@ -301,7 +346,10 @@ while True:
     elif state.get("pending_in"):  # a lone ESC: no more bytes came
         on_bytes(b"", final=True)
     if state["busy_until"] and time.time() >= state["busy_until"]:
-        finish_turn()
+        if state.get("perm_pending"):
+            state.update(mode="permission", choice=0, busy_until=0.0, perm_text=state.pop("perm_pending"), dirty=True)
+        else:
+            finish_turn()
         state["dirty"] = True
     elif ANIMATE and state["busy_until"] and time.time() - state.get("anim", 0.0) >= 0.5:  # like claude's spinner: a busy claude keeps painting
         state["anim"] = time.time()
