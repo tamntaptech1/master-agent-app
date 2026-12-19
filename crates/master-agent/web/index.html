@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0b0b0c">
 <meta name="referrer" content="no-referrer">
@@ -33,6 +33,7 @@
   <div class="banner warn" id="w-view" hidden><span aria-hidden="true">🔒</span><div class="grow">View only. This phone can read, not type.</div></div>
   <div class="banner" id="w-ended" hidden></div>
   <div class="scroll chat" id="chat"></div>
+  <button class="jump" id="w-jump" hidden>↓ Latest</button>
   <div class="toast" id="toast" role="status"></div>
   <div class="dock" id="w-dock">
     <div class="guard" id="w-guard" hidden><span class="dot dialog">!</span><div class="grow" id="w-guard-t"></div></div>
@@ -98,6 +99,7 @@
 <div class="sheet-bg" id="sheet" hidden></div>
 <script src="/nacl.js"></script>
 <script src="/xterm.js"></script>
+<script src="/md.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

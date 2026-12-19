@@ -9,7 +9,7 @@
     ws: null, authed: false, everAuthed: false, cipher: null, mode: 'control', device: 0, final: false,
     panes: new Map(), master: null, items: { items: [], done: [] }, devices: [], you: 0,
     net: { attempt: 0, lostAt: 0, nextAt: 0, latency: null, timer: 0, ping: 0, lastRx: 0 },
-    feed: new Map(), feedGen: 0, tools: new Set(), pair: { state: 'none' }, answered: null, guard: null, kind: 'all', open: new Set(), fontSize: 11,
+    feed: new Map(), feedGen: 0, follow: new Map(), unseen: new Map(), tools: new Set(), pair: { state: 'none' }, answered: null, guard: null, kind: 'all', open: new Set(), fontSize: 11,
   };
   window.__ma = S; // test hook: the headless browser reads this (and S.render() after it sets state the window could not make in a test)
 
@@ -233,13 +233,28 @@
     const screen = { home: 's-home', w: 's-worker', d: 's-dialog', t: 's-terminal', items: 's-items', settings: 's-settings' }[r.v];
     show(screen);
     const rk = r.v + '/' + r.id; S.fresh = rk !== S.rk; S.rk = rk;
-    if (S.fresh) S.dlgErr = null;
+    if (S.fresh) { S.dlgErr = null; if (r.v === 'w') { S.follow.set(r.id, true); S.unseen.set(r.id, 0); } }
     renderTabs(); renderConn();
     ({ home: renderHome, w: renderWorker, d: renderDialog, t: renderTerminal, items: renderItems, settings: renderSettings })[r.v]();
     S.fresh = false;
   }
-  // a chat opens on its newest line and stays there while it is at the end; any other list keeps the place the user scrolled to
-  const keep = (el, f) => { const y = el.scrollTop, atEnd = S.fresh || el.scrollHeight - el.scrollTop - el.clientHeight < 40; f(); el.scrollTop = atEnd && el.classList.contains('chat') ? el.scrollHeight : y; };
+  // a chat opens on its newest line and follows the end until the reader scrolls up on purpose (then new items leave the place alone and "jump to latest"
+  // shows); a send always goes back to the end. Any other list keeps the place the user scrolled to.
+  const gap = (el) => el.scrollHeight - el.scrollTop - el.clientHeight;
+  const following = (el) => (el.id === 'chat' && S.route?.v === 'w' ? S.follow.get(S.route.id) !== false : gap(el) < 40);
+  const keep = (el, f) => {
+    const y = el.scrollTop, chat = el.classList.contains('chat'), stick = chat && (S.fresh || following(el));
+    const h0 = el.scrollHeight; f();
+    // touch the scroll position only when it has to move: setting it ends an iOS momentum scroll that is still running
+    if (stick) el.scrollTop = el.scrollHeight; else if (el.scrollHeight !== h0 || el.scrollTop !== y) el.scrollTop = y;
+    if (el.id === 'chat') renderJump();
+  };
+  const toEnd = (id) => { S.follow.set(id, true); S.unseen.set(id, 0); const c = $('#chat'); c.scrollTop = c.scrollHeight; renderJump(); };
+  function renderJump() {
+    const b = $('#w-jump'), id = S.route?.id, c = $('#chat');
+    const off = S.route?.v === 'w' && S.follow.get(id) === false && gap(c) > 60, n = S.unseen.get(id) || 0;
+    b.hidden = !off; if (off) b.textContent = n ? '↓ ' + n + ' new' : '↓ Latest';
+  }
 
   function renderOff() {
     const o = $('#offbar');
@@ -352,7 +367,7 @@
     const f = S.feed.get(p.id);
     if (!f || f.gen !== S.feedGen) askFeed(p.id);
     const chat = f && f.items.length ? chatHtml(p, f) : plainHtml(p, f);
-    keep($('#chat'), () => { if (S.chatHtml !== chat) { $('#chat').innerHTML = chat; S.chatHtml = chat; } });
+    keep($('#chat'), () => { if (S.chatHtml !== chat) { $('#chat').innerHTML = chat; S.chatHtml = chat; hydrate($('#chat')); } });
   }
   function plainHtml(p, f) {
     const txt = plain(p), why = !f || f.state === 'loading' ? 'Loading the conversation…' : 'No transcript for this worker (yet): the pane’s screen';
@@ -379,10 +394,16 @@
     S.feed.set(m.pane, f);
     if (m.none) { f.state = 'none'; f.items = []; f.offset = null; } else {
       f.state = 'ok'; f.offset = m.offset;
-      if (m.reset) { f.items = m.items; f.more = !!m.more; } else f.items = f.items.concat(m.items).slice(-400);
+      if (m.reset) { f.items = m.items; f.more = !!m.more; } else {
+        f.items = f.items.concat(m.items).slice(-400);
+        const fresh = m.items.filter((i) => i.k !== 'result').length;
+        if (fresh && S.follow.get(m.pane) === false) S.unseen.set(m.pane, (S.unseen.get(m.pane) || 0) + fresh);
+      }
     }
     if (S.route?.v === 'w' && S.route.id === m.pane) render();
   }
+  // claude's words are markdown: each one is built as DOM nodes by md.js from the text kept in data-md (the string above is only what tells a change)
+  const hydrate = (root) => { for (const n of $$('.md-src', root)) n.replaceWith(window.mdRender(n.dataset.md)); };
   const para = (t) => t.split(/\n{2,}/).map((x) => '<p>' + esc(x).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>') + '</p>').join('');
   function chatHtml(p, f) {
     const res = new Map(); for (const i of f.items) if (i.k === 'result') res.set(i.id, i);
@@ -403,7 +424,8 @@
           const r = res.get(i.id), key = i.o + '.' + i.i;
           const st = !r ? '<span class="ts">…</span>' : r.err ? '<span class="ts bad">✗ error</span>' : '<span class="ts">✓</span>';
           h += '<details class="tool" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary><span class="tn">' + esc(i.name) + '</span><span class="ta">' + esc(i.input) + '</span>' + st + '</summary><pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>';
-        } else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
+        } else if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
+        else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
       }
       h += '</div>';
     }
@@ -582,6 +604,7 @@
     if (!v.trim() || S.route.id == null) return toast('Nothing to send');
     S.sentText = v; S.guard = null;
     tx({ t: 'send', pane: S.route.id, text: v });
+    toEnd(S.route.id); // whatever the reader was looking at, a send goes back to the end and follows the answer
   }
   // ^C and ^D are one tap from ending or interrupting a claude session: they only fire after a 0.5 s hold
   let hold;
@@ -619,7 +642,22 @@
   addEventListener('hashchange', () => { S.answered = S.route && parseRoute().v === 'd' ? S.answered : null; render(); });
   setInterval(() => { if (!document.hidden && S.authed && ['home', 'w', 'd'].includes(S.route?.v)) render(); }, 15000); // the ages tick
 
-  S.render = render;
+  S.render = render; S.askFeed = askFeed;
+  // the chat: the reader's own scroll decides whether it follows; a size change (the box grows, the keyboard opens) keeps the end in view while it does
+  $('#chat').addEventListener('scroll', () => {
+    if (S.route?.v !== 'w') return;
+    const at = gap($('#chat')) < 40; S.follow.set(S.route.id, at); if (at) S.unseen.set(S.route.id, 0);
+    renderJump();
+  }, { passive: true });
+  $('#w-jump').addEventListener('click', () => toEnd(S.route.id));
+  const pin = () => { const c = $('#chat'); if (S.route?.v === 'w' && S.follow.get(S.route.id) !== false && c.offsetParent) c.scrollTop = c.scrollHeight; };
+  if (window.ResizeObserver) { new ResizeObserver(pin).observe($('#chat')); new ResizeObserver(() => $('#app').style.setProperty('--dockh', $('#w-dock').offsetHeight + 'px')).observe($('#w-dock')); }
+  // iOS Safari does not shrink the page when the keyboard opens: it covers the bottom of it. The page sizes itself to what is really visible.
+  const vv = window.visualViewport;
+  if (vv) {
+    const fit = () => { const a = $('#app'); a.style.top = vv.offsetTop + 'px'; a.style.height = vv.height + 'px'; a.style.bottom = 'auto'; if (vv.offsetTop) window.scrollTo(0, 0); pin(); };
+    vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); fit();
+  }
   S.route = parseRoute();
   if (!keyB64) { S.pair = { state: 'none' }; render(); }
   else { S.pair = { state: token ? 'connecting' : 'resume' }; render(); connect(); }
