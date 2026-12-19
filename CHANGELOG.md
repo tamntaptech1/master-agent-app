@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-19
+
 ### Changed
 - The dashboard quick look is 70% of the window body in width and height (at least 80x24, never more than the body) instead of 4/5 capped at 102x38, so it grows with a big window; a window smaller than 80x24 gets the whole body.
 
@@ -116,6 +118,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.5.4]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.4
 [0.5.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.3
 [0.5.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.2
 [0.5.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.1
