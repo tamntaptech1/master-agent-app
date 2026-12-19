@@ -206,6 +206,9 @@ struct App {
     info_at: Instant,
     /// dashboard: the board has the keyboard (else the master pane; the cursor stays drawn, dim)
     board_focus: bool,
+    /// dashboard: the window is under [`layout::MASTER_HIDDEN_BELOW`] columns (and shows the board, not the home screen): the keyboard went to the
+    /// board when it got there, and what the user does there (the master up by its key) is left alone until the window leaves and comes back
+    small_dash: bool,
     /// dashboard: the card the cursor is on
     cursor: Option<Cursor>,
     /// the cursor moved: the next layout scrolls its lane just enough to show the card
@@ -872,6 +875,13 @@ impl App {
         let ws = self.workers();
         self.refresh_items();
         self.lopts.items = self.item_cards.len() + self.items.done.len(); // (the board also stays for workers that ended and have no pane any more)
+        // a small window hides the master: when the window gets there (resize, start, switch to the dashboard) the board has the keyboard, so the
+        // master pane that had it is not the focus of a pane nobody sees; the master one key away (prefix 1) is the user's, and stays until they leave
+        let small_dash = self.lopts.arrange == Arrange::Dashboard && area.width < layout::MASTER_HIDDEN_BELOW && !self.home && self.lopts.column;
+        if small_dash && !self.small_dash {
+            self.board_focus = true;
+        }
+        self.small_dash = small_dash;
         // narrow window: the tab the keyboard is on is the one shown
         self.lopts.board_view = self.board_focus;
         self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
@@ -894,7 +904,7 @@ impl App {
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended" },
+            "tabbed": self.layout.tabbed, "master_hidden": self.layout.master_hidden(), "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
@@ -1063,6 +1073,9 @@ impl App {
         render::fill(buf, area, Style::default());
         if let (true, Some(row)) = (self.layout.tabbed, self.layout.tabs_row) {
             self.tab_bar(buf, row);
+        }
+        if let Some(row) = self.layout.hint_row {
+            self.hint_bar(buf, row);
         }
         for pr in &self.layout.panes {
             if self.popup.as_ref().is_some_and(|p| p.pane == pr.id) {
@@ -1294,6 +1307,13 @@ impl App {
         if right {
             render::put(buf, r.x + r.width - 1, r.y, r.x + r.width, "›", base);
         }
+    }
+
+    /// The row above a small window's board: the master is hidden, and how to bring it up (its state is on the status bar).
+    fn hint_bar(&self, buf: &mut ratatui::buffer::Buffer, r: Rect) {
+        let base = Style::default().add_modifier(Modifier::REVERSED);
+        render::fill(buf, r, base);
+        render::put(buf, r.x, r.y, r.x + r.width, " ▦ board  master hidden: prefix 1", base.add_modifier(Modifier::DIM));
     }
 
     /// The lines of the box of an item that has no worker to open (read-only: the board never writes the notes).
@@ -2512,6 +2532,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         info: HashMap::new(),
         info_at: Instant::now() - Duration::from_secs(10),
         board_focus: false,
+        small_dash: false,
         cursor: None,
         reveal: false,
         dscroll: dashboard::Scroll::default(),

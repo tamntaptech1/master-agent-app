@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- Dashboard in a window under 100 columns: the board has the whole window and the master pane is hidden (a hint on the first row says `master hidden: prefix 1`; the status bar keeps the master's tab and state), `prefix 1` shows the master full width and `prefix Tab` brings the board back; from 100 columns the tabs and the split are as before.
+
 ## [0.5.2] - 2026-12-19
 
 ### Added

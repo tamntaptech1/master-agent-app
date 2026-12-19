@@ -1,7 +1,7 @@
 //! Where each pane goes. Pure rectangle math: master left; the worker side is a grid of live panes, or the dashboard board
 //! (a column per state, drawn by dashboard.rs, no live worker pane); in the grid a worker that does not fit is a card, so every
 //! worker is on screen (no paging, nothing scrolls); narrow windows show one pane at a time (the dashboard: the master or the
-//! board), zoom shows the focused pane alone.
+//! board; under [`MASTER_HIDDEN_BELOW`] columns the board is the view and the master is hidden), zoom shows the focused pane alone.
 use crate::dashboard;
 use ratatui::layout::Rect;
 use std::collections::HashMap;
@@ -12,6 +12,9 @@ pub const MIN_ROWS: u16 = 11;
 pub const MIN_COLS: u16 = 36;
 pub const CARD_COLS: u16 = 24;
 pub const NARROW: u16 = 100;
+/// Dashboard: below this width the board has the whole body and the master pane is hidden (one key shows it full width, one key brings the board back);
+/// from here up the master and the board split the window (from 120) or take turns behind a tab bar (100 to 119).
+pub const MASTER_HIDDEN_BELOW: u16 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Arrange {
@@ -81,6 +84,15 @@ pub struct Layout {
     pub dashboard: bool,
     /// `tabbed`: the tab bar row (the header row of the shown pane, or the row above the board)
     pub tabs_row: Option<Rect>,
+    /// dashboard under [`MASTER_HIDDEN_BELOW`] columns with the board in front: the row above the board that says the master is hidden (no tab bar then)
+    pub hint_row: Option<Rect>,
+}
+
+impl Layout {
+    /// The dashboard's board has the whole window and the master pane is not drawn (a small window).
+    pub fn master_hidden(&self) -> bool {
+        self.hint_row.is_some()
+    }
 }
 
 /// Every cell of a divider / rule with the box-drawing glyph that joins it to its neighbours (│ ─ ├ ┤ ┬ ┴ ┼).
@@ -278,6 +290,11 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
                 l.panes.push(pane(master, Rect { width: s.master, ..body }));
                 l.divider = Some(Rect { x: body.x + s.master, width: 1, ..body });
                 l.board = Some(Rect { x: body.x + s.master + 1, width: body.width - s.master - 1, ..body });
+            }
+            // a small window: the board has it (a hint row on top says where the master is); the master's one key away, full width behind a tab bar
+            None if o.board_view && area.width < MASTER_HIDDEN_BELOW => {
+                l.hint_row = Some(Rect { height: 1, ..body });
+                l.board = Some(Rect { y: body.y + 1, height: body.height - 1, ..body });
             }
             None => {
                 l.tabbed = true;
@@ -557,16 +574,58 @@ mod tests {
 
     #[test]
     fn dashboard_below_120_is_one_view_behind_a_tab_bar() {
+        // (the master is hidden behind the board's own hint row below MASTER_HIDDEN_BELOW: see dashboard_hides_the_master_below_100_columns)
         for w in [60u16, 79, 90, 100, 119] {
             let master = compute(r(w, 30), 1, &ws(3), 3, &dash(0));
             assert!(master.tabbed && master.board.is_none() && master.dashboard, "{w}");
             assert_eq!((master.panes.len(), master.panes[0].id, master.panes[0].content.width), (1, 1, w), "the master pane, never the focused worker");
             assert_eq!(master.tabs_row, Some(master.panes[0].header));
+            if w < MASTER_HIDDEN_BELOW {
+                continue;
+            }
             let board = compute(r(w, 30), 1, &ws(3), 3, &Opts { board_view: true, ..dash(0) });
             assert!(board.tabbed && board.panes.is_empty() && board.dashboard, "{w}");
             assert_eq!(board.tabs_row, Some(Rect { x: 0, y: 0, width: w, height: 1 }));
             assert_eq!(board.board, Some(Rect { x: 0, y: 1, width: w, height: 28 }), "the board is under the tab bar");
         }
+    }
+
+    #[test]
+    fn dashboard_hides_the_master_below_100_columns() {
+        // the threshold is one named constant, 100: the board has the whole body and the master pane is not in the layout at 99, the tabs are back at 100
+        assert_eq!(MASTER_HIDDEN_BELOW, 100);
+        let at = |w: u16, n: usize| compute(r(w, 30), 1, &ws(n), 1 + n as u32, &Opts { board_view: true, ..dash(0) });
+        for n in [0, 3] {
+            let l = at(99, n);
+            assert!(l.master_hidden() && l.dashboard && !l.tabbed && l.panes.is_empty() && l.divider.is_none(), "{n}: {l:?}");
+            assert_eq!(l.tabs_row, None);
+            assert_eq!(l.hint_row, Some(Rect { x: 0, y: 0, width: 99, height: 1 }), "one row on top says the master is hidden");
+            assert_eq!(l.board, Some(Rect { x: 0, y: 1, width: 99, height: 28 }), "the board takes the whole body width, under the hint");
+            let l = at(100, n);
+            assert!(!l.master_hidden() && l.tabbed && l.hint_row.is_none() && l.tabs_row.is_some() && l.board.is_some(), "{n}: {l:?}");
+        }
+        // the narrowest window the board still draws in, and a tiny one
+        for w in [60u16, 79, 90, 98] {
+            assert!(at(w, 3).master_hidden(), "{w}");
+        }
+        // the master view is one key away at 99: the master pane alone, full width, behind the tab bar (as at 100)
+        let m = compute(r(99, 30), 1, &ws(3), 3, &dash(0));
+        assert!(!m.master_hidden() && m.tabbed && m.board.is_none() && m.hint_row.is_none());
+        assert_eq!((m.panes.len(), m.panes[0].id, m.panes[0].content.width), (1, 1, 99));
+        // 120 and wider: the split, whatever the view says
+        for w in [120u16, 160] {
+            let l = compute(r(w, 30), 1, &ws(3), 3, &Opts { board_view: true, ..dash(0) });
+            assert!(!l.master_hidden() && l.divider.is_some() && l.panes.len() == 1 && l.hint_row.is_none(), "{w}");
+        }
+        // unchanged: the home screen, zoom, the hidden column and the grid at 90 columns
+        let home = compute(r(90, 30), 1, &ws(3), 1, &Opts { home: true, board_view: true, ..dash(0) });
+        assert!(!home.master_hidden() && home.board.is_none() && home.panes.len() == 1 && !home.tabbed);
+        let zoom = compute(r(90, 30), 1, &ws(3), 3, &Opts { zoom: true, board_view: true, ..dash(0) });
+        assert!(!zoom.master_hidden() && zoom.board.is_none() && zoom.panes[0].id == 3);
+        let col = compute(r(90, 30), 1, &ws(3), 1, &Opts { column: false, board_view: true, ..dash(0) });
+        assert!(!col.master_hidden() && col.board.is_none() && col.panes[0].id == 1);
+        let grid = compute(r(90, 30), 1, &ws(3), 3, &Opts { board_view: true, ..with(Arrange::Grid) });
+        assert!(!grid.master_hidden() && grid.tabbed && grid.board.is_none() && grid.panes[0].id == 3);
     }
 
     #[test]
@@ -653,6 +712,7 @@ mod tests {
                         rects.extend(l.divider);
                         rects.extend(l.board);
                         rects.extend(l.tabs_row.filter(|_| l.panes.is_empty()));
+                        rects.extend(l.hint_row);
                         rects.push(l.status);
                         if l.more > 0 {
                             rects.push(l.more_row);

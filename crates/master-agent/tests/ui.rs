@@ -1149,7 +1149,8 @@ fn ui_inside_tmux() {
     let raw = std::fs::read(dir.join("master.raw")).unwrap_or_default();
     assert!(contains(&raw, "\x1b[200~dòng một\nkhác\x1b[201~".as_bytes()), "tmux's bracketed paste is forwarded whole to claude");
     // resize follows
-    t.run(&["resize-window", "-t", "ma", "-x", "90", "-y", "30"]);
+    // (110 columns: one pane behind a tab bar; under 100 the dashboard is the board with the master hidden, see ui_dashboard_resize_across_100_columns_*)
+    t.run(&["resize-window", "-t", "ma", "-x", "110", "-y", "30"]);
     t.wait("narrow after resize-window", |s| !s.contains('│') && s.lines().next().map_or(false, |l| l.contains("board")));
     t.run(&["resize-window", "-t", "ma", "-x", "160", "-y", "40"]);
     t.wait("wide again", |s| s.contains('│') && !s.contains('◌'));
@@ -3557,7 +3558,8 @@ fn ui_dashboard_done_shows_the_last_10() {
 
 #[test]
 fn ui_dashboard_narrow_tab_and_master() {
-    let mut o = Outer::launch("dashnarrow", 90, 30, &[]);
+    // 110 columns: the tab band (100..120). Below 100 the master is hidden (ui_dashboard_small_window_*).
+    let mut o = Outer::launch("dashnarrow", 110, 30, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     c.worker("ana", "idle", &[]);
@@ -3588,6 +3590,100 @@ fn ui_dashboard_narrow_tab_and_master() {
     o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("Working"));
     click(&mut o, at("▦ board") + 3, 0);
     o.wait("the board by click", |t| t.contains("Working"));
+}
+
+/// Decision i12: below 100 columns the board has the whole window and the master pane is hidden; the status bar still has the master, and the
+/// window's own keys bring it up full width and back.
+#[test]
+fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back() {
+    // Pass: at 80x24 the board is 80 wide, the hint is on the first row, there is no master pane; prefix 1 shows the master full width, prefix Tab the board
+    let mut o = Outer::launch("dashsmall", 80, 24, &[]);
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    c.worker("bob", "trust", &[]);
+    o.wait("workers up", |t| t.contains("ana") && t.contains("bob"));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let i = wait_info(&mut c, "the board, master hidden", |i| i["master_hidden"] == json!(true));
+    let t = o.wait("the board with its hint", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    assert!(!t.contains("Claude Code"), "the master pane is not drawn: {t}");
+    assert_eq!((i["board"]["x"].clone(), i["board"]["w"].clone(), i["board_focus"].clone(), i["tabbed"].clone()), (json!(0), json!(80), json!(true), json!(false)), "{i}");
+    assert!(t.lines().next().unwrap().contains("master hidden: prefix 1"), "the hint is the first row, not a banner over the board: {t}");
+    assert!(t.lines().last().unwrap().contains("master]") && t.lines().last().unwrap().trim_end().ends_with("[ dash ]"), "the bar keeps the master and the chip: {t}");
+    // prefix 1: the master, full width (like a zoom of it); the board is hidden then, the hint is gone
+    o.send(PREFIX);
+    o.send(b"1");
+    let t = o.wait("the master", |t| t.contains("Claude Code") && !t.contains("Working"));
+    let i = wait_info(&mut c, "the master in front", |i| i["master_hidden"] == json!(false) && i["board_focus"] == json!(false));
+    assert_eq!((i["panes"][0]["content"]["w"].clone(), i["focus"].clone()), (json!(80), i["panes"][0]["pane"].clone()), "{i}");
+    assert!(!t.contains("master hidden"), "{t}");
+    // prefix Tab: the board again, master hidden again
+    o.send(PREFIX);
+    o.send(b"\t");
+    o.wait("the board again", |t| t.contains("Working") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
+    wait_info(&mut c, "hidden again", |i| i["master_hidden"] == json!(true) && i["board_focus"] == json!(true));
+    // a click on the master in the status bar brings it up too
+    let bar = o.text().lines().last().unwrap().to_string();
+    let x = bar.find("master").unwrap() as u64;
+    click(&mut o, x + 1, 23);
+    o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("Working"));
+}
+
+/// The master that needs the user (a trust dialog) stays visible while it is hidden: its dot and the dialog name are on the status bar.
+#[test]
+fn ui_dashboard_small_window_status_bar_chip_shows_the_masters_state() {
+    // Pass: at 80x24 the master pane is hidden and the last row says "!master(trust)"; the dialog itself is not drawn
+    let mut o = Outer::launch("dashsmallchip", 80, 24, &[("FAKE_MODE", "trust")]);
+    o.wait("the master's trust dialog", |t| t.contains("!master(trust)"));
+    let mut c = o.ctl();
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the board, master hidden", |i| i["master_hidden"] == json!(true));
+    let t = o.wait("the board", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    let bar = t.lines().last().unwrap();
+    assert!(bar.contains("!master(trust)"), "the bar shows the master needs the user: {t}");
+    assert!(!t.to_lowercase().contains("trust the files") && !t.contains("Claude Code"), "the dialog is behind the hidden pane: {t}");
+}
+
+/// Crossing 100 columns switches live: the master is hidden (and the board gets the keyboard) when the window gets narrower than 100, the split
+/// or the tabs are back at 100.
+#[test]
+fn ui_dashboard_resize_across_100_columns_switches_live_and_keeps_the_focus_sensible() {
+    let mut o = Outer::launch("dashcross", 120, 30, &[]);
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait("worker up", |t| t.contains("ana"));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    // 120: the split, the master has the keyboard
+    let i = wait_info(&mut c, "the split", |i| i["arrange"] == json!("dashboard") && i["board"]["w"] == json!(79));
+    assert_eq!((i["master_hidden"].clone(), i["board_focus"].clone(), i["panes"][0]["content"]["w"].clone()), (json!(false), json!(false), json!(40)), "{i}");
+    // 99: the master pane was focused and is hidden now: the board has the keyboard
+    o.resize(99, 30);
+    let i = wait_info(&mut c, "99 columns", |i| i["cols"] == json!(99) && i["master_hidden"] == json!(true));
+    assert_eq!((i["board"]["w"].clone(), i["board_focus"].clone(), i["panes"].as_array().unwrap().len()), (json!(99), json!(true), 0), "{i}");
+    o.wait("the board with the hint", |t| t.contains("Working") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
+    // 100: tabs again (the board is in front: the focus stays on it), no hint
+    o.resize(100, 30);
+    let i = wait_info(&mut c, "100 columns", |i| i["cols"] == json!(100) && i["master_hidden"] == json!(false));
+    assert_eq!((i["tabbed"].clone(), i["board_focus"].clone()), (json!(true), json!(true)), "{i}");
+    o.wait("the tab bar", |t| t.lines().next().unwrap().contains("▦ board") && !t.contains("master hidden"));
+    // 120 and back to 90: the board keeps the keyboard in the split, and is the view at 90
+    o.resize(120, 30);
+    wait_info(&mut c, "the split again", |i| i["cols"] == json!(120) && i["board"]["w"] == json!(79) && i["board_focus"] == json!(true));
+    o.resize(90, 30);
+    wait_info(&mut c, "90 columns", |i| i["cols"] == json!(90) && i["master_hidden"] == json!(true) && i["board_focus"] == json!(true));
+    // the master brought up by its key stays up while the window stays below 100 ...
+    o.send(PREFIX);
+    o.send(b"1");
+    wait_info(&mut c, "the master up", |i| i["master_hidden"] == json!(false) && i["board_focus"] == json!(false) && i["tabbed"] == json!(true));
+    o.resize(95, 30);
+    let i = wait_info(&mut c, "95 columns", |i| i["cols"] == json!(95));
+    assert_eq!((i["master_hidden"].clone(), i["board_focus"].clone()), (json!(false), json!(false)), "{i}");
+    // ... and crossing 100 and back hides it again, the board focused
+    o.resize(110, 30);
+    wait_info(&mut c, "110 columns", |i| i["cols"] == json!(110));
+    o.resize(95, 30);
+    wait_info(&mut c, "95 columns again", |i| i["cols"] == json!(95) && i["master_hidden"] == json!(true) && i["board_focus"] == json!(true));
 }
 
 #[test]
@@ -3650,17 +3746,18 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     // the master has answered the window's events and the worker is at work: the scene is still
     o.wait("the scene is still", |t| t.contains("○ master  idle") && t.contains("● api") && t.contains("answered"));
     wait_worker_busy(&mut c, busy);
-    for (cols, rows) in [(120, 40), (80, 24), (200, 50)] {
+    // 80x24 and 99x30: the master is hidden and the board has the window (the window puts the keyboard on the board when it gets there);
+    // 100x30: the tab band, as before (the board is its own tab: one prefix Tab brings it); 120x40 and 200x50: the split, as before
+    for (cols, rows) in [(120, 40), (80, 24), (99, 30), (100, 30), (200, 50)] {
         o.resize(cols, rows);
         wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
-        if cols < 120 {
-            // the board is its own tab here: one prefix Tab brings it to the window
+        if cols < 120 && !o.text().contains("● Working") {
             o.send(PREFIX);
             o.send(b"\t");
             o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
         }
         insta::assert_snapshot!(format!("dashboard_{cols}x{rows}"), calm_dash(&o));
-        if cols < 120 {
+        if cols == 100 {
             o.send(PREFIX);
             o.send(b"1");
             o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
