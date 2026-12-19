@@ -13,19 +13,19 @@ categories.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 libc = "0.2.191"
-ma-core = { version = "0.5.2", path = "../ma-core" }
-ma-guard = { version = "0.5.2", path = "../ma-guard" }
-ma-master = { version = "0.5.2", path = "../ma-master" }
-ma-mcp = { version = "0.5.2", path = "../ma-mcp" }
-ma-proto = { version = "0.5.2", path = "../ma-proto" }
-ma-ui = { version = "0.5.2", path = "../ma-ui" }
-ma-update = { version = "0.5.2", path = "../ma-update" }
+ma-core = { version = "0.5.3", path = "../ma-core" }
+ma-guard = { version = "0.5.3", path = "../ma-guard" }
+ma-master = { version = "0.5.3", path = "../ma-master" }
+ma-mcp = { version = "0.5.3", path = "../ma-mcp" }
+ma-proto = { version = "0.5.3", path = "../ma-proto" }
+ma-ui = { version = "0.5.3", path = "../ma-ui" }
+ma-update = { version = "0.5.3", path = "../ma-update" }
 ratatui = "0.30.2"
 serde_json = "1.0.157"
 unicode-width = "0.2.3"
 
 [dev-dependencies]
-ma-mcp = { version = "0.5.2", path = "../ma-mcp" }
+ma-mcp = { version = "0.5.3", path = "../ma-mcp" }
 base64 = "0.23.1"
 insta = "1.49.0"
 libc = "0.2.191"

@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-19
+
 ### Fixed
 - Dashboard in a window under 100 columns: the board has the whole window and the master pane is hidden (a hint on the first row says `master hidden: prefix 1`; the status bar keeps the master's tab and state), `prefix 1` shows the master full width and `prefix Tab` brings the board back; from 100 columns the tabs and the split are as before.
 
@@ -111,6 +113,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.5.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.3
 [0.5.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.2
 [0.5.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.1
 [0.5.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.0
