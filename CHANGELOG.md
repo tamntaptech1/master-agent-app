@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- The dashboard quick look is 70% of the window body in width and height (at least 80x24, never more than the body) instead of 4/5 capped at 102x38, so it grows with a big window; a window smaller than 80x24 gets the whole body.
+
 ## [0.5.3] - 2026-12-19
 
 ### Fixed

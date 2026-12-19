@@ -305,17 +305,26 @@ struct PopupGeom {
     close: Rect,
 }
 
-const POPUP_MAX: (u16, u16) = (102, 38);
-const POPUP_MIN: (u16, u16) = (36, 10);
+/// The box is this share of the body in each direction, rounded to the nearest cell, but never smaller than POPUP_FLOOR (a pane needs room to be
+/// read) and never larger than the body: a window below the floor gets the whole body. There is no upper cap: a big window gets a big box.
+const POPUP_PERCENT: u32 = 70;
+const POPUP_FLOOR: (u16, u16) = (80, 24);
+/// A body smaller than this (columns, rows) cannot hold a frame with a row inside: no box.
+const POPUP_FRAME_MIN: (u16, u16) = (4, 3);
 const CLOSE_LABEL: &str = "[ x ]";
 
-/// The box over `body`: four fifths of it, at most POPUP_MAX, centred. None when the body cannot hold a frame with a row inside.
+/// One side of the box: POPUP_PERCENT of `side` rounded, at least `floor`, at most `side`.
+fn popup_side(side: u16, floor: u16) -> u16 {
+    let share = (side as u32 * POPUP_PERCENT + 50) / 100;
+    (share as u16).max(floor).min(side)
+}
+
+/// The box over `body`: POPUP_PERCENT of it, at least POPUP_FLOOR, at most the body, centred. None when the body cannot hold a frame with a row inside.
 fn popup_geom(body: Rect) -> Option<PopupGeom> {
-    if body.width < 4 || body.height < 3 {
+    if body.width < POPUP_FRAME_MIN.0 || body.height < POPUP_FRAME_MIN.1 {
         return None;
     }
-    let w = (body.width * 4 / 5).clamp(POPUP_MIN.0.min(body.width), POPUP_MAX.0);
-    let h = (body.height * 4 / 5).clamp(POPUP_MIN.1.min(body.height), POPUP_MAX.1);
+    let (w, h) = (popup_side(body.width, POPUP_FLOOR.0), popup_side(body.height, POPUP_FLOOR.1));
     let frame = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
     let content = Rect { x: frame.x + 1, y: frame.y + 1, width: w - 2, height: h - 2 };
     let (bw, cw) = (BUTTON_W, CLOSE_LABEL.len() as u16);
@@ -2776,9 +2785,37 @@ mod popup_geom_tests {
             let b = body(w, h);
             assert!(g.frame.x + g.frame.width <= b.width && g.frame.y + g.frame.height <= b.height, "{w}x{h}: {g:?}");
             assert_eq!(g.content, Rect { x: g.frame.x + 1, y: g.frame.y + 1, width: g.frame.width - 2, height: g.frame.height - 2 }, "{w}x{h}");
-            assert!(g.frame.width <= POPUP_MAX.0 && g.frame.height <= POPUP_MAX.1, "{w}x{h}: {g:?}");
+            assert!(g.frame.width <= b.width && g.frame.height <= b.height, "{w}x{h}: {g:?}");
             assert_eq!((g.full.y, g.close.y, g.full.width, g.close.width), (g.frame.y, g.frame.y, BUTTON_W, 5), "{w}x{h}");
             assert!(g.full.right() < g.close.x && g.close.right() < g.frame.right() - 1 && g.full.x > g.frame.x + 8, "{w}x{h}: both buttons inside the top edge, apart, with room for a title: {g:?}");
+        }
+    }
+
+    /// (body, frame w x h): 70% of the body rounded, at least the floor (80 x 24), never more than the body; the frame is centred (the odd cell goes right / down).
+    #[test]
+    fn the_box_is_70_percent_of_the_body_with_a_floor_and_never_larger_than_the_body_and_has_no_other_cap() {
+        for ((bw, bh), (w, h)) in [
+            ((80, 24), (80, 24)),   // 70% is 56 x 17: the floor takes 80 x 24, the whole body
+            ((100, 30), (80, 24)),  // 70 x 21: the floor
+            ((120, 40), (84, 28)),
+            ((190, 57), (133, 40)), // a big window: no 102 x 38 cap
+            ((200, 50), (140, 35)),
+            ((250, 70), (175, 49)),
+            ((60, 19), (60, 19)),   // smaller than the floor: the body
+            ((36, 10), (36, 10)),
+            ((200, 20), (140, 20)), // each side on its own: wide enough, too short
+            ((70, 50), (70, 35)),
+            ((101, 33), (80, 24)),  // 70.7 -> 80 (floor), 23.1 -> 24 (floor)
+            ((151, 41), (106, 29)), // 105.7 -> 106, 28.7 -> 29: rounded, not cut
+        ] {
+            let b = body(bw, bh);
+            let g = popup_geom(b).unwrap();
+            assert_eq!((g.frame.width, g.frame.height), (w, h), "{bw}x{bh}: {g:?}");
+            assert_eq!((g.frame.x, g.frame.y), ((bw - w) / 2, (bh - h) / 2), "{bw}x{bh}: centred");
+            assert_eq!(g.content, Rect { x: g.frame.x + 1, y: g.frame.y + 1, width: w - 2, height: h - 2 }, "{bw}x{bh}: the content is the frame minus its border");
+            let off = Rect { x: 7, y: 3, ..b };
+            let go = popup_geom(off).unwrap();
+            assert_eq!((go.frame.x, go.frame.y), (7 + (bw - w) / 2, 3 + (bh - h) / 2), "{bw}x{bh}: a body that does not start at 0,0");
         }
     }
 
