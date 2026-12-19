@@ -231,6 +231,17 @@ html:not([data-still]) .cursor { animation: blink 1s steps(1) infinite; }
 .compose textarea[disabled] { background: var(--surface2); }
 .send { flex: none; width: 48px; height: 48px; min-height: 44px; border-radius: 50%; border: 0; background: var(--inv-bg); color: var(--inv-fg); font: 700 22px var(--mono); cursor: pointer; }
 .send[disabled] { opacity: .35; }
+/* pictures attached to the message: a thumbnail and its own remove button, side by side so each target is 44 pt and nothing overlaps */
+.attach { flex: none; width: 48px; height: 48px; border-radius: 50%; border: 1.5px solid var(--line); background: var(--surface); font: 400 26px/1 var(--mono); cursor: pointer; }
+.attach[disabled] { opacity: .35; }
+.thumbs { display: flex; gap: 6px; overflow-x: auto; padding: 0 0 8px; scrollbar-width: none; }
+.th { flex: none; display: flex; align-items: center; height: 56px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding-left: 4px; }
+.th img { width: 48px; height: 48px; object-fit: cover; border-radius: 8px; display: block; }
+.th .ph { width: 48px; height: 48px; border-radius: 8px; background: var(--surface2); display: flex; align-items: center; justify-content: center; font: 700 17px var(--mono); color: var(--busy-t); }
+.th .x { min-width: 44px; min-height: 44px; border: 0; background: none; font: 700 16px var(--mono); color: var(--dim); cursor: pointer; border-radius: 10px; }
+.th .x:active { background: var(--inv-bg); color: var(--inv-fg); }
+.imgerr { margin: 0 0 8px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--alert); font: 13px/1.4 var(--mono); background: color-mix(in srgb, var(--alert) 10%, var(--bg)); overflow-wrap: anywhere; }
+.imgchip { display: inline-block; font: 600 13px var(--mono); padding: 1px 7px; border-radius: 6px; border: 1px solid var(--cyan); color: var(--cyan); }
 .toast { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--sab) + 150px); background: var(--inv-bg); color: var(--inv-fg); font: 600 13px var(--mono); padding: 10px 14px; border-radius: 10px; z-index: 40; max-width: 88%; text-align: center; opacity: 0; pointer-events: none; transition: opacity .15s; }
 .toast.on { opacity: 1; }
 /* "jump to latest": above the message box, on the chat's right edge; --dockh is the box's height (set by the page) */

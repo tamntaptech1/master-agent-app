@@ -38,7 +38,11 @@
   <div class="dock" id="w-dock">
     <div class="guard" id="w-guard" hidden><span class="dot dialog">!</span><div class="grow" id="w-guard-t"></div></div>
     <div class="keys" id="w-keys"></div>
+    <div class="thumbs" id="w-thumbs" hidden></div>
+    <div class="imgerr" id="w-imgerr" role="alert" hidden></div>
     <div class="compose">
+      <button class="attach" id="w-attach" aria-label="Attach pictures">+</button>
+      <input type="file" id="w-file" accept="image/*" multiple hidden>
       <textarea rows="1" id="w-msg" aria-label="Message" autocomplete="off" autocapitalize="sentences"></textarea>
       <button class="send" id="w-send" aria-label="Send">↑</button>
     </div>

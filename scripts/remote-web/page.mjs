@@ -161,6 +161,86 @@ if (PARTS.includes('scroll')) {
     await ctx.close(); w.ma.stop();
   }
 }
+
+// ---- 2. images ----
+if (PARTS.includes('images')) {
+  log('== images ==');
+  const fx = path.join(OUT, 'fixtures'); fs.mkdirSync(fx, { recursive: true });
+  const small = path.join(fx, 'small.png'), tiny2 = path.join(fx, 'second.png'), notimg = path.join(fx, 'notes.txt');
+  fs.writeFileSync(small, png(64, 48, [30, 120, 220])); fs.writeFileSync(tiny2, png(40, 40, [220, 120, 30])); fs.writeFileSync(notimg, 'just some text, not a picture');
+  const addInPage = (page, kind) => page.evaluate(async (kind) => { // a camera-roll style picture made in the page: a big photo-like jpeg or webp, handed to the real file input
+    const cv = document.createElement('canvas'); cv.width = 4000; cv.height = 3000; const cx = cv.getContext('2d');
+    for (let i = 0; i < 400; i++) { cx.fillStyle = 'hsl(' + ((i * 47) % 360) + ',70%,' + (30 + (i % 40)) + '%)'; cx.fillRect((i * 97) % 4000, (i * 61) % 3000, 700, 500); }
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/' + kind, 0.98)); const dt = new DataTransfer(); dt.items.add(new File([blob], 'IMG_0001.' + (kind === 'jpeg' ? 'jpg' : kind), { type: 'image/' + kind }));
+    const inp = document.getElementById('w-file'); inp.files = dt.files; inp.dispatchEvent(new Event('change', { bubbles: true })); return blob.size;
+  }, kind);
+  for (const view of Object.keys(VIEWS)) {
+    const w = await window_('img'); const { ma, pane } = w;
+    const { ctx, page, bad } = await phone(w, view);
+    const attach = await page.evaluate(() => { const b = document.getElementById('w-attach'), i = document.getElementById('w-file'); if (!b) return null; const r = b.getBoundingClientRect(); return { w: r.width, h: r.height, inside: r.right <= innerWidth && r.bottom <= innerHeight, accept: i && i.accept, multiple: i && i.multiple }; });
+    check(view + ': an attach button, 44 pt, on screen, opens a picker for pictures (several at once)', !!attach && attach.w >= 43.5 && attach.h >= 43.5 && attach.inside && /image/.test(attach.accept || '') && attach.multiple, JSON.stringify(attach));
+    if (!attach) { await ctx.close(); ma.stop(); continue; }
+    await page.setInputFiles('#w-file', [small, tiny2]);
+    await page.waitForFunction(() => document.querySelectorAll('#w-thumbs .th img').length === 2, null, { timeout: 8000 }).catch(() => {});
+    const th = await page.evaluate(() => [...document.querySelectorAll('#w-thumbs .th')].map((t) => { const i = t.querySelector('img').getBoundingClientRect(), x = t.querySelector('.x').getBoundingClientRect(); return { src: t.querySelector('img').src.slice(0, 22), iw: i.width, xw: x.width, xh: x.height, apart: x.left >= i.right - 1 }; }));
+    check(view + ': two pictures show as thumbnails, each with its own 44 pt remove button beside it', th.length === 2 && th.every((t) => t.src.startsWith('data:image/') && t.xw >= 43.5 && t.xh >= 43.5 && t.apart), JSON.stringify(th));
+    await page.fill('#w-msg', 'what do these show?');
+    await page.screenshot({ path: path.join(OUT, view + '-images-1-attached.png') });
+    await page.click('#w-thumbs .th .x'); await page.waitForTimeout(150);
+    check(view + ': the remove button takes that picture off the message', (await page.evaluate(() => document.querySelectorAll('#w-thumbs .th img').length)) === 1);
+    await page.setInputFiles('#w-file', [notimg]); await page.waitForTimeout(400);
+    const err = await page.evaluate(() => { const e = document.getElementById('w-imgerr'); return { shown: !e.hidden, text: e.textContent, n: document.querySelectorAll('#w-thumbs .th img').length }; });
+    check(view + ': a file that is not a picture is refused with a clear message and adds nothing', err.shown && /not a picture/.test(err.text) && err.n === 1, JSON.stringify(err));
+    await page.screenshot({ path: path.join(OUT, view + '-images-2-refused-file.png') });
+    const jpgBytes = await addInPage(page, 'jpeg'); await page.waitForTimeout(1500);
+    const big = await page.evaluate(async (pane) => { const l = __ma.att.get(pane) || [], p = l[l.length - 1]; if (!p) return null; const u = Uint8Array.from(atob(p.b64), (c) => c.charCodeAt(0)); const bm = await createImageBitmap(new Blob([u], { type: p.mime })); return { n: l.length, bytes: p.bytes, mime: p.mime, w: bm.width, h: bm.height, jfif: u[0] === 0xff && u[1] === 0xd8 }; }, pane);
+    check(view + ': a big camera photo (' + (jpgBytes / 1e6).toFixed(1) + ' MB, 4000x3000) is shrunk to at most 2048 px and re-encoded before it is sent', !!big && big.n === 2 && Math.max(big.w, big.h) <= 2048 && big.bytes < 5 * 1024 * 1024 && big.jfif, JSON.stringify(big));
+    // paste (a screenshot from the clipboard) and drop (a file from the desktop)
+    await page.evaluate(async () => { const b = await new Promise((r) => { const c = document.createElement('canvas'); c.width = 80; c.height = 60; c.getContext('2d').fillRect(0, 0, 80, 60); c.toBlob(r, 'image/png'); }); const dt = new DataTransfer(); dt.items.add(new File([b], 'image.png', { type: 'image/png' }));
+      document.getElementById('w-msg').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); });
+    await page.waitForFunction(() => document.querySelectorAll('#w-thumbs .th img').length === 3, null, { timeout: 5000 }).catch(() => {});
+    check(view + ': a picture pasted into the message box is attached', (await page.evaluate(() => document.querySelectorAll('#w-thumbs .th img').length)) === 3);
+    await page.evaluate(async () => { const b = await new Promise((r) => { const c = document.createElement('canvas'); c.width = 50; c.height = 50; c.getContext('2d').fillRect(0, 0, 50, 50); c.toBlob(r, 'image/png'); }); const dt = new DataTransfer(); dt.items.add(new File([b], 'dropped.png', { type: 'image/png' }));
+      document.body.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })); });
+    await page.waitForFunction(() => document.querySelectorAll('#w-thumbs .th img').length === 4, null, { timeout: 5000 }).catch(() => {});
+    check(view + ': a picture dropped on the page is attached', (await page.evaluate(() => document.querySelectorAll('#w-thumbs .th img').length)) === 4);
+    await page.setInputFiles('#w-file', [small]); await page.waitForTimeout(400);
+    check(view + ': a fifth picture is refused (at most 4 per message) and the attach button is off', /At most 4/.test(await page.evaluate(() => document.getElementById('w-imgerr').textContent)) && (await page.evaluate(() => document.getElementById('w-attach').disabled)));
+    await page.screenshot({ path: path.join(OUT, view + '-images-3-four.png') });
+    // the Mac refuses what is not a picture, whatever the page says: put html in an attachment by hand and send it
+    await page.evaluate((pane) => { const l = __ma.att.get(pane); l.length = 0; l.push({ id: 99, name: 'evil.png', bytes: 10, mime: 'image/png', thumb: 'data:image/png;base64,iVBORw0KGgo=', b64: btoa('<html><script>alert(1)</script></html>') }); __ma.render(); }, pane);
+    await page.click('#w-send'); await page.waitForTimeout(800);
+    const refused = await page.evaluate(() => ({ guard: document.getElementById('w-guard').hidden ? '' : document.getElementById('w-guard-t').textContent, thumbs: document.querySelectorAll('#w-thumbs .th').length }));
+    check(view + ': the Mac refuses a file that is not an image by its bytes; the page says why and keeps the picture', /not a PNG, JPEG, WebP or GIF/.test(refused.guard) && refused.thumbs === 1, refused.guard);
+    check(view + ': a refused message left no file on the Mac', !fs.existsSync(path.join(ma.dir, 'remote-images')) || fs.readdirSync(path.join(ma.dir, 'remote-images')).length === 0);
+    // the real send: two pictures and words
+    await page.evaluate((pane) => { __ma.att.get(pane).length = 0; __ma.render(); }, pane);
+    await page.setInputFiles('#w-file', [small, tiny2]); await page.waitForFunction(() => document.querySelectorAll('#w-thumbs .th img').length === 2, null, { timeout: 8000 });
+    await page.fill('#w-msg', 'what do these show? ' + view);
+    await page.click('#w-send');
+    const logOf = () => { try { return fs.readFileSync(path.join(ma.dir, 'fake-chat.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+    const got = await until(() => logOf().find((e) => e.images), 12000);
+    check(view + ': the message reached the pane with the saved paths in it', !!got && got.images.length === 2 && /what do these show\?/.test(got.text) && got.images.every((i) => got.text.includes(i.path)), got && got.text.replace(/\n/g, ' | '));
+    const imgDir = path.join(ma.dir, 'remote-images');
+    check(view + ': the folder is private (0700) and the files are 0600 with names the Mac made (32 hex + extension), not the phone\'s', !!got && (fs.statSync(imgDir).mode & 0o777) === 0o700 && got.images.every((i) => i.mode === '0o600' && /^[0-9a-f]{32}\.png$/.test(path.basename(i.path)) && path.dirname(i.path) === fs.realpathSync(imgDir) || path.dirname(i.path) === imgDir), got && JSON.stringify(got.images.map((i) => path.basename(i.path) + ' ' + i.mode)) + ' dir ' + (fs.statSync(imgDir).mode & 0o777).toString(8));
+    check(view + ': fake claude opened the files from the paths and saw exactly what the page sent (png 64x48, png 40x40)', !!got && got.images[0].kind === 'png' && got.images[0].size.join('x') === '64x48' && got.images[1].size.join('x') === '40x40', got && JSON.stringify(got.images.map((i) => i.kind + ' ' + (i.size || []).join('x') + ' ' + i.bytes + 'B')));
+    await page.waitForFunction(() => /I see/.test(document.getElementById('chat').innerText), null, { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(500);
+    const after = await page.evaluate(() => ({ thumbs: document.querySelectorAll('#w-thumbs .th').length, text: document.getElementById('w-msg').value, chat: document.getElementById('chat').innerText, jump: (document.getElementById('chat').scrollHeight - document.getElementById('chat').scrollTop - document.getElementById('chat').clientHeight) }));
+    check(view + ': after the send the thumbnails and the text are cleared, the chat shows the turn and claude\'s answer about the pictures, at the end', after.thumbs === 0 && after.text === '' && /Image #1/.test(after.chat) && /I see: png 64x48/.test(after.chat) && after.jump <= 4, after.chat.replace(/\n+/g, ' | ').slice(-200));
+    await page.screenshot({ path: path.join(OUT, view + '-images-4-sent.png') });
+    check(view + ': no console errors and no CSP violations', bad.length === 0 && (await page.evaluate(() => window.__csp.length)) === 0, bad.join(' ; '));
+    await ctx.close(); ma.stop();
+  }
+  { // a phone that may only view has no attach button and no message box; the server refuses it too (see e2e.mjs and the Rust tests)
+    const ma = await startMA('imgview', ['--remote-web-mode', 'view']); const pane = spawnPane(ma, 'chat', { FAKE_IMAGES: '1' });
+    await until(() => ma.ctl({ op: 'list' }).panes.find((p) => p.pane === pane)?.ui === 'idle', 10000);
+    const { ctx, page } = await phone({ ma, pane }, 'phone-375');
+    const v = await page.evaluate(() => { const vis = (id) => { const e = document.getElementById(id); if (!e) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).display !== 'none'; }; return { attach: vis('w-attach'), msg: vis('w-msg'), lock: vis('w-lock') }; });
+    check('view only: no attach button and no message box, the lock note instead', !v.attach && !v.msg && v.lock, JSON.stringify(v));
+    await ctx.close(); ma.stop();
+  }
+}
 await browser.close();
 log(fails ? '\nFAILED: ' + fails : '\nALL PASSED');
 logf.end(); process.exit(fails ? 1 : 0);
