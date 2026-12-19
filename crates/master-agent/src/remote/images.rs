@@ -6,7 +6,7 @@ use base64::Engine as _;
 use serde_json::Value;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -113,7 +113,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn dir(&self) -> &Path {
+    pub fn dir(&self) -> &std::path::Path {
         &self.dir
     }
 
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(s.dir()).unwrap().count(), 0);
         let other = t.path().join("not-ours.txt");
         std::fs::write(&other, "x").unwrap();
-        s.forget(&[other.clone()]);
+        s.forget(std::slice::from_ref(&other));
         assert!(other.exists(), "never removes a file it did not make");
     }
 
@@ -332,9 +332,9 @@ mod tests {
     fn the_message_has_the_words_then_one_path_per_line() {
         let a = PathBuf::from("/tmp/x/0123456789abcdef0123456789abcdef.png");
         let b = PathBuf::from("/tmp/x/fedcba9876543210fedcba9876543210.jpg");
-        assert_eq!(message("what is wrong here?", &[a.clone()]), "what is wrong here?\n\n/tmp/x/0123456789abcdef0123456789abcdef.png");
+        assert_eq!(message("what is wrong here?", std::slice::from_ref(&a)), "what is wrong here?\n\n/tmp/x/0123456789abcdef0123456789abcdef.png");
         assert_eq!(message("compare", &[a.clone(), b.clone()]), "compare\n\n/tmp/x/0123456789abcdef0123456789abcdef.png\n/tmp/x/fedcba9876543210fedcba9876543210.jpg");
-        assert_eq!(message("", &[a.clone()]), "/tmp/x/0123456789abcdef0123456789abcdef.png", "an image alone");
+        assert_eq!(message("", std::slice::from_ref(&a)), "/tmp/x/0123456789abcdef0123456789abcdef.png", "an image alone");
         assert_eq!(message("hi\n\n", &[]), "hi");
         assert_eq!(message("x", &[PathBuf::from("/tmp/with space/a.png")]), "x\n\n/tmp/with\\ space/a.png", "a space is escaped like a dropped file");
     }
