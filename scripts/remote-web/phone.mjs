@@ -174,7 +174,7 @@ async function tour(cfg) {
   await page.waitForSelector('#chat details.tool', { timeout: 15000 });
   await page.waitForFunction(() => /done/.test(document.querySelector('#chat').textContent) && document.querySelector('#chat .working-line') === null, null, { timeout: 15000 });
   const chatText = await page.textContent('#chat');
-  check(cfg + ' the chat shows the prompt typed on the phone, claude\'s words, the tool call and the answer', /List the source files/.test(chatText) && /Let me look at the folder/.test(chatText) && /Bash/.test(chatText) && /ls -la src/.test(chatText) && /done/.test(chatText), chatText);
+  check(cfg + ' the chat shows the prompt typed on the phone, claude\'s words, the tool call and the answer', /List the source files/.test(chatText) && /Let me look at the folder/.test(chatText) && /Ran/.test(chatText) && /ls -la src/.test(chatText) && /done/.test(chatText), chatText);
   check(cfg + ' the chat leaves out claude\'s thinking', !/\bplan\b/.test(chatText));
   await shot('worker-chat');
   check(cfg + ' a tool call is one collapsed line until tapped', await page.$eval('#chat details.tool', (d) => !d.open));
@@ -185,6 +185,22 @@ async function tour(cfg) {
   // a re-render (new bytes) keeps the call open
   await page.evaluate(() => __ma.render());
   check(cfg + ' an opened tool call stays open when the chat redraws', await page.$eval('#chat details.tool', (d) => d.open));
+  // consecutive tool calls fold into one run with a sentence; each line has a verb and a drawn icon; a hostile command stays text
+  { const rec = (o) => JSON.stringify(o) + '\n';
+    fs.appendFileSync(tpath, rec({ type: 'assistant', message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'Checking.' },
+      { type: 'tool_use', id: 'g1', name: 'Bash', input: { command: 'cd /w && echo "<img src=x onerror=window.__pwn=1>"' } }, { type: 'tool_use', id: 'g2', name: 'Read', input: { file_path: '/w/src/a.rs' } }, { type: 'tool_use', id: 'g3', name: 'Read', input: { file_path: '/w/src/b.rs' } }] } })
+      + ['g1', 'g2', 'g3'].map((id) => rec({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok ' + id }] } })).join(''));
+    await page.waitForFunction((i) => { __ma.askFeed(i); return !!document.querySelector('#chat details.run'); }, ids.chat, { timeout: 9000 });
+    await page.waitForTimeout(300);
+    const head = await page.$eval('#chat details.run summary', (s) => s.textContent.trim());
+    check(cfg + ' three calls in a row are one run whose header says what was done', /^Ran 1 command and Read 2 files$/.test(head), head);
+    const kids = await page.$$eval('#chat details.run details.tool', (ds) => ds.map((d) => [d.querySelector('.tn').textContent, d.querySelector('.ta').textContent, !!d.querySelector('svg.ic')]));
+    check(cfg + ' each call in the run has a verb, a target and a drawn icon; a command shows without its cd', JSON.stringify(kids.map((k) => k.slice(0, 1).concat(k[2]))) === JSON.stringify([['Ran', true], ['Read', true], ['Read', true]]) && kids[0][1].startsWith('echo ') && kids[1][1] === 'a.rs', JSON.stringify(kids));
+    check(cfg + ' a hostile command stays text: no element or script came from it', (await page.evaluate(() => document.querySelectorAll('#chat img').length + (window.__pwn ? 1 : 0))) === 0);
+    await page.click('#chat details.run summary'); await page.evaluate(() => __ma.render());
+    check(cfg + ' an opened run stays open when the chat redraws', await page.$eval('#chat details.run', (d) => d.open));
+    await shot('worker-chat-run-open');
+    await page.click('#chat details.run summary'); }
   check(cfg + ' the chat is at its newest line', await page.$eval('#chat', (e) => e.scrollHeight - e.scrollTop - e.clientHeight < 60));
   // claude's words are markdown: a table of six columns with long cells sits inside the screen, and the page does not widen
   fs.appendFileSync(tpath, JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '## Result\n\nSix columns, **long** cells:\n\n| Service | Owner | Region | p95 | Errors | Notes |\n|:--|:-:|--|--:|--:|---|\n| api-gateway | platform | eu-west-1 | 142 ms | 0.02% | Rolled out to every region on Tuesday after the canary stayed clean for two days and nobody had to roll back. |\n| billing | payments | us-east-1 | 1,204 ms | 1.40% | Retries spike when the ledger lock is held for more than thirty seconds. |\n\n- one\n- two with `code`\n' }] } }) + '\n');
