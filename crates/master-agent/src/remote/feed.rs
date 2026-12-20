@@ -1,6 +1,7 @@
 //! A worker's transcript as the phone's chat: its turns (what was asked, what claude answered, the tools it ran and what they
 //! returned), read from the session's JSONL. Everything goes through the one redaction before it is cut, so a cut never hides a
 //! secret; tool inputs are the short summary the window's own transcript view shows, results are cut short, long answers too.
+use super::pics::Pics;
 use ma_master::worker_redact::redact;
 use ma_master::worker_text::{py_strip, strip_control};
 use ma_master::worker_transcript::{interrupt_mark, new_records, summary};
@@ -106,6 +107,7 @@ fn tool_cat(name: &str) -> &'static str {
         "WebSearch" => "web",
         "Task" | "Agent" => "agent",
         "TodoWrite" => "todo",
+        "AskUserQuestion" => "ask",
         n if n.starts_with("mcp__") => "mcp",
         _ => "other",
     }
@@ -185,11 +187,204 @@ fn tool_target(name: &str, input: &Value) -> String {
         "list" => redact(field(&["path"])),
         "fetch" => redact(field(&["url"])),
         "web" => redact(field(&["query"])),
-        "agent" => redact(field(&["description", "prompt"])),
+        "agent" => {
+            let (kind, what) = (redact(field(&["subagent_type"])), redact(field(&["description", "prompt"])));
+            if kind.is_empty() { what } else { format!("{kind}: {what}") }
+        }
+        "todo" => {
+            match todos_of(input) {
+                Some(Value::Array(l)) => format!("{} of {} done", l.iter().filter(|t| t["status"] == "completed").count(), l.len()),
+                _ => String::new(),
+            }
+        }
+        "ask" => redact(input["questions"][0]["question"].as_str().unwrap_or("")),
         "mcp" => name.rsplit("__").next().unwrap_or(name).to_string(),
         _ => String::new(),
     };
     t.lines().next().unwrap_or("").chars().take(TARGET_CHARS).collect()
+}
+
+const TODO_ITEMS: usize = 30;
+const TODO_CHARS: usize = 200;
+const ASK_QUESTIONS: usize = 4;
+const ASK_OPTIONS: usize = 6;
+
+/// A short redacted one-line text.
+fn short(s: &str, n: usize) -> String {
+    cut(clean(s).lines().next().unwrap_or("").to_string(), n).0
+}
+
+/// The plan a TodoWrite call sets: `[{text, status}]`, status one of pending, in_progress, completed.
+fn todos_of(input: &Value) -> Option<Value> {
+    let list: Vec<Value> = input["todos"]
+        .as_array()?
+        .iter()
+        .take(TODO_ITEMS)
+        .filter_map(|t| {
+            let text = short(t["content"].as_str().or_else(|| t["activeForm"].as_str())?, TODO_CHARS);
+            let status = match t["status"].as_str() {
+                Some(s @ ("in_progress" | "completed")) => s,
+                _ => "pending",
+            };
+            (!text.is_empty()).then(|| json!({"text": text, "status": status}))
+        })
+        .collect();
+    (!list.is_empty()).then(|| Value::Array(list))
+}
+
+/// The questions an AskUserQuestion call puts to the person: `[{q, h, multi, opts: [{l, d}]}]`, read-only on the phone (it answers in the dialog).
+fn ask_of(input: &Value) -> Option<Value> {
+    let list: Vec<Value> = input["questions"]
+        .as_array()?
+        .iter()
+        .take(ASK_QUESTIONS)
+        .filter_map(|q| {
+            let text = short(q["question"].as_str()?, 300);
+            let opts: Vec<Value> = q["options"].as_array().into_iter().flatten().take(ASK_OPTIONS).filter_map(|o| Some(json!({"l": short(o["label"].as_str()?, 80), "d": short(o["description"].as_str().unwrap_or(""), 160)}))).collect();
+            (!text.is_empty()).then(|| json!({"q": text, "h": short(q["header"].as_str().unwrap_or(""), 40), "multi": q["multiSelect"].as_bool().unwrap_or(false), "opts": opts}))
+        })
+        .collect();
+    (!list.is_empty()).then(|| Value::Array(list))
+}
+
+/// "42s", "2m 14s", "1h 3m".
+fn duration_words(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+/// A turn shorter than this is not worth a line.
+const TURN_NOTE_MS: u64 = 10_000;
+
+const DIFF_ROWS: usize = 200;
+const DIFF_CHARS: usize = 20_000;
+const DIFF_ROW_CHARS: usize = 240;
+/// A patch is read only this far before it is redacted and cut (a Write of a huge file stays cheap).
+const DIFF_SOURCE_CHARS: usize = 120_000;
+
+/// A diff as rows the page draws: `[op, line number, text]`, op one of ` ` (context), `+`, `-`, `g` (a break between two regions); the number is
+/// null when the file position is not known (a diff built from a call's own strings). `text` is the patch in unified form (`@@ -a +b @@` heads,
+/// lines led by ` `, `+` or `-`); it is redacted whole BEFORE it is split, so a secret cannot hide on a row boundary, then cut. The row model
+/// (kinds, gaps, caps, unknown numbers hidden) follows Orca's edit model (MIT, see THIRD_PARTY_NOTICES).
+fn diff_item(path: &str, patch: &str) -> Option<Value> {
+    let (source, source_cut) = cut(patch.to_string(), DIFF_SOURCE_CHARS);
+    let text = redact(&source);
+    let (mut rows, mut chars, mut cut_rows) = (Vec::<Value>::new(), 0usize, source_cut);
+    let (mut add, mut del) = (0usize, 0usize);
+    let (mut old, mut new, mut known) = (None::<i64>, None::<i64>, false);
+    for line in text.lines() {
+        if let Some(head) = line.strip_prefix("@@") {
+            // "@@ -10,3 +10,4 @@" or "@@ ? @@"
+            let num = |sign: char| head.split_whitespace().find(|w| w.starts_with(sign)).and_then(|w| w[1..].split(',').next()).and_then(|n| n.parse::<i64>().ok());
+            (old, new) = (num('-'), num('+'));
+            known = old.is_some() && new.is_some();
+            if rows.last().is_some_and(|r| r[0] != "g") {
+                rows.push(json!(["g", null, ""]));
+            }
+            continue;
+        }
+        let (op, body) = match line.chars().next() {
+            Some('+') => ("+", &line[1..]),
+            Some('-') => ("-", &line[1..]),
+            Some('\\') => continue,
+            Some(' ') => (" ", &line[1..]),
+            _ => (" ", line),
+        };
+        let n = match op {
+            "-" => old,
+            _ => new,
+        };
+        if known {
+            if op != "+" {
+                old = old.map(|v| v + 1);
+            }
+            if op != "-" {
+                new = new.map(|v| v + 1);
+            }
+        }
+        match op {
+            "+" => add += 1,
+            "-" => del += 1,
+            _ => {}
+        }
+        if rows.len() >= DIFF_ROWS || chars >= DIFF_CHARS {
+            cut_rows = true;
+            continue;
+        }
+        let (body, clipped) = cut(body.to_string(), DIFF_ROW_CHARS);
+        chars += body.chars().count();
+        cut_rows |= clipped;
+        rows.push(json!([op, if known { json!(n) } else { Value::Null }, body]));
+    }
+    while rows.last().is_some_and(|r| r[0] == "g") {
+        rows.pop();
+    }
+    if add + del == 0 {
+        return None;
+    }
+    let (path, _) = cut(clean(path), 200);
+    let mut v = json!({"path": path, "add": add, "del": del, "rows": rows});
+    if cut_rows {
+        v["cut"] = true.into();
+    }
+    Some(v)
+}
+
+/// A unified patch from the hunks Claude Code saves with an edit's result (`structuredPatch`).
+fn patch_of_hunks(hunks: &[Value]) -> String {
+    let mut s = String::new();
+    for h in hunks {
+        s += &format!("@@ -{} +{} @@\n", h["oldStart"].as_i64().unwrap_or(0), h["newStart"].as_i64().unwrap_or(0));
+        for l in h["lines"].as_array().into_iter().flatten().filter_map(|l| l.as_str()) {
+            s += l;
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// A patch from an edit call's own strings, when its result has none: positions unknown. Lines both sides share at the start and the end
+/// are left out, so only what changed shows.
+fn patch_of_strings(old: &str, new: &str) -> String {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let mut s = String::from("@@ ? @@\n");
+    for l in &o[pre..o.len() - suf] {
+        s += &format!("-{l}\n");
+    }
+    for l in &n[pre..n.len() - suf] {
+        s += &format!("+{l}\n");
+    }
+    s
+}
+
+/// The diff an edit tool call stands for, from its own input (Edit, MultiEdit, Write).
+fn diff_of_call(name: &str, input: &Value) -> Option<Value> {
+    let path = input["file_path"].as_str().unwrap_or("");
+    let patch = match name {
+        "Edit" => patch_of_strings(input["old_string"].as_str()?, input["new_string"].as_str().unwrap_or("")),
+        "MultiEdit" => input["edits"].as_array()?.iter().map(|e| patch_of_strings(e["old_string"].as_str().unwrap_or(""), e["new_string"].as_str().unwrap_or(""))).collect(),
+        "Write" => format!("@@ ? @@\n{}", input["content"].as_str()?.lines().map(|l| format!("+{l}\n")).collect::<String>()),
+        _ => return None,
+    };
+    diff_item(path, &patch)
+}
+
+/// The diff a result carries: the saved hunks of an edit (real line numbers), or a new file's whole content.
+fn diff_of_result(tool_use_result: &Value) -> Option<Value> {
+    let path = tool_use_result["filePath"].as_str().unwrap_or("");
+    if let Some(h) = tool_use_result["structuredPatch"].as_array().filter(|h| !h.is_empty()) {
+        return diff_item(path, &patch_of_hunks(h));
+    }
+    if tool_use_result["type"] == "create" {
+        let c = tool_use_result["content"].as_str()?;
+        return diff_item(path, &format!("@@ -0 +1 @@\n{}", c.lines().map(|l| format!("+{l}\n")).collect::<String>()));
+    }
+    None
 }
 
 /// A record the harness wrote or one the page keeps out of the conversation (its text is not what anyone typed).
@@ -204,10 +399,34 @@ fn harness_record(record: &Value) -> bool {
 /// sub-agent records, thinking, and everything the harness wrote into the conversation (reminders, command output, task notices, the
 /// compaction summary, synthetic rows).
 pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
+    items_of_with(offset, record, None)
+}
+
+/// With `pics`, an image becomes a small JPEG in the item (see `pics.rs`); without, the note "[image]" is all there is.
+pub fn items_of_with(offset: u64, record: &Value, mut pics: Option<&mut Pics>) -> Vec<Value> {
     let mut out = vec![];
     let kind = record["type"].as_str().unwrap_or("");
-    if kind == "system" && record["subtype"] == "compact_boundary" && !record["isSidechain"].as_bool().unwrap_or(false) {
-        return vec![json!({"k": "note", "text": "Conversation compacted", "o": offset, "i": 0})];
+    if kind == "system" && !record["isSidechain"].as_bool().unwrap_or(false) {
+        let note = match record["subtype"].as_str() {
+            Some("compact_boundary") => Some(json!({"k": "note", "text": "Conversation compacted"})),
+            Some("turn_duration") => record["durationMs"].as_u64().filter(|ms| *ms >= TURN_NOTE_MS).map(|ms| json!({"k": "note", "text": format!("Worked for {}", duration_words(ms))})),
+            Some("api_error") => {
+                let e = &record["error"];
+                let msg = [&e["formatted"], &e["message"], &record["content"]].iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty())).unwrap_or("");
+                let retry = match (record["retryAttempt"].as_u64(), record["maxRetries"].as_u64()) {
+                    (Some(n), Some(m)) if n > 0 => format!(" (retry {n} of {m})"),
+                    _ => String::new(),
+                };
+                let msg = short(msg, 200);
+                Some(json!({"k": "note", "text": if msg.is_empty() { format!("API error{retry}") } else { format!("API error{retry}: {msg}") }, "err": true}))
+            }
+            _ => None,
+        };
+        return note.map(|mut n| {
+            n["o"] = offset.into();
+            n["i"] = 0.into();
+            n
+        }).into_iter().collect();
     }
     if (kind != "user" && kind != "assistant") || record["isSidechain"].as_bool().unwrap_or(false) || !record["message"].is_object() {
         return out;
@@ -228,11 +447,9 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
         });
         let hidden = kind == "user" && peer.is_none() && harness_record(record);
         // a row the harness wrote as the assistant ("No response requested.") is not claude's word; an error row is kept
-        let synthetic = kind == "assistant"
-            && record["message"]["model"] == "<synthetic>"
-            && !["isApiErrorMessage", "is_api_error_message"].iter().any(|k| record[*k].as_bool().unwrap_or(false))
-            && record["error"].is_null()
-            && record["apiError"].is_null();
+        let api_error = kind == "assistant"
+            && (["isApiErrorMessage", "is_api_error_message"].iter().any(|k| record[*k].as_bool().unwrap_or(false)) || !record["error"].is_null() || !record["apiError"].is_null());
+        let synthetic = kind == "assistant" && record["message"]["model"] == "<synthetic>" && !api_error;
         for b in blocks.iter().filter(|b| b.is_object()) {
             match b["type"].as_str() {
                 Some("text") => {
@@ -249,6 +466,10 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                             continue;
                         }
                     }
+                    if api_error {
+                        out.push(json!({"k": "note", "text": cut(t, 240).0, "err": true}));
+                        continue;
+                    }
                     let (text, cut) = cut(t, ANSWER_CHARS);
                     let mut v = json!({"k": if kind == "user" { "user" } else { "assistant" }, "text": text});
                     if let Some(from) = &peer {
@@ -264,20 +485,54 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                 }
                 Some("tool_use") => {
                     let name = b["name"].as_str().unwrap_or("?");
-                    out.push(json!({"k": "tool", "id": b["id"], "name": name, "cat": tool_cat(name), "target": tool_target(name, &b["input"]), "input": summary(b)}));
-                }
-                Some("tool_result") => {
-                    let t = clean(&result_text(&b["content"]));
-                    let lines: Vec<&str> = t.lines().collect();
-                    let shown = lines.iter().take(RESULT_LINES).copied().collect::<Vec<_>>().join("\n");
-                    let (text, cut_chars) = cut(shown, RESULT_CHARS);
-                    let mut v = json!({"k": "result", "id": b["tool_use_id"], "text": text, "err": b["is_error"].as_bool().unwrap_or(false)});
-                    if cut_chars || lines.len() > RESULT_LINES {
-                        v["cut"] = true.into();
+                    let mut v = json!({"k": "tool", "id": b["id"], "name": name, "cat": tool_cat(name), "target": tool_target(name, &b["input"]), "input": summary(b)});
+                    if let Some(d) = diff_of_call(name, &b["input"]) {
+                        v["diff"] = d;
+                    }
+                    if name == "TodoWrite" {
+                        if let Some(t) = todos_of(&b["input"]) {
+                            v["todos"] = t;
+                        }
+                    }
+                    if name == "AskUserQuestion" {
+                        if let Some(a) = ask_of(&b["input"]) {
+                            v["ask"] = a;
+                        }
                     }
                     out.push(v);
                 }
-                Some("image") if !hidden => out.push(json!({"k": "note", "text": "[image]"})),
+                Some("tool_result") => {
+                    let raw = result_text(&b["content"]);
+                    let t = clean(&raw);
+                    let lines: Vec<&str> = t.lines().collect();
+                    let shown = lines.iter().take(RESULT_LINES).copied().collect::<Vec<_>>().join("\n");
+                    let (text, cut_chars) = cut(shown, RESULT_CHARS);
+                    let has_image = b["content"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == "image"));
+                    let mut v = json!({"k": "result", "id": b["tool_use_id"], "text": if text.is_empty() && has_image { "[image]".to_string() } else { text }, "err": b["is_error"].as_bool().unwrap_or(false)});
+                    if let Some(c) = pics.as_deref_mut() {
+                        let found = c.of_result(&b["content"], &raw, record["cwd"].as_str());
+                        if !found.is_empty() {
+                            v["pics"] = found.into();
+                        }
+                    }
+                    if cut_chars || lines.len() > RESULT_LINES {
+                        v["cut"] = true.into();
+                    }
+                    // the saved hunks of an edit belong to its one result (the record carries one `toolUseResult`)
+                    if !b["is_error"].as_bool().unwrap_or(false) && blocks.iter().filter(|x| x["type"] == "tool_result").count() == 1 {
+                        if let Some(d) = diff_of_result(&record["toolUseResult"]) {
+                            v["diff"] = d;
+                        }
+                    }
+                    out.push(v);
+                }
+                Some("image") if !hidden => {
+                    let mut v = json!({"k": "note", "text": "[image]"});
+                    if let Some(p) = pics.as_deref_mut().and_then(|c| c.block(b)) {
+                        v["pic"] = p;
+                    }
+                    out.push(v);
+                }
                 _ => {}
             }
         }
@@ -287,6 +542,14 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
         v["i"] = i.into();
     }
     out
+}
+
+/// The characters a diff on an item adds to a feed (counted in the same budget as text).
+fn diff_chars(v: &Value) -> usize {
+    let rows: usize = v["diff"]["rows"].as_array().map_or(0, |r| r.iter().map(|x| x[2].as_str().map_or(0, |t| t.chars().count() + 8)).sum());
+    let todos: usize = v["todos"].as_array().map_or(0, |r| r.iter().map(|x| x["text"].as_str().map_or(0, |t| t.chars().count() + 8)).sum());
+    let ask: usize = v["ask"].as_array().map_or(0, |r| r.iter().map(|q| q["q"].as_str().map_or(0, |t| t.chars().count()) + q["opts"].as_array().map_or(0, |o| o.iter().map(|x| x["l"].as_str().map_or(0, |t| t.chars().count()) + x["d"].as_str().map_or(0, |t| t.chars().count())).sum::<usize>())).sum());
+    rows + todos + ask
 }
 
 pub struct Feed {
@@ -301,7 +564,13 @@ pub struct Feed {
 
 /// `after` None: the end of the transcript (the last turns). Some(offset): what was written since, or the end again with `reset` when the
 /// file got shorter than that (a new session in the same path).
+#[cfg(test)]
 pub fn read(path: &Path, after: Option<u64>) -> Option<Feed> {
+    read_with(path, after, None)
+}
+
+/// `read` with pictures (for a phone that may control): the newest pictures take the budget first.
+pub fn read_with(path: &Path, after: Option<u64>, mut pics: Option<Pics>) -> Option<Feed> {
     let size = std::fs::metadata(path).ok()?.len();
     let (from, reset) = match after {
         Some(o) if o <= size => (o, false),
@@ -309,13 +578,20 @@ pub fn read(path: &Path, after: Option<u64>) -> Option<Feed> {
         None => (size.saturating_sub(TAIL_BYTES), false),
     };
     let (records, offset) = new_records(Some(path), from);
-    let mut items: Vec<Value> = records.iter().flat_map(|(o, r)| items_of(*o, r)).collect();
+    let mut items: Vec<Value> = match pics.as_mut() {
+        Some(p) => {
+            let mut per: Vec<Vec<Value>> = records.iter().rev().map(|(o, r)| items_of_with(*o, r, Some(&mut *p))).collect();
+            per.reverse();
+            per.into_iter().flatten().collect()
+        }
+        None => records.iter().flat_map(|(o, r)| items_of(*o, r)).collect(),
+    };
     let tail = after.is_none() || reset;
     let mut more = tail && from > 0;
     if tail {
         let (mut chars, mut keep) = (0usize, 0usize);
         for v in items.iter().rev() {
-            chars += v["text"].as_str().map_or(0, |t| t.chars().count()) + v["input"].as_str().map_or(0, |t| t.chars().count());
+            chars += v["text"].as_str().map_or(0, |t| t.chars().count()) + v["input"].as_str().map_or(0, |t| t.chars().count()) + diff_chars(v);
             if keep >= TAIL_ITEMS || chars > TAIL_CHARS {
                 break;
             }
@@ -440,9 +716,55 @@ mod tests {
         let syn = rec(r#"{"type":"assistant","message":{"model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}}"#);
         assert!(items_of(1, &syn).is_empty());
         let err = rec(r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}"#);
-        assert_eq!(texts(&items_of(1, &err)), ["assistant:API Error: 529 overloaded"]);
+        let e = items_of(1, &err);
+        assert_eq!((texts(&e), e[0]["err"].as_bool()), (vec!["note:API Error: 529 overloaded".to_string()], Some(true)), "an API error is a notice, not Claude's word");
         let real = rec(r#"{"type":"assistant","message":{"model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"No response requested."}]}}"#);
         assert_eq!(items_of(1, &real).len(), 1, "a real model saying it stays: only the harness's own rows go");
+    }
+
+    #[test]
+    fn a_plan_a_question_and_the_time_a_turn_took_are_items() {
+        let plan = tool("TodoWrite", json!({"todos": [
+            {"content": "Write the parser", "status": "completed", "activeForm": "Writing the parser"},
+            {"content": "Test it with ghp_abcdefghijklmnopqrstuvwxyz0123456789", "status": "in_progress", "activeForm": "Testing"},
+            {"content": "Ship", "status": "weird"}, {"content": "", "status": "pending"}]}));
+        assert_eq!((plan["cat"].as_str(), plan["target"].as_str()), (Some("todo"), Some("1 of 3 done")));
+        let t: Vec<String> = plan["todos"].as_array().unwrap().iter().map(|x| format!("{}:{}", x["status"].as_str().unwrap(), x["text"].as_str().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" "))).collect();
+        assert_eq!(t, ["completed:Write the", "in_progress:Test it", "pending:Ship"]);
+        assert!(!serde_json::to_string(&plan["todos"]).unwrap().contains("ghp_"));
+        assert!(tool("TodoWrite", json!({"todos": []})).get("todos").is_none());
+        let long: Vec<Value> = (0..50).map(|i| json!({"content": format!("t{i}"), "status": "pending"})).collect();
+        assert_eq!(tool("TodoWrite", json!({"todos": long}))["todos"].as_array().unwrap().len(), TODO_ITEMS);
+
+        let ask = tool("AskUserQuestion", json!({"questions": [{"question": "Which store should it use? token=ghp_abcdefghijklmnopqrstuvwxyz0123456789", "header": "Store", "multiSelect": false,
+            "options": [{"label": "SQLite", "description": "One file"}, {"label": "Postgres", "description": "A server"}]}]}));
+        assert_eq!((ask["cat"].as_str(), ask["ask"][0]["h"].as_str(), ask["ask"][0]["multi"].as_bool()), (Some("ask"), Some("Store"), Some(false)));
+        let o: Vec<String> = ask["ask"][0]["opts"].as_array().unwrap().iter().map(|x| format!("{}={}", x["l"].as_str().unwrap(), x["d"].as_str().unwrap())).collect();
+        assert_eq!(o, ["SQLite=One file", "Postgres=A server"]);
+        assert!(!serde_json::to_string(&ask).unwrap().contains("ghp_"));
+
+        let agent = tool("Agent", json!({"subagent_type": "reviewer", "description": "Check the diff", "prompt": "long long"}));
+        assert_eq!(agent["target"], "reviewer: Check the diff");
+
+        let slow = rec(r#"{"type":"system","subtype":"turn_duration","durationMs":134000}"#);
+        assert_eq!(texts(&items_of(3, &slow)), ["note:Worked for 2m 14s"]);
+        assert!(items_of(3, &rec(r#"{"type":"system","subtype":"turn_duration","durationMs":3000}"#)).is_empty(), "a quick turn needs no line");
+        assert_eq!(duration_words(42_000), "42s");
+        assert_eq!(duration_words(3_780_000), "1h 3m");
+        assert!(items_of(3, &rec(r#"{"type":"system","subtype":"turn_duration","durationMs":134000,"isSidechain":true}"#)).is_empty());
+    }
+
+    #[test]
+    fn an_api_error_is_a_notice_with_its_retry_and_its_text_is_redacted() {
+        let e = rec(r#"{"type":"system","subtype":"api_error","level":"error","retryAttempt":2,"maxRetries":10,"retryInMs":4000,"error":{"status":529,"message":"Overloaded key sk-ant-abcdefghijklmnopqrstuvwxyz0123456789","formatted":""}}"#);
+        let v = items_of(4, &e);
+        assert_eq!(v.len(), 1);
+        let text = v[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("API error (retry 2 of 10): Overloaded"), "{text}");
+        assert!(!text.contains("sk-ant-"), "{text}");
+        assert_eq!(v[0]["err"], true);
+        let bare = rec(r#"{"type":"system","subtype":"api_error","error":{"status":500}}"#);
+        assert_eq!(texts(&items_of(4, &bare)), ["note:API error"]);
     }
 
     #[test]
@@ -500,6 +822,70 @@ mod tests {
         assert!(tool("Bash", json!({"command": "x ".repeat(400)}))["target"].as_str().unwrap().chars().count() <= TARGET_CHARS);
     }
 
+    fn rows(d: &Value) -> Vec<String> {
+        d["rows"].as_array().unwrap().iter().map(|r| format!("{}{}:{}", r[0].as_str().unwrap(), if r[1].is_null() { "-".to_string() } else { r[1].to_string() }, r[2].as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn an_edit_result_carries_its_hunks_with_real_line_numbers_and_gaps() {
+        let r = rec(&json!({"type": "user", "toolUseResult": {"filePath": "/w/a.rs", "structuredPatch": [
+            {"oldStart": 10, "oldLines": 3, "newStart": 10, "newLines": 4, "lines": [" ctx", "-old", "+new", "+new2", " ctx2"]},
+            {"oldStart": 40, "oldLines": 1, "newStart": 41, "newLines": 1, "lines": ["-x", "+y"]}]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "updated"}]}}).to_string());
+        let d = items_of(1, &r).remove(0)["diff"].clone();
+        assert_eq!(rows(&d), [" 10:ctx".to_string(), "-11:old".into(), "+11:new".into(), "+12:new2".into(), " 13:ctx2".into(), "g-:".into(), "-40:x".into(), "+41:y".into()]);
+        assert_eq!((d["path"].as_str().unwrap(), d["add"].as_i64().unwrap(), d["del"].as_i64().unwrap(), d["cut"].is_null()), ("/w/a.rs", 3, 2, true));
+        // a failed edit shows no diff, and a record with two results gives none to either
+        let bad = rec(&json!({"type": "user", "toolUseResult": {"filePath": "/w/a.rs", "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["-a", "+b"]}]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": true, "content": "no match"}]}}).to_string());
+        assert!(items_of(1, &bad)[0].get("diff").is_none());
+        let two = rec(&json!({"type": "user", "toolUseResult": {"structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["-a", "+b"]}]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": "x"}, {"type": "tool_result", "tool_use_id": "2", "content": "y"}]}}).to_string());
+        assert!(items_of(1, &two).iter().all(|v| v.get("diff").is_none()));
+    }
+
+    #[test]
+    fn an_edit_call_has_a_diff_from_its_own_strings_with_unknown_positions() {
+        let e = tool("Edit", json!({"file_path": "/w/a.rs", "old_string": "keep\nold line\nkeep2", "new_string": "keep\nnew line\nextra\nkeep2"}));
+        assert_eq!(rows(&e["diff"]), ["--:old line", "+-:new line", "+-:extra"]);
+        assert_eq!((e["diff"]["add"].as_i64(), e["diff"]["del"].as_i64()), (Some(2), Some(1)));
+        let m = tool("MultiEdit", json!({"file_path": "/w/a.rs", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]}));
+        assert_eq!(rows(&m["diff"]), ["--:a", "+-:b", "g-:", "--:c", "+-:d"]);
+        let w = tool("Write", json!({"file_path": "/w/new.txt", "content": "one\ntwo\n"}));
+        assert_eq!(rows(&w["diff"]), ["+-:one", "+-:two"]);
+        let created = rec(&json!({"type": "user", "toolUseResult": {"type": "create", "filePath": "/w/new.txt", "content": "one\ntwo", "structuredPatch": []},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "w", "content": "created"}]}}).to_string());
+        assert_eq!(rows(&items_of(1, &created)[0]["diff"]), ["+1:one", "+2:two"]);
+        // a call that changes nothing, and tools that are not edits, have none
+        assert!(tool("Edit", json!({"file_path": "/w/a", "old_string": "same", "new_string": "same"})).get("diff").is_none());
+        assert!(tool("Bash", json!({"command": "ls"})).get("diff").is_none());
+    }
+
+    #[test]
+    fn a_secret_in_a_diff_is_gone_even_when_it_spans_rows_and_a_long_diff_is_cut_and_counted() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAabcdefghijklmnop\nqrstuvwxyz0123456789ABCDEFGHIJKL\n-----END RSA PRIVATE KEY-----";
+        let e = tool("Edit", json!({"file_path": format!("/w/{secret}.env"), "old_string": format!("TOKEN={secret}\nx"), "new_string": format!("{pem}\nTOKEN=hunter2hunter2")}));
+        let all = serde_json::to_string(&e["diff"]).unwrap();
+        assert!(!all.contains("ghp_") && !all.contains("MIIEowIBAAKCAQEA") && !all.contains("hunter2"), "{all}");
+        let big = (0..500).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let w = tool("Write", json!({"file_path": "/w/big.txt", "content": big}));
+        assert_eq!((w["diff"]["rows"].as_array().unwrap().len(), w["diff"]["add"].as_i64(), w["diff"]["cut"].as_bool()), (DIFF_ROWS, Some(500), Some(true)));
+        let wide = tool("Write", json!({"file_path": "/w/w.txt", "content": "z ".repeat(1000)}));
+        assert_eq!(wide["diff"]["rows"][0][2].as_str().unwrap().chars().count(), DIFF_ROW_CHARS);
+        assert_eq!(wide["diff"]["cut"], true);
+    }
+
+    #[test]
+    fn a_tail_of_big_diffs_is_cut_to_the_budget() {
+        let lines: Vec<String> = (0..12).map(|i| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("t{i}"), "name": "Write",
+            "input": {"file_path": "/w/f.txt", "content": (0..400).map(|n| format!("row {i} {n} {}", "w".repeat(40))).collect::<Vec<_>>().join("\n")}}]}}).to_string()).collect();
+        let p = write_file("diffbudget", &lines);
+        let f = read(&p, None).unwrap();
+        let chars: usize = f.items.iter().map(diff_chars).sum();
+        assert!(chars <= TAIL_CHARS + DIFF_CHARS + DIFF_ROWS * 8 && f.items.len() < 12 && f.more, "{} items, {chars} chars", f.items.len());
+    }
+
     #[test]
     fn a_secret_is_redacted_before_it_is_cut_and_everything_long_is_cut() {
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -555,4 +941,53 @@ mod tests {
         assert_eq!(reset.items[0]["text"], "prompt 7");
         assert!(read(&p.with_file_name("nope.jsonl"), None).is_none());
     }
+    fn pic_png(w: u32, h: u32) -> String {
+        use base64::Engine as _;
+        let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 5 % 256) as u8, (y * 9 % 256) as u8, 90, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        crate::remote::secret::B64.encode(out.into_inner())
+    }
+
+    #[test]
+    fn a_picture_is_a_small_jpeg_for_a_phone_that_may_control_and_the_note_for_any_other() {
+        let img = pic_png(1600, 900);
+        let msg = rec(&json!({"type": "user", "message": {"content": [{"type": "text", "text": "look at this"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}}]}}).to_string());
+        let plain = items_of(1, &msg);
+        assert_eq!(texts(&plain), ["user:look at this", "note:[image]"]);
+        assert!(plain.iter().all(|v| v.get("pic").is_none()), "view only: no pixels");
+        let (_t, h) = (0, std::env::temp_dir());
+        let mut p = Pics::with(&h, super::super::pics::FEED_BYTES);
+        let with = items_of_with(1, &msg, Some(&mut p));
+        assert_eq!(with[1]["text"], "[image]", "the note stays for an old page");
+        assert_eq!((with[1]["pic"]["t"].as_str(), with[1]["pic"]["w"].as_u64(), with[1]["pic"]["h"].as_u64()), (Some("image/jpeg"), Some(1024), Some(576)));
+        // a tool result: its text stays, the pictures come with it; image only reads "[image]" for a page that cannot show it
+        let res = rec(&json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": [{"type": "text", "text": "Screenshot taken"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": pic_png(300, 200)}}]},
+            {"type": "tool_result", "tool_use_id": "r2", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": pic_png(300, 200)}}]}]}}).to_string());
+        let mut p = Pics::with(&h, super::super::pics::FEED_BYTES);
+        let r = items_of_with(2, &res, Some(&mut p));
+        assert_eq!((r[0]["text"].as_str(), r[0]["pics"].as_array().map(|a| a.len())), (Some("Screenshot taken"), Some(1)));
+        assert_eq!((r[1]["text"].as_str(), r[1]["pics"].as_array().map(|a| a.len())), (Some("[image]"), Some(1)));
+        let plain = items_of(2, &res);
+        assert!(plain.iter().all(|v| v.get("pics").is_none()) && plain[1]["text"] == "[image]");
+        // a picture that is not one stays the note, an svg too
+        let bad = rec(&json!({"type": "user", "message": {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/svg+xml", "data": "PHN2Zy8+"}}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo"}}]}}).to_string());
+        let mut p = Pics::with(&h, super::super::pics::FEED_BYTES);
+        let b = items_of_with(3, &bad, Some(&mut p));
+        assert_eq!(texts(&b), ["note:[image]", "note:[image]"]);
+        assert!(b.iter().all(|v| v.get("pic").is_none()));
+    }
+
+    #[test]
+    fn the_newest_pictures_take_the_budget_and_the_older_ones_stay_a_note() {
+        use base64::Engine as _;
+        let one = super::super::pics::shrink(&crate::remote::secret::B64.decode(pic_png(500, 500)).unwrap()).unwrap().d.len();
+        let lines: Vec<String> = (0..4).map(|i| json!({"type": "user", "message": {"content": [{"type": "text", "text": format!("p{i}")}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": pic_png(500 + i, 500)}}]}}).to_string()).collect();
+        let p = write_file("pics", &lines);
+        let f = read_with(&p, None, Some(Pics::with(&std::env::temp_dir(), one * 2 + one / 2))).unwrap();
+        let have: Vec<bool> = f.items.iter().filter(|v| v["k"] == "note").map(|v| v.get("pic").is_some()).collect();
+        assert_eq!(have, [false, false, true, true]);
+        assert!(read(&p, None).unwrap().items.iter().all(|v| v.get("pic").is_none()), "the plain read has none");
+    }
+
 }

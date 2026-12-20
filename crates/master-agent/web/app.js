@@ -420,15 +420,43 @@
     if (m.none) { f.state = 'none'; f.items = []; f.offset = null; } else {
       f.state = 'ok'; f.offset = m.offset;
       if (m.reset) { f.items = m.items; f.more = !!m.more; } else {
-        f.items = f.items.concat(m.items).slice(-400);
-        const fresh = m.items.filter((i) => i.k !== 'result').length;
+        // two asks with the same offset can be in flight together (an answer with pictures takes longer): an item the phone holds is not added twice
+        const have = new Set(f.items.map((i) => i.o + '.' + i.i)), add = m.items.filter((i) => !have.has(i.o + '.' + i.i));
+        f.items = f.items.concat(add).slice(-400);
+        const fresh = add.filter((i) => i.k !== 'result').length;
         if (fresh && S.follow.get(m.pane) === false) S.unseen.set(m.pane, (S.unseen.get(m.pane) || 0) + fresh);
       }
     }
     if (S.route?.v === 'w' && S.route.id === m.pane) render();
   }
   // claude's words are markdown: each one is built as DOM nodes by md.js from the text kept in data-md (the string above is only what tells a change)
-  const hydrate = (root) => { for (const n of $$('.md-src', root)) n.replaceWith(window.mdRender(n.dataset.md)); };
+  const hydrate = (root) => {
+    for (const n of $$('.md-src', root)) n.replaceWith(window.mdRender(n.dataset.md));
+    for (const n of $$('.pic-src', root)) { const el = picEl(PICS.get(n.dataset.pic)); if (el) n.replaceWith(el); else n.remove(); }
+  };
+  // a picture the Mac made (a small JPEG in the feed, for a phone that may control): an <img> made with createElement and a data: src, only when the two fields are what
+  // the Mac sends (a JPEG and plain base64); tap opens it in an overlay. The text "[image]" of the item stays for a page that cannot draw it.
+  const PICS = new Map();
+  const picOk = (p) => p && p.t === 'image/jpeg' && typeof p.d === 'string' && p.d.length > 0 && p.d.length < 400000 && /^[A-Za-z0-9+/]+={0,2}$/.test(p.d);
+  const picKey = (i, n) => i.o + '.' + i.i + '.' + n;
+  const picHtml = (list, i) => (list || []).map((p, n) => { if (!picOk(p)) return ''; PICS.set(picKey(i, n), p); return '<span class="pic-src" data-pic="' + picKey(i, n) + '"></span>'; }).join('');
+  function picEl(p) {
+    if (!picOk(p)) return null;
+    const src = 'data:image/jpeg;base64,' + p.d, b = document.createElement('button'), im = document.createElement('img');
+    b.type = 'button'; b.className = 'pic'; b.setAttribute('aria-label', 'Open the picture');
+    im.alt = 'image'; im.src = src; im.decoding = 'async';
+    if (Number.isFinite(p.w) && Number.isFinite(p.h) && p.w > 0 && p.h > 0) { im.width = Math.min(p.w, 4096); im.height = Math.min(p.h, 4096); }
+    b.appendChild(im); b.addEventListener('click', () => openPic(src));
+    return b;
+  }
+  function openPic(src) {
+    closePic();
+    const o = document.createElement('div'), im = document.createElement('img'), x = document.createElement('button');
+    o.id = 'pic-overlay'; o.setAttribute('role', 'dialog'); o.setAttribute('aria-label', 'Picture');
+    im.alt = 'image'; im.src = src; x.type = 'button'; x.className = 'pic-close'; x.setAttribute('aria-label', 'Close'); x.textContent = '×';
+    o.append(im, x); o.addEventListener('click', closePic); document.body.appendChild(o); x.focus();
+  }
+  function closePic() { const o = document.getElementById('pic-overlay'); if (o) o.remove(); }
   const IMG_PATH = /\S*remote-images\/[0-9a-f]{32}\.(?:png|jpg|gif|webp)/g;
   const para = (t) => t.split(/\n{2,}/).map((x) => '<p>' + esc(x).replace(IMG_PATH, '<span class="imgchip">📷 picture</span>').replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>') + '</p>').join('');
   // a tool call is one line: a drawn icon, a verb in the tense of its state, what it acted on and a mark; consecutive calls fold into a run with a
@@ -444,6 +472,7 @@
     mcp: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
     agent: '<rect x="5" y="8" width="14" height="10" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',
     todo: '<path d="M4 7l2 2 3-3M4 16l2 2 3-3M12 8h8M12 17h8"/>',
+    ask: '<circle cx="12" cy="12" r="8"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/>',
     other: '<circle cx="12" cy="12" r="3"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/>',
   };
   // [while it runs, done, did not work]
@@ -451,7 +480,7 @@
     read: ['Reading', 'Read', 'Tried to read'], edit: ['Editing', 'Edited', 'Tried to edit'], search: ['Searching', 'Searched', 'Tried to search'],
     list: ['Listing', 'Listed', 'Tried to list'], run: ['Running', 'Ran', 'Ran'], fetch: ['Fetching', 'Fetched', 'Tried to fetch'],
     web: ['Searching the web for', 'Searched the web for', 'Tried to search the web for'], mcp: ['Using', 'Used', 'Tried to use'],
-    agent: ['Running agent', 'Ran agent', 'Tried to run agent'], todo: ['Updating the plan', 'Updated the plan', 'Tried to update the plan'],
+    agent: ['Running agent', 'Ran agent', 'Tried to run agent'], ask: ['Asking', 'Asked', 'Tried to ask'], todo: ['Updating the plan', 'Updated the plan', 'Tried to update the plan'],
   };
   // [one, many] for a run header, [running, done]
   const RUN_WORDS = {
@@ -459,7 +488,7 @@
     search: [['Searching 1 time', 'Searching N times'], ['Searched 1 time', 'Searched N times']], list: [['Listing 1 directory', 'Listing N directories'], ['Listed 1 directory', 'Listed N directories']],
     run: [['Running 1 command', 'Running N commands'], ['Ran 1 command', 'Ran N commands']], fetch: [['Fetching 1 page', 'Fetching N pages'], ['Fetched 1 page', 'Fetched N pages']],
     web: [['Searching the web', 'Searching the web N times'], ['Searched the web', 'Searched the web N times']], mcp: [['Using 1 integration', 'Using N integrations'], ['Used 1 integration', 'Used N integrations']],
-    agent: [['Running 1 agent', 'Running N agents'], ['Ran 1 agent', 'Ran N agents']], todo: [['Updating the plan', 'Updating the plan N times'], ['Updated the plan', 'Updated the plan N times']],
+    ask: [['Asking 1 question', 'Asking N questions'], ['Asked 1 question', 'Asked N questions']], agent: [['Running 1 agent', 'Running N agents'], ['Ran 1 agent', 'Ran N agents']], todo: [['Updating the plan', 'Updating the plan N times'], ['Updated the plan', 'Updated the plan N times']],
     other: [['Using 1 tool', 'Using N tools'], ['Used 1 tool', 'Used N tools']],
   };
   const toolCat = (i) => (TOOL_ICON[i.cat] ? i.cat : 'other');
@@ -469,12 +498,40 @@
     const parts = [...n].map(([k, c]) => RUN_WORDS[k][live.has(k) ? 0 : 1][c === 1 ? 0 : 1].replace('N', c));
     return parts.length < 3 ? parts.join(' and ') : parts.slice(0, -1).join(', ') + ', and ' + parts[parts.length - 1];
   };
+  // a diff card: the path, +added -removed, the rows (a gutter only when the file positions are known); the rows after the first 14 fold
+  const DIFF_OPEN = 14;
+  const diffOf = (i, res) => { const r = res.get(i.id); return i.cat === 'edit' && r && !r.err ? (r.diff || i.diff || null) : null; };
+  function diffCard(d) {
+    const known = d.rows.some((r) => r[1] != null), w = known ? String(Math.max(...d.rows.map((r) => r[1] || 0))).length : 0;
+    const row = (r) => r[0] === 'g' ? '<div class="dgap">⋯</div>' : '<div class="dr ' + (r[0] === '+' ? 'add' : r[0] === '-' ? 'del' : 'ctx') + '">' + (known ? '<span class="gn w' + Math.min(w, 7) + '">' + (r[1] == null ? '' : r[1]) + '</span>' : '') + '<span class="op">' + (r[0] === ' ' || r[0] === 'g' ? '' : r[0]) + '</span><span class="dt">' + esc(r[2]) + '</span></div>';
+    const head = d.rows.slice(0, DIFF_OPEN).map(row).join(''), rest = d.rows.slice(DIFF_OPEN);
+    return '<div class="dcard"><div class="dh"><span class="dp">' + esc(d.path) + '</span>' + (d.add ? '<span class="da">+' + d.add + '</span>' : '') + (d.del ? '<span class="dd">−' + d.del + '</span>' : '') + '</div><div class="drows">' + head + (rest.length ? '<details class="dmore"><summary>' + rest.length + ' more lines</summary>' + rest.map(row).join('') + '</details>' : '') + (d.cut ? '<div class="dgap">cut — the rest is in the file</div>' : '') + '</div></div>';
+  }
+  // the plan: the last TodoWrite of the chat is a checklist card; earlier ones stay as one-line tool calls. The questions of AskUserQuestion are a read-only card
+  // (the answer is given in the dialog). Their shape follows Orca's task list; the marks are drawn here.
+  const TODO_MARK = { completed: '<path d="M5 12l4 4 10-10"/>', in_progress: '<circle cx="12" cy="12" r="5"/>', pending: '<circle cx="12" cy="12" r="7"/>' };
+  function planCard(i) {
+    const done = i.todos.filter((t) => t.status === 'completed').length;
+    return '<div class="plan"><div class="ph">' + SV(TOOL_ICON.todo, 'ic ti') + '<span class="tn">Plan</span><span class="ta">' + done + ' of ' + i.todos.length + ' done</span></div><ul>' +
+      i.todos.map((t) => '<li class="' + t.status + '">' + SV(TODO_MARK[t.status] || TODO_MARK.pending, 'ic tm') + '<span>' + esc(t.text) + '</span></li>').join('') + '</ul></div>';
+  }
+  const ASK_ICON = '<circle cx="12" cy="12" r="8"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/>';
+  // the result of AskUserQuestion reads: User has answered your questions: "q"="a", "q2"="b". ...  only the answers are shown
+  const answers = (r) => (r && !r.err && r.text ? [...r.text.matchAll(/"="([^"]*)"|"\s*=\s*"([^"]*)"/g)].map((m) => m[1] ?? m[2]).join(', ') : '');
+  function askCard(i, res) {
+    const r = res.get(i.id);
+    return '<div class="ask"><div class="ph">' + SV(ASK_ICON, 'ic ti') + '<span class="tn">Asked</span><span class="ta">' + (r ? (r.err ? 'no answer' : 'answered') : 'waiting for an answer') + '</span></div>' +
+      i.ask.map((q) => '<div class="aq">' + (q.h ? '<span class="ah">' + esc(q.h) + '</span>' : '') + '<p>' + esc(q.q) + '</p><ul>' +
+        q.opts.map((o) => '<li><b>' + esc(o.l) + '</b>' + (o.d ? '<span>' + esc(o.d) + '</span>' : '') + '</li>').join('') + '</ul>' + (q.multi ? '<span class="dim">more than one can be chosen</span>' : '') + '</div>').join('') +
+      (answers(r) ? '<div class="aa"><span>Answer</span>' + esc(answers(r)) + '</div>' : '') + '<div class="dim an">Answer it from the dialog</div></div>';
+  }
+  const picsOf = (i, res) => { const r = res.get(i.id); return r && !r.err && r.pics && r.pics.some(picOk) ? r.pics : null; };
   function toolLine(i, res) {
     const r = res.get(i.id), key = i.o + '.' + i.i, cat = toolCat(i), v = TOOL_VERB[cat];
     const st = !r ? '<span class="ts">…</span>' : r.err ? '<span class="ts bad">✗ error</span>' : '<span class="ts">✓</span>';
     const word = v ? v[!r ? 0 : r.err ? 2 : 1] : i.name, what = i.target != null ? i.target : i.input;
     const full = i.input && i.input !== what ? '<div class="tfull">' + esc(i.input) + '</div>' : '';
-    return '<details class="tool' + (r && r.err ? ' failed' : '') + '" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[cat], 'ic ti') + '<span class="tn">' + esc(word) + '</span><span class="ta">' + esc(what) + '</span>' + st + '</summary>' + full + '<pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>';
+    return '<details class="tool' + (r && r.err ? ' failed' : '') + (diffOf(i, res) ? ' hasdiff' : '') + '" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[cat], 'ic ti') + '<span class="tn">' + esc(word) + '</span><span class="ta">' + esc(what) + '</span>' + st + '</summary>' + full + '<pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>' + (r && !r.err ? picHtml(r.pics, r) : '') + (diffOf(i, res) ? diffCard(diffOf(i, res)) : '');
   }
   function toolRun(calls, res) {
     if (calls.length === 1) return toolLine(calls[0], res);
@@ -483,24 +540,36 @@
   }
   function chatHtml(p, f) {
     const res = new Map(); for (const i of f.items) if (i.k === 'result') res.set(i.id, i);
+    PICS.clear();
     const turns = []; let cur = null;
     for (const i of f.items) {
       if (i.k === 'result') continue;
       if (i.k === 'user') { turns.push({ user: true, items: [i] }); cur = null; continue; }
-      if (i.k === 'note') { turns.push({ note: i.text, items: [] }); cur = null; continue; }
+      if (i.k === 'note' && picOk(i.pic)) {
+        const last = turns[turns.length - 1];
+        if (cur) cur.items.push(i); else if (last && last.user) last.items.push(i); else { cur = { items: [i] }; turns.push(cur); }
+        continue;
+      }
+      if (i.k === 'note') { turns.push({ note: i.text, err: i.err, items: [] }); cur = null; continue; }
       if (!cur) { cur = { items: [] }; turns.push(cur); }
       cur.items.push(i);
     }
     let h = f.more ? '<div class="turn-note top">Earlier turns are in the terminal</div>' : '';
+    const lastPlan = f.items.reduce((a, i, n) => (i.k === 'tool' && i.todos ? n : a), -1);
     for (const t of turns) {
-      if (t.note) { h += '<div class="turn-note">' + esc(t.note) + '</div>'; continue; }
+      if (t.note) { h += '<div class="turn-note' + (t.err ? ' err' : '') + '">' + esc(t.note) + '</div>'; continue; }
       h += '<div class="turn' + (t.user ? ' user' : '') + '"><div class="who">' + (t.user ? (t.items[0].from ? 'from ' + esc(t.items[0].from) : 'you') : 'claude') + '</div>';
       let calls = [];
       const flush = () => { if (calls.length) h += toolRun(calls, res); calls = []; };
       for (const i of t.items) {
-        if (i.k === 'tool') { calls.push(i); continue; }
+        const plan = i.k === 'tool' && i.todos && f.items.indexOf(i) === lastPlan, ask = i.k === 'tool' && i.ask;
+        if (i.k === 'tool' && !diffOf(i, res) && !plan && !ask && !picsOf(i, res)) { calls.push(i); continue; }
         flush();
-        if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
+        if (plan) { h += planCard(i); continue; }
+        if (ask) { h += askCard(i, res); continue; }
+        if (i.k === 'tool') { h += toolLine(i, res); continue; }
+        if (i.k === 'note') h += '<div class="msg">' + picHtml([i.pic], i) + '</div>';
+        else if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
         else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
       }
       flush();
@@ -678,7 +747,7 @@
     else if (t.dataset.key && !t.classList.contains('hold') && !t.disabled) { const k = KEYS.find((x) => x[0] === t.dataset.key); if (k && S.route.id != null) { t.classList.add('hot'); setTimeout(() => t.classList.remove('hot'), 160); sendKey(S.route.id, k[1]); } }
     else if (t.dataset.zoom !== undefined) { zoom(+t.dataset.zoom); }
   });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.sheet) { S.sheet = null; renderSheet(); } });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.getElementById('pic-overlay')) closePic(); else if (e.key === 'Escape' && S.sheet) { S.sheet = null; renderSheet(); } });
   function sendText() {
     const ta = $('#w-msg'), v = ta.value, id = S.route.id, pics = (id != null && S.att.get(id)) || [];
     if ((!v.trim() && !pics.length) || id == null) return toast('Nothing to send');
@@ -797,7 +866,7 @@
   addEventListener('hashchange', () => { S.answered = S.route && parseRoute().v === 'd' ? S.answered : null; render(); });
   setInterval(() => { if (!document.hidden && S.authed && ['home', 'w', 'd'].includes(S.route?.v)) render(); }, 15000); // the ages tick
 
-  S.render = render; S.askFeed = askFeed;
+  S.render = render; S.askFeed = askFeed; S.gotFeed = gotFeed;
   // the chat: the reader's own scroll decides whether it follows; a size change (the box grows, the keyboard opens) keeps the end in view while it does
   $('#chat').addEventListener('scroll', () => {
     if (S.route?.v !== 'w') return;
