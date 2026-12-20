@@ -469,12 +469,21 @@
     const parts = [...n].map(([k, c]) => RUN_WORDS[k][live.has(k) ? 0 : 1][c === 1 ? 0 : 1].replace('N', c));
     return parts.length < 3 ? parts.join(' and ') : parts.slice(0, -1).join(', ') + ', and ' + parts[parts.length - 1];
   };
+  // a diff card: the path, +added -removed, the rows (a gutter only when the file positions are known); the rows after the first 14 fold
+  const DIFF_OPEN = 14;
+  const diffOf = (i, res) => { const r = res.get(i.id); return i.cat === 'edit' && r && !r.err ? (r.diff || i.diff || null) : null; };
+  function diffCard(d) {
+    const known = d.rows.some((r) => r[1] != null), w = known ? String(Math.max(...d.rows.map((r) => r[1] || 0))).length : 0;
+    const row = (r) => r[0] === 'g' ? '<div class="dgap">⋯</div>' : '<div class="dr ' + (r[0] === '+' ? 'add' : r[0] === '-' ? 'del' : 'ctx') + '">' + (known ? '<span class="gn w' + Math.min(w, 7) + '">' + (r[1] == null ? '' : r[1]) + '</span>' : '') + '<span class="op">' + (r[0] === ' ' || r[0] === 'g' ? '' : r[0]) + '</span><span class="dt">' + esc(r[2]) + '</span></div>';
+    const head = d.rows.slice(0, DIFF_OPEN).map(row).join(''), rest = d.rows.slice(DIFF_OPEN);
+    return '<div class="dcard"><div class="dh"><span class="dp">' + esc(d.path) + '</span>' + (d.add ? '<span class="da">+' + d.add + '</span>' : '') + (d.del ? '<span class="dd">−' + d.del + '</span>' : '') + '</div><div class="drows">' + head + (rest.length ? '<details class="dmore"><summary>' + rest.length + ' more lines</summary>' + rest.map(row).join('') + '</details>' : '') + (d.cut ? '<div class="dgap">cut — the rest is in the file</div>' : '') + '</div></div>';
+  }
   function toolLine(i, res) {
     const r = res.get(i.id), key = i.o + '.' + i.i, cat = toolCat(i), v = TOOL_VERB[cat];
     const st = !r ? '<span class="ts">…</span>' : r.err ? '<span class="ts bad">✗ error</span>' : '<span class="ts">✓</span>';
     const word = v ? v[!r ? 0 : r.err ? 2 : 1] : i.name, what = i.target != null ? i.target : i.input;
     const full = i.input && i.input !== what ? '<div class="tfull">' + esc(i.input) + '</div>' : '';
-    return '<details class="tool' + (r && r.err ? ' failed' : '') + '" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[cat], 'ic ti') + '<span class="tn">' + esc(word) + '</span><span class="ta">' + esc(what) + '</span>' + st + '</summary>' + full + '<pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>';
+    return '<details class="tool' + (r && r.err ? ' failed' : '') + (diffOf(i, res) ? ' hasdiff' : '') + '" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[cat], 'ic ti') + '<span class="tn">' + esc(word) + '</span><span class="ta">' + esc(what) + '</span>' + st + '</summary>' + full + '<pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>' + (diffOf(i, res) ? diffCard(diffOf(i, res)) : '');
   }
   function toolRun(calls, res) {
     if (calls.length === 1) return toolLine(calls[0], res);
@@ -498,8 +507,9 @@
       let calls = [];
       const flush = () => { if (calls.length) h += toolRun(calls, res); calls = []; };
       for (const i of t.items) {
-        if (i.k === 'tool') { calls.push(i); continue; }
+        if (i.k === 'tool' && !diffOf(i, res)) { calls.push(i); continue; }
         flush();
+        if (i.k === 'tool') { h += toolLine(i, res); continue; }
         if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
         else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
       }

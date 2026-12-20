@@ -201,6 +201,19 @@ async function tour(cfg) {
     check(cfg + ' an opened run stays open when the chat redraws', await page.$eval('#chat details.run', (d) => d.open));
     await shot('worker-chat-run-open');
     await page.click('#chat details.run summary'); }
+  // an edit is a card of added and removed rows (real line numbers from the saved hunks); a long one folds; hostile text in it stays text
+  { const rec = (o) => JSON.stringify(o) + '\n', evil = '<img src=x onerror=window.__pwn2=1>';
+    fs.appendFileSync(tpath, rec({ type: 'assistant', message: { role: 'assistant', model: 'm', content: [{ type: 'tool_use', id: 'h1', name: 'Edit', input: { file_path: '/w/src/a.rs', old_string: 'old line', new_string: evil } }, { type: 'tool_use', id: 'h2', name: 'Write', input: { file_path: '/w/big.txt', content: Array.from({ length: 30 }, (_, n) => 'row ' + n).join('\n') } }] } })
+      + rec({ type: 'user', toolUseResult: { filePath: '/w/src/a.rs', structuredPatch: [{ oldStart: 7, newStart: 7, lines: [' keep', '-old line', '+' + evil, ' keep2'] }] }, message: { content: [{ type: 'tool_result', tool_use_id: 'h1', content: 'updated' }] } })
+      + rec({ type: 'user', toolUseResult: { type: 'create', filePath: '/w/big.txt', content: Array.from({ length: 30 }, (_, n) => 'row ' + n).join('\n'), structuredPatch: [] }, message: { content: [{ type: 'tool_result', tool_use_id: 'h2', content: 'created' }] } }));
+    await page.waitForFunction((i) => { __ma.askFeed(i); return document.querySelectorAll('#chat .dcard').length >= 2; }, ids.chat, { timeout: 9000 });
+    await page.waitForTimeout(300);
+    const cards = await page.$$eval('#chat .dcard', (cs) => cs.map((c) => ({ path: c.querySelector('.dp').textContent, add: c.querySelector('.da')?.textContent, del: c.querySelector('.dd')?.textContent, rows: c.querySelectorAll('.dr').length, nums: [...c.querySelectorAll('.dr .gn')].slice(0, 4).map((g) => g.textContent).join(','), more: c.querySelector('.dmore summary')?.textContent })));
+    const [c1, c2] = cards.slice(-2);
+    check(cfg + ' an edit is a card with its path, +1 -1 and rows numbered from the saved hunk (7, 8, 8, 9)', c1.path === '/w/src/a.rs' && c1.add === '+1' && c1.del === '−1' && c1.nums === '7,8,8,9', JSON.stringify(c1));
+    check(cfg + ' a long new file folds after 14 rows ("16 more lines") and has no minus count', c2.rows === 30 && c2.add === '+30' && c2.del === undefined && c2.more === '16 more lines', JSON.stringify(c2));
+    check(cfg + ' text of a hostile diff row stays text: no element or script came from it', (await page.$$eval('#chat .dcard .dr.add .dt', (e) => e.map((x) => x.textContent))).some((t) => t === evil) && (await page.evaluate(() => document.querySelectorAll('#chat img').length + (window.__pwn2 ? 1 : 0))) === 0);
+    await shot('worker-chat-diff'); }
   check(cfg + ' the chat is at its newest line', await page.$eval('#chat', (e) => e.scrollHeight - e.scrollTop - e.clientHeight < 60));
   // claude's words are markdown: a table of six columns with long cells sits inside the screen, and the page does not widen
   fs.appendFileSync(tpath, JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '## Result\n\nSix columns, **long** cells:\n\n| Service | Owner | Region | p95 | Errors | Notes |\n|:--|:-:|--|--:|--:|---|\n| api-gateway | platform | eu-west-1 | 142 ms | 0.02% | Rolled out to every region on Tuesday after the canary stayed clean for two days and nobody had to roll back. |\n| billing | payments | us-east-1 | 1,204 ms | 1.40% | Retries spike when the ledger lock is held for more than thirty seconds. |\n\n- one\n- two with `code`\n' }] } }) + '\n');
@@ -213,7 +226,7 @@ async function tour(cfg) {
     await page.evaluate((i) => { __ma.att.delete(i); __ma.render(); }, ids.chat); }
   // a new session file for the same worker (/clear, resume, restart): longer than the offset the phone holds, and the chat shows only the new one
   const t2 = path.join(ma.dir, 'chat2.jsonl');
-  fs.writeFileSync(t2, Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'user', message: { content: i === 39 ? 'second session prompt' : 'earlier prompt ' + i } })).join('\n') + '\n');
+  fs.writeFileSync(t2, Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'user', message: { content: i === 39 ? 'second session prompt' : 'earlier prompt ' + i + ' ' + 'lorem ipsum '.repeat(12) } })).join('\n') + '\n');
   const old = await page.evaluate((i) => __ma.feed.get(i).offset, ids.chat);
   check(cfg + ' the new session file is longer than the offset the phone holds (the case that used to mix the files)', fs.statSync(t2).size > old, fs.statSync(t2).size + ' > ' + old);
   ma.ctl({ op: 'hook', pane: ids.chat, event: 'SessionStart', payload: { session_id: 'chat-2', transcript_path: t2 } });
