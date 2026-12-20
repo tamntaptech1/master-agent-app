@@ -31,8 +31,8 @@ Scan the QR (or open the URL) and the browser pairs, then shows the same board a
 
 | Screen | What it has |
 |---|---|
-| Pairing | steps while it connects; then a choice of control or view only (it can only go down), and a name for the phone; clear screens for a QR that was used or expired, too many wrong tries, and a phone the Mac signed out |
-| Workers | the board's lanes (Needs you, Working, Idle, Done) as cards: state dot, last line, the dialog's question, an unsent-text marker, the worker's open items; the master first |
+| Pairing | a QR screen with the three steps; steps while it connects; then a choice of control or view only (it can only go down), and a name for the phone; clear screens for a QR that was used or expired, too many wrong tries, and a phone the Mac signed out |
+| Workers | a strip of three counts (Needs you, Working, Open items), then the board's lanes (Needs you, Working, Idle, Done) as rows: a tile with the worker's first letter and a ring in the state colour, the name, the age, the last line (the dialog's whole question for a worker that needs you), an unsent-text marker, the worker's open items; the master first, with an accent edge. A connection pill in the bar says Live with the round trip, or Reconnecting |
 | Worker | the conversation, read from the session's transcript (the `transcript_path` claude's hooks report): what was asked, claude's words (rendered as markdown, see below), each tool call as one collapsed line (name and short input, ✓/✗, the result inside, cut short), and the answer; it fetches only what was added (the first read looks at the last 256 KB, at most 60 items). Everything is redacted before it is cut, thinking and sub-agent records are left out. A worker whose transcript is not known (yet) shows the pane's screen as text instead. A key bar (Esc, Tab, ⇧⏎, ⌫, arrows, ⏎; ^C and ^D need a half-second hold) and a message box that sends through the same guarded send the master uses (a busy pane, a dialog or typed text on the Mac refuses it, and the page says so). **+** attaches pictures to the message (see below) |
 | Dialog | opens by itself for a worker that needs you: what it asks about, and its choices as big buttons, the highlighted one marked. A tap moves the highlight to that choice and confirms; it is refused, and nothing is typed, if the screen is no longer the dialog the phone showed. The choices are read from the screen for tool permissions and the folder-trust question (both recorded from a real claude); for any dialog whose options cannot be read, the page offers plain keys (↑ ↓ ⏎ Esc) instead |
 | Terminal | the pane as a real terminal (xterm.js) you scroll both ways and zoom; it never resizes the pane on the Mac |
@@ -63,7 +63,21 @@ The **+** button next to the message box opens the phone's picker (Photo Library
 
 Claude Code reads the file from the path; whether it asks to read a path outside the worker's folder depends on that worker's permission mode (a permission dialog then opens on the worker and the phone shows it like any other).
 
-Light and dark follow the phone; targets are 44 pt, inputs 16 px, and the page keeps clear of the notch and home bar. When the connection drops the last state stays on screen, greyed, with the reconnect countdown, and typing and answering are off until it is back.
+### The look
+
+The page follows the design language of Orca's mobile client (MIT, see `THIRD_PARTY_NOTICES`): neutral surfaces, rounded content (16 px), pill chips and a tint-only selected tab, a floating message box, bottom sheets. It is plain HTML, CSS and JS in `web/`; there is no framework, build step or font download.
+
+| | |
+|---|---|
+| Colour | light and dark follow the phone. State colours keep the board's meaning: working amber, idle and done green, needs you orange, ended with an error red. A state is also said in words (the age and the row's text), never by colour alone |
+| Type | the system UI font; mono for code, keys and the terminal. Sizes are in `rem`, so a bigger text size in the browser or the phone reaches the whole page; boxes grow with the text instead of cutting it. A name or a title wraps; only a preview (a worker's last line, a tool call's input) is shortened |
+| Wide windows | the page is one centred column (46 rem); the terminal uses the same column |
+| Message box | one rounded box holding **+**, the text and send; the keys sit above it as soft chips; ↓ Latest floats over the chat's right edge |
+| Dialog | an approval card over the chat: the question, what it asks about in an inset, the choices as rows (the highlighted one tinted green) |
+| Sheets | the dimmed area around a sheet, or Esc, closes it and does nothing; the sheet's own buttons act |
+| Press | a pressed control goes to 70% opacity |
+
+Targets are 44 pt, inputs 16 px, and the page keeps clear of the notch and home bar. When the connection drops the last state stays on screen, greyed, with the reconnect countdown, and typing and answering are off until it is back.
 
 Everything the page needs is inside the binary (page, styles, scripts, the terminal emulator): nothing is loaded from the internet.
 
