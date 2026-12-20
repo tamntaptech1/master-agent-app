@@ -82,6 +82,8 @@ struct State {
 pub struct Auth {
     st: Mutex<State>,
     session_ttl: Duration,
+    /// `Instant::now` in the window; the tests move a clock of their own instead of sleeping (a loaded machine oversleeps)
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 pub const MAX_FAILS: usize = 5;
@@ -102,26 +104,29 @@ fn clean_label(s: &str) -> String {
 
 impl Auth {
     pub fn new(session_ttl: Duration) -> Auth {
-        Auth { st: Mutex::new(State::default()), session_ttl }
+        Auth::with_clock(session_ttl, Box::new(Instant::now))
+    }
+    fn with_clock(session_ttl: Duration, now: Box<dyn Fn() -> Instant + Send + Sync>) -> Auth {
+        Auth { st: Mutex::new(State::default()), session_ttl, now }
     }
 
     /// A new pairing token replaces the old one (one at a time).
     pub fn new_pairing(&self, ttl: Duration, mode: Mode) -> String {
         let token = hex(&random(16));
-        self.st.lock().unwrap().pairing = Some(Pairing { token: token.clone(), expires: Instant::now() + ttl, mode });
+        self.st.lock().unwrap().pairing = Some(Pairing { token: token.clone(), expires: (self.now)() + ttl, mode });
         token
     }
 
     /// (mode, seconds left) of the pairing token that can still be used.
     pub fn pairing_info(&self) -> Option<(Mode, u64)> {
-        let now = Instant::now();
+        let now = (self.now)();
         let s = self.st.lock().unwrap();
         s.pairing.as_ref().filter(|p| now < p.expires).map(|p| (p.mode, p.expires.duration_since(now).as_secs()))
     }
 
     /// The token of the pairing that can still be used (it goes into the QR, nowhere else).
     pub fn pairing_token(&self) -> Option<String> {
-        let now = Instant::now();
+        let now = (self.now)();
         self.st.lock().unwrap().pairing.as_ref().filter(|p| now < p.expires).map(|p| p.token.clone())
     }
 
@@ -141,7 +146,7 @@ impl Auth {
 
     /// The token is consumed by the first right use (under the lock: two at once cannot both win) and becomes a device. Wrong ones count toward a lockout.
     pub fn redeem(&self, token: &str, label: &str) -> Result<Grant, &'static str> {
-        let now = Instant::now();
+        let now = (self.now)();
         let mut s = self.st.lock().unwrap();
         if Self::locked(&s, now) {
             return Err(LOCKED);
@@ -161,7 +166,7 @@ impl Auth {
 
     /// A paired phone comes back. The expiry slides: seven days (or whatever the TTL is) from the last time it was seen.
     pub fn resume(&self, session: &str) -> Result<Grant, &'static str> {
-        let now = Instant::now();
+        let now = (self.now)();
         let mut s = self.st.lock().unwrap();
         if Self::locked(&s, now) {
             return Err(LOCKED);
@@ -183,7 +188,7 @@ impl Auth {
 
     /// Activity on a live connection keeps the device signed in.
     pub fn touch(&self, device: u32) {
-        let now = Instant::now();
+        let now = (self.now)();
         let mut s = self.st.lock().unwrap();
         let ttl = self.session_ttl;
         if let Some(d) = s.devices.iter_mut().find(|d| d.id == device) {
@@ -215,7 +220,7 @@ impl Auth {
     }
 
     pub fn devices(&self) -> Vec<DeviceInfo> {
-        let now = Instant::now();
+        let now = (self.now)();
         let s = self.st.lock().unwrap();
         s.devices
             .iter()
@@ -265,9 +270,24 @@ impl Auth {
 mod tests {
     use super::*;
     use crossbeam_channel::unbounded;
+    use std::sync::Arc;
 
     fn auth() -> Auth {
         Auth::new(Duration::from_secs(60))
+    }
+
+    /// A clock that moves only when the test moves it: TTLs are checked to the millisecond, whatever the load of the machine.
+    #[derive(Clone)]
+    struct Clock(Arc<Mutex<Instant>>);
+    impl Clock {
+        fn advance(&self, ms: u64) {
+            *self.0.lock().unwrap() += Duration::from_millis(ms);
+        }
+    }
+    fn auth_with_clock(session_ttl: Duration) -> (Auth, Clock) {
+        let c = Clock(Arc::new(Mutex::new(Instant::now())));
+        let read = c.clone();
+        (Auth::with_clock(session_ttl, Box::new(move || *read.0.lock().unwrap())), c)
     }
 
     #[test]
@@ -280,12 +300,14 @@ mod tests {
 
     #[test]
     fn a_wrong_or_expired_token_is_refused_and_does_not_burn_the_good_one() {
-        let a = auth();
+        let (a, clock) = auth_with_clock(Duration::from_secs(60));
         let t = a.new_pairing(Duration::from_secs(60), Mode::Control);
         assert!(a.redeem("00", "x").is_err());
         assert!(a.redeem(&t, "x").is_ok(), "one wrong guess does not spend the token");
-        let e = a.new_pairing(Duration::from_millis(0), Mode::Control);
-        std::thread::sleep(Duration::from_millis(5));
+        let e = a.new_pairing(Duration::from_secs(60), Mode::Control);
+        clock.advance(59_999);
+        assert_eq!(a.pairing_info(), Some((Mode::Control, 0)), "on offer until the last millisecond of its TTL");
+        clock.advance(1);
         assert!(a.redeem(&e, "x").is_err(), "past its TTL");
         assert!(a.pairing_info().is_none(), "an expired token is not on offer any more");
     }
@@ -302,29 +324,48 @@ mod tests {
     }
 
     #[test]
+    fn the_lockout_ends_after_its_minute() {
+        let (a, clock) = auth_with_clock(Duration::from_secs(60));
+        for _ in 0..MAX_FAILS {
+            assert_eq!(a.redeem("bad", "x"), Err("refused"));
+        }
+        let t = a.new_pairing(Duration::from_secs(3600), Mode::Control);
+        clock.advance(59_999); // a minute, as LOCKED tells the phone
+        assert_eq!(a.redeem(&t, "x"), Err(LOCKED), "a millisecond before the end");
+        clock.advance(1);
+        assert!(a.redeem(&t, "x").is_ok(), "the lockout is over");
+    }
+
+    #[test]
     fn a_session_slides_while_it_is_used_and_ends_when_it_is_not() {
-        let a = Auth::new(Duration::from_millis(300));
+        let (a, clock) = auth_with_clock(Duration::from_millis(300));
         let t = a.new_pairing(Duration::from_secs(60), Mode::Control);
         let g = a.redeem(&t, "p").unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        clock.advance(200);
         assert!(a.resume(&g.session).is_ok(), "used before the end: the clock restarts");
-        std::thread::sleep(Duration::from_millis(200));
+        clock.advance(200);
         assert!(a.resume(&g.session).is_ok(), "400 ms after pairing, but only 200 after the last use");
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(a.resume(&g.session), Err("refused"), "unused past its TTL");
+        clock.advance(299);
+        a.touch(g.device);
+        clock.advance(299);
+        assert!(a.resume(&g.session).is_ok(), "activity on a live connection slides it too");
+        clock.advance(300);
+        assert_eq!(a.resume(&g.session), Err("refused"), "unused for its whole TTL");
         assert!(a.devices().is_empty(), "the expired device is gone from the list");
     }
 
     #[test]
     fn a_device_with_a_live_connection_does_not_expire_under_it() {
-        let a = Auth::new(Duration::from_millis(50));
+        let (a, clock) = auth_with_clock(Duration::from_millis(50));
         let t = a.new_pairing(Duration::from_secs(60), Mode::Control);
         let g = a.redeem(&t, "p").unwrap();
         let (tx, _rx) = unbounded();
         let c = a.attach(g.device, tx);
-        std::thread::sleep(Duration::from_millis(120));
+        clock.advance(120);
         assert!(a.resume(&g.session).is_ok(), "still connected");
         a.detach(g.device, c);
+        clock.advance(50);
+        assert_eq!(a.resume(&g.session), Err("refused"), "once it is gone, the TTL counts again");
     }
 
     #[test]
