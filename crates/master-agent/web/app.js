@@ -382,7 +382,7 @@
     const g = S.guard && S.guard.pane === p.id ? S.guard.text : '';
     $('#w-guard').hidden = !g; $('#w-guard-t').innerHTML = g ? '<b>Not sent.</b> ' + esc(g) : '';
     const ta = $('#w-msg'), busy = k === 'busy';
-    ta.disabled = busy || ended; ta.placeholder = busy ? 'Busy: wait until idle' : ended ? 'Ended' : p.name.length <= 18 ? 'Message ' + p.name : 'Message this worker';   // one line: a long name would be cut
+    ta.disabled = busy || ended; ta.placeholder = busy ? 'Busy: wait' : ended ? 'Ended' : 'Message'; ta.setAttribute('aria-label', 'Message ' + p.name);   // one short line: a long worker name would be cut (the name is in the header)
     $('#w-send').disabled = busy || ended || S.sending === p.id;
     $('#w-attach').disabled = busy || ended || (S.att.get(p.id) || []).length >= MAX_PICS;
     renderThumbs(p.id);

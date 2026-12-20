@@ -53,7 +53,7 @@ async function newPhone(cfg, ma, { ws = true } = {}) {
   const desk = w >= 800;
   const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: desk ? 1 : 2, colorScheme: theme, hasTouch: !desk, isMobile: !desk });
   const page = await ctx.newPage();
-  if (flag === 'large') await page.addInitScript(() => { const set = () => { document.documentElement.style.fontSize = '135%'; }; set(); document.addEventListener('DOMContentLoaded', set); });
+  if (flag === 'large') await page.addInitScript(() => { const set = () => { if (document.documentElement) document.documentElement.style.fontSize = '135%'; }; set(); document.addEventListener('readystatechange', set); document.addEventListener('DOMContentLoaded', set); });
   const bad = [];
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') bad.push(m.type() + ': ' + m.text()); });
   page.on('pageerror', (e) => bad.push('pageerror: ' + String(e)));
@@ -125,6 +125,7 @@ async function tour(cfg) {
     check(cfg + ' the summary strip counts what needs you (3: two dialogs and the crash), what is working (1) and the open items (0)', st.join('|') === '3 Needs you|1 Working|0 Open items', st.join('|'));
     const fs0 = await page.$eval('#home-list .card .name', (e) => parseFloat(getComputedStyle(e).fontSize));
     const root = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
+    if (cfg.endsWith('-large')) check(cfg + ' the large text size is applied: the root is 135% of 16px', Math.abs(root - 21.6) < 0.2, root + 'px');
     check(cfg + ' the type follows the root text size (rem): a name is 15/16 of the root size', Math.abs(fs0 - root * 15 / 16) < 0.6, fs0 + 'px at root ' + root + 'px');
   }
   // long names and Vietnamese: a worker named with stacked diacritics, another with one very long word, and a transcript in Vietnamese
