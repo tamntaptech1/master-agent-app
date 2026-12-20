@@ -578,10 +578,16 @@ impl Pane {
     /// `ended_ms`: time since the child ended (null while it runs). In attach mode `signals.quiet_ms` and `ended_ms` keep counting
     /// between the daemon's pushes (a cached age would freeze for 250 ms and then jump).
     pub fn state(&self) -> Value {
+        self.state_at(Instant::now())
+    }
+
+    /// `state` read at `now`: every age in it is measured to the same instant (the tests pass one of their own instead of sleeping).
+    fn state_at(&self, now: Instant) -> Value {
+        let age = |t: Instant| now.saturating_duration_since(t).as_millis() as u64;
         if self.remote.is_some() {
             let (v, at) = &*self.cached.lock().unwrap();
             let mut v = v.clone();
-            let since = at.elapsed().as_millis() as u64;
+            let since = age(*at);
             if let Some(q) = v["signals"]["quiet_ms"].as_u64() {
                 v["signals"]["quiet_ms"] = (q + since).into();
             }
@@ -593,13 +599,13 @@ impl Pane {
         let mut st = self.st.lock().unwrap();
         let rows = st.screen.rows();
         let draft = detect::draft_shown(&*st.screen);
-        let quiet_ms = st.last_output.elapsed().as_millis() as u64;
+        let quiet_ms = age(st.last_output);
         let v = detect::ui(
             &Inputs {
                 rows: &rows,
                 s1: &st.s1,
                 quiet_ms,
-                since_send_ms: st.last_send.map(|t| t.elapsed().as_millis() as u64),
+                since_send_ms: st.last_send.map(age),
                 draft,
             },
             &self.cfg.timing,
@@ -608,14 +614,14 @@ impl Pane {
         // redraw: the output resets quiet_ms and the input box may be gone for a moment) is not starting: keep idle until the output stops.
         let ui = if v.ui == Ui::Starting && st.ui_last.0 == Ui::Idle && quiet_ms < REPAINT_HOLD_MS { Ui::Idle } else { v.ui };
         if st.ui_last.0 != ui {
-            st.ui_last = (ui, Instant::now());
+            st.ui_last = (ui, now);
         }
         json!({
             "pane": self.id, "name": self.name, "proc": st.proc, "ui": ui, "size": [st.screen.size().0, st.screen.size().1],
-            "since_ms": st.ui_last.1.elapsed().as_millis() as u64,
+            "since_ms": age(st.ui_last.1),
             "dialog_title": detect::attention_title(&rows, ui),
             "dialog_options": detect::dialog_options(&rows, ui).iter().map(|o| json!({"n": o.n, "text": o.text, "cursor": o.cursor})).collect::<Vec<_>>(),
-            "ended_ms": st.ended_at.map(|t| t.elapsed().as_millis() as u64),
+            "ended_ms": st.ended_at.map(age),
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
@@ -914,14 +920,13 @@ mod tests {
     fn an_attached_pane_keeps_counting_the_ages_the_daemon_pushed() {
         let p = mirror();
         p.apply_state(&serde_json::json!({"proc": "dead", "ui": "idle", "ended_ms": 1000, "signals": {"quiet_ms": 5000}, "dialog_title": "Do you want to proceed?"}));
-        let a = p.state();
+        // read at the push and 120 ms after it (a clock of the test's own: a loaded machine cannot add to it)
+        let pushed = p.cached.lock().unwrap().1;
+        let a = p.state_at(pushed);
         assert_eq!(a["dialog_title"], "Do you want to proceed?");
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        let b = p.state();
-        let (q0, q1) = (a["signals"]["quiet_ms"].as_u64().unwrap(), b["signals"]["quiet_ms"].as_u64().unwrap());
-        let (e0, e1) = (a["ended_ms"].as_u64().unwrap(), b["ended_ms"].as_u64().unwrap());
-        assert!((5000..5100).contains(&q0) && q1 >= q0 + 100 && q1 < q0 + 1000, "quiet_ms {q0} -> {q1}");
-        assert!((1000..1100).contains(&e0) && e1 >= e0 + 100 && e1 < e0 + 1000, "ended_ms {e0} -> {e1}");
+        let b = p.state_at(pushed + std::time::Duration::from_millis(120));
+        let ages = |v: &serde_json::Value| (v["signals"]["quiet_ms"].as_u64().unwrap(), v["ended_ms"].as_u64().unwrap());
+        assert_eq!((ages(&a), ages(&b)), ((5000, 1000), (5120, 1120)), "quiet_ms and ended_ms count on from what the daemon pushed");
         // a pane that has not ended has no ended_ms to count
         p.apply_state(&serde_json::json!({"proc": "alive", "ended_ms": null, "signals": {"quiet_ms": 10}}));
         assert!(p.state()["ended_ms"].is_null());
@@ -1002,10 +1007,12 @@ mod tests {
         std::fs::read(format!("{}/../../fixtures/screens/{name}.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
-    /// The pane's ui as the board reads it when the last output was `quiet_ms` ago.
+    /// The pane's ui as the board reads it when the last output was exactly `quiet_ms` ago (read at a fixed instant: no stall of the
+    /// machine between setting the output time and reading the state can add to it).
     fn ui_after(p: &super::Pane, quiet_ms: u64) -> String {
-        p.st.lock().unwrap().last_output = std::time::Instant::now() - std::time::Duration::from_millis(quiet_ms);
-        p.state()["ui"].as_str().unwrap().to_string()
+        let now = std::time::Instant::now();
+        p.st.lock().unwrap().last_output = now - std::time::Duration::from_millis(quiet_ms);
+        p.state_at(now)["ui"].as_str().unwrap().to_string()
     }
 
     /// An idle pane (the idle screen, silent for a second, polled once) with or without a finished turn behind it.
@@ -1060,8 +1067,7 @@ mod tests {
         assert_eq!(ui_after(&p, 0), "starting");
         p.feed(&fixture("idle"));
         assert_eq!(ui_after(&p, 0), "starting", "no idle yet, so nothing to hold");
-        // 250, not 299: the state is read a moment after the clock is set, and a stalled runner (CI) can add the missing millisecond
-        assert_eq!(ui_after(&p, 250), "starting");
+        assert_eq!(ui_after(&p, 299), "starting");
         assert_eq!(ui_after(&p, 300), "idle");
     }
 
