@@ -1,0 +1,31 @@
+Third-party notices
+
+The remote web page (crates/master-agent/web/index.html, app.css, app.js) follows the visual design and interaction patterns of the Orca mobile client:
+
+  Orca, https://github.com/stablyai/orca (the mobile/ app: mobile/src/theme/mobile-theme.ts, mobile/mock-homepage.html, mobile/mock-tasks.html)
+
+From it the page takes design values: the dark and light colour tokens (surfaces, text greys, accent, status colours, the approval card and composer fills), the radii (12, 16 and 24 px, pills), the type scale (sizes, weights and line heights of the page title, row title, meta, chat text and tab label), spacing, the 70% pressed opacity and the 44 pt control size. No code, icon, logo, brand name or text of Orca is included; the icons on the page are drawn for it.
+
+Orca is distributed under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 Lovecast Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

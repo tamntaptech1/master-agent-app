@@ -1,5 +1,6 @@
 // The phone page against a real headless window: pairing, home, worker, dialog, terminal, items, settings, offline, signed out.
-// usage: node phone.mjs <evidence-dir> [config ...]   config = 375x812-light | 390x844-light | 390x844-dark | 430x932-light | 430x932-dark (default: all five)
+// usage: node phone.mjs <evidence-dir> [config ...]   config = <width>x<height>-<light|dark>[-large]: 375x812-light | 390x844-light | 390x844-dark | 430x932-light | 430x932-dark (default: all five);
+//   a width of 800 or more is a desktop window (mouse, no touch); -large is the reader's text size at 135% (the root font size, what a bigger browser or phone text setting changes)
 import fs from 'node:fs';
 import path from 'node:path';
 import { startMA, spawnPane, chromium, until, sleep, sealer, png } from './harness.mjs';
@@ -28,15 +29,31 @@ const pageChecks = () => {
     if (!vis(el) || el.closest('.term-scroll, .keys.compact, .filters, .term-keys, .plain, .tbl, pre.code, .thumbs')) continue; // a table, a code block and the thumbnails scroll inside their own box
     const r = el.getBoundingClientRect(); if (r.right > W + 0.5 || r.left < -0.5) wide.push(describe(el) + ' ' + Math.round(r.left) + '..' + Math.round(r.right));
   }
-  return { small, tiny, outside, wide, docOverflow: document.scrollingElement.scrollWidth > W };
+  // text that does not fit its box (a name or a title is wrapped, never cut) and boxes in one row that overlap; a preview that is clamped on purpose is exempt
+  const clipped = [], overlap = [];
+  const TXT = '.name, .bar h1, .chip, .pill, .btn, .tab, .stat span, .stat b, .item .t, .row .tx b, .opt > span:last-child, .lane, .choice b, .answer .q, .sec, #pair h2, #pair p, .sheet h3, .banner .grow, .offbar .grow, .msg, .turn .who';
+  for (const el of document.querySelectorAll(TXT)) {
+    if (!vis(el) || el.closest('.tbl, pre, .term-scroll')) continue;
+    const cs = getComputedStyle(el);
+    if (el.scrollWidth > el.clientWidth + 1 && cs.overflowX !== 'auto' && cs.overflowX !== 'scroll') clipped.push(describe(el) + ' wide ' + el.scrollWidth + '>' + el.clientWidth);
+    if (cs.overflowY === 'hidden' && el.scrollHeight > el.clientHeight + 1) clipped.push(describe(el) + ' tall ' + el.scrollHeight + '>' + el.clientHeight);
+  }
+  for (const c of document.querySelectorAll('.r1, .bar, .tabs, .stats, .compose, .keys, .row')) {
+    if (!vis(c)) continue;
+    const b = [...c.children].filter((x) => vis(x) && !x.classList.contains('sr')).map((x) => [x, x.getBoundingClientRect()]);
+    for (let i = 0; i < b.length; i++) for (let j = i + 1; j < b.length; j++) { const a = b[i][1], d = b[j][1]; if (a.left < d.right - 1 && d.left < a.right - 1 && a.top < d.bottom - 1 && d.top < a.bottom - 1) overlap.push(describe(c) + ': ' + describe(b[i][0]) + ' x ' + describe(b[j][0])); }
+  }
+  return { small, tiny, outside, wide, clipped, overlap, docOverflow: document.scrollingElement.scrollWidth > W };
 };
 
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 
 async function newPhone(cfg, ma, { ws = true } = {}) {
-  const [size, theme] = cfg.split('-'); const [w, h] = size.split('x').map(Number);
-  const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
+  const [size, theme, flag] = cfg.split('-'); const [w, h] = size.split('x').map(Number);
+  const desk = w >= 800;
+  const ctx = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: desk ? 1 : 2, colorScheme: theme, hasTouch: !desk, isMobile: !desk });
   const page = await ctx.newPage();
+  if (flag === 'large') await page.addInitScript(() => { const set = () => { if (document.documentElement) document.documentElement.style.fontSize = '135%'; }; set(); document.addEventListener('readystatechange', set); document.addEventListener('DOMContentLoaded', set); });
   const bad = [];
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') bad.push(m.type() + ': ' + m.text()); });
   page.on('pageerror', (e) => bad.push('pageerror: ' + String(e)));
@@ -66,8 +83,10 @@ async function tour(cfg) {
     if (c.tiny.length) probs.push('inputs < 16px: ' + c.tiny.join('; '));
     if (c.outside.length) probs.push('outside the screen: ' + c.outside.join('; '));
     if (c.wide.length) probs.push('wider than the screen: ' + c.wide.join('; '));
+    if (c.clipped.length) probs.push('text cut off: ' + c.clipped.join('; '));
+    if (c.overlap.length) probs.push('boxes overlap: ' + c.overlap.join('; '));
     if (c.docOverflow) probs.push('document scrolls sideways');
-    check(cfg + ' ' + name + ' layout (44pt targets, 16px inputs, inside the screen, no sideways scroll)', !probs.length, probs.join(' | '));
+    check(cfg + ' ' + name + ' layout (44pt targets, 16px inputs, inside the screen, no sideways scroll, no cut-off text, no overlap)', !probs.length, probs.join(' | '));
   };
   const go = async (hash) => { await page.evaluate((h) => { location.hash = h; }, hash); await page.waitForTimeout(150); };
   const state = (id) => page.evaluate((i) => __ma.panes.get(i)?.state?.ui, id);
@@ -100,6 +119,28 @@ async function tour(cfg) {
   const joined = lanes.join('|');
   check(cfg + ' home lanes: Needs you has the two dialogs and the crash, Working the busy one, Idle the idle one',
     /## Needs you\|.*ios-checkout.*\|## Working\|remote-web\|## Idle\|landing-page/.test(joined) && /api-auth/.test(joined) && /crash-test/.test(joined), joined);
+  {
+    const st = await page.$$eval('#home-list .stat', (els) => els.map((e) => e.querySelector('b').textContent + ' ' + e.querySelector('span').textContent));
+    log('summary strip: ' + st.join(' | '));
+    check(cfg + ' the summary strip counts what needs you (3: two dialogs and the crash), what is working (1) and the open items (0)', st.join('|') === '3 Needs you|1 Working|0 Open items', st.join('|'));
+    const fs0 = await page.$eval('#home-list .card .name', (e) => parseFloat(getComputedStyle(e).fontSize));
+    const root = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
+    if (cfg.endsWith('-large')) check(cfg + ' the large text size is applied: the root is 135% of 16px', Math.abs(root - 21.6) < 0.2, root + 'px');
+    check(cfg + ' the type follows the root text size (rem): a name is 15/16 of the root size', Math.abs(fs0 - root * 15 / 16) < 0.6, fs0 + 'px at root ' + root + 'px');
+  }
+  // long names and Vietnamese: a worker named with stacked diacritics, another with one very long word, and a transcript in Vietnamese
+  const LONG_VI = 'thanh-toán-và-hoá-đơn-điện-tử-phiên-bản-di-động-cho-khách-hàng-Nguyễn-Thị-Thuỷ';
+  const LONG_EN = 'a-very-long-worker-name-that-keeps-going-without-a-single-space-to-break-on-0123456789';
+  const vpath = path.join(ma.dir, 'vi.jsonl'); fs.writeFileSync(vpath, '');
+  ids.vi = spawnPane(ma, LONG_VI, { FAKE_TOOLS: '1', FAKE_TRANSCRIPT: vpath });
+  ids.longen = spawnPane(ma, LONG_EN);
+  await until(() => ma.ctl({ op: 'list' }).panes.find((p) => p.pane === ids.vi)?.ui === 'idle', 10000);
+  ma.ctl({ op: 'hook', pane: ids.vi, event: 'SessionStart', payload: { session_id: 'vi-1', transcript_path: vpath } });
+  fs.appendFileSync(vpath, [
+    JSON.stringify({ type: 'user', uuid: 'v1', message: { role: 'user', content: 'Kiểm tra giúp mình hoá đơn điện tử của khách hàng Nguyễn Thị Thuỷ, có lỗi ở bước thanh toán không?' } }),
+    JSON.stringify({ type: 'assistant', uuid: 'v2', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '## Kết quả\n\nMình đã kiểm tra **ba bước**: đăng nhập, giỏ hàng và thanh toán. Lỗi nằm ở bước thanh toán, khi hệ thống ghi nhận “đã thanh toán” hai lần.\n\n| Bước | Trạng thái | Ghi chú |\n|:--|:-:|---|\n| Đăng nhập | tốt | Không có lỗi |\n| Thanh toán | lỗi | Ghi nhận trùng hoá đơn điện tử cho cùng một đơn hàng trong vòng một giây |\n\n- Đề xuất: thêm khoá chống trùng\n- Việc cần bạn: xác nhận với bộ phận kế toán' }] } }),
+  ].join('\n') + '\n');
+  await page.evaluate(() => { __ma.render(); });
   check(cfg + ' the device is named as typed on the Mac side', ma.stdout.length > 0 && (await page.evaluate(() => { __ma.ws.send; return true; })));
 
   // 4. worker detail: idle, type + send
@@ -112,6 +153,14 @@ async function tour(cfg) {
   const sent = await until(() => { try { return fs.readFileSync(path.join(ma.dir, 'fake-landing-page.jsonl'), 'utf8').includes('iPad snapshot'); } catch { return false; } }, 6000);
   check(cfg + ' a message typed on the phone reaches the idle pane (fake claude logged it)', !!sent);
   await page.waitForFunction(() => document.querySelector('#w-msg').value === '');
+  await go('#home'); await page.waitForFunction((n) => [...document.querySelectorAll('#home-list .name')].some((e) => e.textContent === n), 'a-very-long-worker-name-that-keeps-going-without-a-single-space-to-break-on-0123456789', { timeout: 8000 });
+  await page.evaluate(() => { const l = document.getElementById('home-list'); l.scrollTop = l.scrollHeight; });
+  await shot('home-long-names');
+  await go('#w/' + ids.vi);
+  await page.waitForFunction(() => { __ma.askFeed && __ma.askFeed(__ma.route.id); return /Nguyễn Thị Thuỷ/.test(document.querySelector('#chat').textContent) && !!document.querySelector('#chat table'); }, null, { timeout: 12000 });
+  check(cfg + ' a worker with a very long Vietnamese name and a Vietnamese transcript: the title, the prompt and the table show whole', /Kết quả/.test(await page.textContent('#chat')) && /hoá đơn điện tử/.test(await page.textContent('#chat')) && (await page.textContent('#w-title')).includes('Nguyễn-Thị-Thuỷ'));
+  await shot('worker-vietnamese');
+  await go('#w/' + ids.idle);
   // 4b. the chat: a worker whose transcript the window knows shows its turns; one without shows the screen
   const tpath = path.join(ma.dir, 'chat.jsonl');
   ids.chat = spawnPane(ma, 'docs-site', { FAKE_TOOLS: '1', FAKE_TRANSCRIPT: tpath });
@@ -170,6 +219,12 @@ async function tour(cfg) {
     check(cfg + ' the permission dialog shows the four choices of the screen, the highlighted one marked', o.length === 4 && o[0].startsWith('>1 Yes') && /^ 2 Yes, and always allow access to/.test(o[1]) && o[3] === ' 4 No', JSON.stringify(o));
     check(cfg + ' the permission dialog shows what it asks about', /Bash command/.test(await page.textContent('.answer .cmd')) && /push it/.test(await page.textContent('.answer .cmd')), await page.textContent('.answer .cmd'));
   }
+  {
+    const was = await page.evaluate((i) => { const p = __ma.panes.get(i); const s = p.state; p.state = { ...s, dialog_title: 'Bạn có muốn cho phép lệnh này chạy trong thư mục dự án thanh toán và hoá đơn điện tử không?', dialog_options: [{ n: '1', text: 'Có, chạy một lần', cursor: true }, { n: '2', text: 'Có, và luôn cho phép truy cập vào thư mục /private/tmp/thanh-toán-hoá-đơn từ dự án này', cursor: false }, { n: '3', text: 'Không, và nói cho Claude biết cần làm khác đi như thế nào', cursor: false }] }; __ma.render(); return s; }, ids.perm);
+    await page.waitForSelector('.answer .opt[data-choice]');
+    await shot('dialog-vietnamese');
+    await page.evaluate(([i, s]) => { __ma.panes.get(i).state = s; __ma.render(); }, [ids.perm, was]);
+  }
   await go('#d/' + ids.trust); await page.waitForSelector('.answer .opt[data-choice]');
   await shot('dialog-trust');
   // no options read (what a dialog nobody has a recording of would look like): plain keys
@@ -214,7 +269,8 @@ async function tour(cfg) {
     { id: 'i11', kind: 'ask', text: 'Confirm the receipt screen copy with legal before the build goes out.', worker: 'ios-checkout', due: '2020-01-01 09:30' },
     { id: 'i14', kind: 'ask', text: 'Which lifetime for refresh tokens: 30 or 90 days?', worker: 'api-auth', due: new Date(Date.now() + 2 * 3600e3).toISOString().slice(0, 10) + ' 23:59' },
     { id: 'i12', kind: 'wait', text: 'CI on PR #41 (docs-sweep).', worker: 'remote-web', due: '2099-12-21' },
-    { id: 'i7', kind: 'later', text: 'Retire the old matrix runner.', worker: 'nobody', due: '' } ] }; __ma.render(); });
+    { id: 'i7', kind: 'later', text: 'Retire the old matrix runner.', worker: 'nobody', due: '' },
+    { id: 'i21', kind: 'ask', text: 'Xác nhận với bộ phận kế toán về hoá đơn điện tử của khách hàng Nguyễn Thị Thuỷ trước khi phát hành bản mới cho toàn bộ người dùng.', worker: 'thanh-toán-và-hoá-đơn-điện-tử-phiên-bản-di-động-cho-khách-hàng-Nguyễn-Thị-Thuỷ', due: '2099-12-22 08:00' } ] }; __ma.render(); });
   await go('#items'); await page.waitForSelector('.item');
   await shot('items');
   await page.click('.item >> nth=0'); await shot('items-open');
@@ -227,7 +283,16 @@ async function tour(cfg) {
   check(cfg + ' the phone is listed by the name it gave', (await page.textContent('.devs')).includes("Quang's iPhone"));
   await page.click('[data-revoke="90"]'); await page.waitForSelector('.sheet');
   await shot('settings-revoke');
+  await page.mouse.click(4, 4);
+  check(cfg + ' a tap on the dimmed area closes the revoke sheet and revokes nothing', (await page.$eval('#sheet', (e) => e.hidden)) && (await page.textContent('.devs')).includes('iPad mini'));
+  await page.evaluate(() => { const s = document.getElementById('sheet'); if (s && !s.hidden) s.querySelector('[data-sheet-no]').click(); });   // a page that does not dismiss by itself must not stall the tour
+  await page.click('[data-revoke="90"]'); await page.waitForSelector('.sheet');
+  await page.keyboard.press('Escape');
+  check(cfg + ' Escape closes the revoke sheet and revokes nothing', (await page.$eval('#sheet', (e) => e.hidden)) && (await page.textContent('.devs')).includes('iPad mini'));
+  await page.evaluate(() => { const s = document.getElementById('sheet'); if (s && !s.hidden) s.querySelector('[data-sheet-no]').click(); });   // a page that does not dismiss by itself must not stall the tour
+  await page.click('[data-revoke="90"]'); await page.waitForSelector('.sheet');
   await page.click('[data-sheet-no]');
+  check(cfg + ' Keep it closes the revoke sheet and revokes nothing', (await page.$eval('#sheet', (e) => e.hidden)) && (await page.textContent('.devs')).includes('iPad mini'));
   await page.click('[data-readonly]');
   await page.waitForFunction(() => __ma.mode === 'view');
   await page.waitForTimeout(200);
@@ -241,7 +306,7 @@ async function tour(cfg) {
   P.bad.length = 0;
   ma.stop();
   await page.waitForSelector('#offbar:not([hidden])', { timeout: 25000 });
-  await go('#home'); await shot('offline');
+  await go('#home'); await page.evaluate(() => { for (const e of document.querySelectorAll('.scroll')) e.scrollTop = 0; }); await shot('offline');
   const csp = await page.evaluate(() => window.__csp);
   check(cfg + ' no CSP violation on any screen', csp.length === 0, csp.join(', '));
   const bad = P.bad.filter((b) => !/WebSocket|ERR_CONNECTION|Failed to load resource|net::/i.test(b));

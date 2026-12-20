@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#0b0b0c">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <meta name="referrer" content="no-referrer">
 <title>master-agent remote</title>
 <link rel="icon" href="data:,">
@@ -28,9 +29,9 @@
   <header class="bar">
     <a class="ibtn back" href="#home" aria-label="Back to workers">←</a>
     <h1 id="w-title"></h1>
-    <a class="ibtn" id="w-term" href="#home" aria-label="Open the terminal">⌗ Term</a>
+    <a class="ibtn pill" id="w-term" href="#home" aria-label="Open the terminal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span>Terminal</span></a>
   </header>
-  <div class="banner warn" id="w-view" hidden><span aria-hidden="true">🔒</span><div class="grow">View only. This phone can read, not type.</div></div>
+  <div class="banner warn" id="w-view" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><div class="grow">View only. This phone can read, not type.</div></div>
   <div class="banner" id="w-ended" hidden></div>
   <div class="scroll chat" id="chat"></div>
   <button class="jump" id="w-jump" hidden>↓ Latest</button>
@@ -48,7 +49,7 @@
     </div>
   </div>
   <div class="dock" id="w-lock" hidden>
-    <div class="lock"><span aria-hidden="true">🔒</span><span>View only. No keys, no text. The Mac refuses input from this phone.</span></div>
+    <div class="lock"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>View only. No keys, no text. The Mac refuses input from this phone.</span></div>
     <a class="btn quiet" id="w-lock-term" href="#home">Open terminal (read only)</a>
   </div>
 </section>
@@ -57,9 +58,9 @@
   <header class="bar">
     <a class="ibtn back" href="#home" aria-label="Back to workers">←</a>
     <h1 id="d-title"></h1>
-    <a class="ibtn" id="d-term" href="#home" aria-label="Open the terminal">⌗ Term</a>
+    <a class="ibtn pill" id="d-term" href="#home" aria-label="Open the terminal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span>Terminal</span></a>
   </header>
-  <div class="banner warn" id="d-view" hidden><span aria-hidden="true">🔒</span><div class="grow">View only. Answer on the Mac.</div></div>
+  <div class="banner warn" id="d-view" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><div class="grow">View only. Answer on the Mac.</div></div>
   <div class="scroll chat" id="d-chat"></div>
   <div class="answer" id="answer"></div>
 </section>
