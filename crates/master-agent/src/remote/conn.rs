@@ -20,11 +20,8 @@ use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
-/// The hello must come this soon after the upgrade.
-#[cfg(not(test))]
+/// The hello must come this soon after the upgrade (the tests too: a shorter one dropped phones of a loaded test machine mid-hello).
 const HELLO_WAIT: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const HELLO_WAIT: Duration = Duration::from_millis(1200);
 /// A paired page pings every few seconds: a connection that said nothing for this long is gone (a phone that went to sleep, a Wi-Fi that dropped).
 const IDLE: Duration = Duration::from_secs(40);
 const MAX_INPUT: usize = 64 * 1024;

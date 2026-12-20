@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 mod fake;
 
 const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
+/// How long a wait for the screen may take before the test fails. It costs nothing when the thing comes (the wait returns at once), so it is
+/// generous: on a loaded machine the first frame alone has taken over 20 s.
+const WAIT: Duration = Duration::from_secs(60);
 /// the frames of a busy worker's dot (ma-ui dots.rs)
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -149,7 +152,8 @@ impl Outer {
     }
 
     fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        // a deadline a loaded machine cannot reach: the wait ends as soon as the screen shows it
+        let end = Instant::now() + WAIT;
         loop {
             let t = self.text();
             if pred(&t) {
@@ -164,7 +168,7 @@ impl Outer {
 
     /// the screen is the same for 600 ms and no pane is still "starting"
     fn settle(&self) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + WAIT;
         let mut last = (self.text(), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(50));
@@ -1081,7 +1085,8 @@ impl Tmux {
         self.run(&["capture-pane", "-p", "-t", "ma"]).replace('\u{a0}', " ").lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n").trim_end().to_string()
     }
     fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        // a deadline a loaded machine cannot reach: the wait ends as soon as the screen shows it
+        let end = Instant::now() + WAIT;
         loop {
             let t = self.screen();
             if pred(&t) {
@@ -1351,7 +1356,7 @@ impl Fx {
 
 /// the screen is the same for 600 ms ("no claude" has a ◌ in its header, so Outer::settle never ends)
 fn still(o: &Outer) -> String {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + WAIT;
     let mut last = (o.text(), Instant::now());
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -1932,11 +1937,19 @@ fn shift_enter_reaches_the_child_as_a_newline() {
 /// A terminal without the protocol: the window writes no kitty sequence, Shift+Enter is the same byte as Enter (documented limit), startup is not delayed.
 #[test]
 fn legacy_outer_gets_no_kitty_push_and_starts_fast() {
-    let t0 = Instant::now();
     let mut o = Outer::launch_term("se-legacy", 120, 30, &[], true, Term::Legacy);
+    // from the kitty query (answered by DA1 alone at once) to the first frame: a window that waited out crossterm's probe took its 2 s here.
+    // (Measured from the query, not from the launch: starting the processes is the machine's load, not the probe.)
+    let end = Instant::now() + WAIT;
+    while find(&o.raw.lock().unwrap(), b"\x1b[?u").is_none() {
+        assert!(Instant::now() < end, "the window never asked for the kitty protocol");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asked = Instant::now();
+    o.wait("the first frame", |t| t.contains("prefix:"));
+    let first_frame = asked.elapsed();
+    assert!(first_frame < Duration::from_millis(2000), "first frame {first_frame:?} after the kitty query: a terminal that answers DA1 must not wait out the probe");
     o.wait_for("○ master");
-    let first_frame = t0.elapsed();
-    assert!(first_frame < Duration::from_millis(2200), "first frame after {first_frame:?}: a terminal that answers DA1 must not wait out the probe");
     o.send(b"a");
     o.wait_for("❯ a");
     o.shift_enter();

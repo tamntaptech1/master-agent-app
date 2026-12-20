@@ -89,7 +89,8 @@ impl Outer {
     }
 
     fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        // a deadline a loaded machine cannot reach: the wait ends as soon as the screen shows it
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let t = self.text();
             if pred(&t) {
@@ -119,6 +120,24 @@ impl Outer {
         let s = t.screen();
         let (rows, cols) = (s.size().0.get(), s.size().1.get());
         Grid((0..rows).map(|y| (0..cols).map(|x| s.cell(y, x).map_or_else(Cell::default, cell)).collect()).collect())
+    }
+
+    /// The cells once the panes have stopped changing for 600 ms (the header and the status bar have clocks of their own and are left
+    /// out): a pane that is still being drawn when the grid is read is not the screen the test compares against.
+    fn settled_grid(&self) -> Grid {
+        let body = |g: &Grid| g.0[1..g.0.len() - 1].to_vec();
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut last = (self.grid(), Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let g = self.grid();
+            if body(&g) != body(&last.0) {
+                last = (g, Instant::now());
+            } else if last.1.elapsed() >= Duration::from_millis(600) {
+                return g;
+            }
+            assert!(Instant::now() < end, "the panes never stopped changing:\n{}", self.text());
+        }
     }
 }
 
@@ -194,7 +213,7 @@ fn evidence(name: &str, closed: &Grid, open: &Grid) {
 fn check_popup(name: &str, key: &[u8], title: &str, close: &[u8], cols: u16, rows: u16) {
     let o = Outer::launch(name, cols, rows);
     o.wait("the busy master pane", |t| t.contains(FILLER[0]) && t.lines().last().unwrap_or("").contains("prefix:"));
-    let closed = o.grid();
+    let closed = o.settled_grid();
     o.prefix(key);
     o.wait(&format!("the {title:?} box"), |t| t.contains(title));
     let open = o.grid();
@@ -230,7 +249,7 @@ fn check_popup(name: &str, key: &[u8], title: &str, close: &[u8], cols: u16, row
     assert!(o.text().contains("prefix:"), "the status bar stays under the box");
     o.send(close);
     o.wait("the box closed", |t| !t.contains(title));
-    let after = o.grid();
+    let after = o.settled_grid();
     for y in 1..last {
         assert_eq!(after.0[y], closed.0[y], "row {y} is back to what it was before the box");
     }
