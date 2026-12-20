@@ -192,6 +192,134 @@ fn tool_target(name: &str, input: &Value) -> String {
     t.lines().next().unwrap_or("").chars().take(TARGET_CHARS).collect()
 }
 
+const DIFF_ROWS: usize = 200;
+const DIFF_CHARS: usize = 20_000;
+const DIFF_ROW_CHARS: usize = 240;
+/// A patch is read only this far before it is redacted and cut (a Write of a huge file stays cheap).
+const DIFF_SOURCE_CHARS: usize = 120_000;
+
+/// A diff as rows the page draws: `[op, line number, text]`, op one of ` ` (context), `+`, `-`, `g` (a break between two regions); the number is
+/// null when the file position is not known (a diff built from a call's own strings). `text` is the patch in unified form (`@@ -a +b @@` heads,
+/// lines led by ` `, `+` or `-`); it is redacted whole BEFORE it is split, so a secret cannot hide on a row boundary, then cut. The row model
+/// (kinds, gaps, caps, unknown numbers hidden) follows Orca's edit model (MIT, see THIRD_PARTY_NOTICES).
+fn diff_item(path: &str, patch: &str) -> Option<Value> {
+    let (source, source_cut) = cut(patch.to_string(), DIFF_SOURCE_CHARS);
+    let text = redact(&source);
+    let (mut rows, mut chars, mut cut_rows) = (Vec::<Value>::new(), 0usize, source_cut);
+    let (mut add, mut del) = (0usize, 0usize);
+    let (mut old, mut new, mut known) = (None::<i64>, None::<i64>, false);
+    for line in text.lines() {
+        if let Some(head) = line.strip_prefix("@@") {
+            // "@@ -10,3 +10,4 @@" or "@@ ? @@"
+            let num = |sign: char| head.split_whitespace().find(|w| w.starts_with(sign)).and_then(|w| w[1..].split(',').next()).and_then(|n| n.parse::<i64>().ok());
+            (old, new) = (num('-'), num('+'));
+            known = old.is_some() && new.is_some();
+            if rows.last().is_some_and(|r| r[0] != "g") {
+                rows.push(json!(["g", null, ""]));
+            }
+            continue;
+        }
+        let (op, body) = match line.chars().next() {
+            Some('+') => ("+", &line[1..]),
+            Some('-') => ("-", &line[1..]),
+            Some('\\') => continue,
+            Some(' ') => (" ", &line[1..]),
+            _ => (" ", line),
+        };
+        let n = match op {
+            "-" => old,
+            _ => new,
+        };
+        if known {
+            if op != "+" {
+                old = old.map(|v| v + 1);
+            }
+            if op != "-" {
+                new = new.map(|v| v + 1);
+            }
+        }
+        match op {
+            "+" => add += 1,
+            "-" => del += 1,
+            _ => {}
+        }
+        if rows.len() >= DIFF_ROWS || chars >= DIFF_CHARS {
+            cut_rows = true;
+            continue;
+        }
+        let (body, clipped) = cut(body.to_string(), DIFF_ROW_CHARS);
+        chars += body.chars().count();
+        cut_rows |= clipped;
+        rows.push(json!([op, if known { json!(n) } else { Value::Null }, body]));
+    }
+    while rows.last().is_some_and(|r| r[0] == "g") {
+        rows.pop();
+    }
+    if add + del == 0 {
+        return None;
+    }
+    let (path, _) = cut(clean(path), 200);
+    let mut v = json!({"path": path, "add": add, "del": del, "rows": rows});
+    if cut_rows {
+        v["cut"] = true.into();
+    }
+    Some(v)
+}
+
+/// A unified patch from the hunks Claude Code saves with an edit's result (`structuredPatch`).
+fn patch_of_hunks(hunks: &[Value]) -> String {
+    let mut s = String::new();
+    for h in hunks {
+        s += &format!("@@ -{} +{} @@\n", h["oldStart"].as_i64().unwrap_or(0), h["newStart"].as_i64().unwrap_or(0));
+        for l in h["lines"].as_array().into_iter().flatten().filter_map(|l| l.as_str()) {
+            s += l;
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// A patch from an edit call's own strings, when its result has none: positions unknown. Lines both sides share at the start and the end
+/// are left out, so only what changed shows.
+fn patch_of_strings(old: &str, new: &str) -> String {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let mut s = String::from("@@ ? @@\n");
+    for l in &o[pre..o.len() - suf] {
+        s += &format!("-{l}\n");
+    }
+    for l in &n[pre..n.len() - suf] {
+        s += &format!("+{l}\n");
+    }
+    s
+}
+
+/// The diff an edit tool call stands for, from its own input (Edit, MultiEdit, Write).
+fn diff_of_call(name: &str, input: &Value) -> Option<Value> {
+    let path = input["file_path"].as_str().unwrap_or("");
+    let patch = match name {
+        "Edit" => patch_of_strings(input["old_string"].as_str()?, input["new_string"].as_str().unwrap_or("")),
+        "MultiEdit" => input["edits"].as_array()?.iter().map(|e| patch_of_strings(e["old_string"].as_str().unwrap_or(""), e["new_string"].as_str().unwrap_or(""))).collect(),
+        "Write" => format!("@@ ? @@\n{}", input["content"].as_str()?.lines().map(|l| format!("+{l}\n")).collect::<String>()),
+        _ => return None,
+    };
+    diff_item(path, &patch)
+}
+
+/// The diff a result carries: the saved hunks of an edit (real line numbers), or a new file's whole content.
+fn diff_of_result(tool_use_result: &Value) -> Option<Value> {
+    let path = tool_use_result["filePath"].as_str().unwrap_or("");
+    if let Some(h) = tool_use_result["structuredPatch"].as_array().filter(|h| !h.is_empty()) {
+        return diff_item(path, &patch_of_hunks(h));
+    }
+    if tool_use_result["type"] == "create" {
+        let c = tool_use_result["content"].as_str()?;
+        return diff_item(path, &format!("@@ -0 +1 @@\n{}", c.lines().map(|l| format!("+{l}\n")).collect::<String>()));
+    }
+    None
+}
+
 /// A record the harness wrote or one the page keeps out of the conversation (its text is not what anyone typed).
 fn harness_record(record: &Value) -> bool {
     ["isMeta", "isCompactSummary", "isSynthetic", "isVisibleInTranscriptOnly"].iter().any(|k| record[*k].as_bool().unwrap_or(false))
@@ -264,7 +392,11 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                 }
                 Some("tool_use") => {
                     let name = b["name"].as_str().unwrap_or("?");
-                    out.push(json!({"k": "tool", "id": b["id"], "name": name, "cat": tool_cat(name), "target": tool_target(name, &b["input"]), "input": summary(b)}));
+                    let mut v = json!({"k": "tool", "id": b["id"], "name": name, "cat": tool_cat(name), "target": tool_target(name, &b["input"]), "input": summary(b)});
+                    if let Some(d) = diff_of_call(name, &b["input"]) {
+                        v["diff"] = d;
+                    }
+                    out.push(v);
                 }
                 Some("tool_result") => {
                     let t = clean(&result_text(&b["content"]));
@@ -274,6 +406,12 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                     let mut v = json!({"k": "result", "id": b["tool_use_id"], "text": text, "err": b["is_error"].as_bool().unwrap_or(false)});
                     if cut_chars || lines.len() > RESULT_LINES {
                         v["cut"] = true.into();
+                    }
+                    // the saved hunks of an edit belong to its one result (the record carries one `toolUseResult`)
+                    if !b["is_error"].as_bool().unwrap_or(false) && blocks.iter().filter(|x| x["type"] == "tool_result").count() == 1 {
+                        if let Some(d) = diff_of_result(&record["toolUseResult"]) {
+                            v["diff"] = d;
+                        }
                     }
                     out.push(v);
                 }
@@ -287,6 +425,11 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
         v["i"] = i.into();
     }
     out
+}
+
+/// The characters a diff on an item adds to a feed (counted in the same budget as text).
+fn diff_chars(v: &Value) -> usize {
+    v["diff"]["rows"].as_array().map_or(0, |r| r.iter().map(|x| x[2].as_str().map_or(0, |t| t.chars().count() + 8)).sum())
 }
 
 pub struct Feed {
@@ -315,7 +458,7 @@ pub fn read(path: &Path, after: Option<u64>) -> Option<Feed> {
     if tail {
         let (mut chars, mut keep) = (0usize, 0usize);
         for v in items.iter().rev() {
-            chars += v["text"].as_str().map_or(0, |t| t.chars().count()) + v["input"].as_str().map_or(0, |t| t.chars().count());
+            chars += v["text"].as_str().map_or(0, |t| t.chars().count()) + v["input"].as_str().map_or(0, |t| t.chars().count()) + diff_chars(v);
             if keep >= TAIL_ITEMS || chars > TAIL_CHARS {
                 break;
             }
@@ -498,6 +641,70 @@ mod tests {
         assert!(!tool("Read", json!({"file_path": format!("/home/x/{secret}/f.txt")}))["target"].as_str().unwrap().contains("ghp_"));
         assert!(!tool("WebFetch", json!({"url": format!("https://h/?token={secret}")}))["target"].as_str().unwrap().contains("ghp_"));
         assert!(tool("Bash", json!({"command": "x ".repeat(400)}))["target"].as_str().unwrap().chars().count() <= TARGET_CHARS);
+    }
+
+    fn rows(d: &Value) -> Vec<String> {
+        d["rows"].as_array().unwrap().iter().map(|r| format!("{}{}:{}", r[0].as_str().unwrap(), if r[1].is_null() { "-".to_string() } else { r[1].to_string() }, r[2].as_str().unwrap())).collect()
+    }
+
+    #[test]
+    fn an_edit_result_carries_its_hunks_with_real_line_numbers_and_gaps() {
+        let r = rec(&json!({"type": "user", "toolUseResult": {"filePath": "/w/a.rs", "structuredPatch": [
+            {"oldStart": 10, "oldLines": 3, "newStart": 10, "newLines": 4, "lines": [" ctx", "-old", "+new", "+new2", " ctx2"]},
+            {"oldStart": 40, "oldLines": 1, "newStart": 41, "newLines": 1, "lines": ["-x", "+y"]}]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "updated"}]}}).to_string());
+        let d = items_of(1, &r).remove(0)["diff"].clone();
+        assert_eq!(rows(&d), [" 10:ctx".to_string(), "-11:old".into(), "+11:new".into(), "+12:new2".into(), " 13:ctx2".into(), "g-:".into(), "-40:x".into(), "+41:y".into()]);
+        assert_eq!((d["path"].as_str().unwrap(), d["add"].as_i64().unwrap(), d["del"].as_i64().unwrap(), d["cut"].is_null()), ("/w/a.rs", 3, 2, true));
+        // a failed edit shows no diff, and a record with two results gives none to either
+        let bad = rec(&json!({"type": "user", "toolUseResult": {"filePath": "/w/a.rs", "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["-a", "+b"]}]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": true, "content": "no match"}]}}).to_string());
+        assert!(items_of(1, &bad)[0].get("diff").is_none());
+        let two = rec(&json!({"type": "user", "toolUseResult": {"structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["-a", "+b"]}]},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": "x"}, {"type": "tool_result", "tool_use_id": "2", "content": "y"}]}}).to_string());
+        assert!(items_of(1, &two).iter().all(|v| v.get("diff").is_none()));
+    }
+
+    #[test]
+    fn an_edit_call_has_a_diff_from_its_own_strings_with_unknown_positions() {
+        let e = tool("Edit", json!({"file_path": "/w/a.rs", "old_string": "keep\nold line\nkeep2", "new_string": "keep\nnew line\nextra\nkeep2"}));
+        assert_eq!(rows(&e["diff"]), ["--:old line", "+-:new line", "+-:extra"]);
+        assert_eq!((e["diff"]["add"].as_i64(), e["diff"]["del"].as_i64()), (Some(2), Some(1)));
+        let m = tool("MultiEdit", json!({"file_path": "/w/a.rs", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]}));
+        assert_eq!(rows(&m["diff"]), ["--:a", "+-:b", "g-:", "--:c", "+-:d"]);
+        let w = tool("Write", json!({"file_path": "/w/new.txt", "content": "one\ntwo\n"}));
+        assert_eq!(rows(&w["diff"]), ["+-:one", "+-:two"]);
+        let created = rec(&json!({"type": "user", "toolUseResult": {"type": "create", "filePath": "/w/new.txt", "content": "one\ntwo", "structuredPatch": []},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "w", "content": "created"}]}}).to_string());
+        assert_eq!(rows(&items_of(1, &created)[0]["diff"]), ["+1:one", "+2:two"]);
+        // a call that changes nothing, and tools that are not edits, have none
+        assert!(tool("Edit", json!({"file_path": "/w/a", "old_string": "same", "new_string": "same"})).get("diff").is_none());
+        assert!(tool("Bash", json!({"command": "ls"})).get("diff").is_none());
+    }
+
+    #[test]
+    fn a_secret_in_a_diff_is_gone_even_when_it_spans_rows_and_a_long_diff_is_cut_and_counted() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAabcdefghijklmnop\nqrstuvwxyz0123456789ABCDEFGHIJKL\n-----END RSA PRIVATE KEY-----";
+        let e = tool("Edit", json!({"file_path": format!("/w/{secret}.env"), "old_string": format!("TOKEN={secret}\nx"), "new_string": format!("{pem}\nTOKEN=hunter2hunter2")}));
+        let all = serde_json::to_string(&e["diff"]).unwrap();
+        assert!(!all.contains("ghp_") && !all.contains("MIIEowIBAAKCAQEA") && !all.contains("hunter2"), "{all}");
+        let big = (0..500).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let w = tool("Write", json!({"file_path": "/w/big.txt", "content": big}));
+        assert_eq!((w["diff"]["rows"].as_array().unwrap().len(), w["diff"]["add"].as_i64(), w["diff"]["cut"].as_bool()), (DIFF_ROWS, Some(500), Some(true)));
+        let wide = tool("Write", json!({"file_path": "/w/w.txt", "content": "z ".repeat(1000)}));
+        assert_eq!(wide["diff"]["rows"][0][2].as_str().unwrap().chars().count(), DIFF_ROW_CHARS);
+        assert_eq!(wide["diff"]["cut"], true);
+    }
+
+    #[test]
+    fn a_tail_of_big_diffs_is_cut_to_the_budget() {
+        let lines: Vec<String> = (0..12).map(|i| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("t{i}"), "name": "Write",
+            "input": {"file_path": "/w/f.txt", "content": (0..400).map(|n| format!("row {i} {n} {}", "w".repeat(40))).collect::<Vec<_>>().join("\n")}}]}}).to_string()).collect();
+        let p = write_file("diffbudget", &lines);
+        let f = read(&p, None).unwrap();
+        let chars: usize = f.items.iter().map(diff_chars).sum();
+        assert!(chars <= TAIL_CHARS + DIFF_CHARS + DIFF_ROWS * 8 && f.items.len() < 12 && f.more, "{} items, {chars} chars", f.items.len());
     }
 
     #[test]
