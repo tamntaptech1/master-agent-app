@@ -285,9 +285,11 @@ async function tour(cfg) {
   await shot('settings-revoke');
   await page.mouse.click(4, 4);
   check(cfg + ' a tap on the dimmed area closes the revoke sheet and revokes nothing', (await page.$eval('#sheet', (e) => e.hidden)) && (await page.textContent('.devs')).includes('iPad mini'));
+  await page.evaluate(() => { const s = document.getElementById('sheet'); if (s && !s.hidden) s.querySelector('[data-sheet-no]').click(); });   // a page that does not dismiss by itself must not stall the tour
   await page.click('[data-revoke="90"]'); await page.waitForSelector('.sheet');
   await page.keyboard.press('Escape');
   check(cfg + ' Escape closes the revoke sheet and revokes nothing', (await page.$eval('#sheet', (e) => e.hidden)) && (await page.textContent('.devs')).includes('iPad mini'));
+  await page.evaluate(() => { const s = document.getElementById('sheet'); if (s && !s.hidden) s.querySelector('[data-sheet-no]').click(); });   // a page that does not dismiss by itself must not stall the tour
   await page.click('[data-revoke="90"]'); await page.waitForSelector('.sheet');
   await page.click('[data-sheet-no]');
   check(cfg + ' Keep it closes the revoke sheet and revokes nothing', (await page.$eval('#sheet', (e) => e.hidden)) && (await page.textContent('.devs')).includes('iPad mini'));
@@ -304,7 +306,7 @@ async function tour(cfg) {
   P.bad.length = 0;
   ma.stop();
   await page.waitForSelector('#offbar:not([hidden])', { timeout: 25000 });
-  await go('#home'); await shot('offline');
+  await go('#home'); await page.evaluate(() => { for (const e of document.querySelectorAll('.scroll')) e.scrollTop = 0; }); await shot('offline');
   const csp = await page.evaluate(() => window.__csp);
   check(cfg + ' no CSP violation on any screen', csp.length === 0, csp.join(', '));
   const bad = P.bad.filter((b) => !/WebSocket|ERR_CONNECTION|Failed to load resource|net::/i.test(b));
