@@ -1,7 +1,7 @@
 #!/bin/sh
 # The mechanical part of a release, in one command, from a clean checkout of development:
 #
-#   scripts/release.sh X.Y.Z             version commit, release build, tests (a failed test is rerun alone once)
+#   scripts/release.sh X.Y.Z             version commit, release build, tests (scripts/test.sh: a failed test is rerun alone once)
 #   scripts/release.sh X.Y.Z --no-test   only the edits, the lock check and the commit
 #
 # Refuses: a dirty tree, a branch other than development, a development behind origin/development, a version that is not greater than the
@@ -116,30 +116,8 @@ if [ "$RUN_TESTS" = 1 ]; then
   [ "$GOT" = "master-agent $NEW" ] || die "the release binary says '$GOT', not 'master-agent $NEW'"
   say "release binary says: $GOT"
 
-  say "cargo test --workspace --locked --no-fail-fast (log $LOG/test.log) ..."
-  if cargo test --workspace --locked --no-fail-fast >"$LOG/test.log" 2>&1; then
-    say "tests: $(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' "$LOG/test.log") passed, none needed a rerun"
-  else
-    sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$LOG/test.log" | sort -u > "$LOG/failed.txt"
-    [ -s "$LOG/failed.txt" ] || { tail -40 "$LOG/test.log"; die "cargo test failed without a failing test (a build error or a crash): see $LOG/test.log (edits left in the tree)"; }
-    say "failed in the full run: $(wc -l < "$LOG/failed.txt" | tr -d ' '); each is rerun alone once"
-    : > "$LOG/flaky.txt"; : > "$LOG/broken.txt"
-    while IFS= read -r t; do
-      if cargo test --workspace --locked --no-fail-fast -- --exact "$t" >"$LOG/rerun.log" 2>&1 && grep -qF "test $t ... ok" "$LOG/rerun.log"; then
-        echo "$t" >> "$LOG/flaky.txt"
-      else
-        echo "$t" >> "$LOG/broken.txt"
-        cp "$LOG/rerun.log" "$LOG/rerun-failed.log"
-      fi
-    done < "$LOG/failed.txt"
-    [ ! -s "$LOG/flaky.txt" ] || { say "FLAKY (failed in the full run, passed alone):"; sed 's/^/    /' "$LOG/flaky.txt"; }
-    if [ -s "$LOG/broken.txt" ]; then
-      say "FAILED TWICE:"; sed 's/^/    /' "$LOG/broken.txt"
-      tail -30 "$LOG/rerun-failed.log"
-      die "the suite is red (edits left in the tree; $LOG/test.log). If the machine is busy, rerun on a quiet one before suspecting the code"
-    fi
-    say "tests: every failure passed on its rerun"
-  fi
+  # the same command as the Release and CI workflows (scripts/test.sh): one full run, each failed test rerun alone once, FLAKY ones listed
+  scripts/test.sh "$LOG" || die "the suite is red (edits left in the tree; $LOG/test.log). If the machine is busy, rerun on a quiet one before suspecting the code"
 else
   say "--no-test: the release build and the tests were skipped"
 fi

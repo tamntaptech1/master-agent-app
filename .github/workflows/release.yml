@@ -14,7 +14,7 @@ env:
 #   master-agent-<tag>-<target>.tar.gz   holding  master-agent-<tag>-<target>/{master-agent,LICENSE,README.md,CHANGELOG.md}
 #   master-agent-<tag>-<target>.tar.gz.sha256   (shasum -a 256 output)
 # Add targets, never rename. A binary built without MA_RELEASE_TARGET never updates itself.
-# The suite runs first and gates everything: a red suite means no archive is built and no release is published (the tag stays; see docs/update/README.md).
+# The suite runs first and gates everything: a red suite means no archive is built and no release is published (the tag stays; see docs/release).
 # Not covered here: the real-claude ship check (scripts/ship-check.sh) needs a logged-in claude and a person. It is optional: scripts/ship-needed.sh says whether to run it before tagging (docs/release).
 jobs:
   test:
@@ -36,7 +36,16 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
-        run: cargo test --workspace --locked
+        # the same command as scripts/release.sh and the CI workflow: one full run, each failed test rerun alone once; a test that passes
+        # alone is a FLAKY warning (in the summary, it needs a fix) and does not stop the release; a test that fails twice does (docs/release)
+        run: scripts/test.sh "$RUNNER_TEMP/test-logs"
+      - name: Keep the test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: ${{ runner.temp }}/test-logs
+          if-no-files-found: ignore
 
   build:
     needs: test
