@@ -106,6 +106,7 @@ fn tool_cat(name: &str) -> &'static str {
         "WebSearch" => "web",
         "Task" | "Agent" => "agent",
         "TodoWrite" => "todo",
+        "AskUserQuestion" => "ask",
         n if n.starts_with("mcp__") => "mcp",
         _ => "other",
     }
@@ -185,12 +186,77 @@ fn tool_target(name: &str, input: &Value) -> String {
         "list" => redact(field(&["path"])),
         "fetch" => redact(field(&["url"])),
         "web" => redact(field(&["query"])),
-        "agent" => redact(field(&["description", "prompt"])),
+        "agent" => {
+            let (kind, what) = (redact(field(&["subagent_type"])), redact(field(&["description", "prompt"])));
+            if kind.is_empty() { what } else { format!("{kind}: {what}") }
+        }
+        "todo" => {
+            match todos_of(input) {
+                Some(Value::Array(l)) => format!("{} of {} done", l.iter().filter(|t| t["status"] == "completed").count(), l.len()),
+                _ => String::new(),
+            }
+        }
+        "ask" => redact(input["questions"][0]["question"].as_str().unwrap_or("")),
         "mcp" => name.rsplit("__").next().unwrap_or(name).to_string(),
         _ => String::new(),
     };
     t.lines().next().unwrap_or("").chars().take(TARGET_CHARS).collect()
 }
+
+const TODO_ITEMS: usize = 30;
+const TODO_CHARS: usize = 200;
+const ASK_QUESTIONS: usize = 4;
+const ASK_OPTIONS: usize = 6;
+
+/// A short redacted one-line text.
+fn short(s: &str, n: usize) -> String {
+    cut(clean(s).lines().next().unwrap_or("").to_string(), n).0
+}
+
+/// The plan a TodoWrite call sets: `[{text, status}]`, status one of pending, in_progress, completed.
+fn todos_of(input: &Value) -> Option<Value> {
+    let list: Vec<Value> = input["todos"]
+        .as_array()?
+        .iter()
+        .take(TODO_ITEMS)
+        .filter_map(|t| {
+            let text = short(t["content"].as_str().or_else(|| t["activeForm"].as_str())?, TODO_CHARS);
+            let status = match t["status"].as_str() {
+                Some(s @ ("in_progress" | "completed")) => s,
+                _ => "pending",
+            };
+            (!text.is_empty()).then(|| json!({"text": text, "status": status}))
+        })
+        .collect();
+    (!list.is_empty()).then(|| Value::Array(list))
+}
+
+/// The questions an AskUserQuestion call puts to the person: `[{q, h, multi, opts: [{l, d}]}]`, read-only on the phone (it answers in the dialog).
+fn ask_of(input: &Value) -> Option<Value> {
+    let list: Vec<Value> = input["questions"]
+        .as_array()?
+        .iter()
+        .take(ASK_QUESTIONS)
+        .filter_map(|q| {
+            let text = short(q["question"].as_str()?, 300);
+            let opts: Vec<Value> = q["options"].as_array().into_iter().flatten().take(ASK_OPTIONS).filter_map(|o| Some(json!({"l": short(o["label"].as_str()?, 80), "d": short(o["description"].as_str().unwrap_or(""), 160)}))).collect();
+            (!text.is_empty()).then(|| json!({"q": text, "h": short(q["header"].as_str().unwrap_or(""), 40), "multi": q["multiSelect"].as_bool().unwrap_or(false), "opts": opts}))
+        })
+        .collect();
+    (!list.is_empty()).then(|| Value::Array(list))
+}
+
+/// "42s", "2m 14s", "1h 3m".
+fn duration_words(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+/// A turn shorter than this is not worth a line.
+const TURN_NOTE_MS: u64 = 10_000;
 
 const DIFF_ROWS: usize = 200;
 const DIFF_CHARS: usize = 20_000;
@@ -334,8 +400,27 @@ fn harness_record(record: &Value) -> bool {
 pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
     let mut out = vec![];
     let kind = record["type"].as_str().unwrap_or("");
-    if kind == "system" && record["subtype"] == "compact_boundary" && !record["isSidechain"].as_bool().unwrap_or(false) {
-        return vec![json!({"k": "note", "text": "Conversation compacted", "o": offset, "i": 0})];
+    if kind == "system" && !record["isSidechain"].as_bool().unwrap_or(false) {
+        let note = match record["subtype"].as_str() {
+            Some("compact_boundary") => Some(json!({"k": "note", "text": "Conversation compacted"})),
+            Some("turn_duration") => record["durationMs"].as_u64().filter(|ms| *ms >= TURN_NOTE_MS).map(|ms| json!({"k": "note", "text": format!("Worked for {}", duration_words(ms))})),
+            Some("api_error") => {
+                let e = &record["error"];
+                let msg = [&e["formatted"], &e["message"], &record["content"]].iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty())).unwrap_or("");
+                let retry = match (record["retryAttempt"].as_u64(), record["maxRetries"].as_u64()) {
+                    (Some(n), Some(m)) if n > 0 => format!(" (retry {n} of {m})"),
+                    _ => String::new(),
+                };
+                let msg = short(msg, 200);
+                Some(json!({"k": "note", "text": if msg.is_empty() { format!("API error{retry}") } else { format!("API error{retry}: {msg}") }, "err": true}))
+            }
+            _ => None,
+        };
+        return note.map(|mut n| {
+            n["o"] = offset.into();
+            n["i"] = 0.into();
+            n
+        }).into_iter().collect();
     }
     if (kind != "user" && kind != "assistant") || record["isSidechain"].as_bool().unwrap_or(false) || !record["message"].is_object() {
         return out;
@@ -356,11 +441,9 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
         });
         let hidden = kind == "user" && peer.is_none() && harness_record(record);
         // a row the harness wrote as the assistant ("No response requested.") is not claude's word; an error row is kept
-        let synthetic = kind == "assistant"
-            && record["message"]["model"] == "<synthetic>"
-            && !["isApiErrorMessage", "is_api_error_message"].iter().any(|k| record[*k].as_bool().unwrap_or(false))
-            && record["error"].is_null()
-            && record["apiError"].is_null();
+        let api_error = kind == "assistant"
+            && (["isApiErrorMessage", "is_api_error_message"].iter().any(|k| record[*k].as_bool().unwrap_or(false)) || !record["error"].is_null() || !record["apiError"].is_null());
+        let synthetic = kind == "assistant" && record["message"]["model"] == "<synthetic>" && !api_error;
         for b in blocks.iter().filter(|b| b.is_object()) {
             match b["type"].as_str() {
                 Some("text") => {
@@ -376,6 +459,10 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                         if is_harness_text(&t) {
                             continue;
                         }
+                    }
+                    if api_error {
+                        out.push(json!({"k": "note", "text": cut(t, 240).0, "err": true}));
+                        continue;
                     }
                     let (text, cut) = cut(t, ANSWER_CHARS);
                     let mut v = json!({"k": if kind == "user" { "user" } else { "assistant" }, "text": text});
@@ -395,6 +482,16 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                     let mut v = json!({"k": "tool", "id": b["id"], "name": name, "cat": tool_cat(name), "target": tool_target(name, &b["input"]), "input": summary(b)});
                     if let Some(d) = diff_of_call(name, &b["input"]) {
                         v["diff"] = d;
+                    }
+                    if name == "TodoWrite" {
+                        if let Some(t) = todos_of(&b["input"]) {
+                            v["todos"] = t;
+                        }
+                    }
+                    if name == "AskUserQuestion" {
+                        if let Some(a) = ask_of(&b["input"]) {
+                            v["ask"] = a;
+                        }
                     }
                     out.push(v);
                 }
@@ -429,7 +526,10 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
 
 /// The characters a diff on an item adds to a feed (counted in the same budget as text).
 fn diff_chars(v: &Value) -> usize {
-    v["diff"]["rows"].as_array().map_or(0, |r| r.iter().map(|x| x[2].as_str().map_or(0, |t| t.chars().count() + 8)).sum())
+    let rows: usize = v["diff"]["rows"].as_array().map_or(0, |r| r.iter().map(|x| x[2].as_str().map_or(0, |t| t.chars().count() + 8)).sum());
+    let todos: usize = v["todos"].as_array().map_or(0, |r| r.iter().map(|x| x["text"].as_str().map_or(0, |t| t.chars().count() + 8)).sum());
+    let ask: usize = v["ask"].as_array().map_or(0, |r| r.iter().map(|q| q["q"].as_str().map_or(0, |t| t.chars().count()) + q["opts"].as_array().map_or(0, |o| o.iter().map(|x| x["l"].as_str().map_or(0, |t| t.chars().count()) + x["d"].as_str().map_or(0, |t| t.chars().count())).sum::<usize>())).sum());
+    rows + todos + ask
 }
 
 pub struct Feed {
@@ -583,9 +683,55 @@ mod tests {
         let syn = rec(r#"{"type":"assistant","message":{"model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}}"#);
         assert!(items_of(1, &syn).is_empty());
         let err = rec(r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}"#);
-        assert_eq!(texts(&items_of(1, &err)), ["assistant:API Error: 529 overloaded"]);
+        let e = items_of(1, &err);
+        assert_eq!((texts(&e), e[0]["err"].as_bool()), (vec!["note:API Error: 529 overloaded".to_string()], Some(true)), "an API error is a notice, not Claude's word");
         let real = rec(r#"{"type":"assistant","message":{"model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"No response requested."}]}}"#);
         assert_eq!(items_of(1, &real).len(), 1, "a real model saying it stays: only the harness's own rows go");
+    }
+
+    #[test]
+    fn a_plan_a_question_and_the_time_a_turn_took_are_items() {
+        let plan = tool("TodoWrite", json!({"todos": [
+            {"content": "Write the parser", "status": "completed", "activeForm": "Writing the parser"},
+            {"content": "Test it with ghp_abcdefghijklmnopqrstuvwxyz0123456789", "status": "in_progress", "activeForm": "Testing"},
+            {"content": "Ship", "status": "weird"}, {"content": "", "status": "pending"}]}));
+        assert_eq!((plan["cat"].as_str(), plan["target"].as_str()), (Some("todo"), Some("1 of 3 done")));
+        let t: Vec<String> = plan["todos"].as_array().unwrap().iter().map(|x| format!("{}:{}", x["status"].as_str().unwrap(), x["text"].as_str().unwrap().split(' ').take(2).collect::<Vec<_>>().join(" "))).collect();
+        assert_eq!(t, ["completed:Write the", "in_progress:Test it", "pending:Ship"]);
+        assert!(!serde_json::to_string(&plan["todos"]).unwrap().contains("ghp_"));
+        assert!(tool("TodoWrite", json!({"todos": []})).get("todos").is_none());
+        let long: Vec<Value> = (0..50).map(|i| json!({"content": format!("t{i}"), "status": "pending"})).collect();
+        assert_eq!(tool("TodoWrite", json!({"todos": long}))["todos"].as_array().unwrap().len(), TODO_ITEMS);
+
+        let ask = tool("AskUserQuestion", json!({"questions": [{"question": "Which store should it use? token=ghp_abcdefghijklmnopqrstuvwxyz0123456789", "header": "Store", "multiSelect": false,
+            "options": [{"label": "SQLite", "description": "One file"}, {"label": "Postgres", "description": "A server"}]}]}));
+        assert_eq!((ask["cat"].as_str(), ask["ask"][0]["h"].as_str(), ask["ask"][0]["multi"].as_bool()), (Some("ask"), Some("Store"), Some(false)));
+        let o: Vec<String> = ask["ask"][0]["opts"].as_array().unwrap().iter().map(|x| format!("{}={}", x["l"].as_str().unwrap(), x["d"].as_str().unwrap())).collect();
+        assert_eq!(o, ["SQLite=One file", "Postgres=A server"]);
+        assert!(!serde_json::to_string(&ask).unwrap().contains("ghp_"));
+
+        let agent = tool("Agent", json!({"subagent_type": "reviewer", "description": "Check the diff", "prompt": "long long"}));
+        assert_eq!(agent["target"], "reviewer: Check the diff");
+
+        let slow = rec(r#"{"type":"system","subtype":"turn_duration","durationMs":134000}"#);
+        assert_eq!(texts(&items_of(3, &slow)), ["note:Worked for 2m 14s"]);
+        assert!(items_of(3, &rec(r#"{"type":"system","subtype":"turn_duration","durationMs":3000}"#)).is_empty(), "a quick turn needs no line");
+        assert_eq!(duration_words(42_000), "42s");
+        assert_eq!(duration_words(3_780_000), "1h 3m");
+        assert!(items_of(3, &rec(r#"{"type":"system","subtype":"turn_duration","durationMs":134000,"isSidechain":true}"#)).is_empty());
+    }
+
+    #[test]
+    fn an_api_error_is_a_notice_with_its_retry_and_its_text_is_redacted() {
+        let e = rec(r#"{"type":"system","subtype":"api_error","level":"error","retryAttempt":2,"maxRetries":10,"retryInMs":4000,"error":{"status":529,"message":"Overloaded key sk-ant-abcdefghijklmnopqrstuvwxyz0123456789","formatted":""}}"#);
+        let v = items_of(4, &e);
+        assert_eq!(v.len(), 1);
+        let text = v[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("API error (retry 2 of 10): Overloaded"), "{text}");
+        assert!(!text.contains("sk-ant-"), "{text}");
+        assert_eq!(v[0]["err"], true);
+        let bare = rec(r#"{"type":"system","subtype":"api_error","error":{"status":500}}"#);
+        assert_eq!(texts(&items_of(4, &bare)), ["note:API error"]);
     }
 
     #[test]
