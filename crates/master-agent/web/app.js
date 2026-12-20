@@ -180,6 +180,22 @@
   const lane = (p) => { const k = kindOf(p); return isDialog(k) || k === 'dead' ? 'needs' : k === 'busy' || k === 'starting' ? 'working' : k === 'idle' ? 'idle' : 'done'; };
   const DOT = { busy: ['busy', '<span class="spin">⠹</span>'], starting: ['other', '◌'], idle: ['idle', '○'], trust: ['dialog', '!'], dialog: ['dialog', '!'], permission: ['dialog', '!'], held: ['dialog', '!'], dead: ['dead', '✗'], done: ['done', '✓'] };
   const dot = (k) => '<span class="dot ' + DOT[k][0] + '" aria-hidden="true">' + DOT[k][1] + '</span>';
+  // icons: plain strokes drawn for this page (the colour is the text colour around them)
+  const SV = (d, cls = 'ic') => '<svg class="' + cls + '" viewBox="0 0 24 24" aria-hidden="true">' + d + '</svg>';
+  const PATH = {
+    workers: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/>',
+    items: '<path d="M4 7l1.8 1.8L9 5.5M4 16.5l1.8 1.8L9 15M13 7.5h7M13 17h7"/>',
+    settings: '<path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/>',
+    qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2h-2zM19 14h1M14 19h1M17 18h3v2"/>',
+    mac: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',
+    no: '<path d="M6 6l12 12M18 6L6 18"/>',
+    bang: '<path d="M12 6v8M12 18h.01"/>',
+    lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+    list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
+  };
+  const WORD = { busy: 'working', starting: 'starting', idle: 'idle', trust: 'needs you', dialog: 'needs you', permission: 'needs you', held: 'needs you', dead: 'ended with an error', done: 'done' };
+  // the tile letter of a worker: its first character as a person reads it (a Vietnamese name keeps its marks)
+  const initial = (s) => { s = String(s || '').trim(); try { return [...new Intl.Segmenter().segment(s)][0]?.segment || '·'; } catch (e) { return Array.from(s)[0] || '·'; } };
   const age = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : s < 86400 ? Math.floor(s / 3600) + 'h' : Math.floor(s / 86400) + 'd'; };
   const sinceOf = (p) => (p.state.ended_ms != null && kindOf(p) !== 'busy' && (kindOf(p) === 'dead' || kindOf(p) === 'done') ? p.state.ended_ms : (p.state.since_ms || 0)) + (performance.now() - p.at);
   function rows(p, n) {
@@ -262,17 +278,17 @@
     if (!S.everAuthed || S.authed || S.revoked) { o.hidden = true; return; }
     const lost = Math.round((Date.now() - S.net.lostAt) / 1000), next = Math.max(0, Math.round((S.net.nextAt - Date.now()) / 1000));
     o.hidden = false;
-    o.innerHTML = '<span class="dot busy"><span class="spin">⠹</span></span><div class="grow"><b>Reconnecting…</b>Lost the connection ' + lost + ' s ago. Attempt ' + Math.max(1, S.net.attempt) + ', next try in ' + next + ' s. Is the Mac awake, on this Wi-Fi, with the window open?</div><button class="btn sm quiet" style="min-height:44px" data-retry>Retry now</button>';
+    o.innerHTML = '<span class="dot busy"></span><div class="grow"><b>Reconnecting…</b>Lost the connection ' + lost + ' s ago. Attempt ' + Math.max(1, S.net.attempt) + ', next try in ' + next + ' s. Is the Mac awake, on this Wi-Fi, with the window open?</div><button class="btn sm quiet" data-retry>Retry now</button>';
   }
   function renderConn() {
     const live = S.authed;
-    const h = live ? '<b class="live">live</b><br>LAN · ' + (S.net.latency ?? '—') + ' ms · e2e' : '<b class="warn">reconnecting</b><br>LAN · —';
+    const h = live ? '<span class="pill live"><i class="dot idle"></i>Live<span class="ms">' + (S.net.latency ?? '—') + ' ms</span></span>' : '<span class="pill warn"><i class="dot busy"></i>Reconnecting</span>';
     $$('[data-conn]').forEach((n) => { n.innerHTML = h; });
   }
   function renderTabs() {
     const needs = [...S.panes.values()].filter((p) => lane(p) === 'needs').length;
     const cur = S.route.v === 'items' ? 'items' : S.route.v === 'settings' ? 'settings' : 'home';
-    const t = [['home', '#home', '▤', 'Workers', needs ? '<span class="badge">' + needs + '</span>' : ''], ['items', '#items', '≡', 'Items', ''], ['settings', '#settings', '⚙︎', 'Settings', '']];
+    const t = [['home', '#home', SV(PATH.workers, ''), 'Workers', needs ? '<span class="badge">' + needs + '</span>' : ''], ['items', '#items', SV(PATH.items, ''), 'Items', ''], ['settings', '#settings', SV(PATH.settings, ''), 'Settings', '']];
     const h = t.map(([id, href, g, name, badge]) => '<a class="tab' + (id === cur ? ' on' : '') + '" href="' + href + '"' + (id === cur ? ' aria-current="page"' : '') + '><span class="g">' + g + '</span>' + name + badge + '</a>').join('');
     $$('[data-tabs]').forEach((n) => { n.innerHTML = h; });
   }
@@ -282,11 +298,12 @@
     const p = S.pair, el = $('#pair');
     let h;
     if (p.state === 'none' || (!keyB64 && !S.session)) {
-      h = '<div class="glyphbig dim" aria-hidden="true">▣</div><h2>Scan the QR in the Mac</h2><p>In the master-agent window press <b>Ctrl-]</b> then <b>m</b>, start remote control, and scan the QR with this phone\'s camera. The QR works once, for two minutes.</p>';
+      h = '<div class="head"><div class="hero">' + SV(PATH.qr, '') + '</div><h2>Scan the QR in the Mac</h2><p>Pair this phone with the master-agent window. What passes between them is encrypted end to end.</p></div>' +
+        '<ol class="how"><li><div><b>Open the remote panel</b><span>In the master-agent window press <b>Ctrl-]</b> then <b>m</b>.</span></div></li><li><div><b>Start remote control</b><span>A QR appears. It works once, for two minutes.</span></div></li><li><div><b>Scan it with this phone\'s camera</b><span>This page opens and pairs by itself.</span></div></li></ol>';
     } else if (p.state === 'connecting' || p.state === undefined) {
       const failing = S.net.attempt >= 2;
-      const step = (done, busy, t, sm) => '<li>' + (done ? '<span class="dot done" aria-hidden="true">✓</span>' : busy ? '<span class="dot busy" aria-hidden="true"><span class="spin">⠹</span></span>' : '<span class="dot other" aria-hidden="true">◌</span>') + '<div>' + t + '<small>' + sm + '</small></div></li>';
-      h = '<div class="glyphbig dim" aria-hidden="true"><span class="dot busy"><span class="spin">⠹</span></span></div><h2>Pairing with ' + esc(location.hostname) + '</h2><p>You scanned the QR in the master-agent window. This takes a few seconds.</p><ul class="steps">' +
+      const step = (done, busy, t, sm) => '<li>' + (done ? '<span class="stp done" aria-hidden="true">✓</span>' : busy ? '<span class="stp busy" aria-hidden="true"><span class="spin">⠹</span></span>' : '<span class="stp" aria-hidden="true"></span>') + '<div>' + t + '<small>' + sm + '</small></div></li>';
+      h = '<div class="head"><div class="hero busy" aria-hidden="true">' + SV(PATH.mac, '') + '</div><h2>Pairing with ' + esc(location.hostname) + '</h2><p>You scanned the QR in the master-agent window. This takes a few seconds.</p></div><ul class="steps">' +
         step(p.found, !p.found && !failing, 'Found the Mac', esc(location.host) + ' · same Wi-Fi · direct') +
         step(S.gotChallenge, false, 'Encrypted channel (e2e)', 'the key came in the QR, it is never sent over the network') +
         step(S.authed, S.gotChallenge && !S.authed, 'Waiting for the Mac to accept this phone', 'one-time code, used once') +
@@ -301,26 +318,27 @@
         '<label class="field"><span>Name of this phone (shown on the Mac)</span><input class="input" id="pair-name" value="' + esc(p.name ?? guessName()) + '" maxlength="40" autocapitalize="words" autocomplete="off"></label>' +
         '<div class="note">Whoever holds this phone sees what the panes show, secrets that a terminal prints included. Choose View only when someone else may pick it up.</div><div class="grow"></div><button class="btn primary" data-done-pair>Open workers</button>';
     } else if (p.state === 'refused') {
-      h = '<div class="glyphbig pairfail" aria-hidden="true">✗</div><h2>This QR does not work</h2><p>A QR works once, for one phone, for two minutes. It was already used, or it expired. Someone else may have scanned it first.</p><div class="note alert">If it was not you: revoke every phone in the Mac\'s phone panel (Ctrl-] m, then d) before you show a new QR.</div><div class="grow"></div><p>Show a new QR in the master-agent window and scan it again.</p>';
+      h = '<div class="head"><div class="hero bad" aria-hidden="true">' + SV(PATH.no, '') + '</div><h2>This QR does not work</h2><p>A QR works once, for one phone, for two minutes. It was already used, or it expired. Someone else may have scanned it first.</p></div><div class="note alert">If it was not you: revoke every phone in the Mac\'s phone panel (Ctrl-] m, then d) before you show a new QR.</div><div class="grow"></div><p>Show a new QR in the master-agent window and scan it again.</p>';
     } else if (p.state === 'locked') {
       const left = Math.max(0, Math.ceil((p.until - Date.now()) / 1000));
-      h = '<div class="glyphbig pairfail" aria-hidden="true">!</div><h2>Too many wrong tries</h2><p>The Mac stopped answering new pairings for a minute.</p><div class="countdown mono">0:' + String(left).padStart(2, '0') + '</div><div class="grow"></div><button class="btn quiet" disabled>Trying again in ' + left + ' s</button>';
+      h = '<div class="head"><div class="hero bad" aria-hidden="true">' + SV(PATH.bang, '') + '</div><h2>Too many wrong tries</h2><p>The Mac stopped answering new pairings for a minute.</p></div><div class="countdown">0:' + String(left).padStart(2, '0') + '</div><div class="grow"></div><button class="btn quiet" disabled>Trying again in ' + left + ' s</button>';
     }
     if (el.dataset.h !== h) { el.dataset.h = h; el.innerHTML = h; }
   }
   function renderRevoked() {
-    $('#revoked').innerHTML = '<div class="glyphbig pairfail" aria-hidden="true">✗</div><h2>This phone was signed out</h2><p>' + esc(S.revoked) + ' No data stays on the phone except this page.</p><div class="grow"></div><p>Show a QR in the master-agent window (Ctrl-] m) and scan it to pair again.</p>';
+    $('#revoked').innerHTML = '<div class="head"><div class="hero bad" aria-hidden="true">' + SV(PATH.no, '') + '</div><h2>This phone was signed out</h2><p>' + esc(S.revoked) + ' No data stays on the phone except this page.</p></div><div class="grow"></div><p>Show a QR in the master-agent window (Ctrl-] m) and scan it to pair again.</p>';
   }
 
   // home
-  function card(p) {
+  function card(p, extra = []) {
     const k = kindOf(p), st = p.state, its = itemsOf(p);
     const tags = [];
     if (isDialog(k)) tags.push('<span class="chip red">' + esc(k) + '</span>');
     if (st.draft) tags.push('<span class="chip">✎ unsent text</span>');
     if (its.length) tags.push('<span class="chip ask">' + its.length + (its.length === 1 ? ' item' : ' items') + '</span>');
+    tags.push(...extra);
     const href = isDialog(k) ? '#d/' + p.id : '#w/' + p.id;
-    return '<a class="card ' + (lane(p) === 'needs' ? 'needs ' : '') + (p.id === S.master ? 'master ' : '') + (k === 'done' ? 'dimmed ' : '') + (S.authed ? '' : 'stale') + '" href="' + href + '"><div class="r1">' + dot(k) + '<span class="name">' + esc(p.name) + '</span><span class="age">' + age(sinceOf(p)) + '</span></div><div class="r2">' + esc(lastLine(p)) + '</div>' + (tags.length ? '<div class="tags">' + tags.join('') + '</div>' : '') + '</a>';
+    return '<a class="card ' + (lane(p) === 'needs' ? 'needs ' : '') + (p.id === S.master ? 'master ' : '') + (k === 'done' ? 'dimmed ' : '') + (S.authed ? '' : 'stale') + '" href="' + href + '"><span class="av" aria-hidden="true">' + esc(initial(p.name)) + '<i class="ring ' + DOT[k][0] + '"></i></span><div class="cb"><div class="r1"><span class="name">' + esc(p.name) + '</span><span class="age">' + age(sinceOf(p)) + '</span><span class="sr">, ' + WORD[k] + '</span></div><div class="r2">' + esc(lastLine(p)) + '</div>' + (tags.length ? '<div class="tags">' + tags.join('') + '</div>' : '') + '</div><i class="chev" aria-hidden="true"></i></a>';
   }
   function renderHome() {
     $('#home-view').hidden = S.mode !== 'view';
@@ -331,15 +349,19 @@
     let h = '';
     if (master) {
       const open = (S.items.items || []).length, over = (S.items.items || []).filter((i) => dueOf(i).over).length;
-      h += card(master).replace('</a>', '') + (open ? '<div class="tags"><span class="chip ask">' + open + ' open items</span>' + (over ? '<span class="chip red">' + over + ' overdue</span>' : '') + '</div>' : '') + '</a>';
+      h += card(master, open ? ['<span class="chip ask">' + open + ' open items</span>'].concat(over ? ['<span class="chip red">' + over + ' overdue</span>'] : []) : []);
     }
     for (const l of ['needs', 'working', 'idle', 'done']) {
       const ended = l === 'done' ? (S.items.done || []) : [];
       if (!by[l].length && !ended.length) continue;
-      h += '<div class="lane ' + l + '"><span>' + names[l] + '</span><span class="n">' + (by[l].length + ended.length) + '</span></div>' + by[l].map(card).join('');
-      for (const e of ended) h += '<div class="card dimmed"><div class="r1"><span class="dot done" aria-hidden="true">✓</span><span class="name">' + esc(e.name) + '</span><span class="age">' + (e.ended_ms ? age(Date.now() - e.ended_ms) : '') + '</span></div><div class="r2">' + esc(e.how || 'stopped') + ': ' + esc(e.summary) + '</div></div>';
+      h += '<div class="lane ' + l + '"><span>' + names[l] + '</span><span class="n">' + (by[l].length + ended.length) + '</span></div>' + by[l].map((p) => card(p)).join('');
+      for (const e of ended) h += '<div class="card dimmed"><span class="av" aria-hidden="true">' + esc(initial(e.name)) + '<i class="ring done"></i></span><div class="cb"><div class="r1"><span class="name">' + esc(e.name) + '</span><span class="age">' + (e.ended_ms ? age(Date.now() - e.ended_ms) : '') + '</span><span class="sr">, done</span></div><div class="r2">' + esc(e.how || 'stopped') + ': ' + esc(e.summary) + '</div></div></div>';
     }
-    if (!all.length) h = '<div class="empty"><div class="glyphbig">○</div>No workers yet.<br>They show up here when the master starts them.</div>';
+    if (all.length) {
+      // the summary strip: what needs you, what is working, what is open (Orca's stat cards)
+      const nq = all.filter((p) => lane(p) === 'needs').length, nw = all.filter((p) => lane(p) === 'working').length, ni = (S.items.items || []).length;
+      h = '<div class="stats"><div class="stat' + (nq ? ' q' : '') + '"><b>' + nq + '</b><span>Needs you</span></div><div class="stat"><b>' + nw + '</b><span>Working</span></div><div class="stat"><b>' + ni + '</b><span>Open items</span></div></div>' + h;
+    } else h = '<div class="empty"><div class="hero" aria-hidden="true">' + SV(PATH.workers, '') + '</div><b>No workers yet</b>They show up here when the master starts them.</div>';
     keep($('#home-list'), () => { $('#home-list').innerHTML = h; });
   }
 
@@ -353,14 +375,14 @@
   }
   function renderWorker() {
     const p = S.panes.get(S.route.id), k = kindOf(p), view = S.mode === 'view', ended = k === 'dead' || k === 'done';
-    $('#w-title').innerHTML = dot(k) + esc(p.name) + '<small' + (k === 'busy' ? ' style="color:var(--busy-t)"' : '') + '>' + (ended ? esc(lastLine(p)) : k + ' · ' + age(sinceOf(p))) + '</small>';
+    $('#w-title').innerHTML = dot(k) + esc(p.name) + '<small' + (k === 'busy' ? ' class="busy"' : '') + '>' + (ended ? esc(lastLine(p)) : k + ' · ' + age(sinceOf(p))) + '</small>';
     $('#w-term').href = '#t/' + p.id; $('#w-lock-term').href = '#t/' + p.id;
     $('#w-view').hidden = !view; $('#w-dock').hidden = view; $('#w-lock').hidden = !view;
     const e = $('#w-ended'); e.hidden = !ended; e.innerHTML = ended ? '<span class="dim mono">' + esc(lastLine(p)) + ' · the pane is closed: nothing can be sent</span>' : '';
     const g = S.guard && S.guard.pane === p.id ? S.guard.text : '';
     $('#w-guard').hidden = !g; $('#w-guard-t').innerHTML = g ? '<b>Not sent.</b> ' + esc(g) : '';
     const ta = $('#w-msg'), busy = k === 'busy';
-    ta.disabled = busy || ended; ta.placeholder = busy ? 'Busy: the Mac refuses a send until idle' : ended ? 'Ended' : 'Message ' + p.name;
+    ta.disabled = busy || ended; ta.placeholder = busy ? 'Busy: wait until idle' : ended ? 'Ended' : p.name.length <= 18 ? 'Message ' + p.name : 'Message this worker';   // one line: a long name would be cut
     $('#w-send').disabled = busy || ended || S.sending === p.id;
     $('#w-attach').disabled = busy || ended || (S.att.get(p.id) || []).length >= MAX_PICS;
     renderThumbs(p.id);
@@ -419,9 +441,9 @@
       if (!cur) { cur = { items: [] }; turns.push(cur); }
       cur.items.push(i);
     }
-    let h = f.more ? '<div class="dim mono" style="font-size:12px;text-align:center;margin:0 0 12px">Earlier turns are in the terminal</div>' : '';
+    let h = f.more ? '<div class="turn-note top">Earlier turns are in the terminal</div>' : '';
     for (const t of turns) {
-      if (t.note) { h += '<div class="dim mono" style="font-size:12px;text-align:center;margin:0 0 14px">' + esc(t.note) + '</div>'; continue; }
+      if (t.note) { h += '<div class="turn-note">' + esc(t.note) + '</div>'; continue; }
       h += '<div class="turn' + (t.user ? ' user' : '') + '"><div class="who">' + (t.user ? 'you' : 'claude') + '</div>';
       for (const i of t.items) {
         if (i.k === 'tool') {
@@ -447,7 +469,7 @@
     keep($('#d-chat'), () => { $('#d-chat').innerHTML = '<div class="plain-h"><span>What the pane shows now</span><a href="#t/' + p.id + '">See it in the terminal</a></div><pre class="plain">' + esc(plain(p, 24)) + '</pre>'; });
     const el = $('#answer');
     if (a && !isDialog(k)) {
-      el.style.borderTopColor = ''; el.innerHTML = '<div class="q"><span class="dot idle">✓</span><span>Answered “' + esc(a.key) + '” from this phone</span></div><p class="dim mono" style="font-size:13px;margin:0 0 10px">The dialog closed on the Mac too. If both of you answered, the first one counts.</p><a class="btn primary" href="#home">Back to workers</a>';
+      el.style.borderTopColor = ''; el.innerHTML = '<div class="q"><span class="dot idle">✓</span><span>Answered “' + esc(a.key) + '” from this phone</span></div><p class="dim hint">The dialog closed on the Mac too. If both of you answered, the first one counts.</p><a class="btn primary" href="#home">Back to workers</a>';
       return;
     }
     const title = p.state.dialog_title || 'The session waits for you';
@@ -456,7 +478,7 @@
     const key = (k, label, cls) => '<button class="' + (cls || 'opt') + '" data-answer="' + esc(k) + '"' + off + '>' + label + '</button>';
     const ctx = dialogContext(p);
     let h = '<div class="q"><span class="dot dialog" aria-hidden="true">!</span><span>' + esc(title) + '</span></div>' + (ctx ? '<pre class="cmd">' + esc(ctx) + '</pre>' : '') +
-      (view ? '<div class="lock"><span aria-hidden="true">🔒</span><span>View only: buttons are off.</span></div>' : '') + (S.dlgErr ? '<div class="guard"><span class="dot dialog">!</span><div class="grow">' + esc(S.dlgErr) + '</div></div>' : '');
+      (view ? '<div class="lock">' + SV(PATH.lock) + '<span>View only: buttons are off.</span></div>' : '') + (S.dlgErr ? '<div class="guard"><span class="dot dialog">!</span><div class="grow">' + esc(S.dlgErr) + '</div></div>' : '');
     if (a) { // answered, and the dialog is still there: claude has not moved on yet
       h += '<div class="working-line"><span class="dot busy"><span class="spin">⠹</span></span>sent “' + esc(a.key) + '”: waiting for claude…</div>';
     } else if (opts.length >= 2) {
@@ -464,9 +486,9 @@
       h += '<div class="opts-land">' + opts.map((o, i) => '<button class="opt' + (o.cursor ? ' sel' : '') + '" data-choice="' + i + '"' + off + '><span class="num">' + esc(o.n ?? i + 1) + '</span><span>' + esc(o.text) + '</span></button>').join('') + '</div>';
     } else {
       // the options could not be read from the screen: plain keys for the highlighted choice
-      h += (view ? '' : '<p class="dim mono" style="font-size:13px;margin:0 0 10px">The options are in the terminal: move to one, then confirm.</p>') +
+      h += (view ? '' : '<p class="dim hint">The options are in the terminal: move to one, then confirm.</p>') +
         '<div class="opts-land">' + key('Up', '<span class="num">↑</span><span>Up</span>') + key('Down', '<span class="num">↓</span><span>Down</span>') + key('Enter', '<span class="num">⏎</span><span>Enter: confirm the highlighted choice</span>') + '</div>' +
-        (k === 'permission' || k === 'dialog' ? '<div class="alt" style="margin-bottom:8px">' + ['1', '2', '3', '4'].map((n) => key(n, n, 'btn quiet sm')).join('') + '</div>' : '');
+        (k === 'permission' || k === 'dialog' ? '<div class="alt mb">' + ['1', '2', '3', '4'].map((n) => key(n, n, 'btn quiet sm')).join('') + '</div>' : '');
     }
     h += '<div class="alt"><a class="btn quiet sm" href="#t/' + p.id + '">See it in the terminal</a>' + key('Esc', 'Esc', 'btn quiet sm') + '</div>';
     el.innerHTML = h;
@@ -547,7 +569,7 @@
         return '<button class="item' + (S.open.has(i.id) ? ' open' : '') + '" data-item="' + esc(i.id) + '"><div class="r1"><span>' + esc(i.id) + '</span><span class="chip ' + (i.kind === 'ask' ? 'ask' : i.kind === 'wait' ? 'wait' : 'later') + '">' + esc(i.kind) + '</span><span class="grow"></span><span class="due' + (d.over ? ' over' : '') + '">' + esc(d.label) + '</span></div><p class="t">' + esc(i.text) + '</p>' + (w ? '<div class="ft"><a class="btn sm quiet" href="#w/' + w.id + '">Open ' + esc(w.name) + '</a></div>' : '') + '</button>';
       }).join('');
     }
-    if (!all.length) h = '<div class="empty"><div class="glyphbig">○</div>No open items.<br>The master adds one when it waits for you or for something outside.</div>';
+    if (!all.length) h = '<div class="empty"><div class="hero" aria-hidden="true">' + SV(PATH.list, '') + '</div><b>No open items</b>The master adds one when it waits for you or for something outside.</div>';
     keep($('#i-list'), () => { $('#i-list').innerHTML = h; });
   }
 
@@ -567,18 +589,19 @@
         (mine ? '<button class="revoke" data-signout>Sign out</button>' : (view ? '' : '<button class="revoke" data-revoke="' + d.id + '" data-label="' + esc(d.label) + '">Revoke</button>')) + '</div>';
     }).join('') : '<div class="row"><div class="tx"><span>Loading…</span></div></div>') + '</div><div class="note">Revoking ends the session on that phone within a second. A revoked phone needs a new QR.' + (view ? ' A view only phone cannot revoke others.' : '') + '</div>';
     h += '<div class="sec">Connection</div><div class="kv"><div><span>Route</span><span>LAN direct · ' + esc(location.host) + '</span></div><div><span>Latency</span><span>' + (S.net.latency ?? '—') + ' ms</span></div><div><span>Encryption</span><span>e2e · key ' + esc(fingerprint()) + '</span></div></div>' +
-      '<button class="btn danger" data-signout>Sign out of this phone</button><div style="height:20px"></div>';
+      '<button class="btn danger" data-signout>Sign out of this phone</button><div class="settings-end"></div>';
     const sc = $('#set'); if (sc.dataset.h !== h) { sc.dataset.h = h; keep(sc, () => { sc.innerHTML = h; }); }
     renderSheet();
   }
   function renderSheet() {
     const sh = $('#sheet'), r = S.sheet;
     sh.hidden = !r;
-    if (r) sh.innerHTML = '<div class="sheet" role="dialog" aria-label="Revoke ' + esc(r.label) + '"><div class="grab"></div><h3>Revoke “' + esc(r.label) + '”?</h3><p>It loses access to the workers right away and needs a new QR to come back. Panes and items are not touched.</p><button class="btn danger" data-revoke-yes>Revoke ' + esc(r.label) + '</button><button class="btn quiet" data-sheet-no>Keep it</button></div>';
+    if (r) sh.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-label="Revoke ' + esc(r.label) + '"><div class="grab"></div><h3>Revoke “' + esc(r.label) + '”?</h3><p>It loses access to the workers right away and needs a new QR to come back. Panes and items are not touched.</p><button class="btn danger" data-revoke-yes>Revoke ' + esc(r.label) + '</button><button class="btn quiet" data-sheet-no>Keep it</button></div>';
   }
 
   // --- interactions ---
   document.addEventListener('click', (e) => {
+    if (e.target.id === 'sheet' && S.sheet) { S.sheet = null; renderSheet(); return; }   // the dimmed area around a sheet closes it, nothing is done
     const t = e.target.closest('button, a');
     if (!t) return;
     if (t.hasAttribute('data-retry')) { S.net.attempt = 0; connect(); }
@@ -604,6 +627,7 @@
     else if (t.dataset.key && !t.classList.contains('hold') && !t.disabled) { const k = KEYS.find((x) => x[0] === t.dataset.key); if (k && S.route.id != null) { t.classList.add('hot'); setTimeout(() => t.classList.remove('hot'), 160); sendKey(S.route.id, k[1]); } }
     else if (t.dataset.zoom !== undefined) { zoom(+t.dataset.zoom); }
   });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.sheet) { S.sheet = null; renderSheet(); } });
   function sendText() {
     const ta = $('#w-msg'), v = ta.value, id = S.route.id, pics = (id != null && S.att.get(id)) || [];
     if ((!v.trim() && !pics.length) || id == null) return toast('Nothing to send');
