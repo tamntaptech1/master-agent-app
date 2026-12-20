@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
 ### Added
 - Remote web page, the chat: pictures. When a worker or the master looks at an image (a Read of a PNG, JPEG, WebP or GIF, a screenshot a tool returns, a picture in a message) the phone shows it inline instead of "[image]", and a tap opens it in an overlay (Escape or a tap closes it). The Mac makes the picture: it checks the first bytes (never the name or the claimed type; SVG and HEIC are refused), refuses a file over 8 MB or 40 million pixels before decoding, shrinks to at most 1024 px on the long side and encodes a small JPEG of at most 150,000 bytes (EXIF is gone, a GIF is its first frame), at most 640,000 bytes of pictures per feed answer, the newest first. A path in a tool result's text is read too, but only a file under the user's home folder (inside the worker's own folder anywhere, elsewhere only where no part of the path starts with a dot and it is not under Library), reached with no link on the way and opened without following one. Only a phone that may control gets pictures; a view-only phone keeps the note "[image]", because redaction reads text and cannot read pixels, and a screenshot can show what no text ever held. New optional feed fields `pic` (on a note) and `pics` (on a result); an older page ignores them and shows the note. The picture is built with `createElement` and a `data:` source, and the page's CSP is unchanged.
 - Remote web page, the chat: a TodoWrite plan is a checklist card (done struck through with a green tick, the item in progress bold with a dot, the rest hollow; the last plan of the chat only, earlier ones stay one line); an AskUserQuestion is a read-only card with the question, its options and, once given, the answer only (it is answered in the dialog, never from the card); an API error is a red notice with its retry count; a turn that took 10 s or more ends with "Worked for 2m 14s"; an Agent call says its kind ("reviewer: Check the diff"). Everything is redacted like the rest of the feed. New optional feed fields `todos` and `ask` on tool items and `err` on notes; an older page ignores them.
@@ -137,6 +139,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.6.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.0
 [0.5.4]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.4
 [0.5.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.3
 [0.5.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.2
