@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- Remote web page, the chat: what the harness wrote into a worker's transcript is no longer shown as if you had typed it. Task notifications, system reminders, the compaction summary, meta lines, the caveat and output of local commands, and the harness's own "No response requested." rows are left out; a slash command shows as one small note (`/compact`), a compaction as `Conversation compacted`, and a message another session sent to the worker (the master, for example) is labelled `from <name>` instead of `you`. A custom tag you typed yourself still shows. The tag list follows Orca's (MIT, see `THIRD_PARTY_NOTICES`). Redaction and the cuts are unchanged.
+
 ### Changed
 - Remote web page: the look follows Orca's mobile client (MIT; values and the notice are in `THIRD_PARTY_NOTICES`). Neutral light and dark surfaces, a system UI font with mono kept for code, keys and the terminal, workers as rows with a letter tile and a state ring under a strip of three counts, a connection pill, a bottom bar with drawn icons and a tint-only selected tab, the chat with your words in a bubble, one rounded message box with **+**, text and send inside it, the dialog as an approval card, settings as grouped rows, revoke as a bottom sheet that the dimmed area or Esc closes without revoking, pairing screens with a tile and the three steps. All sizes are in `rem`, so the reader's text size reaches the whole page, and names and titles wrap instead of being cut; on a wide window the page is one centred column. The textarea placeholder is the one word *Message* (the worker's name is its accessible name), so a long name is never cut there. No behaviour of pairing, view only, the sealed channel, pictures, markdown tables or scrolling changed.
 

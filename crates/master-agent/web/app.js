@@ -444,7 +444,7 @@
     let h = f.more ? '<div class="turn-note top">Earlier turns are in the terminal</div>' : '';
     for (const t of turns) {
       if (t.note) { h += '<div class="turn-note">' + esc(t.note) + '</div>'; continue; }
-      h += '<div class="turn' + (t.user ? ' user' : '') + '"><div class="who">' + (t.user ? 'you' : 'claude') + '</div>';
+      h += '<div class="turn' + (t.user ? ' user' : '') + '"><div class="who">' + (t.user ? (t.items[0].from ? 'from ' + esc(t.items[0].from) : 'you') : 'claude') + '</div>';
       for (const i of t.items) {
         if (i.k === 'tool') {
           const r = res.get(i.id), key = i.o + '.' + i.i;
