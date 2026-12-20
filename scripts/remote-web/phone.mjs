@@ -214,6 +214,22 @@ async function tour(cfg) {
     check(cfg + ' a long new file folds after 14 rows ("16 more lines") and has no minus count', c2.rows === 30 && c2.add === '+30' && c2.del === undefined && c2.more === '16 more lines', JSON.stringify(c2));
     check(cfg + ' text of a hostile diff row stays text: no element or script came from it', (await page.$$eval('#chat .dcard .dr.add .dt', (e) => e.map((x) => x.textContent))).some((t) => t === evil) && (await page.evaluate(() => document.querySelectorAll('#chat img').length + (window.__pwn2 ? 1 : 0))) === 0);
     await shot('worker-chat-diff'); }
+  // the plan is a checklist (the last one only), a question is a read-only card with only its answer, an API error and the time a turn took are lines; hostile text stays text
+  { const rec = (o) => JSON.stringify(o) + '\n', evil = '<img src=x onerror=window.__pwn3=1>';
+    const todo = (st) => ({ todos: [{ content: 'First ' + evil, status: st[0] }, { content: 'Second', status: st[1] }, { content: 'Third', status: 'pending' }] });
+    fs.appendFileSync(tpath, rec({ type: 'assistant', message: { role: 'assistant', model: 'm', content: [{ type: 'tool_use', id: 'k1', name: 'TodoWrite', input: todo(['in_progress', 'pending']) }] } })
+      + rec({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'k1', content: 'ok' }] } })
+      + rec({ type: 'assistant', message: { role: 'assistant', model: 'm', content: [{ type: 'tool_use', id: 'k2', name: 'TodoWrite', input: todo(['completed', 'in_progress']) }, { type: 'tool_use', id: 'k3', name: 'AskUserQuestion', input: { questions: [{ header: 'Pick', question: 'Which one? ' + evil, multiSelect: true, options: [{ label: 'Alpha', description: 'first' }, { label: 'Beta', description: 'second' }] }] } }] } })
+      + rec({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'k2', content: 'ok' }, { type: 'tool_result', tool_use_id: 'k3', content: 'User has answered your questions: "Which one?"="Alpha". You can now continue.' }] } })
+      + rec({ type: 'system', subtype: 'api_error', retryAttempt: 3, maxRetries: 10, error: { status: 529, message: 'Overloaded ' + evil } })
+      + rec({ type: 'system', subtype: 'turn_duration', durationMs: 75000 }));
+    await page.waitForFunction((i) => { __ma.askFeed(i); return document.querySelector('#chat .plan') && document.querySelector('#chat .ask') && /Worked for 1m 15s/.test(document.querySelector('#chat').textContent); }, ids.chat, { timeout: 9000 });
+    await page.waitForTimeout(300);
+    const d = await page.evaluate(() => ({ plans: document.querySelectorAll('#chat .plan').length, items: [...document.querySelectorAll('#chat .plan li')].map((l) => l.className + ':' + l.textContent), ask: document.querySelector('#chat .ask').textContent, buttons: document.querySelectorAll('#chat .ask button, #chat .plan button').length, err: document.querySelector('#chat .turn-note.err')?.textContent, imgs: document.querySelectorAll('#chat img').length + (window.__pwn3 ? 1 : 0), earlier: [...document.querySelectorAll('#chat details.tool .tn, #chat details.run .rs')].map((x) => x.textContent).join('|') }));
+    check(cfg + ' the last plan is one checklist with a mark per state; an earlier plan stays a one-line call', d.plans === 1 && d.items.length === 3 && /^completed:First/.test(d.items[0]) && /^in_progress:Second/.test(d.items[1]) && /^pending:Third/.test(d.items[2]) && /Updated the plan/.test(d.earlier), JSON.stringify(d));
+    check(cfg + ' a question is a read-only card: question, options, only the answer ("Alpha"), no button', /Which one\?/.test(d.ask) && /Alpha/.test(d.ask) && /Beta/.test(d.ask) && /Answer\s*Alpha/.test(d.ask) && !/You can now continue/.test(d.ask) && d.buttons === 0, d.ask);
+    check(cfg + ' an API error is a red notice with its retry; text of a hostile plan, question or error stays text', /^API error \(retry 3 of 10\)/.test(d.err || '') && d.imgs === 0 && d.items[0].includes(evil), d.err);
+    await shot('worker-chat-plan'); }
   check(cfg + ' the chat is at its newest line', await page.$eval('#chat', (e) => e.scrollHeight - e.scrollTop - e.clientHeight < 60));
   // claude's words are markdown: a table of six columns with long cells sits inside the screen, and the page does not widen
   fs.appendFileSync(tpath, JSON.stringify({ type: 'assistant', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '## Result\n\nSix columns, **long** cells:\n\n| Service | Owner | Region | p95 | Errors | Notes |\n|:--|:-:|--|--:|--:|---|\n| api-gateway | platform | eu-west-1 | 142 ms | 0.02% | Rolled out to every region on Tuesday after the canary stayed clean for two days and nobody had to roll back. |\n| billing | payments | us-east-1 | 1,204 ms | 1.40% | Retries spike when the ledger lock is held for more than thirty seconds. |\n\n- one\n- two with `code`\n' }] } }) + '\n');
@@ -226,7 +242,7 @@ async function tour(cfg) {
     await page.evaluate((i) => { __ma.att.delete(i); __ma.render(); }, ids.chat); }
   // a new session file for the same worker (/clear, resume, restart): longer than the offset the phone holds, and the chat shows only the new one
   const t2 = path.join(ma.dir, 'chat2.jsonl');
-  fs.writeFileSync(t2, Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'user', message: { content: i === 39 ? 'second session prompt' : 'earlier prompt ' + i + ' ' + 'lorem ipsum '.repeat(12) } })).join('\n') + '\n');
+  fs.writeFileSync(t2, Array.from({ length: 40 }, (_, i) => JSON.stringify({ type: 'user', message: { content: i === 39 ? 'second session prompt' : 'earlier prompt ' + i + ' ' + 'lorem ipsum '.repeat(40) } })).join('\n') + '\n');
   const old = await page.evaluate((i) => __ma.feed.get(i).offset, ids.chat);
   check(cfg + ' the new session file is longer than the offset the phone holds (the case that used to mix the files)', fs.statSync(t2).size > old, fs.statSync(t2).size + ' > ' + old);
   ma.ctl({ op: 'hook', pane: ids.chat, event: 'SessionStart', payload: { session_id: 'chat-2', transcript_path: t2 } });
