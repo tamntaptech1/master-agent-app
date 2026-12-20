@@ -16,6 +16,7 @@ const ANSWER_CHARS: usize = 4000;
 const RESULT_CHARS: usize = 600;
 const RESULT_LINES: usize = 8;
 const COMMAND_NAME_CHARS: usize = 40;
+const TARGET_CHARS: usize = 160;
 
 fn cut(s: String, n: usize) -> (String, bool) {
     if s.chars().count() <= n { (s, false) } else { (s.chars().take(n).collect(), true) }
@@ -92,6 +93,105 @@ fn command_note(text: &str) -> Option<String> {
     (!name.is_empty()).then(|| if name.starts_with('/') { name } else { format!("/{name}") })
 }
 
+/// What a tool call is, as the word the page draws a verb and an icon for. The names are Claude Code's own; an MCP tool is `mcp__server__tool`.
+/// The classes follow the tool categories of Orca (MIT, see THIRD_PARTY_NOTICES).
+fn tool_cat(name: &str) -> &'static str {
+    match name {
+        "Read" | "NotebookRead" => "read",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "edit",
+        "Grep" | "Glob" | "ToolSearch" => "search",
+        "LS" => "list",
+        "Bash" | "BashOutput" | "KillShell" | "KillBash" | "PowerShell" => "run",
+        "WebFetch" => "fetch",
+        "WebSearch" => "web",
+        "Task" | "Agent" => "agent",
+        "TodoWrite" => "todo",
+        n if n.starts_with("mcp__") => "mcp",
+        _ => "other",
+    }
+}
+
+/// The end of a word at `i` in a shell line: past quotes, escapes and `$(...)`, up to a space or an operator.
+fn shell_word_end(s: &str, i: usize) -> usize {
+    let (mut depth, mut quote, mut esc) = (0usize, None::<char>, false);
+    for (k, c) in s[i..].char_indices() {
+        if esc {
+            esc = false;
+        } else if c == '\\' && quote != Some('\'') {
+            esc = true;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (c.is_whitespace() || c == ';' || c == '&' || c == '|') {
+            return i + k;
+        }
+    }
+    s.len()
+}
+
+/// One step of tidying: a leading `cd <dir> && ` / `cd <dir>; `, or a leading `NAME=value `, removed.
+fn strip_setup(s: &str) -> &str {
+    let t = s.trim_start();
+    if let Some(rest) = t.strip_prefix("cd").filter(|r| r.starts_with(char::is_whitespace)) {
+        let rest = rest.trim_start();
+        let end = shell_word_end(rest, 0);
+        let after = rest[end..].trim_start();
+        for op in ["&&", ";"] {
+            if let Some(a) = after.strip_prefix(op) {
+                return a.trim_start();
+            }
+        }
+        return t;
+    }
+    let name_end = t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(0);
+    if name_end > 0 && !t.starts_with(|c: char| c.is_ascii_digit()) && t[name_end..].starts_with('=') {
+        let end = shell_word_end(t, name_end + 1);
+        let after = t[end..].trim_start();
+        return after.strip_prefix("&&").or_else(|| after.strip_prefix(';')).unwrap_or(after).trim_start();
+    }
+    t
+}
+
+/// A shell command as it reads in one line: what it runs, without the `cd dir &&` and `NAME=value` set-up in front of it, its first line only.
+/// (The set-up is what Orca's tidy command drops too.) A command that is only set-up is kept whole.
+fn tidy_command(command: &str) -> String {
+    let first = command.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut t = first;
+    loop {
+        let next = strip_setup(t);
+        if next == t {
+            break;
+        }
+        t = next;
+    }
+    if t.is_empty() || t.starts_with('#') { first.to_string() } else { t.to_string() }
+}
+
+/// The short thing a tool call acts on: what it ran, which file, what it searched for. Redacted before it is shaped.
+fn tool_target(name: &str, input: &Value) -> String {
+    let field = |keys: &[&str]| keys.iter().find_map(|k| input.get(*k).and_then(|v| v.as_str())).unwrap_or("");
+    let base = |p: &str| p.trim_end_matches('/').rsplit('/').next().unwrap_or(p).to_string();
+    let t = match tool_cat(name) {
+        "run" => tidy_command(&redact(field(&["command"]))),
+        "read" | "edit" => base(&redact(field(&["file_path", "notebook_path", "path"]))),
+        "search" => redact(field(&["pattern", "query"])),
+        "list" => redact(field(&["path"])),
+        "fetch" => redact(field(&["url"])),
+        "web" => redact(field(&["query"])),
+        "agent" => redact(field(&["description", "prompt"])),
+        "mcp" => name.rsplit("__").next().unwrap_or(name).to_string(),
+        _ => String::new(),
+    };
+    t.lines().next().unwrap_or("").chars().take(TARGET_CHARS).collect()
+}
+
 /// A record the harness wrote or one the page keeps out of the conversation (its text is not what anyone typed).
 fn harness_record(record: &Value) -> bool {
     ["isMeta", "isCompactSummary", "isSynthetic", "isVisibleInTranscriptOnly"].iter().any(|k| record[*k].as_bool().unwrap_or(false))
@@ -162,7 +262,10 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
                     }
                     out.push(v);
                 }
-                Some("tool_use") => out.push(json!({"k": "tool", "id": b["id"], "name": b["name"].as_str().unwrap_or("?"), "input": summary(b)})),
+                Some("tool_use") => {
+                    let name = b["name"].as_str().unwrap_or("?");
+                    out.push(json!({"k": "tool", "id": b["id"], "name": name, "cat": tool_cat(name), "target": tool_target(name, &b["input"]), "input": summary(b)}));
+                }
                 Some("tool_result") => {
                     let t = clean(&result_text(&b["content"]));
                     let lines: Vec<&str> = t.lines().collect();
@@ -243,7 +346,7 @@ mod tests {
             &rec(r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Looking."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls -la","description":"list"}}]}}"#),
         );
         assert_eq!(a[0], json!({"k": "assistant", "text": "Looking.", "o": 20, "i": 0}));
-        assert_eq!(a[1], json!({"k": "tool", "id": "t1", "name": "Bash", "input": "ls -la", "o": 20, "i": 1}));
+        assert_eq!(a[1], json!({"k": "tool", "id": "t1", "name": "Bash", "cat": "run", "target": "ls -la", "input": "ls -la", "o": 20, "i": 1}));
         assert_eq!(a.len(), 2, "thinking is not shown");
         let r = items_of(30, &rec(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"total 0\nfile"}]}}"#));
         assert_eq!(r, vec![json!({"k": "result", "id": "t1", "text": "total 0\nfile", "err": false, "o": 30, "i": 0})]);
@@ -351,6 +454,50 @@ mod tests {
         assert!(items_of(9, &rec(r#"{"type":"system","subtype":"turn_duration"}"#)).is_empty());
         let summary = rec(r#"{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"content":"This session is being continued from a previous conversation..."}}"#);
         assert!(items_of(9, &summary).is_empty());
+    }
+
+    fn tool(name: &str, input: Value) -> Value {
+        items_of(1, &json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": name, "input": input}]}})).remove(0)
+    }
+
+    #[test]
+    fn a_tool_call_says_what_kind_it_is_and_what_it_acts_on() {
+        let cases = [
+            ("Bash", json!({"command": "cd /work/app && npm test -- --watch=false"}), "run", "npm test -- --watch=false"),
+            ("Bash", json!({"command": "FOO=1 BAR=\"a b\" cargo build; echo done"}), "run", "cargo build; echo done"),
+            ("Bash", json!({"command": "cd \"/my dir/x\"; X=$(date +%s) make\nmake other"}), "run", "make"),
+            ("Bash", json!({"command": "cd /only/this"}), "run", "cd /only/this"),
+            ("Bash", json!({"command": "ls -la"}), "run", "ls -la"),
+            ("Read", json!({"file_path": "/src/app/main.rs"}), "read", "main.rs"),
+            ("Edit", json!({"file_path": "/src/app/lib.rs", "old_string": "a", "new_string": "b"}), "edit", "lib.rs"),
+            ("Write", json!({"file_path": "notes.md", "content": "x"}), "edit", "notes.md"),
+            ("Grep", json!({"pattern": "fn main", "path": "/src"}), "search", "fn main"),
+            ("Glob", json!({"pattern": "**/*.rs"}), "search", "**/*.rs"),
+            ("WebFetch", json!({"url": "https://example.com/a"}), "fetch", "https://example.com/a"),
+            ("WebSearch", json!({"query": "rust serde"}), "web", "rust serde"),
+            ("Agent", json!({"description": "Find the bug", "prompt": "long"}), "agent", "Find the bug"),
+            ("mcp__files__list_dir", json!({"path": "/x"}), "mcp", "list_dir"),
+            ("TodoWrite", json!({"todos": []}), "todo", ""),
+            ("Mystery", json!({"a": 1}), "other", ""),
+        ];
+        for (name, input, cat, target) in cases {
+            let t = tool(name, input.clone());
+            assert_eq!((t["cat"].as_str().unwrap(), t["target"].as_str().unwrap()), (cat, target), "{name} {input}");
+        }
+        // the old page keeps its short input
+        assert_eq!(tool("Bash", json!({"command": "cd /w && ls"}))["input"], "cd /w && ls");
+    }
+
+    #[test]
+    fn a_secret_in_a_command_or_a_path_is_gone_from_the_target_even_across_the_cut() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let t = tool("Bash", json!({"command": format!("cd /w && curl -H 'Authorization: Bearer {secret}' {}", "x".repeat(300))}));
+        assert!(!t["target"].as_str().unwrap().contains("ghp_"));
+        let long = format!("export TOKEN={secret} && {}", "y ".repeat(200));
+        assert!(!tool("Bash", json!({"command": long}))["target"].as_str().unwrap().contains("ghp_"));
+        assert!(!tool("Read", json!({"file_path": format!("/home/x/{secret}/f.txt")}))["target"].as_str().unwrap().contains("ghp_"));
+        assert!(!tool("WebFetch", json!({"url": format!("https://h/?token={secret}")}))["target"].as_str().unwrap().contains("ghp_"));
+        assert!(tool("Bash", json!({"command": "x ".repeat(400)}))["target"].as_str().unwrap().chars().count() <= TARGET_CHARS);
     }
 
     #[test]

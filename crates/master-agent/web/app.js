@@ -431,6 +431,56 @@
   const hydrate = (root) => { for (const n of $$('.md-src', root)) n.replaceWith(window.mdRender(n.dataset.md)); };
   const IMG_PATH = /\S*remote-images\/[0-9a-f]{32}\.(?:png|jpg|gif|webp)/g;
   const para = (t) => t.split(/\n{2,}/).map((x) => '<p>' + esc(x).replace(IMG_PATH, '<span class="imgchip">📷 picture</span>').replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>') + '</p>').join('');
+  // a tool call is one line: a drawn icon, a verb in the tense of its state, what it acted on and a mark; consecutive calls fold into a run with a
+  // one-sentence header. The verbs, the grouping and the sentence follow the tool lines of Orca's chat (MIT, see THIRD_PARTY_NOTICES); the icons are drawn here.
+  const TOOL_ICON = {
+    read: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 13h5M10 17h5"/>',
+    edit: '<path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/>',
+    search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
+    list: '<path d="M3 7h6l2 2h10v10H3z"/>',
+    run: '<path d="M4 6h16v12H4z"/><path d="M8 10l3 2-3 2M13 14h3"/>',
+    fetch: '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
+    web: '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
+    mcp: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
+    agent: '<rect x="5" y="8" width="14" height="10" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',
+    todo: '<path d="M4 7l2 2 3-3M4 16l2 2 3-3M12 8h8M12 17h8"/>',
+    other: '<circle cx="12" cy="12" r="3"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/>',
+  };
+  // [while it runs, done, did not work]
+  const TOOL_VERB = {
+    read: ['Reading', 'Read', 'Tried to read'], edit: ['Editing', 'Edited', 'Tried to edit'], search: ['Searching', 'Searched', 'Tried to search'],
+    list: ['Listing', 'Listed', 'Tried to list'], run: ['Running', 'Ran', 'Ran'], fetch: ['Fetching', 'Fetched', 'Tried to fetch'],
+    web: ['Searching the web for', 'Searched the web for', 'Tried to search the web for'], mcp: ['Using', 'Used', 'Tried to use'],
+    agent: ['Running agent', 'Ran agent', 'Tried to run agent'], todo: ['Updating the plan', 'Updated the plan', 'Tried to update the plan'],
+  };
+  // [one, many] for a run header, [running, done]
+  const RUN_WORDS = {
+    read: [['Reading 1 file', 'Reading N files'], ['Read 1 file', 'Read N files']], edit: [['Editing 1 file', 'Editing N files'], ['Edited 1 file', 'Edited N files']],
+    search: [['Searching 1 time', 'Searching N times'], ['Searched 1 time', 'Searched N times']], list: [['Listing 1 directory', 'Listing N directories'], ['Listed 1 directory', 'Listed N directories']],
+    run: [['Running 1 command', 'Running N commands'], ['Ran 1 command', 'Ran N commands']], fetch: [['Fetching 1 page', 'Fetching N pages'], ['Fetched 1 page', 'Fetched N pages']],
+    web: [['Searching the web', 'Searching the web N times'], ['Searched the web', 'Searched the web N times']], mcp: [['Using 1 integration', 'Using N integrations'], ['Used 1 integration', 'Used N integrations']],
+    agent: [['Running 1 agent', 'Running N agents'], ['Ran 1 agent', 'Ran N agents']], todo: [['Updating the plan', 'Updating the plan N times'], ['Updated the plan', 'Updated the plan N times']],
+    other: [['Using 1 tool', 'Using N tools'], ['Used 1 tool', 'Used N tools']],
+  };
+  const toolCat = (i) => (TOOL_ICON[i.cat] ? i.cat : 'other');
+  const runSentence = (calls, res) => {
+    const n = new Map(), live = new Set();
+    for (const c of calls) { const k = toolCat(c); n.set(k, (n.get(k) || 0) + 1); if (!res.get(c.id)) live.add(k); }
+    const parts = [...n].map(([k, c]) => RUN_WORDS[k][live.has(k) ? 0 : 1][c === 1 ? 0 : 1].replace('N', c));
+    return parts.length < 3 ? parts.join(' and ') : parts.slice(0, -1).join(', ') + ', and ' + parts[parts.length - 1];
+  };
+  function toolLine(i, res) {
+    const r = res.get(i.id), key = i.o + '.' + i.i, cat = toolCat(i), v = TOOL_VERB[cat];
+    const st = !r ? '<span class="ts">…</span>' : r.err ? '<span class="ts bad">✗ error</span>' : '<span class="ts">✓</span>';
+    const word = v ? v[!r ? 0 : r.err ? 2 : 1] : i.name, what = i.target != null ? i.target : i.input;
+    const full = i.input && i.input !== what ? '<div class="tfull">' + esc(i.input) + '</div>' : '';
+    return '<details class="tool' + (r && r.err ? ' failed' : '') + '" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[cat], 'ic ti') + '<span class="tn">' + esc(word) + '</span><span class="ta">' + esc(what) + '</span>' + st + '</summary>' + full + '<pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>';
+  }
+  function toolRun(calls, res) {
+    if (calls.length === 1) return toolLine(calls[0], res);
+    const key = 'r' + calls[0].o + '.' + calls[0].i, bad = calls.filter((c) => res.get(c.id)?.err).length;
+    return '<details class="run" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[toolCat(calls[0])], 'ic ti') + '<span class="rs">' + esc(runSentence(calls, res)) + '</span>' + (bad ? '<span class="ts bad">' + bad + ' failed</span>' : '') + '</summary>' + calls.map((c) => toolLine(c, res)).join('') + '</details>';
+  }
   function chatHtml(p, f) {
     const res = new Map(); for (const i of f.items) if (i.k === 'result') res.set(i.id, i);
     const turns = []; let cur = null;
@@ -445,20 +495,21 @@
     for (const t of turns) {
       if (t.note) { h += '<div class="turn-note">' + esc(t.note) + '</div>'; continue; }
       h += '<div class="turn' + (t.user ? ' user' : '') + '"><div class="who">' + (t.user ? (t.items[0].from ? 'from ' + esc(t.items[0].from) : 'you') : 'claude') + '</div>';
+      let calls = [];
+      const flush = () => { if (calls.length) h += toolRun(calls, res); calls = []; };
       for (const i of t.items) {
-        if (i.k === 'tool') {
-          const r = res.get(i.id), key = i.o + '.' + i.i;
-          const st = !r ? '<span class="ts">…</span>' : r.err ? '<span class="ts bad">✗ error</span>' : '<span class="ts">✓</span>';
-          h += '<details class="tool" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary><span class="tn">' + esc(i.name) + '</span><span class="ta">' + esc(i.input) + '</span>' + st + '</summary><pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>';
-        } else if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
+        if (i.k === 'tool') { calls.push(i); continue; }
+        flush();
+        if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
         else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
       }
+      flush();
       h += '</div>';
     }
     if (kindOf(p) === 'busy') h += '<div class="working-line"><span class="dot busy"><span class="spin">⠹</span></span>working…</div>';
     return h;
   }
-  document.addEventListener('toggle', (e) => { const d = e.target; if (d.matches && d.matches('details.tool[data-k]')) { if (d.open) S.tools.add(d.dataset.k); else S.tools.delete(d.dataset.k); } }, true);
+  document.addEventListener('toggle', (e) => { const d = e.target; if (d.matches && d.matches('details.tool[data-k], details.run[data-k]')) { if (d.open) S.tools.add(d.dataset.k); else S.tools.delete(d.dataset.k); } }, true);
   function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), 1400); }
 
   // dialog

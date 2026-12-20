@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Remote web page, the chat: a tool call is one line with a drawn icon, a verb in the tense of its state and what it acted on (`Ran npm test`, `Read main.rs`, `Searched fn main`, `Tried to read x` when it failed, `Running …` while it runs), with the `cd dir &&` and `NAME=value` set-up of a command left out of the line (the whole input is inside when opened). Calls in a row fold into one run with a sentence: `Ran 3 commands and Read 2 files` (`1 failed` beside it when one did); tap to open the run, then a call. The feed's tool items carry two new fields, `cat` and `target`, that an older page ignores. The categories and wording follow Orca's tool lines (MIT, see `THIRD_PARTY_NOTICES`); the icons are drawn for the page.
+
 ### Fixed
 - Remote web page, the chat: what the harness wrote into a worker's transcript is no longer shown as if you had typed it. Task notifications, system reminders, the compaction summary, meta lines, the caveat and output of local commands, and the harness's own "No response requested." rows are left out; a slash command shows as one small note (`/compact`), a compaction as `Conversation compacted`, and a message another session sent to the worker (the master, for example) is labelled `from <name>` instead of `you`. A custom tag you typed yourself still shows. The tag list follows Orca's (MIT, see `THIRD_PARTY_NOTICES`). Redaction and the cuts are unchanged.
 

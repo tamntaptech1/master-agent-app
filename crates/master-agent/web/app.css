@@ -258,14 +258,20 @@ html:not([data-still]) .dot.busy, html:not([data-still]) .ring.busy { animation:
 .turn-note { color: var(--faint); font: .75rem/1.4 var(--ui); text-align: center; margin: 0 0 .875rem; }
 .turn-note.top { margin-bottom: .75rem; }
 
-details.tool { margin: .375rem 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-details.tool > summary { list-style: none; display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: 0 .75rem; font: .8125rem var(--ui); cursor: pointer; }
-details.tool > summary::-webkit-details-marker { display: none; }
-details.tool > summary::before { content: ""; flex: none; width: .4375rem; height: .4375rem; border-top: 2px solid var(--faint); border-right: 2px solid var(--faint); transform: rotate(45deg); margin: 0 .25rem 0 .125rem; }
-details.tool[open] > summary::before { transform: rotate(135deg); }
+details.tool, details.run { margin: .375rem 0; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+details.tool > summary, details.run > summary { list-style: none; display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: 0 .75rem; font: .8125rem var(--ui); cursor: pointer; }
+details.tool > summary::-webkit-details-marker, details.run > summary::-webkit-details-marker { display: none; }
+details.tool > summary::before, details.run > summary::before { content: ""; flex: none; width: .4375rem; height: .4375rem; border-top: 2px solid var(--faint); border-right: 2px solid var(--faint); transform: rotate(45deg); margin: 0 .25rem 0 .125rem; }
+details.tool[open] > summary::before, details.run[open] > summary::before { transform: rotate(135deg); }
+details.tool > summary .ti, details.run > summary .ti { color: var(--dim); }
+details.run .rs { flex: 1; min-width: 0; font-weight: 600; }
+details.run > details.tool { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; }
+details.run > details.tool > summary { padding-left: 1.5rem; }
+details.tool .tfull { padding: .5rem .75rem 0; border-top: 1px solid var(--line); font: .75rem/1.45 var(--mono); color: var(--dim); overflow-wrap: anywhere; }
+details.tool .tfull + pre { border-top: 0; }
 details.tool .tn { font-weight: 600; flex: none; }
 details.tool .ta { flex: 1; min-width: 0; color: var(--dim); font-family: var(--mono); font-size: .75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-details.tool .ts { flex: none; color: var(--idle-t); } details.tool .ts.bad { color: var(--bad-t); }
+details.tool .ts, details.run .ts { flex: none; color: var(--idle-t); } details.tool .ts.bad, details.run .ts.bad { color: var(--bad-t); }
 details.tool pre { margin: 0; padding: .5rem .75rem .75rem; border-top: 1px solid var(--line); font: .75rem/1.5 var(--mono); overflow-x: auto; white-space: pre; }
 .add { color: var(--diff-add); } .del { color: var(--diff-del); } .hunk { color: var(--cyan); }
 .working-line { display: flex; align-items: center; gap: .5rem; font: .875rem var(--ui); color: var(--busy-t); padding: .25rem 0 .5rem; }
