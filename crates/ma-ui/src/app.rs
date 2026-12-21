@@ -231,8 +231,11 @@ struct App {
     items: ma_proto::BoardItems,
     item_cards: Vec<dashboard::ItemCard>,
     items_seen: (u64, board::Now),
-    /// where the box of an ended worker was drawn last (its buttons are found from it)
-    ended_box: std::cell::Cell<Rect>,
+    /// where the pop-up of the mode was drawn last (a press outside it closes it; an ended worker's buttons are found from it)
+    popup_box: std::cell::Cell<Rect>,
+    /// how far the box of an ended worker or of an item is scrolled, and how far it can be (as drawn last)
+    box_scroll: usize,
+    box_max: std::cell::Cell<usize>,
     title: String,
     input_tx: Sender<(u32, Vec<u8>)>,
     column_visible: Arc<AtomicBool>,
@@ -506,14 +509,15 @@ impl App {
         let width = (self.layout.status.width as usize).saturating_sub(10).clamp(20, 64);
         let max_rows = (self.layout.status.y as usize).saturating_sub(2);
         match self.ended_rec(name) {
-            Some(rec) => infobox::ended_box(rec, unix_ms(), self.ended_pane(name).is_some(), width, max_rows),
-            None => infobox::EndedBox { title: name.to_string(), lines: vec![format!("{}   Esc closes", infobox::CLOSE), String::new(), "This worker is no longer in the Done column.".into()], button_row: 0, has_full: false },
+            Some(rec) => infobox::ended_box(rec, unix_ms(), self.ended_pane(name).is_some(), width, max_rows, self.box_scroll),
+            None => infobox::EndedBox { title: name.to_string(), lines: vec![format!("{}   Esc closes", infobox::CLOSE), String::new(), "This worker is no longer in the Done column.".into()], button_row: 0, has_full: false, max_scroll: 0 },
         }
     }
 
     fn open_ended(&mut self, name: &str) {
         if self.ended_rec(name).is_some() {
             self.board_focus = true;
+            self.box_scroll = 0;
             self.mode = Mode::Ended(name.to_string());
         }
     }
@@ -527,17 +531,50 @@ impl App {
         }
     }
 
-    /// A press while the box is open: [ x ] and anywhere outside it close it, [ full ] goes fullscreen, the rest of the box does nothing.
+    /// The box a press outside of which closes it: the pop-up of the mode, else the quick look. One rule for every pop-up.
+    fn top_box(&self) -> Option<Rect> {
+        match &self.mode {
+            Mode::Normal => self.popup_geom().map(|g| g.frame),
+            // copy mode inside the quick look is still the quick look
+            Mode::Copy(_, id) => self.popup.as_ref().filter(|p| p.pane == *id).and_then(|_| self.popup_geom()).map(|g| g.frame),
+            _ => Some(self.popup_box.get()),
+        }
+    }
+
+    /// Close the topmost pop-up as Esc / [ x ] does: nothing is answered or confirmed.
+    fn dismiss(&mut self) {
+        match self.mode {
+            Mode::Normal | Mode::Copy(..) => {
+                self.mode = Mode::Normal;
+                self.close_popup();
+            }
+            Mode::RestartWait(_) => self.cancel_restart_wait(),
+            _ => self.mode = Mode::Normal,
+        }
+    }
+
+    fn cancel_restart_wait(&mut self) {
+        self.mode = Mode::Normal;
+        self.set_drain(false);
+        self.banner("restart cancelled");
+    }
+
+    fn scroll_box(&mut self, by: isize) {
+        self.box_scroll = self.box_scroll.min(self.box_max.get()).saturating_add_signed(by).min(self.box_max.get());
+    }
+
+    /// A press inside an ended worker's box: [ x ] closes it, [ full ] goes fullscreen, the rest of the box does nothing.
     fn ended_click(&mut self, name: &str, m: MouseEvent) {
-        let b = self.ended_box.get();
+        let b = self.popup_box.get();
         let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         let v = self.ended_view(name);
         let (full, close) = infobox::buttons(b, v.button_row, v.has_full);
         if full.is_some_and(at) {
             self.ended_full(name);
             self.drag = Some(Drag::Swallow);
-        } else if at(close) || !at(b) {
-            self.mode = Mode::Normal;
+        } else if at(close) {
+            self.dismiss();
+            self.drag = Some(Drag::Swallow);
         }
     }
 
@@ -546,7 +583,10 @@ impl App {
         self.board_focus = true;
         match self.item_worker(&item) {
             Some(w) => self.toggle_zoom(Some(w)),
-            None => self.mode = Mode::Item(item.id),
+            None => {
+                self.box_scroll = 0;
+                self.mode = Mode::Item(item.id);
+            }
         }
     }
 
@@ -683,13 +723,12 @@ impl App {
 
     /// The overlay: the page of the main view (status, QR, keys) or the list of paired phones. The QR is painted cell by cell, black on white, whatever the
     /// theme; a window too small for it shows the address instead.
-    fn draw_remote(&self, buf: &mut ratatui::buffer::Buffer, body: Rect, v: &remote::View) {
-        let Some(r) = &self.remote else { return };
+    fn draw_remote(&self, buf: &mut ratatui::buffer::Buffer, body: Rect, v: &remote::View) -> Rect {
+        let Some(r) = &self.remote else { return Rect::default() };
         let st = r.status();
         if v.page == remote::Page::Devices {
             let l = remote::device_lines(&st, v);
-            render::popup(buf, body, "phone: paired devices", &l.iter().map(String::as_str).collect::<Vec<_>>());
-            return;
+            return render::popup(buf, body, "phone: paired devices", &l.iter().map(String::as_str).collect::<Vec<_>>());
         }
         let pairing = if st.on { r.pairing() } else { None };
         let size = pairing.as_ref().map(|p| remote::qr_size(&p.modules));
@@ -700,7 +739,7 @@ impl App {
         let lines: Vec<String> = lines.iter().flat_map(|l| fit_line(l, maxw)).collect();
         let b = render::popup(buf, body, "phone", &lines.iter().map(String::as_str).collect::<Vec<_>>());
         if let (Some(p), Some((rows, cols))) = (&pairing, fits) {
-            let Some(top) = lines.iter().position(|l| !l.is_empty() && l.trim().is_empty()) else { return };
+            let Some(top) = lines.iter().position(|l| !l.is_empty() && l.trim().is_empty()) else { return b };
             let x0 = b.x + b.width.saturating_sub(cols) / 2;
             for r in 0..rows {
                 let y = b.y + 1 + (top as u16) + r;
@@ -715,6 +754,7 @@ impl App {
                 }
             }
         }
+        b
     }
 
     fn update_do(&mut self, action: &str) {
@@ -1024,10 +1064,10 @@ impl App {
                 _ => serde_json::Value::Null,
             },
             "ended_box": match &self.mode {
-                Mode::Ended(name) if self.ended_box.get().width > 0 => {
+                Mode::Ended(name) if self.popup_box.get().width > 0 => {
                     let v = self.ended_view(name);
-                    let (full, close) = infobox::buttons(self.ended_box.get(), v.button_row, v.has_full);
-                    serde_json::json!({"name": name, "rect": rect(self.ended_box.get()), "full": full.map(rect), "close": rect(close)})
+                    let (full, close) = infobox::buttons(self.popup_box.get(), v.button_row, v.has_full);
+                    serde_json::json!({"name": name, "rect": rect(self.popup_box.get()), "full": full.map(rect), "close": rect(close)})
                 }
                 _ => serde_json::Value::Null,
             },
@@ -1224,24 +1264,25 @@ impl App {
             self.draw_popup(buf, pu, &g);
         }
         let body = Rect { height: self.layout.status.y.saturating_sub(area.y), ..area };
-        match &self.mode {
+        let popup = match &self.mode {
             Mode::Transcript(o) => {
                 render::overlay_view(buf, body, o);
+                Some(body)
             }
             Mode::Help => {
-                render::popup(buf, body, "master-agent keys", HELP);
+                Some(render::popup(buf, body, "master-agent keys", HELP))
             }
             Mode::Update => {
                 let l = self.update_lines();
-                render::popup(buf, body, "update", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                Some(render::popup(buf, body, "update", &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
-            Mode::Remote(v) => self.draw_remote(buf, body, v),
+            Mode::Remote(v) => Some(self.draw_remote(buf, body, v)),
             Mode::Quit => {
                 let n = self.workers().len();
                 let mut l = vec![format!("Ends the master and {n} worker(s) now.")];
                 l.extend(self.busy_line());
                 l.extend(["Worker sessions stay on disk: worker_start resume continues them.".into(), String::new(), "y  quit      any other key  stay".into()]);
-                render::popup(buf, body, "quit?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                Some(render::popup(buf, body, "quit?", &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
             Mode::Restart if self.m.remote().is_some() => {
                 // attach mode: R restarts the window, the daemon owns the panes and keeps them
@@ -1264,7 +1305,7 @@ impl App {
                 if !busy.is_empty() {
                     l.push("w  wait for the busy ones, then restart everything".into());
                 }
-                render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                Some(render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
             Mode::Restart => {
                 // standalone: y hands the panes to a daemon and runs the new binary here (they keep running); e ends them and resumes every session
@@ -1289,21 +1330,26 @@ impl App {
                 if !busy.is_empty() {
                     l.push("w  wait for the busy ones, then restart everything".into());
                 }
-                render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                Some(render::popup(buf, body, "restart?", &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
             Mode::RestartWait(_) => {
                 let l = vec![format!("Waiting for {} to finish; nothing new is sent meanwhile.", self.busy_names().join(", ")), "The restart happens by itself at the first idle moment.".to_string(), String::new(), "Esc  cancel".into()];
-                render::popup(buf, body, "restart waits", &l.iter().map(String::as_str).collect::<Vec<_>>());
+                Some(render::popup(buf, body, "restart waits", &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
             Mode::Item(id) => {
-                let (title, l) = self.item_lines(id);
-                render::popup(buf, body, &title, &l.iter().map(String::as_str).collect::<Vec<_>>());
+                let (title, mut l) = self.item_lines(id);
+                self.box_max.set(infobox::scrolled(&mut l, 0, (body.height as usize).saturating_sub(2), self.box_scroll));
+                Some(render::popup(buf, body, &title, &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
             Mode::Ended(name) => {
                 let v = self.ended_view(name);
-                self.ended_box.set(render::popup(buf, body, &v.title, &v.lines.iter().map(String::as_str).collect::<Vec<_>>()));
+                self.box_max.set(v.max_scroll);
+                Some(render::popup(buf, body, &v.title, &v.lines.iter().map(String::as_str).collect::<Vec<_>>()))
             }
-            _ => {}
+            Mode::Normal | Mode::Copy(..) => None,
+        };
+        if let Some(b) = popup {
+            self.popup_box.set(b);
         }
         self.status(buf);
         crate::hyperlink::finish(buf);
@@ -1790,7 +1836,22 @@ impl App {
                 }
                 return;
             }
-            Mode::Help | Mode::Item(_) => {
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            // a box with more text than rows: the arrows and page keys scroll it; every other key closes it
+            Mode::Item(_) | Mode::Ended(_) if self.box_max.get() > 0 && matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) => {
+                let page = body_h.saturating_sub(6).max(1) as isize;
+                self.scroll_box(match k.code {
+                    KeyCode::Up => -1,
+                    KeyCode::Down => 1,
+                    KeyCode::PageUp => -page,
+                    _ => page,
+                });
+                return;
+            }
+            Mode::Item(_) => {
                 self.mode = Mode::Normal;
                 return;
             }
@@ -1838,9 +1899,7 @@ impl App {
             }
             Mode::RestartWait(_) => {
                 if k.code == KeyCode::Esc {
-                    self.mode = Mode::Normal;
-                    self.set_drain(false);
-                    self.banner("restart cancelled");
+                    self.cancel_restart_wait();
                 }
                 return;
             }
@@ -2061,41 +2120,50 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
-        let ended = if let Mode::Ended(n) = &self.mode { Some(n.clone()) } else { None };
-        if let Some(name) = ended {
-            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.ended_click(&name, m);
+        // the rest of a gesture that opened, closed or resized something (drag, release) belongs to nobody
+        if let Some(Drag::Swallow) = self.drag {
+            match m.kind {
+                MouseEventKind::Up(_) => {
+                    self.drag = None;
+                    return;
+                }
+                MouseEventKind::Down(_) => self.drag = None, // the release got lost: a new gesture
+                _ => return,
             }
+        }
+        let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+        // a press outside the topmost pop-up closes it and goes no further
+        if matches!(m.kind, MouseEventKind::Down(_)) && self.top_box().is_some_and(|b| !at(b)) {
+            self.dismiss();
+            self.drag = Some(Drag::Swallow);
             return;
         }
-        if let Mode::Item(_) = self.mode {
-            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.mode = Mode::Normal;
+        let ended = if let Mode::Ended(n) = &self.mode { Some(n.clone()) } else { None };
+        if ended.is_some() || matches!(self.mode, Mode::Item(_)) {
+            match (m.kind, ended) {
+                (MouseEventKind::Down(MouseButton::Left), Some(name)) => self.ended_click(&name, m),
+                // an item's box has nothing to press: a click anywhere closes it
+                (MouseEventKind::Down(MouseButton::Left), None) => {
+                    self.dismiss();
+                    self.drag = Some(Drag::Swallow);
+                }
+                (MouseEventKind::ScrollUp, _) => self.scroll_box(-3),
+                (MouseEventKind::ScrollDown, _) => self.scroll_box(3),
+                _ => {}
             }
             return;
         }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
-        if let Some(Drag::Swallow) = self.drag {
-            match m.kind {
-                MouseEventKind::Up(MouseButton::Left) => {
-                    self.drag = None;
-                    return;
-                }
-                MouseEventKind::Down(MouseButton::Left) => self.drag = None, // the release got lost: a new gesture
-                _ => return,
-            }
-        }
-        // the quick look: its buttons, and a click outside it dismisses it (and goes no further)
+        // the quick look's buttons (a press outside it was taken above)
         if let (Some(g), MouseEventKind::Down(MouseButton::Left)) = (self.popup_geom(), m.kind) {
-            let at = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
             if at(g.full) {
                 self.popup_fullscreen();
                 self.drag = Some(Drag::Swallow);
                 return;
             }
-            if at(g.close) || !at(g.frame) {
+            if at(g.close) {
                 self.close_popup();
                 self.drag = Some(Drag::Swallow);
                 return;
@@ -2677,7 +2745,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         items: ma_proto::BoardItems::default(),
         item_cards: vec![],
         items_seen: (u64::MAX, board::Now { date: String::new(), time: String::new() }),
-        ended_box: Default::default(),
+        popup_box: Default::default(),
+        box_scroll: 0,
+        box_max: Default::default(),
         title: String::new(),
         input_tx: key_tx,
         column_visible,
