@@ -76,7 +76,7 @@ fn has_run(c: &[char], n: usize) -> bool {
 /// A cell without the markers of code spans and of bold. A marker with no partner is text and stays; so does `**` inside a code span.
 fn plain(cell: &str) -> String {
     let c: Vec<char> = cell.chars().collect();
-    let (mut out, mut bold, mut i) = (Vec::<char>::new(), Vec::<usize>::new(), 0);
+    let (mut out, mut bold, mut open, mut i) = (Vec::<char>::new(), Vec::<usize>::new(), None, 0);
     while i < c.len() {
         if c[i] == '`' {
             let n = c[i..].iter().take_while(|x| **x == '`').count();
@@ -91,7 +91,14 @@ fn plain(cell: &str) -> String {
                 }
             }
         } else if c[i] == '*' && c.get(i + 1) == Some(&'*') {
-            bold.push(out.len());
+            // a marker touches the text it marks: it opens before a non-space and closes after one (`x ** 2` is text)
+            let text_at = |at: Option<usize>| at.and_then(|at| c.get(at)).is_some_and(|x| !x.is_whitespace());
+            if open.is_some() && text_at(i.checked_sub(1)) {
+                bold.extend(open.take());
+                bold.push(out.len());
+            } else if text_at(Some(i + 2)) {
+                open = Some(out.len());
+            }
             out.extend(['*', '*']);
             i += 2;
         } else {
@@ -99,7 +106,6 @@ fn plain(cell: &str) -> String {
             i += 1;
         }
     }
-    bold.truncate(bold.len() / 2 * 2);
     for at in bold.into_iter().rev() {
         out.drain(at..at + 2);
     }
@@ -121,7 +127,8 @@ fn align(cell: &str) -> Option<Align> {
 
 /// The table that starts at `lines[0]` (a header row, the `---` row with as many cells, the rows that follow) and how many lines it takes.
 fn table_at(lines: &[&str]) -> Option<(Table, usize)> {
-    let head = cells(lines.first()?)?;
+    // (a bare "|" line, as in a drawn arrow, has no cells: that is no header)
+    let head = cells(lines.first()?).filter(|h| !h.is_empty())?;
     let aligns: Vec<Align> = cells(lines.get(1)?)?.iter().map(|c| align(c)).collect::<Option<_>>()?;
     if aligns.len() != head.len() {
         return None;
@@ -150,12 +157,17 @@ enum Block {
     Table(Table),
 }
 
+/// A line that opens or closes a fence: three backticks with no other backtick after them (```ls``` is a code span on its own line).
+fn is_fence(line: &str) -> bool {
+    line.trim_start().strip_prefix("```").is_some_and(|rest| !rest.trim_start_matches('`').contains('`'))
+}
+
 /// `text` as runs of ordinary lines and tables, in order. A table inside a ``` fence is text.
 fn blocks(text: &str) -> Vec<Block> {
     let lines: Vec<&str> = text.split('\n').collect();
     let (mut out, mut plain, mut fenced, mut i) = (vec![], Vec::<&str>::new(), false, 0);
     while i < lines.len() {
-        fenced ^= lines[i].trim_start().starts_with("```");
+        fenced ^= is_fence(lines[i]);
         match (!fenced).then(|| table_at(&lines[i..])).flatten() {
             Some((t, n)) => {
                 if !plain.is_empty() {
@@ -267,6 +279,10 @@ fn draw(t: &Table, width: usize) -> Vec<String> {
 
 /// A table with more columns than the width can hold: each row as "header: value" lines.
 fn records(t: &Table, width: usize) -> Vec<String> {
+    // a header with nothing under it has no records to label: its cells, one to a line
+    if t.rows.len() == 1 {
+        return t.rows[0].iter().flat_map(|head| fold(head, width.max(2))).collect();
+    }
     let mut out = vec![];
     for row in t.rows.iter().skip(1) {
         if !out.is_empty() {
@@ -332,5 +348,29 @@ mod tests {
     fn pipes_in_code_or_escaped_stay_in_their_cell_extra_cells_stay_and_too_many_columns_become_records() {
         assert_eq!(lay("| a | b |\n|--|--|\n| `x|y` | p\\|q | more |", 40), ["a   │ b   │", "────┼─────┼─────", "x|y │ p|q │ more"]);
         assert_eq!(lay("| one | two | three |\n|-|-|-|\n| 1 | 2 | 3 |", 10), ["one: 1", "two: 2", "three: 3"]);
+    }
+
+    #[test]
+    fn a_table_of_a_header_alone_keeps_its_cells_when_its_columns_do_not_fit() {
+        assert_eq!(lay("| alpha | beta | gamma | delta | eps |\n|-|-|-|-|-|", 20), ["alpha", "beta", "gamma", "delta", "eps"]);
+    }
+
+    #[test]
+    fn bare_pipe_lines_are_not_a_table() {
+        let arrow = "step one\n  |\n  |\n  v";
+        assert_eq!(lay(arrow, 30).join("\n"), arrow);
+    }
+
+    #[test]
+    fn stars_with_spaces_around_them_are_text_not_bold() {
+        assert_eq!(plain("x ** 2 + y ** 2"), "x ** 2 + y ** 2");
+        assert_eq!(plain("**bold** and 2 ** 3"), "bold and 2 ** 3");
+        assert_eq!(plain("** a **b** c **"), "** a b c **");
+    }
+
+    #[test]
+    fn a_line_that_opens_and_closes_a_fence_does_not_hide_the_tables_after_it() {
+        let l = lay("```ls -la```\n| a | b |\n|-|-|\n| 1 | 2 |", 30);
+        assert_eq!(l, ["```ls -la```", "a │ b", "──┼──", "1 │ 2"]);
     }
 }
