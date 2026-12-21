@@ -6921,8 +6921,7 @@ fn type_into(c: &mut Ctl, pane: u64, s: &str) {
 fn standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running() {
     let d = format!("/tmp/ma-ui-{}-hand1", std::process::id());
     let bridge = format!("{d}/claude");
-    // (180 columns: the menu is one row with and without attach mode's "d detach", so the handover resizes no pane)
-    let mut o = restartable("hand1", 180, 40, &[("BRIDGE_CLAUDE", &bridge)]);
+    let mut o = restartable("hand1", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
     let _left = Leftovers(PathBuf::from(&d), vec![]);
     o.wait_for("○ master");
     assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
