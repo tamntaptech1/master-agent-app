@@ -255,12 +255,17 @@ fn dot_state(i: &Info) -> dots::State {
     dots::State::of(&i.ui, i.dead, i.stopped || i.exit_status == Some(0))
 }
 
+/// The session waits for the user.
+fn asks(i: &Info) -> bool {
+    !i.dead && matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held")
+}
+
 /// What the status bar writes after a session's name: "(done)" for one that ended well (its dot is the check mark), "(dead)" for the others that
 /// ended, the dialog it is stuck at.
 fn tab_extra(i: &Info) -> String {
     if i.dead {
         if i.stopped || i.exit_status == Some(0) { "(done)" } else { "(dead)" }.to_string()
-    } else if matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held") {
+    } else if asks(i) {
         format!("({})", i.ui)
     } else {
         String::new()
@@ -430,7 +435,8 @@ impl App {
             return;
         }
         self.focus_pane(id);
-        if self.layout.dashboard && !self.lopts.zoom {
+        // (the arrangement, not the layout on screen: with the column hidden there is no board yet, and the click that asks for this shows it)
+        if self.lopts.arrange == Arrange::Dashboard && !self.lopts.zoom {
             if id == self.master {
                 self.board_focus = false;
             } else {
@@ -1471,7 +1477,8 @@ impl App {
         }
         let base = Style::default().add_modifier(Modifier::REVERSED);
         render::fill(buf, r, base);
-        let (spans, left, right) = self.tab_spans(r.width);
+        let room = self.tabs_asking(r.width).0;
+        let (spans, left, right) = self.tab_spans(room);
         let active = self.active_tab();
         for (t, x0, x1) in spans {
             let st = if t == active { Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::default().add_modifier(Modifier::DIM) };
@@ -1491,7 +1498,7 @@ impl App {
             render::put(buf, r.x, r.y, r.x + 1, "‹", base);
         }
         if right {
-            render::put(buf, r.x + r.width - 1, r.y, r.x + r.width, "›", base);
+            render::put(buf, r.x + room - 1, r.y, r.x + room, "›", base);
         }
     }
 
@@ -1622,6 +1629,11 @@ impl App {
         Rect { y: (s.y + s.height).saturating_sub(1), height: s.height.min(1), ..s }
     }
 
+    /// The banner to draw over the start of the bar: none while a key is awaited after the prefix (the "PREFIX" it would cover says so).
+    fn shown_banner(&self) -> Option<&str> {
+        self.banner.as_ref().filter(|_| !self.prefix_pending).map(|(b, _)| b.as_str())
+    }
+
     /// The entries on screen, with their cells. A banner takes the start of the first row: what it covers is not there.
     fn bar_cells(&self) -> Vec<(Rect, Entry)> {
         let r = self.layout.status;
@@ -1630,7 +1642,7 @@ impl App {
         }
         let entries = self.bar_entries();
         let (_, at) = self.bar_flow(&entries, r.y + r.height);
-        let banner = self.banner.as_ref().map_or(0, |(b, _)| unicode_width::UnicodeWidthStr::width(b.as_str()) as u16 + 1 + menu::GAP);
+        let banner = self.shown_banner().map_or(0, |b| unicode_width::UnicodeWidthStr::width(b) as u16 + 1 + menu::GAP);
         entries
             .into_iter()
             .zip(at)
@@ -1658,7 +1670,8 @@ impl App {
 
     /// The sessions named outside the status bar because nothing else on screen shows them, and where: (x, y, end of the row, the row's style,
     /// who). The workers of the grid with neither a pane nor a card, on the "+N more" row; and, with no worker side on screen (fullscreen, column
-    /// hidden, the master's tab of a narrow dashboard), the workers that wait for the user, after the title of the shown pane.
+    /// hidden, the master's tab of a narrow dashboard), the workers that wait for the user, after the title of the shown pane; on the tab bar of
+    /// a narrow grid, the ones that wait and whose tab is scrolled away.
     fn named(&self) -> Option<(u16, u16, u16, Style, Vec<(u32, Info)>)> {
         let l = &self.layout;
         let off_screen = || {
@@ -1672,15 +1685,19 @@ impl App {
             let x = m.x + (self.more_text().chars().count() as u16).min(m.width);
             return Some((x, m.y, m.x + m.width, Style::default(), off_screen().collect()));
         }
-        // the board shows every worker, and so does the tab bar of a narrow grid
-        if l.board.is_some() || (l.tabbed && !l.dashboard) {
+        let row_style = |focused: bool| if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
+        if let Some(r) = l.tabs_row.filter(|_| l.tabbed && !l.dashboard) {
+            let (room, who) = self.tabs_asking(r.width);
+            return (!who.is_empty()).then(|| (r.x + room, r.y, r.x + r.width, row_style(true), who));
+        }
+        // the board shows every worker
+        if l.board.is_some() {
             return None;
         }
-        let asking: Vec<(u32, Info)> = off_screen().filter(|(_, i)| !i.dead && matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held")).collect();
+        let asking: Vec<(u32, Info)> = off_screen().filter(|(_, i)| asks(i)).collect();
         if asking.is_empty() {
             return None;
         }
-        let row_style = |focused: bool| if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
         if let Some(r) = l.tabs_row.filter(|_| l.tabbed) {
             let x = r.x + self.tab_spans(r.width).0.last().map_or(0, |t| t.2) + 2;
             return Some((x, r.y, r.x + r.width, row_style(true), asking));
@@ -1763,7 +1780,7 @@ impl App {
                 }
             }
         }
-        if let Some((b, _)) = &self.banner {
+        if let Some(b) = self.shown_banner() {
             let chips = if r.height == 1 { self.layout_chip_w() + self.update_chip().map_or(0, |(c, _)| c.width) + self.remote_chip().map_or(0, |(c, _)| c.width) } else { 0 };
             render::put(buf, r.x, r.y, (r.x + r.width).saturating_sub(chips), &format!(" {b}"), bold);
         }
@@ -1833,6 +1850,35 @@ impl App {
             (true, true) => TabId::Board,
             (true, false) => TabId::Pane(self.master),
             _ => TabId::Pane(self.focus),
+        }
+    }
+
+    /// The narrow grid's tab bar: the workers that wait for the user and have no whole tab on it, and the cells left for the tabs beside their names.
+    fn tabs_asking(&self, width: u16) -> (u16, Vec<(u32, Info)>) {
+        if self.layout.dashboard {
+            return (width, vec![]);
+        }
+        let cells = |id: u32| format!(" ○ {} ", self.info.get(&id).map_or("", |i| i.name.as_str())).chars().count() as u16;
+        // the focused tab stays whole, with its "‹ ›"
+        let least = cells(self.focus) + 2;
+        let mut room = width;
+        loop {
+            let spans = self.tab_spans(room).0;
+            let who: Vec<(u32, Info)> = self
+                .workers()
+                .into_iter()
+                .filter(|w| *w != self.focus && !spans.iter().any(|(t, x0, x1)| *t == TabId::Pane(*w) && x1 - x0 == cells(*w)))
+                .map(|w| (w, self.info.get(&w).cloned().unwrap_or_default()))
+                .filter(|(_, i)| asks(i))
+                .collect();
+            // less room for the tabs can scroll another one away: again until it holds
+            let tabs: Vec<_> = who.iter().map(|(id, i)| self.entry_tab(*id, i)).collect();
+            let names = dots::tab_spans(0, u16::MAX, &tabs).last().map_or(0, |s| s.1);
+            let next = width.saturating_sub(names).max(least).min(room);
+            if next == room {
+                return (room, who);
+            }
+            room = next;
         }
     }
 
@@ -2329,7 +2375,12 @@ impl App {
                     self.lopts.column = true;
                     self.column_visible.store(true, Ordering::SeqCst);
                 }
-                self.goto(id);
+                // no board at the home screen: fullscreen is the one way to see a worker from the dashboard there
+                if self.home && self.lopts.arrange == Arrange::Dashboard && !self.lopts.zoom {
+                    self.toggle_zoom(Some(id));
+                } else {
+                    self.goto(id);
+                }
                 return;
             }
             // a card: that worker takes a pane (C) or the large pane (B)
@@ -2341,7 +2392,7 @@ impl App {
             if let (true, Some(tr)) = (self.layout.tabbed, self.layout.tabs_row) {
                 if at(tr) {
                     let x = m.column - tr.x;
-                    if let Some(t) = self.tab_spans(tr.width).0.iter().find(|(_, x0, x1)| x >= *x0 && x < *x1).map(|t| t.0) {
+                    if let Some(t) = self.tab_spans(self.tabs_asking(tr.width).0).0.iter().find(|(_, x0, x1)| x >= *x0 && x < *x1).map(|t| t.0) {
                         self.click_tab(t);
                     }
                     return;

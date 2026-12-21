@@ -5668,6 +5668,90 @@ fn ui_a_worker_off_screen_that_asks_is_named_in_the_pane_title_and_a_click_bring
     }
 }
 
+/// The cells of the worker named outside the status bar, once it is drawn.
+fn named_cell(c: &mut Ctl, pane: u64) -> (u64, u64) {
+    let i = wait_info(c, "the worker is named", |i| i["names"].as_array().unwrap().iter().any(|n| n["pane"] == json!(pane)));
+    let n = i["names"].as_array().unwrap().iter().find(|n| n["pane"] == json!(pane)).unwrap().clone();
+    (n["rect"]["x"].as_u64().unwrap() + 1, n["rect"]["y"].as_u64().unwrap())
+}
+
+#[test]
+fn ui_a_click_on_a_named_worker_with_the_column_hidden_puts_the_dashboard_on_its_card() {
+    // Pass: dashboard, worker column hidden, a worker asks: one click on its name shows the board with that card selected, at 110 columns
+    // (board behind a tab) and at 160 (board beside the master).
+    for cols in [110u16, 160] {
+        let mut o = Outer::launch(&format!("named_dash{cols}"), cols, 40, &[]);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        c.worker("ana", "idle", &[]);
+        let dlg = c.worker("dlg", "trust", &[]);
+        let master = c.call(json!({"op": "list"}))["panes"][0]["pane"].as_u64().unwrap();
+        o.send(PREFIX);
+        o.send(b"l");
+        wait_info(&mut c, "the dashboard", |i| i["arrange"] == json!("dashboard"));
+        c.call(json!({"op": "layout", "action": "focus", "pane": master}));
+        o.send(PREFIX);
+        o.send(b"c");
+        wait_info(&mut c, "the column is hidden", |i| i["column"] == json!(false));
+        let (x, y) = named_cell(&mut c, dlg);
+        click(&mut o, x, y);
+        wait_info(&mut c, &format!("{cols}: the board, on dlg"), |i| i["board_focus"] == json!(true) && i["cursor"] == json!({"kind": "worker", "id": dlg}) && !i["board"].is_null() && i["focus"] == json!(dlg));
+    }
+}
+
+#[test]
+fn ui_a_click_on_a_named_worker_at_the_home_screen_of_the_dashboard_shows_it() {
+    // Pass: the master's claude is gone (home screen) and the arrangement is the dashboard: there is no board, so a click on the name of a worker
+    // that asks shows it fullscreen.
+    let mut o = home_window("named_home", &[("a", "true")], &[]);
+    let mut c = o.ctl();
+    let dlg = c.worker("dlg", "trust", &[]);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the dashboard", |i| i["arrange"] == json!("dashboard"));
+    let (x, y) = named_cell(&mut c, dlg);
+    click(&mut o, x, y);
+    wait_info(&mut c, "dlg is shown", |i| i["focus"] == json!(dlg) && i["panes"].as_array().unwrap().iter().any(|p| p["pane"] == json!(dlg)));
+}
+
+#[test]
+fn ui_the_prefix_indicator_shows_while_a_banner_is_up() {
+    // Pass: with a banner over the start of the bar, prefix shows "PREFIX" and the whole menu; the banner is back after the key.
+    let mut o = Outer::launch("prefix_banner", 90, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait("the dashboard", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ dash ]"));
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait("the banner", |t| t.contains("layout: grid"));
+    o.send(PREFIX);
+    o.wait("the prefix indicator", |t| t.contains("PREFIX: Ctrl-]"));
+    o.send(b"\t");
+    // (the banner lasts 4 s: it is back only if the indicator showed while it was up)
+    o.wait("the banner again", |t| t.contains("layout: grid") && !t.contains("PREFIX"));
+}
+
+#[test]
+fn ui_a_worker_whose_tab_is_scrolled_away_is_named_on_the_narrow_tab_bar_when_it_asks() {
+    // Pass: 60 columns, more workers than tabs fit, the focus on the last and the first one asks: its name is on the tab row, beside the focused
+    // tab, and a click brings it up.
+    let mut o = Outer::launch("named_tabs", 60, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let dlg = c.worker("dlg", "trust", &[]);
+    let others: Vec<u64> = (1..=6).map(|n| c.worker(&format!("worker-{n}"), "idle", &[])).collect();
+    let last = *others.last().unwrap();
+    c.call(json!({"op": "layout", "action": "focus", "pane": last}));
+    let t = o.wait("named on the tab row", |t| t.lines().next().is_some_and(|l| l.contains("!dlg(trust)") && l.contains("worker-6")));
+    assert!(t.lines().next().unwrap().contains('‹'), "the tabs are windowed: {t}");
+    let (x, y) = named_cell(&mut c, dlg);
+    click(&mut o, x, y);
+    wait_info(&mut c, "dlg is shown", |i| i["focus"] == json!(dlg));
+}
+
 #[test]
 fn ui_status_bar_has_no_hit_areas_where_a_banner_covers_the_menu() {
     let mut o = Outer::launch("bar_banner", 90, 30, &[]);
