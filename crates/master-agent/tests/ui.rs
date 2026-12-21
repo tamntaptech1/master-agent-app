@@ -7242,6 +7242,11 @@ fn http_get(addr: &str, path: &str) -> Option<String> {
     Some(out)
 }
 
+/// The overlay says ON in the frame that also draws its URL line, or in the one before it: wait for the line itself.
+fn has_pairing_url(t: &str) -> bool {
+    t.contains("Remote control is ON") && t.lines().any(|l| l.contains("#t=") && l.contains("&k=") && l.contains("http://"))
+}
+
 fn url_on_screen(t: &str) -> String {
     let l = t.lines().find(|l| l.contains("#t=") && l.contains("&k=")).unwrap_or_else(|| panic!("no pairing URL on the screen:\n{t}"));
     l.split_whitespace().find(|w| w.starts_with("http://")).unwrap().to_string()
@@ -7269,7 +7274,7 @@ fn ui_phone_is_off_until_asked_then_listens_on_one_address_and_shows_the_qr_only
     assert!(!t.contains("#t="), "no pairing exists yet");
     evidence("overlay-off.txt", &o.settle());
     o.send(b"s");
-    let t = o.wait_for("Remote control is ON");
+    let t = o.wait("the pairing URL", has_pairing_url);
     let url = url_on_screen(&t);
     let addr = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
     assert!(addr.starts_with("127.0.0.1:"), "{addr}");
@@ -7307,7 +7312,7 @@ fn ui_phone_devices_are_listed_toggled_and_revoked_and_the_chip_counts_them() {
     o.send(b"m");
     o.wait_for("Remote control is OFF");
     o.send(b"s");
-    let url = url_on_screen(&o.wait_for("Remote control is ON"));
+    let url = url_on_screen(&o.wait("the pairing URL", has_pairing_url));
     let mut phone = PhoneWs::pair(&url, "Test iPhone");
     o.wait("the QR is spent", |t| t.contains("No QR on offer"));
     // the frame that says so arrives in pieces: judge the screen once it has settled

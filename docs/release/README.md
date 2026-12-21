@@ -4,9 +4,9 @@ One command makes the version commit and proves it; a person pushes, tags and wa
 
 | Step | Who | What |
 | --- | --- | --- |
-| 1 | `scripts/release.sh X.Y.Z` | from a clean `development`: the "Version X.Y.Z" edits, release build, `--version` check, `cargo test --workspace --locked --no-fail-fast`, then the commit |
+| 1 | `scripts/release.sh X.Y.Z` | from a clean `development`: the "Version X.Y.Z" edits, release build, `--version` check, the suite (`scripts/test.sh`), then the commit |
 | 2 | you | run the three commands it prints: push `development`, tag `vX.Y.Z`, push the tag; nothing is pushed or tagged by the script |
-| 3 | Release workflow (`.github/workflows/release.yml`) | tag = crate version, the suite again on a runner, then the arm64 and x86_64 archives and the GitHub release |
+| 3 | Release workflow (`.github/workflows/release.yml`) | tag = crate version, the suite again on a runner with the same command (`scripts/test.sh`), then the arm64 and x86_64 archives and the GitHub release; no `gh run rerun`: a flaky test is already rerun inside the job |
 | 4 | you, after 3 succeeded and the assets are verified | fast-forward `main` to the released commit (`git push origin vX.Y.Z^{commit}:refs/heads/main`), then install from the archive with `install -m 755`, never `cp`; `main` never moves before this |
 | - | optional | `scripts/ship-check.sh`, when step 1's verdict says RECOMMENDED |
 
@@ -21,9 +21,44 @@ version line of each snapshot that prints it (`ui__home_*.snap`, `ui__update_ove
 must change by exactly one line, and that line must differ only by the version (and the spaces that keep the box border in place); anything else stops the script
 with the tree left as it is. Any other changed file stops it too.
 
-Tests: one full run. Each test that failed in it is rerun alone once; the script prints which ones needed the rerun ("FLAKY") and fails only for a test that
-fails twice. The known flaky ones: `api::serve_headless_binary`, `ui_done_snapshots_80x24_120x40_200x50`, `ui_dashboard_small_window_status_bar_chip_shows_the_masters_state`.
-A red run leaves the edits in the tree (`git restore .` undoes them); the commit is made only after a green run. `--no-test` makes the edits and the commit only.
+Tests: `scripts/test.sh`, see below. A red run leaves the edits in the tree (`git restore .` undoes them); the commit is made only after a green run.
+`--no-test` makes the edits and the commit only.
+
+## scripts/test.sh: the suite, one command for every gate
+
+`scripts/release.sh`, the Release workflow (on the tag) and the CI workflow (by hand) all run `scripts/test.sh [LOGDIR]`, so a release cannot pass on the Mac
+and fail on the runner for a reason of the gate's own. One full run (`cargo test --workspace --locked --no-fail-fast`), then each test that failed in it is
+rerun alone, once:
+
+| Result | Exit | What it means |
+| --- | --- | --- |
+| all passed | 0 | green |
+| failed, then passed alone: **FLAKY** | 0 | green, but the test depends on timing or load; listed in the output, and on GitHub as a warning and in the job summary. Fix it in a PR (below) |
+| failed twice | 1 | red: a broken test or a broken build. The release stops (no archive, no release) |
+| cargo failed with no failing test | 1 | red: a build error or a crash |
+
+The Release and CI workflows keep the logs as the `test-logs` artifact of the run (`test.log`, `failed.txt`, `flaky.txt`, `broken.txt`, `rerun-<n>.log`).
+
+### When the tag run fails
+
+- **FLAKY only**: nothing to do for this release (it was published). Open a PR that makes the test independent of time and load (below).
+- **Failed twice**: read `test-logs` (`gh run download <run id> -n test-logs`), run `scripts/test.sh` on the release commit to see whether it fails on the Mac too,
+  fix it in a PR to `development`, then release the next patch version with `scripts/release.sh`. The tag that failed stays as it is: it has no GitHub
+  release, so no installed copy ever sees it. Do not rerun the job hoping for green: a test that fails twice in one job is not luck.
+
+### Tests that depend on time
+
+A test must not depend on how fast the machine is. TTLs, lockouts and quiet periods are tested with a clock the test moves (`Auth::with_clock` in
+`crates/master-agent/src/remote/auth.rs`, `Pane::state_at` in `crates/ma-core/src/pane.rs`), never with `thread::sleep` against a short TTL; a test that
+waits for something waits for the thing itself (a line on the screen, a file, a message) with a deadline a loaded machine cannot reach. Fixed this way:
+`remote::auth::tests::a_session_slides_while_it_is_used_and_ends_when_it_is_not` (v0.6.0 tag run, twice), the `pane::tests` repaint and fresh-pane tests,
+and earlier (#8, #22, #23) `api::serve_headless_binary`, `ui_done_snapshot_16color`, `ui_home_claude_gets_hooks_then_home_is_no_claude_again`,
+`ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane`, `ui_a_click_on_the_status_bar_never_reaches_the_pane_below`,
+`ui_dashboard_small_window_status_bar_chip_shows_the_masters_state`, `ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it`.
+
+Known flaky: none on the runner. Far above the runner's load (the suite under `taskpolicy -c utility` with 12 busy loops on a 10-core Mac, 2.8 times
+slower) about a dozen UI tests that drive keys, restarts and snapshots still fail in a run, a different set each time (`ui_done_snapshots_80x24_120x40_200x50`,
+the one named here before, is one of them). A FLAKY line in a run names the next one to fix.
 
 ## Is the ship check needed?
 
