@@ -16,6 +16,7 @@ pub mod overlay;
 pub mod prefs;
 pub mod remote;
 pub mod render;
+pub mod table;
 pub mod termprobe;
 
 pub use app::{run, Exit, UiOpts};

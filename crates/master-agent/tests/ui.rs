@@ -7351,3 +7351,205 @@ fn ui_phone_in_a_small_window_shows_the_address_instead_of_the_qr() {
     assert!(qr_on_screen(&o).is_none());
     assert!(t.contains("#t="), "the address is there to type: {t}");
 }
+
+// ---- every pop-up closes on a press outside it ---------------------------------------------------------------------------------------------
+
+/// A summary with a markdown table, as a worker's report has it: the box of an ended worker and the transcript show it.
+const TABLE_REPORT: &str = "**Android and iOS are both delivered.** All four expected events appear.\n\n| Event | Android (`com.example.demo.android`) | iOS (`DemoApp`) |\n| --- | --- | --- |\n| `first_open` | 13 / 13 | 5 / 5 |\n| `session_start` | 13 / 13 | 6 / 4 |\n| `screen_view` | 15 / 13 | 69 / 5 |\n| **Kết quả** | **đã giao đầy đủ, không thiếu sự kiện nào** | **đã giao đầy đủ** |\n\nThe chart shows data on Dec 18, 20 and 21.";
+
+/// MA_POPUP_EVIDENCE=<dir>: the outer cells as <dir>/<name>.json (MA_TEST_BIN=<path> runs another build for the "before" pictures).
+fn dump_cells(o: &Outer, name: &str) {
+    let Ok(dir) = std::env::var("MA_POPUP_EVIDENCE") else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    let rows: Vec<Vec<Value>> = (0..s.size().0.get())
+        .map(|y| (0..s.size().1.get()).map(|x| s.cell(y, x).map_or(json!([" ", 0, 0]), |c| json!([c.contents(), u8::from(c.inverse()), u8::from(c.bold())]))).collect())
+        .collect();
+    std::fs::write(format!("{dir}/{name}.json"), json!({"rows": rows}).to_string()).unwrap();
+}
+
+/// The cell where `needle` starts on the status bar.
+fn on_bar(o: &Outer, needle: &str) -> (u64, u64) {
+    let t = o.text();
+    let rows: Vec<&str> = t.lines().collect();
+    let line = rows.last().unwrap();
+    let at = line.find(needle).unwrap_or_else(|| panic!("{needle:?} not on the status bar: {line}"));
+    (line[..at].chars().count() as u64, rows.len() as u64 - 1)
+}
+
+/// Wait a little for `pred` on the layout info: false when it never holds (a failure to collect, not a panic).
+fn within(c: &mut Ctl, pred: impl Fn(&Value) -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !pred(&info(c)) {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Nothing of the window is open or changed: no pop-up, no quick look, nothing fullscreen, the dashboard as it was.
+fn untouched(i: &Value) -> bool {
+    i["mode"] == json!("normal") && i["popup"].is_null() && i["zoom"] == json!(false) && i["arrange"] == json!("dashboard")
+}
+
+/// Open the pop-up, check a press inside keeps it, then close it by a press outside at each point: the status bar's "? help" (a bar item), the
+/// master's [ full ] button, and a right press on the master's header. None of them may do what it does without a pop-up.
+fn closes_outside(o: &mut Outer, c: &mut Ctl, name: &str, mode: &str, title: &str, open: &dyn Fn(&mut Outer, &mut Ctl), bad: &mut Vec<String>) {
+    let calm = info(c);
+    let full = calm["panes"].as_array().unwrap().iter().find_map(|p| p["button"].as_object().map(|_| mid(&p["button"]))).expect("the master's [ full ]");
+    let help = on_bar(o, "? help");
+    let is = |i: &Value| if mode == "quick" { !i["popup"].is_null() } else { i["mode"] == json!(mode) };
+    let points: &[(&str, (u64, u64), u16)] = if mode == "transcript" { &[("status bar", help, 0)] } else { &[("master [ full ]", full, 0), ("status bar ? help", help, 0), ("right press", (2, 0), 2)] };
+    for (at, (x, y), button) in points {
+        open(o, c);
+        assert!(within(c, is), "{name}: did not open: {}", info(c));
+        o.wait(name, |t| t.contains(title));
+        std::thread::sleep(Duration::from_millis(300));
+        if *at == points[0].0 {
+            dump_cells(o, &format!("{name}-open"));
+            // inside: the middle of the box keeps it (the item's box closes on any click, as it always did)
+            if mode != "item" {
+                click(o, 80, 23);
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(is(&info(c)), "{name}: a click inside closed it");
+            }
+        }
+        o.send(&mouse(*button, *x as u16, *y as u16, true));
+        o.send(&mouse(*button, *x as u16, *y as u16, false));
+        let closed = within(c, untouched);
+        std::thread::sleep(Duration::from_millis(300));
+        if *at == points[0].0 {
+            dump_cells(o, &format!("{name}-after"));
+        }
+        if !closed || !untouched(&info(c)) {
+            let i = info(c);
+            bad.push(format!("{name}, press on {at}: mode {} popup {} zoom {}", i["mode"], i["popup"]["pane"], i["zoom"]));
+            // put the window back for the next one
+            for _ in 0..3 {
+                if info(c)["mode"] != json!("normal") {
+                    o.send(b"\x1b");
+                } else if info(c)["zoom"] == json!(true) {
+                    o.send(PREFIX);
+                    o.send(b"z");
+                } else if !info(c)["popup"].is_null() {
+                    o.send(PREFIX);
+                    o.send(b"x");
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+}
+
+#[test]
+fn ui_every_popup_closes_on_a_press_outside_it_and_the_press_does_nothing_else() {
+    let data = PathBuf::from(format!("/tmp/ma-ui-{}-popdismiss-data", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let tr = data.join("t.jsonl");
+    std::fs::write(&tr, format!("{}\n", json!({"type": "assistant", "message": {"content": [{"type": "text", "text": TABLE_REPORT}]}}))).unwrap();
+    let mut env = vec![("FAKE_TRANSCRIPT", tr.to_str().unwrap().to_string())];
+    env.extend(std::env::var("MA_TEST_BIN").ok().map(|b| ("MA_TEST_BIN", b)));
+    let mut o = restorable("popdismiss", 160, 48, &env.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "pop-ups"}));
+    start_worker(&mut c, &o, "ana", "hello ana");
+    start_worker(&mut c, &o, "web", "hello web");
+    o.wait("panes up", |t| t.contains("○ ana") && t.contains("○ web"));
+    let busy = c.worker("busy", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
+    o.wait("the busy-to-be worker is up", |t| t.contains("○ busy"));
+    tool_call(&mut c, "items", json!({"action": "add", "text": "ask: who pays for the store account", "due": "2099-01-01"}));
+    tool_call(&mut c, "worker_stop", json!({"name": "web", "summary": TABLE_REPORT}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    assert_eq!(c.call(json!({"op": "send", "pane": busy, "text": "hello"}))["ok"], true);
+    wait_worker_busy(&mut c, busy);
+    wait_info(&mut c, "the scene", |i| lane_cards(i, "Done") == ["web"] && lane_cards(i, "Open items") == ["i1"]);
+    o.wait("the scene is still", |t| t.contains("○ master  idle") && t.lines().last().is_some_and(|l| l.contains("? help")));
+
+    let prefix = |key: &'static [u8]| {
+        move |o: &mut Outer, _: &mut Ctl| {
+            o.send(PREFIX);
+            o.wait_for("PREFIX:");
+            o.send(key);
+        }
+    };
+    let card = |name: &'static str| {
+        move |o: &mut Outer, c: &mut Ctl| {
+            let (x, y) = card_rect(&info(c), name);
+            click(o, x, y);
+        }
+    };
+    let mut bad = vec![];
+    closes_outside(&mut o, &mut c, "help", "help", "master-agent keys", &prefix(b"?"), &mut bad);
+    closes_outside(&mut o, &mut c, "help-from-status-bar", "help", "master-agent keys", &|o, _| {
+        let (x, y) = on_bar(o, "? help");
+        click(o, x, y);
+    }, &mut bad);
+    closes_outside(&mut o, &mut c, "quit", "quit", "quit?", &prefix(b"q"), &mut bad);
+    closes_outside(&mut o, &mut c, "restart", "restart", "restart?", &prefix(b"R"), &mut bad);
+    closes_outside(&mut o, &mut c, "restart-waits", "restart_wait", "restart waits", &|o, c| {
+        prefix(b"R")(o, c);
+        o.wait_for("restart?");
+        o.send(b"w");
+    }, &mut bad);
+    closes_outside(&mut o, &mut c, "update", "update", "auto-update", &prefix(b"u"), &mut bad);
+    closes_outside(&mut o, &mut c, "phone", "remote", "─ phone ", &prefix(b"m"), &mut bad);
+    closes_outside(&mut o, &mut c, "phone-devices", "remote", "paired devices", &|o, c| {
+        prefix(b"m")(o, c);
+        o.wait_for("─ phone ");
+        if !o.text().contains("[d]") {
+            o.send(b"s");
+            o.wait_for("[d]");
+        }
+        o.send(b"d");
+    }, &mut bad);
+    closes_outside(&mut o, &mut c, "item", "item", "who pays for the store account", &card("i1"), &mut bad);
+    closes_outside(&mut o, &mut c, "ended", "ended", "how:", &card("web"), &mut bad);
+    closes_outside(&mut o, &mut c, "transcript", "transcript", "transcript: master", &prefix(b"t"), &mut bad);
+    closes_outside(&mut o, &mut c, "quick-look", "quick", "[ x ]", &card("ana"), &mut bad);
+    closes_outside(&mut o, &mut c, "quick-look-copy-mode", "quick", "[ x ]", &|o, c| {
+        card("ana")(o, c);
+        wait_info(c, "the quick look", |i| !i["popup"].is_null());
+        prefix(b"[")(o, c);
+        o.wait_for("COPY  j/k");
+    }, &mut bad);
+    assert!(o.exited(0).is_none(), "the window is still running");
+    assert!(bad.is_empty(), "these did not close cleanly:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn ui_a_box_longer_than_the_window_scrolls_to_its_last_line() {
+    let mut o = restorable("popscroll", 120, 24, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "long box"}));
+    start_worker(&mut c, &o, "web", "hello web");
+    o.wait("panes up", |t| t.contains("○ web"));
+    let rows: String = (1..=30).map(|n| format!("| row{n:02} | đạt |\n")).collect();
+    tool_call(&mut c, "worker_stop", json!({"name": "web", "summary": format!("| Hàng | Kết quả |\n|---|---|\n{rows}")}));
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    let i = wait_info(&mut c, "the scene", |i| lane_cards(i, "Done") == ["web"]);
+    let (x, y) = card_rect(&i, "web");
+    click(&mut o, x, y);
+    let t = o.wait_for("row01");
+    assert!(t.contains("Hàng  │ Kết quả") && !t.contains("row30") && t.contains('…'), "{t}");
+    // the wheel, then the page key: the last row is reached and the box stays open, its buttons with it
+    o.send(&mouse(65, 50, 12, true));
+    let t = o.wait("scrolled by the wheel", |t| !t.contains("ended: "));
+    assert!(t.contains("[ x ]"), "{t}");
+    for _ in 0..4 {
+        o.send(b"\x1b[6~");
+    }
+    let t = o.wait_for("row30");
+    assert!(t.contains("[ x ]") && info(&mut c)["mode"] == json!("ended"), "{t}");
+    o.send(b"\x1b[A");
+    o.wait("one row up", |t| !t.contains("row30") && t.contains("row28") && t.contains('…'));
+    o.send(b"\x1b");
+    wait_info(&mut c, "Esc closes it", |i| i["mode"] == json!("normal"));
+}

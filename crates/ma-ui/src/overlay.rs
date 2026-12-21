@@ -1,5 +1,6 @@
 //! Transcript overlay: the session's JSONL as clean scrollable text (better than raw scrollback of an Ink UI).
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::table;
 use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
@@ -100,7 +101,7 @@ impl Overlay {
                 Kind::Assistant => ("  ", "  "),
                 Kind::Tool => ("⚙ ", "  "),
             };
-            for (i, l) in wrap(t, width.saturating_sub(2)).into_iter().enumerate() {
+            for (i, l) in table::layout(t, width.saturating_sub(2), wrap).into_iter().enumerate() {
                 out.push((*k, format!("{}{}", if i == 0 { first } else { rest }, l)));
             }
             if *k != Kind::Tool {

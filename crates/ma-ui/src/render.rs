@@ -2,6 +2,7 @@
 use crate::caps::{self, Caps};
 use crate::copymode::Copy;
 use crate::overlay::{Kind, Overlay};
+use crate::table;
 use ma_core::screen::{CellView, Screen};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -171,7 +172,8 @@ pub fn popup_style() -> Style {
 /// first, so nothing of the pane underneath shows inside it. Every pop-up goes through this one function (help, update, quit and
 /// restart boxes), so a new one gets the same look. Returns the box's rect (clipped to `r`).
 pub fn popup(buf: &mut Buffer, r: Rect, title: &str, lines: &[&str]) -> Rect {
-    let text_w = lines.iter().map(|l| l.width()).max().unwrap_or(10).max(title.width() + 2);
+    // (a line's cells as `put` draws them: a table's right edge must not be clipped by a narrower count)
+    let text_w = lines.iter().map(|l| l.width().max(table::cols(l))).max().unwrap_or(10).max(title.width() + 2);
     let w = (text_w + 4).min(r.width as usize) as u16;
     let h = (lines.len() as u16 + 2).min(r.height);
     let box_ = Rect { x: r.x + (r.width.saturating_sub(w)) / 2, y: r.y + (r.height.saturating_sub(h)) / 2, width: w, height: h };
