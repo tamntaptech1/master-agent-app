@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-21
+
 0.6.0 was tagged but never published (its release run failed on a test that depended on time), so this release also has everything listed under 0.6.0.
 
 ### Added
@@ -149,6 +151,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.6.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.1
 [0.6.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.0
 [0.5.4]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.4
 [0.5.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.3
