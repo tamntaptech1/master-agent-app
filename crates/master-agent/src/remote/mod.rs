@@ -13,10 +13,13 @@ mod images;
 mod lan;
 mod pics;
 mod secret;
+mod tailscale;
 mod ui;
 
 pub use auth::{DeviceInfo, Mode};
 pub use lan::Iface;
+pub use ma_ui::remote::Net;
+pub use tailscale::Tailnet;
 use crossbeam_channel::{Receiver, Sender};
 use ma_core::Manager;
 use secret::{new_key, B64URL};
@@ -53,9 +56,30 @@ pub(crate) struct Shared {
     pub images: images::Store,
 }
 
+/// One place to listen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Endpoint {
+    bind: SocketAddr,
+    /// on the tailnet, with its MagicDNS name if it has one; None: the LAN (or the address the user named)
+    tail: Option<Option<String>>,
+}
+
+/// An address a phone can be sent to: what it is, and the host:port of its URL (also a Host the server answers to).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub label: &'static str,
+    pub host: String,
+}
+
 struct Running {
     sh: Arc<Shared>,
-    addr: SocketAddr,
+    /// where the listeners are
+    addrs: Vec<SocketAddr>,
+    /// the tailnet ones first (its name before its IP): the QR shows one of them
+    links: Vec<Link>,
+    /// which link the QR shows
+    shown: usize,
+    net: Net,
     stop: Arc<AtomicBool>,
 }
 
@@ -63,7 +87,13 @@ struct Running {
 #[derive(Clone, Debug)]
 pub struct Status {
     pub on: bool,
-    pub addr: Option<SocketAddr>,
+    /// where it listens
+    pub addrs: Vec<SocketAddr>,
+    /// the addresses a phone can use, and which one the QR shows
+    pub links: Vec<Link>,
+    pub shown: usize,
+    /// the network it serves, or would serve
+    pub net: Net,
     pub devices: Vec<DeviceInfo>,
     /// view or control, and the seconds left, of the pairing token that is on offer
     pub pairing: Option<(Mode, u64)>,
@@ -86,6 +116,11 @@ pub struct Remote {
     ttl: Duration,
     /// where to listen when the user named an address (--remote-web <ip>); None: this Mac's LAN address
     want: Option<String>,
+    /// the network the user chose in this run of the window; None: the default (see `net`)
+    choice: Mutex<Option<Net>>,
+    /// what Tailscale said when last asked (the window's opening, a choice, a start): drawing never runs the command
+    tail: Mutex<Result<Tailnet, String>>,
+    detect: Box<dyn Fn() -> Result<Tailnet, String> + Send + Sync>,
     run: Mutex<Option<Running>>,
     error: Mutex<Option<String>>,
     /// where the images a phone attaches are saved
@@ -113,11 +148,41 @@ pub fn qr_ansi(modules: &[Vec<bool>]) -> String {
         .join("\n")
 }
 
-/// Where to listen: an address given by the user (IP, or IP:port; port 0 or none: any), else this Mac's LAN address.
-pub fn resolve_addr(want: Option<&str>) -> Result<SocketAddr, String> {
-    resolve_in(want, &lan::interfaces())
+/// Where to listen for a network: the LAN address as ever, the tailnet address, or one of each. Never every interface. A port named with
+/// --remote-web is used on the tailnet too.
+fn plan(net: Net, want: Option<&str>, ifaces: &[Iface], tail: &Result<Tailnet, String>) -> Result<Vec<Endpoint>, String> {
+    let mut eps = vec![];
+    if net != Net::Lan {
+        let t = tail.as_ref().map_err(String::clone)?;
+        let port = want.and_then(|w| w.parse::<SocketAddr>().ok()).map_or(0, |a| a.port());
+        eps.push(Endpoint { bind: SocketAddr::new(IpAddr::V4(t.ip), port), tail: Some(t.name.clone()) });
+    }
+    if net != Net::Tailscale {
+        let bind = resolve_in(want, ifaces)?;
+        if bind.ip().is_unspecified() && net == Net::Both {
+            return Err("--remote-web names every interface: that cannot go with Tailscale".into());
+        }
+        eps.push(Endpoint { bind, tail: None });
+    }
+    Ok(eps)
 }
 
+/// The URLs' host:port for a listener at `addr`.
+fn links_of(ep: &Endpoint, addr: SocketAddr) -> Vec<Link> {
+    let link = |label, host| Link { label, host };
+    match &ep.tail {
+        Some(name) => name.iter().map(|n| link("Tailscale name", format!("{n}:{}", addr.port()))).chain([link("Tailscale IP", addr.to_string())]).collect(),
+        None => vec![link("Wi-Fi / LAN", addr.to_string())],
+    }
+}
+
+/// The only Host values answered: the links, and localhost for a loopback listener. A tailnet name is in only when the tailnet is served.
+fn allowed_hosts(links: &[Link], addrs: &[SocketAddr]) -> Vec<String> {
+    let local = addrs.iter().filter(|a| a.ip().is_loopback()).map(|a| format!("localhost:{}", a.port()));
+    links.iter().map(|l| l.host.clone()).chain(local).collect()
+}
+
+/// The LAN choice: an address given by the user (IP, or IP:port; port 0 or none: any), else this Mac's LAN address.
 fn resolve_in(want: Option<&str>, ifaces: &[Iface]) -> Result<SocketAddr, String> {
     match want.filter(|w| !w.is_empty()) {
         Some(w) => {
@@ -135,19 +200,52 @@ impl Remote {
 
     /// As new, with the folder the attached images go to (private to this user; tests give a folder of their own).
     pub fn new_in(m: Arc<Manager>, ttl: Duration, want: Option<String>, images_dir: std::path::PathBuf) -> Arc<Remote> {
-        Arc::new(Remote { m, ttl, want, run: Mutex::new(None), error: Mutex::new(None), images_dir })
+        Remote::with_detector(m, ttl, want, images_dir, Box::new(tailscale::detect))
+    }
+
+    fn with_detector(m: Arc<Manager>, ttl: Duration, want: Option<String>, images_dir: std::path::PathBuf, detect: Box<dyn Fn() -> Result<Tailnet, String> + Send + Sync>) -> Arc<Remote> {
+        let tail = Mutex::new(Err("Tailscale has not been asked yet".to_string()));
+        Arc::new(Remote { m, ttl, want, choice: Mutex::new(None), tail, detect, run: Mutex::new(None), error: Mutex::new(None), images_dir })
+    }
+
+    /// Ask Tailscale again (waits for its command, 2 s at most).
+    pub fn refresh(&self) -> Result<Tailnet, String> {
+        let t = (self.detect)();
+        *self.tail.lock().unwrap() = t.clone();
+        t
+    }
+
+    /// The network to serve: the one chosen; else the LAN, or the tailnet when there is no LAN address and no address was named.
+    pub fn net(&self) -> Net {
+        let only_tail = || self.want.is_none() && lan::interfaces().is_empty() && self.tail.lock().unwrap().is_ok();
+        self.choice.lock().unwrap().unwrap_or_else(|| if only_tail() { Net::Tailscale } else { Net::Lan })
+    }
+
+    /// Kept until the window ends; used by the next start. A failure of the last start is about another choice: forgotten.
+    pub fn choose(&self, net: Net) {
+        *self.choice.lock().unwrap() = Some(net);
+        *self.error.lock().unwrap() = None;
+        let _ = self.refresh();
+    }
+
+    /// The QR shows the next address.
+    pub fn next_link(&self) {
+        if let Some(r) = self.run.lock().unwrap().as_mut() {
+            r.shown = (r.shown + 1) % r.links.len();
+        }
+    }
+
+    /// What would be listened on now, or why nothing can be.
+    fn endpoints(&self, net: Net) -> Result<Vec<Endpoint>, String> {
+        let tail = self.tail.lock().unwrap().clone();
+        plan(net, self.want.as_deref(), &lan::interfaces(), &tail)
     }
 
     pub fn interfaces(&self) -> Vec<Iface> {
         lan::interfaces()
     }
 
-    /// The address the user asked for with --remote-web <ip>, if any.
-    pub fn want_addr(&self) -> Option<&str> {
-        self.want.as_deref()
-    }
-
-    /// Listen (on the address asked for, else the LAN one) and open a pairing. Already on: only a new pairing.
+    /// Listen (on the chosen network's addresses) and open a pairing. Already on: only a new pairing.
     pub fn start(&self, mode: Mode) -> Result<(), String> {
         let mut run = self.run.lock().unwrap();
         if run.is_some() {
@@ -155,7 +253,11 @@ impl Remote {
             self.repair(mode);
             return Ok(());
         }
-        let r = self.boot(self.want.as_deref());
+        // an address or a state read a while ago may be gone: ask again (not needed for the LAN alone)
+        if self.net() != Net::Lan || (self.want.is_none() && lan::interfaces().is_empty()) {
+            let _ = self.refresh();
+        }
+        let r = self.boot(self.net());
         match r {
             Ok(r) => {
                 *self.error.lock().unwrap() = None;
@@ -170,14 +272,17 @@ impl Remote {
         }
     }
 
-    fn boot(&self, want: Option<&str>) -> Result<Running, String> {
-        let bind = resolve_addr(want)?;
-        let listener = TcpListener::bind(bind).map_err(|e| format!("cannot listen on {bind}: {e}"))?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let mut hosts = vec![addr.to_string()];
-        if addr.ip().is_loopback() {
-            hosts.push(format!("localhost:{}", addr.port()));
+    fn boot(&self, net: Net) -> Result<Running, String> {
+        // every listener is bound before any thread starts: one that fails leaves nothing open
+        let (mut listeners, mut addrs, mut links) = (vec![], vec![], vec![]);
+        for ep in self.endpoints(net)? {
+            let l = TcpListener::bind(ep.bind).map_err(|e| format!("cannot listen on {}: {e}", ep.bind))?;
+            let addr = l.local_addr().map_err(|e| e.to_string())?;
+            links.extend(links_of(&ep, addr));
+            addrs.push(addr);
+            listeners.push(l);
         }
+        let hosts = allowed_hosts(&links, &addrs);
         let (ticker, ticks) = crossbeam_channel::unbounded();
         let images = images::Store::new(self.images_dir.clone());
         images.sweep(images::KEEP);
@@ -187,11 +292,11 @@ impl Remote {
             let m = self.m.clone();
             std::thread::spawn(move || state_ticker(m, ticks));
         }
-        {
+        for listener in listeners {
             let (sh, stop, conns) = (sh.clone(), stop.clone(), conns.clone());
             std::thread::spawn(move || accept_loop(listener, sh, stop, conns));
         }
-        Ok(Running { sh, addr, stop })
+        Ok(Running { sh, addrs, links, shown: 0, net, stop })
     }
 
     /// Close the listener, end every connection, forget every device.
@@ -201,8 +306,10 @@ impl Remote {
         r.sh.auth.revoke_all();
         r.sh.images.clear_mine(); // the images of this run go with it
         let _ = r.sh.ticker.send(Tick::Quit);
-        // the accept loop sleeps in accept(): a connection of our own wakes it, it sees the flag and drops the listener
-        let _ = TcpStream::connect_timeout(&r.addr, Duration::from_secs(1));
+        // each accept loop sleeps in accept(): a connection of our own wakes it, it sees the flag and drops the listener
+        for a in &r.addrs {
+            let _ = TcpStream::connect_timeout(a, Duration::from_secs(1));
+        }
     }
 
     /// A new pairing token (the old QR dies). `None`: remote is off.
@@ -228,11 +335,12 @@ impl Remote {
     }
 
     pub fn status(&self) -> Status {
+        let net = self.net();
         let run = self.run.lock().unwrap();
         let error = self.error.lock().unwrap().clone();
         match run.as_ref() {
-            Some(r) => Status { on: true, addr: Some(r.addr), devices: r.sh.auth.devices(), pairing: r.sh.auth.pairing_info(), error },
-            None => Status { on: false, addr: None, devices: vec![], pairing: None, error },
+            Some(r) => Status { on: true, addrs: r.addrs.clone(), links: r.links.clone(), shown: r.shown, net: r.net, devices: r.sh.auth.devices(), pairing: r.sh.auth.pairing_info(), error },
+            None => Status { on: false, addrs: vec![], links: vec![], shown: 0, net, devices: vec![], pairing: None, error },
         }
     }
 
@@ -243,7 +351,7 @@ impl Remote {
         let (mode, expires_in_s) = r.sh.auth.pairing_info()?;
         let token = r.sh.auth.pairing_token()?;
         let key = *r.sh.key.lock().unwrap();
-        let url = format!("http://{}/#t={token}&k={}", r.addr, B64URL.encode(key));
+        let url = format!("http://{}/#t={token}&k={}", r.links[r.shown].host, B64URL.encode(key));
         Some(Pairing { modules: qr_modules(&url), url, mode, expires_in_s })
     }
 }
@@ -420,6 +528,78 @@ mod tests {
         (get("t"), key)
     }
 
+    fn tailnet(ip: &str, name: Option<&str>) -> Result<Tailnet, String> {
+        Ok(Tailnet { ip: ip.parse().unwrap(), name: name.map(str::to_string) })
+    }
+
+    #[test]
+    fn each_network_binds_its_own_addresses_and_never_all_of_them() {
+        let lan = [Iface { name: "en1".into(), ip: "192.168.1.10".parse().unwrap() }];
+        let ts = tailnet("100.101.102.103", Some("mac.tail1.ts.net"));
+        let binds = |net, want, ifs: &[Iface], t| plan(net, want, ifs, t).map(|e| e.iter().map(|e| e.bind.to_string()).collect::<Vec<_>>());
+        assert_eq!(binds(Net::Lan, None, &lan, &ts).unwrap(), ["192.168.1.10:0"]);
+        assert_eq!(binds(Net::Tailscale, None, &[], &ts).unwrap(), ["100.101.102.103:0"], "no Wi-Fi needed");
+        assert_eq!(binds(Net::Both, None, &lan, &ts).unwrap(), ["100.101.102.103:0", "192.168.1.10:0"]);
+        assert_eq!(binds(Net::Tailscale, Some("127.0.0.1:7788"), &lan, &ts).unwrap(), ["100.101.102.103:7788"], "the port named, not the address");
+        let off = Err("Tailscale is stopped".to_string());
+        assert_eq!(binds(Net::Lan, None, &lan, &off).unwrap(), ["192.168.1.10:0"], "the LAN does not care about Tailscale");
+        for net in [Net::Tailscale, Net::Both] {
+            assert_eq!(binds(net, None, &lan, &off).unwrap_err(), "Tailscale is stopped");
+        }
+        assert!(binds(Net::Both, None, &[], &ts).is_err());
+        assert!(binds(Net::Both, Some("0.0.0.0"), &lan, &ts).is_err());
+    }
+
+    #[test]
+    fn the_tailnet_hosts_are_allowed_only_when_the_tailnet_is_served() {
+        let lan = [Iface { name: "en1".into(), ip: "192.168.1.10".parse().unwrap() }];
+        let ts = tailnet("100.101.102.103", Some("mac.tail1.ts.net"));
+        let hosts = |net| {
+            let eps = plan(net, Some("192.168.1.10:7788"), &lan, &ts).unwrap();
+            let links: Vec<Link> = eps.iter().flat_map(|e| links_of(e, e.bind)).collect();
+            allowed_hosts(&links, &eps.iter().map(|e| e.bind).collect::<Vec<_>>())
+        };
+        let (name, ip) = ("mac.tail1.ts.net:7788", "100.101.102.103:7788");
+        for h in [name, ip] {
+            assert!(!http::host_ok(&hosts(Net::Lan), h), "{h} on the LAN");
+            for net in [Net::Tailscale, Net::Both] {
+                assert!(http::host_ok(&hosts(net), h) && http::origin_ok(&hosts(net), Some(&format!("http://{h}"))), "{h}");
+            }
+        }
+        assert!(!http::host_ok(&hosts(Net::Tailscale), "192.168.1.10:7788"));
+        for net in [Net::Tailscale, Net::Both] {
+            for bad in ["evil.example.com:7788", "other.tail1.ts.net:7788", "mac.tail1.ts.net.evil.com:7788", "mac.tail1.ts.net", "100.101.102.104:7788"] {
+                assert!(!http::host_ok(&hosts(net), bad) && !http::origin_ok(&hosts(net), Some(&format!("http://{bad}"))), "{bad}");
+            }
+        }
+    }
+
+    /// The server itself in Tailscale mode, the "tailnet address" being loopback.
+    #[test]
+    fn in_tailscale_mode_the_server_answers_to_its_name_and_the_qr_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Box::new(|| tailnet("127.0.0.1", Some("mac.tail1.ts.net")));
+        let r = Remote::with_detector(Manager::new(ma_core::config::Config::default()), Duration::from_secs(120), None, dir.path().join("i"), fake);
+        r.choose(Net::Tailscale);
+        r.start(Mode::Control).unwrap();
+        let addr = r.status().addrs[0];
+        let name = format!("mac.tail1.ts.net:{}", addr.port());
+        assert!(r.pairing().unwrap().url.starts_with(&format!("http://{name}/#t=")));
+        r.next_link();
+        assert!(r.pairing().unwrap().url.starts_with(&format!("http://{addr}/#t=")));
+        let get = |host: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out.lines().next().unwrap_or("").to_string()
+        };
+        assert!(get(&name).contains("200"));
+        assert!(!get("evil.example.com").contains("200"));
+        r.stop();
+        assert_eq!(r.net(), Net::Tailscale, "the choice stays for the session");
+    }
+
     /// A window's remote on loopback. The images go to a folder of this test's own: never the live window's.
     fn started(mode: Mode) -> (Arc<Remote>, Arc<Manager>, u32, SocketAddr) {
         started_with(mode, ma_core::config::Config::default())
@@ -433,7 +613,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap().keep().join("remote-images");
         let r = Remote::new_in(m.clone(), Duration::from_secs(120), Some("127.0.0.1".into()), dir);
         r.start(mode).unwrap();
-        let addr = r.status().addr.unwrap();
+        let addr = r.status().addrs[0];
         (r, m, pane, addr)
     }
 

@@ -1,6 +1,6 @@
 # Remote control from a phone
 
-Watch and steer the window's panes from a phone on the same Wi-Fi. The phone installs nothing: it scans a QR and uses its browser. The Mac installs nothing: the page, its scripts and the terminal emulator are inside the `master-agent` binary, and nothing is fetched from the network.
+Watch and steer the window's panes from a phone on the same Wi-Fi, or anywhere on your Tailscale tailnet (see [Networks](#networks)). The phone installs nothing: it scans a QR and uses its browser. The Mac installs nothing: the page, its scripts and the terminal emulator are inside the `master-agent` binary, and nothing is fetched from the network.
 
 ## Off until you start it
 
@@ -11,12 +11,31 @@ No flag, no key: no listener, no thread, nothing served. Two ways to start:
 | `Ctrl-] m`, then `s` (control) or `v` (view only) | the window's phone panel; `x` there stops it again |
 | `master-agent --remote-web[=ADDR]` | start at launch; ADDR is an IP or IP:port, default this Mac's Wi-Fi/Ethernet address |
 
-It listens on **one** address, the Mac's LAN address (an up, private IPv4 address; `en*` interfaces first), never on every interface. No LAN address: the panel says so and nothing listens; `--remote-web <ip>` names one by hand. Only the standalone window serves the phone: in attach mode (the daemon owns the panes) the key says so.
+By default it listens on **one** address, the Mac's LAN address (an up, private IPv4 address; `en*` interfaces first), never on every interface. No LAN address: the panel says so and nothing listens (with Tailscale up and no choice made, the tailnet is used instead); `--remote-web <ip>` names one by hand. Only the standalone window serves the phone: in attach mode (the daemon owns the panes) the key says so.
+
+## Networks
+
+Choose before starting: in the panel `1`, `2` or `3`, or `--remote-web-net lan|tailscale|both` (`MASTER_AGENT_REMOTE_NET`). The choice is kept until the window ends. To change it while on, stop (`x`) and start again.
+
+| Choice | Listens on | The QR carries | The phone needs |
+|---|---|---|---|
+| Wi-Fi (default) | the LAN address | the LAN IP | the same Wi-Fi |
+| Tailscale | this Mac's tailnet IPv4 (100.64.0.0/10) | the MagicDNS name, else the IP | Tailscale on, same tailnet |
+| Both | the two addresses above | the tailnet one; `t` switches | either |
+
+- Tailscale must be installed, logged in and running; otherwise the panel says which in one line. The window only reads `tailscale status --json` (the command on PATH, Homebrew's, or the app's); it never changes Tailscale's settings.
+- **Security.** Nothing is exposed to the public internet (no `tailscale funnel`). Every device your tailnet's ACLs let reach this Mac can load the page, including devices shared into the tailnet; pairing still needs the QR, and every message is sealed as on Wi-Fi, inside Tailscale's WireGuard.
+- The tailnet name and IP are accepted as Host/Origin only while the tailnet is served; any other name is refused.
+- A browser keeps a pairing per address: a phone paired on the Wi-Fi URL pairs again on the Tailscale one.
+- `t` also offers the 100.x address, for a phone that does not resolve MagicDNS names.
+- The page is plain HTTP, as on the LAN. `tailscale serve` HTTPS is not needed and not supported (its host name and `https` origin are refused).
 
 ## The panel (`Ctrl-] m`)
 
 | Key | What |
 |---|---|
+| `1` / `2` / `3` | before the start: Wi-Fi, Tailscale or both |
+| `t` | while on, with several addresses: the QR and URL show the next one |
 | `s` / `v` | start with a QR for a phone that controls / only watches |
 | `r` | a new QR (the old one dies); `m` flips what the next QR is for |
 | `d` | the paired phones: `↑↓` select, `m` view only ⇄ control, `r` revoke, `R` revoke all |
@@ -98,9 +117,9 @@ Everything the page needs is inside the binary (page, styles, scripts, the termi
 - The pairing URL is in the QR and the panel, nowhere else: not on stdout, not in a file, not in scrollback. Its token works once and for 2 minutes; 5 wrong tokens lock pairing for a minute.
 - Everything between the page and the window is sealed (NaCl secretbox) with a key that only the QR carries, also on your own Wi-Fi: someone who can see the network sees ciphertext and cannot pair. "Revoke all" and stop change the key.
 - A paired phone stays signed in for 7 days after it was last seen (sliding). Revoking a phone ends its connection at once.
-- The page is only served to the exact address the server is bound to (no DNS names: rebinding is refused), a WebSocket only to a page of that same origin, with a strict content security policy and no inline script.
+- The page is only served to the exact addresses the server is bound to, plus this Mac's own MagicDNS name when the tailnet is served (any other DNS name: rebinding is refused), a WebSocket only to a page of that same origin, with a strict content security policy and no inline script.
 - View only is enforced by the server, not by the page: a message with pictures from a view only phone is refused before anything is decoded.
 - A picture is data, never trusted: its type comes from its bytes, its name from the Mac, its place is a private folder, and the page never shows it from anywhere but the phone's own memory (the page's content security policy has no `blob:` or remote image source).
 - The phone sees what the panes show, **secrets included** (a token printed in a terminal is on the phone too). The panel says so every time. Use view only when someone else may hold the phone.
 
-Not covered: a rooted Mac, a compromised phone browser. Not built: an outbound relay for use away from home (the connection handler does not know where its bytes come from, so it can be added).
+Not covered: a rooted Mac, a compromised phone browser. Not built: an outbound relay for use away from home without Tailscale (the connection handler does not know where its bytes come from, so it can be added).

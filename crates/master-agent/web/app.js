@@ -278,7 +278,7 @@
     if (!S.everAuthed || S.authed || S.revoked) { o.hidden = true; return; }
     const lost = Math.round((Date.now() - S.net.lostAt) / 1000), next = Math.max(0, Math.round((S.net.nextAt - Date.now()) / 1000));
     o.hidden = false;
-    o.innerHTML = '<span class="dot busy"></span><div class="grow"><b>Reconnecting…</b>Lost the connection ' + lost + ' s ago. Attempt ' + Math.max(1, S.net.attempt) + ', next try in ' + next + ' s. Is the Mac awake, on this Wi-Fi, with the window open?</div><button class="btn sm quiet" data-retry>Retry now</button>';
+    o.innerHTML = '<span class="dot busy"></span><div class="grow"><b>Reconnecting…</b>Lost the connection ' + lost + ' s ago. Attempt ' + Math.max(1, S.net.attempt) + ', next try in ' + next + ' s. Is the Mac awake and reachable from this phone, with the window open?</div><button class="btn sm quiet" data-retry>Retry now</button>';
   }
   function renderConn() {
     const live = S.authed;

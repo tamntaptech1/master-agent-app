@@ -707,6 +707,9 @@ impl App {
             self.banner_long("phone control runs in the standalone window: start master-agent without attach to use it");
             return;
         }
+        if let Some(r) = &self.remote {
+            r.refresh();
+        }
         self.mode = Mode::Remote(remote::View::new());
     }
 
@@ -732,6 +735,8 @@ impl App {
                     self.banner_long(format!("remote: {e}"));
                 }
             }
+            remote::Act::Choose(net) => r.choose(net),
+            remote::Act::NextLink => r.next_link(),
             remote::Act::Stop => {
                 r.stop();
                 self.mode = Mode::Normal;
@@ -759,7 +764,7 @@ impl App {
         let pairing = if st.on { r.pairing() } else { None };
         let size = pairing.as_ref().map(|p| remote::qr_size(&p.modules));
         // room for the QR: its rows and columns plus the text around it and the box's border
-        let fits = size.filter(|(rows, cols)| body.height >= rows + 12 && body.width >= cols + 6);
+        let fits = size.filter(|(rows, cols)| body.height >= rows + 13 && body.width >= cols + 6);
         let lines = remote::main_lines(&st, pairing.as_ref(), v, fits);
         let maxw = (body.width as usize).saturating_sub(6).max(20);
         let lines: Vec<String> = lines.iter().flat_map(|l| fit_line(l, maxw)).collect();
@@ -2723,7 +2728,7 @@ const HELP: &[&str] = &[
     "  q           quit: ends the master and every worker (asks first)",
     "  R           restart the app, asks first. y: new binary here, panes keep running; e: all resume",
     "  u           update: what is installed, check now, restart to apply, auto-update on / off",
-    "  m           phone: remote control from a phone's browser on this Wi-Fi (QR, paired phones, stop)",
+    "  m           phone: remote control from a phone's browser (QR, paired phones, stop)",
     "  d           detach (attach mode): panes keep running     ?  this help",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",

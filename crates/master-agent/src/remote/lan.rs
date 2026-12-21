@@ -58,7 +58,7 @@ mod tests {
             assert!(is_private(ok.parse().unwrap()), "{ok}");
         }
         // 100.64/10 is what Tailscale and carrier NAT use: a phone on the Wi-Fi does not reach it
-        for no in ["127.0.0.1", "100.93.218.72", "8.8.8.8", "169.254.1.1", "172.32.0.1", "0.0.0.0"] {
+        for no in ["127.0.0.1", "100.101.102.103", "8.8.8.8", "169.254.1.1", "172.32.0.1", "0.0.0.0"] {
             assert!(!is_private(no.parse().unwrap()), "{no}");
         }
     }
