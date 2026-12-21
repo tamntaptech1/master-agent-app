@@ -56,7 +56,8 @@ and earlier (#8, #22, #23) `api::serve_headless_binary`, `ui_done_snapshot_16col
 `ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane`, `ui_a_click_on_the_status_bar_never_reaches_the_pane_below`,
 `ui_dashboard_small_window_status_bar_chip_shows_the_masters_state`, `ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it`.
 
-Known flaky: none on the runner. Far above the runner's load (the suite under `taskpolicy -c utility` with 12 busy loops on a 10-core Mac, 2.8 times
+Known flaky on the runner: `ui_dashboard_snapshots_80x24_120x40_200x50` (1 of 7 CI runs of the change that added this section: at 80x24 the
+board's item cursor sat on `i1` instead of the first card `i3`; it passed alone). Far above the runner's load (the suite under `taskpolicy -c utility` with 12 busy loops on a 10-core Mac, 2.8 times
 slower) about a dozen UI tests that drive keys, restarts and snapshots still fail in a run, a different set each time (`ui_done_snapshots_80x24_120x40_200x50`,
 the one named here before, is one of them). A FLAKY line in a run names the next one to fix.
 

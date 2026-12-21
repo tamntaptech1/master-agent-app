@@ -3685,7 +3685,8 @@ fn ui_dashboard_resize_across_100_columns_switches_live_and_keeps_the_focus_sens
     o.resize(100, 30);
     let i = wait_info(&mut c, "100 columns", |i| i["cols"] == json!(100) && i["master_hidden"] == json!(false));
     assert_eq!((i["tabbed"].clone(), i["board_focus"].clone()), (json!(true), json!(true)), "{i}");
-    o.wait("the tab bar", |t| t.lines().next().unwrap().contains("▦ board") && !t.contains("master hidden"));
+    // (a frame read right after the resize can be empty: no first line yet is "not yet", not a failure)
+    o.wait("the tab bar", |t| t.lines().next().is_some_and(|l| l.contains("▦ board")) && !t.contains("master hidden"));
     // 120 and back to 90: the board keeps the keyboard in the split, and is the view at 90
     o.resize(120, 30);
     wait_info(&mut c, "the split again", |i| i["cols"] == json!(120) && i["board"]["w"] == json!(79) && i["board_focus"] == json!(true));
