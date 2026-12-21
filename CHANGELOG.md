@@ -7,6 +7,18 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 - The status bar no longer lists the sessions: it is the menu of the prefix key, every entry clickable (`1 ○master`, `Tab next`, `z full`, `c col`, `[ copy`, `t log`, `p paste`, `] key`, `r revive`, `u update`, `m phone`, `d detach` in attach mode, `R restart`, `q quit`, `? help`, and the grid / dash chip as `l`). It never cuts an entry: a narrow window gets more rows (at most a third of its height). Keys are unchanged. Workers are still reached from their panes, cards and the board, `Tab next` / `Ctrl-] Tab` and `Ctrl-] 2-9`; the ones on the "+N more" row are named there, and one that waits for you while off screen (fullscreen, hidden column) is named in the shown pane's title (on a narrow window, at the end of the tab bar when its tab is scrolled away), clickable.
 
+## [0.6.1] - 2026-12-21
+
+0.6.0 was tagged but never published (its release run failed on a test that depended on time), so this release also has everything listed under 0.6.0.
+
+### Added
+- Pop-ups: a markdown table in an ended worker's summary or in the transcript is drawn as aligned columns (header separated, text wrapped inside its cell, no `**` or backtick markers in cells); other text is unchanged.
+- Pop-ups: a box with more text than rows scrolls (wheel, arrows, page keys), so a tall table is not cut.
+
+### Changed
+- A press outside the topmost pop-up closes it, with any mouse button, and does nothing else: it answers and confirms nothing. This holds for Help, Quit, Restart (and its wait, cancelled as with Esc), Update, the phone and paired-devices panels, an item, an ended worker, the transcript (from the status bar, it covers the rest) and the quick look, also in copy mode.
+- For contributors: the tests that depend on time take a clock or wait for the thing itself, and `scripts/release.sh`, the Release workflow and CI run one command (`scripts/test.sh`) that reruns a failed test alone once.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added
@@ -142,6 +154,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.6.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.1
 [0.6.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.0
 [0.5.4]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.4
 [0.5.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.3
