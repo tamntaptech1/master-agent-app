@@ -2,6 +2,34 @@
 //! binary crate; this crate only knows the trait. Pure where it can be: the overlay's text is built here from a status, so tests need no server.
 use crate::board;
 
+/// The network the phone server is served on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Net {
+    /// the Mac's LAN address: the phone is on the same Wi-Fi
+    #[default]
+    Lan,
+    /// the Mac's tailnet address: the phone is on the same tailnet, wherever it is
+    Tailscale,
+    Both,
+}
+impl Net {
+    pub fn parse(s: &str) -> Result<Net, String> {
+        match s {
+            "lan" | "wifi" => Ok(Net::Lan),
+            "tailscale" => Ok(Net::Tailscale),
+            "both" => Ok(Net::Both),
+            _ => Err(format!("unknown network {s:?}: lan, tailscale or both")),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Net::Lan => "Wi-Fi",
+            Net::Tailscale => "Tailscale",
+            Net::Both => "Wi-Fi + Tailscale",
+        }
+    }
+}
+
 /// What the window can do with the phone server and ask it.
 pub trait RemoteCtl: Send + Sync {
     fn status(&self) -> RemoteStatus;
@@ -9,6 +37,12 @@ pub trait RemoteCtl: Send + Sync {
     fn pairing(&self) -> Option<RemotePairing>;
     /// Start listening and open a pairing (control: the phone may type; else view only).
     fn start(&self, control: bool) -> Result<(), String>;
+    /// Look again at what the networks are (the overlay is opening). May take a moment.
+    fn refresh(&self);
+    /// The network the next start serves; kept for this run of the window.
+    fn choose(&self, net: Net);
+    /// The QR shows the next of the addresses being served.
+    fn next_link(&self);
     /// Close the listener, end every connection, forget every device.
     fn stop(&self);
     /// A new QR; the old one dies.
@@ -21,8 +55,13 @@ pub trait RemoteCtl: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteStatus {
     pub on: bool,
-    /// ip:port it listens on
+    /// the ip:port it listens on (two are joined with "and")
     pub addr: Option<String>,
+    /// the network served, or chosen for the next start
+    pub net: Net,
+    /// on: what each address a phone can use is ("Tailscale name", ...), and which one the QR shows
+    pub links: Vec<String>,
+    pub shown: usize,
     /// off: where it would listen ("192.168.1.10 (en1)"), or why it cannot (no LAN address)
     pub hint: Result<String, String>,
     /// the interfaces other than the first, for the hint
@@ -36,7 +75,7 @@ pub struct RemoteStatus {
 
 impl Default for RemoteStatus {
     fn default() -> Self {
-        RemoteStatus { on: false, addr: None, hint: Err(String::new()), others: vec![], devices: vec![], qr: None, error: None }
+        RemoteStatus { on: false, addr: None, net: Net::Lan, links: vec![], shown: 0, hint: Err(String::new()), others: vec![], devices: vec![], qr: None, error: None }
     }
 }
 
@@ -107,8 +146,15 @@ pub fn main_lines(st: &RemoteStatus, pairing: Option<&RemotePairing>, v: &View, 
     let mut l = vec![];
     if !st.on {
         l.push("Remote control is OFF: nothing listens on the network.".into());
-        l.push("Watch and steer these panes from a phone on the same Wi-Fi: scan a QR, nothing to install.".into());
+        l.push("Watch and steer these panes from a phone: scan a QR, nothing to install.".into());
         l.push(String::new());
+        let pick = |k: char, n: Net| format!("{}[{k}] {}", if st.net == n { "▸" } else { " " }, n.name());
+        l.push(format!("Network: {}  {}  {}", pick('1', Net::Lan), pick('2', Net::Tailscale), pick('3', Net::Both)));
+        l.push(match st.net {
+            Net::Lan => "The phone must be on the same Wi-Fi.".into(),
+            Net::Tailscale => "The phone needs Tailscale on, in the same tailnet; it can be anywhere. Nothing goes to the public internet.".into(),
+            Net::Both => "Same Wi-Fi, or anywhere with Tailscale on in the same tailnet. Nothing goes to the public internet.".into(),
+        });
         match &st.hint {
             Ok(a) => l.push(format!("It will listen on {a} only (not on every interface).")),
             Err(e) => l.push(format!("Cannot start: {e}")),
@@ -125,7 +171,7 @@ pub fn main_lines(st: &RemoteStatus, pairing: Option<&RemotePairing>, v: &View, 
         l.push("[s] start (control)   [v] start (view only)   Esc close".into());
         return l;
     }
-    l.push(format!("Remote control is ON: listening on {} (this network only)", st.addr.as_deref().unwrap_or("?")));
+    l.push(format!("Remote control is ON ({}): listening on {} only", st.net.name(), st.addr.as_deref().unwrap_or("?")));
     l.push(WARNING.into());
     l.push(String::new());
     match (pairing, st.qr) {
@@ -143,6 +189,10 @@ pub fn main_lines(st: &RemoteStatus, pairing: Option<&RemotePairing>, v: &View, 
             }
             l.push(format!("Scan with the phone's camera · one use · {} left · {}", clock(p.expires_in_s), if p.control { "control" } else { "view only" }));
             l.push(p.url.clone());
+            if st.links.len() > 1 {
+                let what = st.links.get(st.shown).map_or("", String::as_str);
+                l.push(format!("[t] QR and URL for the next address (now: {what}, {} of {})", st.shown + 1, st.links.len()));
+            }
         }
         (None, _) => {
             l.push("No QR on offer (it was used or it ran out).".into());
@@ -177,6 +227,8 @@ pub enum Act {
     None,
     Close,
     Start(bool),
+    Choose(Net),
+    NextLink,
     Stop,
     Repair(bool),
     Revoke(u32),
@@ -189,6 +241,9 @@ pub fn key(v: &mut View, st: &RemoteStatus, k: char, arrow: i8) -> Act {
         Page::Main if !st.on => match k {
             's' => Act::Start(true),
             'v' => Act::Start(false),
+            '1' => Act::Choose(Net::Lan),
+            '2' => Act::Choose(Net::Tailscale),
+            '3' => Act::Choose(Net::Both),
             '\x1b' | 'q' => Act::Close,
             _ => Act::None,
         },
@@ -203,6 +258,7 @@ pub fn key(v: &mut View, st: &RemoteStatus, k: char, arrow: i8) -> Act {
                 v.sel = 0;
                 Act::None
             }
+            't' => Act::NextLink,
             'x' => Act::Stop,
             '\x1b' | 'q' => Act::Close,
             _ => Act::None,
@@ -251,6 +307,28 @@ mod tests {
         assert!(t.contains("[s] start (control)") && t.contains("[v] start (view only)"));
         let none = RemoteStatus { hint: Err("no LAN address: connect to Wi-Fi".into()), ..Default::default() };
         assert!(main_lines(&none, None, &View::new(), None).join("\n").contains("Cannot start: no LAN address"));
+    }
+
+    #[test]
+    fn the_network_is_chosen_before_the_start_and_a_missing_tailscale_says_why() {
+        let t = main_lines(&off(), None, &View::new(), None).join("\n");
+        assert!(t.contains("▸[1] Wi-Fi   [2] Tailscale   [3] Wi-Fi + Tailscale"), "{t}");
+        let st = RemoteStatus { net: Net::Tailscale, hint: Err("Tailscale is stopped".into()), ..Default::default() };
+        let t = main_lines(&st, None, &View::new(), None).join("\n");
+        assert!(t.contains("▸[2] Tailscale") && t.contains("Cannot start: Tailscale is stopped"), "{t}");
+        let mut v = View::new();
+        for (k, n) in [('1', Net::Lan), ('2', Net::Tailscale), ('3', Net::Both)] {
+            assert_eq!(key(&mut v, &off(), k, 0), Act::Choose(n));
+        }
+        assert_eq!(key(&mut v, &on(vec![]), 't', 0), Act::NextLink);
+    }
+
+    #[test]
+    fn with_several_addresses_the_page_says_which_the_qr_is_for() {
+        let p = RemotePairing { url: "http://a.ts.net:1/#t=ab".into(), modules: vec![vec![true; 45]; 45], control: true, expires_in_s: 60 };
+        let st = RemoteStatus { net: Net::Tailscale, links: vec!["Tailscale name".into(), "Tailscale IP".into()], ..on(vec![]) };
+        let t = main_lines(&st, Some(&p), &View::new(), None).join("\n");
+        assert!(t.contains("ON (Tailscale)") && t.contains("Tailscale name, 1 of 2"), "{t}");
     }
 
     #[test]

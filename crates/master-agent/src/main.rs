@@ -52,6 +52,9 @@ struct Cli {
     /// what the first pairing allows: control (type into panes) or view (watch only)
     #[arg(long, global = true, default_value = "control")]
     remote_web_mode: String,
+    /// the network the phone server is served on: lan, tailscale or both (the window's phone page chooses too; default: lan)
+    #[arg(long, global = true, value_name = "NET", env = "MASTER_AGENT_REMOTE_NET")]
+    remote_web_net: Option<String>,
     /// seconds the pairing token lives
     #[arg(long, global = true, default_value_t = 120, hide = true)]
     remote_web_ttl: u64,
@@ -135,6 +138,8 @@ struct RemoteFlag {
     addr: Option<String>,
     mode: remote::Mode,
     ttl: Duration,
+    /// --remote-web-net
+    net: Option<remote::Net>,
 }
 static REMOTE_FLAG: std::sync::OnceLock<RemoteFlag> = std::sync::OnceLock::new();
 
@@ -150,10 +155,14 @@ fn remote_not_here() {
 fn remote_for(m: &std::sync::Arc<Manager>, show: bool) -> std::sync::Arc<remote::Remote> {
     let flag = REMOTE_FLAG.get();
     let r = remote::Remote::new(m.clone(), flag.map_or(remote::PAIRING_TTL, |f| f.ttl), flag.and_then(|f| f.addr.clone()));
+    if let Some(net) = flag.and_then(|f| f.net) {
+        r.choose(net);
+    }
     if let Some(f) = flag.filter(|f| f.start) {
         match r.start(f.mode) {
             Ok(()) if show => {
-                if let (Some(s), Some(p)) = (r.status().addr, r.pairing()) {
+                if let (false, Some(p)) = (r.status().addrs.is_empty(), r.pairing()) {
+                    let s = r.status().addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
                     println!("REMOTE-WEB listening on {s}\nREMOTE-WEB pairing ({} mode, one use, {}s): {}\n{}", p.mode.name(), p.expires_in_s, p.url, remote::qr_ansi(&p.modules));
                 }
             }
@@ -350,7 +359,14 @@ fn main() -> Result<()> {
         claude_shim(&raw[2], &raw[3..]);
     }
     let cli = Cli::parse();
-    if cli.remote_web.is_some() || cli.remote_web_addr.is_some() {
+    if cli.remote_web.is_some() || cli.remote_web_addr.is_some() || cli.remote_web_net.is_some() {
+        let net = match cli.remote_web_net.as_deref().map(remote::Net::parse).transpose() {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("--remote-web-net: {e}");
+                std::process::exit(2);
+            }
+        };
         let mode = match remote::Mode::parse(&cli.remote_web_mode) {
             Ok(m) => m,
             Err(e) => {
@@ -359,7 +375,7 @@ fn main() -> Result<()> {
             }
         };
         let addr = cli.remote_web.clone().or(cli.remote_web_addr.clone()).filter(|a| !a.is_empty());
-        let _ = REMOTE_FLAG.set(RemoteFlag { start: cli.remote_web.is_some(), addr, mode, ttl: Duration::from_secs(cli.remote_web_ttl) });
+        let _ = REMOTE_FLAG.set(RemoteFlag { start: cli.remote_web.is_some(), addr, mode, ttl: Duration::from_secs(cli.remote_web_ttl), net });
     }
     reap::start_from_env();
     if cli.guard_master {
