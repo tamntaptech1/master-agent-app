@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+0.6.0 was tagged but never published (its release run failed on a test that depended on time), so this release also has everything listed under 0.6.0.
+
+### Added
+- Pop-ups: a markdown table in an ended worker's summary or in the transcript is drawn as aligned columns (header separated, text wrapped inside its cell, no `**` or backtick markers in cells); other text is unchanged.
+- Pop-ups: a box with more text than rows scrolls (wheel, arrows, page keys), so a tall table is not cut.
+
+### Changed
+- A press outside the topmost pop-up closes it, with any mouse button, and does nothing else: it answers and confirms nothing. This holds for Help, Quit, Restart (and its wait, cancelled as with Esc), Update, the phone and paired-devices panels, an item, an ended worker, the transcript (from the status bar, it covers the rest) and the quick look, also in copy mode.
+- For contributors: the tests that depend on time take a clock or wait for the thing itself, and `scripts/release.sh`, the Release workflow and CI run one command (`scripts/test.sh`) that reruns a failed test alone once.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added
