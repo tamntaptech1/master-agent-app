@@ -232,6 +232,29 @@ fn empty_box_placeholder_is_not_a_draft() {
     assert!(detect::draft_shown(&load("draft")));
 }
 
+/// Claude Code 2.1.354's input box as captured: an optional note above its rule, then the box with `inside` after the marker.
+fn input_box(note: &str, inside: &str) -> Vt100Screen {
+    let mut s = Vt100Screen::new(20, 100, 0);
+    let rule = "─".repeat(100);
+    s.process(format!("\x1b[2J\x1b[H⏺ done\r\n{note:>98}\r\n{rule}\r\n❯ {inside}\r\n{rule}\r\n  ⏵⏵ bypass permissions on").as_bytes());
+    s
+}
+
+#[test]
+fn a_suggestion_is_not_a_draft_until_it_is_accepted() {
+    assert!(!detect::draft_shown(&input_box("", "\x1b[2mcreate those 3 files\x1b[0m")), "dim ghost text");
+    assert!(detect::draft_shown(&input_box("", "create those 3 files")), "accepted with Right: the person's text");
+}
+
+#[test]
+fn a_stash_is_seen_by_its_note_above_the_box() {
+    for note in ["draft stashed", "ctrl+g to edit in VS Code · draft stashed", "draft restored · draft stashed"] {
+        assert!(detect::stash_shown(&input_box(note, "typed")), "{note}");
+    }
+    assert!(!detect::stash_shown(&input_box("ctrl+g to edit in VS Code", "typed")));
+    assert!(!detect::stash_shown(&input_box("", "typed")));
+}
+
 #[test]
 fn interrupt_without_stop_hook_heals_busy() {
     // P0: Esc mid-turn sends UserPromptSubmit but no Stop: S1 stays busy, the idle screen must win after the silence

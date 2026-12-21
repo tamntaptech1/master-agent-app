@@ -371,10 +371,20 @@ impl Conn {
                 };
                 let after = v["after"].as_u64();
                 let path = pane.state()["transcript"].as_str().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
-                let ev = match path.as_deref().and_then(|p| super::feed::read_with(p, after, (mode == Mode::Control).then(super::pics::Pics::new))) {
+                let pics = (mode == Mode::Control).then(super::pics::Pics::new);
+                // `before`: the page of older turns in front of what the phone has
+                if let Some(before) = v["before"].as_u64() {
+                    let ev = match path.as_deref().and_then(|p| super::feed::read_older(p, before, pics)) {
+                        Some(f) if f.reset => json!({"ev": "feed", "pane": pane.id, "items": f.items, "offset": f.offset, "reset": true, "more": f.more, "start": f.start}),
+                        Some(f) => json!({"ev": "feed", "pane": pane.id, "older": true, "before": before, "items": f.items, "more": f.more, "start": f.start}),
+                        None => json!({"ev": "feed", "pane": pane.id, "none": true}),
+                    };
+                    return self.link.put(&ev);
+                }
+                let ev = match path.as_deref().and_then(|p| super::feed::read_with(p, after, pics)) {
                     // a phone that is up to date is not answered again
                     Some(f) if after.is_some() && f.items.is_empty() && !f.reset => return true,
-                    Some(f) => json!({"ev": "feed", "pane": pane.id, "items": f.items, "offset": f.offset, "reset": f.reset || after.is_none(), "more": f.more}),
+                    Some(f) => json!({"ev": "feed", "pane": pane.id, "items": f.items, "offset": f.offset, "reset": f.reset || after.is_none(), "more": f.more, "start": f.start}),
                     None => json!({"ev": "feed", "pane": pane.id, "none": true}),
                 };
                 return self.link.put(&ev);
@@ -390,7 +400,7 @@ impl Conn {
                 sh.auth.revoke(id);
                 return id != own && self.link.put(&devices_event(&sh, own));
             }
-            "input" | "keys" | "send" | "answer" => {}
+            "input" | "keys" | "send" | "answer" | "commands" => {}
             _ => return true,
         }
         if mode != Mode::Control {
@@ -402,6 +412,13 @@ impl Conn {
             return true;
         };
         match t {
+            // the slash picker: what this pane's claude can run (a phone that only views cannot send, so it is not told)
+            "commands" => {
+                let transcript = pane.state()["transcript"].as_str().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+                let (cwd, config) = pane.launch();
+                let at = super::catalog::Places::of(transcript.as_deref(), cwd, config);
+                return self.link.put(&json!({"ev": "commands", "pane": pane.id, "items": super::catalog::catalog(&at)}));
+            }
             "input" => match v["b64"].as_str().and_then(|s| B64.decode(s).ok()) {
                 Some(b) if b.len() <= MAX_INPUT => pane.user_input(&b),
                 _ => reply(t, "bad or too long input".into()),
@@ -455,7 +472,9 @@ fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, i
             Err(e) => return refused("image", e),
         }
     };
-    match m.send(id, None, images::message(&text, &saved), false, force, false) {
+    let message = images::message(&text, &saved);
+    let sent = if force { m.send(id, None, message, false, true, false) } else { m.send_around_draft(id, &message) };
+    match sent {
         Ok(v) => json!({"ev": "sent", "pane": id, "ok": true, "result": v, "images": saved.len()}),
         Err(e) => {
             // refused before anything was typed (a dialog, a busy pane, a draft, a dead pane): the files have no message to belong to. Only "typed, but the turn did

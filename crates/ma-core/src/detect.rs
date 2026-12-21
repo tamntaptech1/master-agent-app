@@ -216,16 +216,27 @@ pub fn dialog_kind(rows: &[String]) -> Option<Ui> {
     permission_shown(rows).then_some(Ui::Permission)
 }
 
+/// The first row of the input box. The box has a rule right above it: a "❯ message" in the history or a "❯ 1. Yes" option has none.
+/// Looked for well above the bottom: a draft of many lines pushes its first row up.
+fn prompt_row(rows: &[String]) -> Option<usize> {
+    let from = rows.len().saturating_sub(30);
+    (from.max(1)..rows.len()).rev().find(|&r| rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─'))
+}
+
+/// Claude Code holds a stashed prompt (Ctrl+S): its note "draft stashed" stays at the right end of the line above the input box's rule
+/// for as long as it does (2.1.354), alone or after another note ("… · draft stashed"). A second Ctrl+S would overwrite that stash.
+pub fn stash_shown(s: &dyn Screen) -> bool {
+    let rows = s.rows();
+    let Some(r) = prompt_row(&rows).and_then(|p| p.checked_sub(2)) else { return false };
+    rows[r].starts_with("        ") && rows[r].trim_end().ends_with("draft stashed")
+}
+
 /// A typed, unsent draft in the input box: text after the prompt marker (or on its continuation lines) that is not
 /// the dim placeholder. P0: the empty box shows a dim "Try ..." placeholder with the cursor at column 2.
 pub fn draft_shown(s: &dyn Screen) -> bool {
     let rows = s.rows();
     let (nrows, ncols) = s.size();
-    let from = rows.len().saturating_sub(14);
-    // the input box has a rule right above it: a "❯ message" in the history or a "❯ 1. Yes" option has none
-    let Some(prompt_row) = (from.max(1)..rows.len()).rev().find(|&r| {
-        rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─')
-    }) else {
+    let Some(prompt_row) = prompt_row(&rows) else {
         return false;
     };
     for r in prompt_row..rows.len().min(nrows as usize) {
