@@ -8,37 +8,37 @@ expression: snap(&o)
  ▝▝   ▝▝   <dir>                                                                        │
                                                                                         │ <dir>
                                                                                         │
-                            ╭─ master-agent keys ──────────────────────────────────────────────────────────────────────────────────╮created or one you trust?
-                            │ prefix (default Ctrl-]) then:                                                                        │
-                            │   Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)                    │execute files here.
-                            │   z           fullscreen the focused pane / the card's worker / the quick look (again: back)         │
-                            │   l           layout: grid of panes / dashboard board (or click the chip)                            │
-                            │   dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master │
-                            │   c           show / hide the worker column                                                          │
-                            │   [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q                             │
-                            │   t           transcript of the focused session (clean history)                                      │
-                            │   ]           send the prefix key itself to the pane     p  paste the in-app register (last copy)    │
-                            │   r           restart the master pane when it has ended                                              │
-                            │   q           quit: ends the master and every worker (asks first)                                    │
-                            │   R           restart the app, asks first. y: new binary here, panes keep running; e: all resume     │
-                            │   u           update: what is installed, check now, restart to apply, auto-update on / off           │
-                            │   m           phone: remote control from a phone's browser on this Wi-Fi (QR, paired phones, stop)   │
-                            │   d           detach (attach mode): panes keep running     ?  this help                              │
-                            │                                                                                                      │
-                            │ mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies                   │
-                            │        click [ full ] (header, quick look) = fullscreen ([ back ] = restore) · [ x ] closes it       │
-                            │        click a session in the status bar = focus it; its q / R / ? / z items = those keys            │
-                            │        drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection   │
-                            │ other keys go to the focused pane unchanged.                                                         │
-                            │ Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.           │
-                            │ Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.                              │
-                            │ OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.                         │
-                            │                                                                                                      │
-────────────────────────────╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
+                           ╭─ master-agent keys ───────────────────────────────────────────────────────────────────────────────────╮created or one you trust?
+                           │ prefix (default Ctrl-]) then:                                                                         │
+                           │   Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)                     │execute files here.
+                           │   z           fullscreen the focused pane / the card's worker / the quick look (again: back)          │
+                           │   l           layout: grid of panes / dashboard board (or click the chip)                             │
+                           │   dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master  │
+                           │   c           show / hide the worker column                                                           │
+                           │   [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q                              │
+                           │   t           transcript of the focused session (clean history)                                       │
+                           │   ]           send the prefix key itself to the pane     p  paste the in-app register (last copy)     │
+                           │   r           restart the master pane when it has ended                                               │
+                           │   q           quit: ends the master and every worker (asks first)                                     │
+                           │   R           restart the app, asks first. y: new binary here, panes keep running; e: all resume      │
+                           │   u           update: what is installed, check now, restart to apply, auto-update on / off            │
+                           │   m           phone: remote control from a phone's browser on this Wi-Fi (QR, paired phones, stop)    │
+                           │   d           detach (attach mode): panes keep running     ?  this help                               │
+                           │                                                                                                       │
+                           │ mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies                    │
+                           │        click [ full ] (header, quick look) = fullscreen ([ back ] = restore) · [ x ] closes it        │
+                           │        status bar: every command above is a button there (a click = prefix + its key); 1 = the master │
+                           │        drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection    │
+                           │ other keys go to the focused pane unchanged.                                                          │
+                           │ Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.            │
+                           │ Terminal.app: enable 'Use Option as Meta key'; iTerm2: Esc+ for Option.                               │
+                           │ OSC 52 clipboard over ssh: iTerm2 needs 'Applications may access clipboard'.                          │
+                           │                                                                                                       │
+───────────────────────────╰───────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ❯ Try "edit <filepath> to…"                                                             │
 ─────────────────────────────────────────────────────────────────────────────────────── │
   ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high                                                 │
   v2.1.348  ◇ Concise                                                                   │
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                          │
                                                                                         │
-[○master] !ana(trust)                                                                                         prefix: Ctrl-]  q quit  R restart  ? help [ grid ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone  R restart  q quit  ? help            l [ grid ]

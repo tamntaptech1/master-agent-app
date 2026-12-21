@@ -33,7 +33,6 @@ expression: calm_dash(&o)
                                         ││             │ │             │ │             │ │             │ │             │
                                         ││             │ │             │ │             │ │             │ │             │
                                         ││             │ │             │ │             │ │             │ │             │
-                                        ││             │ │             │ │             │ │             │ │             │
 ─────────────────────────────────────── ││             │ │             │ │             │ │             │ │             │
 ❯ Try "edit <filepath> to…"             ││             │ │             │ │             │ │             │ │             │
 ─────────────────────────────────────── ││             │ │             │ │             │ │             │ │             │
@@ -41,4 +40,5 @@ expression: calm_dash(&o)
   v2.1.348  ◇ Concise                   ││             │ │             │ │             │ │             │ │             │
   ⏵⏵ bypass permissions on (shift+tab t ││             │ │             │ │             │ │             │ │             │
                                         │╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-[○master] ●busy  !dlg(trust)  ✓fin(done)  ✗bad(dead)  ○calm           prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone
+R restart  q quit  ? help                                                                                     l [ dash ]

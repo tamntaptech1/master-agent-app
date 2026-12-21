@@ -123,7 +123,7 @@ The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), the
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
 | `?` | help |
 
-**Mouse:** click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. A click on a link (an OSC 8 link the program printed, or a plain `http(s)://` URL, also one wrapped over rows) opens it in the browser, and the status bar says what was opened; when the program reads the mouse (claude does) hold Shift for it. Only http and https open. In the status bar, the session tabs and `q quit`, `R restart`, `? help` and (fullscreen) `z back` are clickable. Under 100 columns the window becomes a tab bar.
+**Mouse:** click focuses, wheel scrolls, drag selects and copies, drag a divider to resize. A click on a link (an OSC 8 link the program printed, or a plain `http(s)://` URL, also one wrapped over rows) opens it in the browser, and the status bar says what was opened; when the program reads the mouse (claude does) hold Shift for it. Only http and https open. The status bar is the menu of the prefix key: every entry is clickable, and it wraps onto more rows in a narrow window. Under 100 columns the window becomes a tab bar.
 
 ## How it works
 

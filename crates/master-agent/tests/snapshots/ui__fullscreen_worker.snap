@@ -41,4 +41,4 @@ expression: snap(&o)
   v2.1.348  ◇ Concise
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
 
- ○master [○ana]                                                                                                                  prefix: Ctrl-]  z back  ? help
+prefix: Ctrl-]  1 ○master   Tab next  z back  l layout  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone  R restart  q quit  ? help

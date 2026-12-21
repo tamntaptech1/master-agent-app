@@ -39,11 +39,13 @@ pub struct Opts {
     pub board_view: bool,
     /// the master pane is the home screen (no claude in it): the dashboard has no board then, the master pane has the window
     pub home: bool,
+    /// rows of the status bar (its menu wraps when the window is narrow)
+    pub bar_rows: u16,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false, home: false }
+        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false, home: false, bar_rows: 1 }
     }
 }
 
@@ -267,8 +269,9 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     if area.height < 2 || area.width < 4 {
         return Layout { status: area, ..Layout::default() };
     }
-    let status = Rect { y: area.y + area.height - 1, height: 1, ..area };
-    let body = Rect { height: area.height - 1, ..area };
+    let bar = o.bar_rows.clamp(1, area.height - 1);
+    let status = Rect { y: area.y + area.height - bar, height: bar, ..area };
+    let body = Rect { height: area.height - bar, ..area };
     let mut l = Layout { status, grid: (1, 1), ..Layout::default() };
     let known = focus == master || workers.contains(&focus);
     let focus = if known { focus } else { master };

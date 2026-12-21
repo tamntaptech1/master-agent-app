@@ -7,7 +7,7 @@ expression: board
 │● Open items 0│ │● Working   0│ │● Needs you 0│ │● Idle      1│ │● Done      3│
 │none open     │ │             │ │             │ │╭───────────╮│ │╭───────────╮│
 │              │ │             │ │             │ ││○ ana    Ns││ ││✓ web    Ns││
-│              │ │             │ │             │ ││❯ hello ana││ ││Shipped 0.…││
+│              │ │             │ │             │ ││▝▝   ▝▝   …││ ││Shipped 0.…││
 │              │ │             │ │             │ │╰───────────╯│ │╰───────────╯│
 │              │ │             │ │             │ │             │ │┏━━━━━━━━━━━┓│
 │              │ │             │ │             │ │             │ │┃✓ api    Ns┃│
@@ -23,6 +23,6 @@ expression: board
 │              │ │             │ │             │ │             │ │             │
 │              │ │             │ │             │ │             │ │             │
 │              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
 ╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-[○master] ○ana  ✓fin(done)    prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste
+] key  r revive  u update  m phone  R restart  q quit  ? help         l [ dash ]

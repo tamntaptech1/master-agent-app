@@ -4,7 +4,7 @@ A board with one column per state replaces the old rail. `prefix l` or the `[ gr
 
 ## Home screen: no board
 
-While the master pane shows the home screen (no claude started yet, or its claude ended and the home screen is back) the board is not drawn: the home screen has the whole window, with no divider, tab bar or chip, at every size. The board is there as soon as a claude runs in the master pane (any state of it, idle at its prompt included), with or without workers, and goes again when that claude exits and the home screen returns; workers that are still running stay on the status bar and `prefix 2-9`, and the board shows them again with the next claude. Zoom, `prefix c` and the resize keys act as before once the board is there. The window knows the home screen by the title (OSC 2, `ma_core::HOME_TITLE`) the master pane's prompt script sets before it shows it and replaces before it runs the chosen command; a master started with `-- <cmd>` has no home screen and always has the board.
+While the master pane shows the home screen (no claude started yet, or its claude ended and the home screen is back) the board is not drawn: the home screen has the whole window, with no divider, tab bar or chip, at every size. The board is there as soon as a claude runs in the master pane (any state of it, idle at its prompt included), with or without workers, and goes again when that claude exits and the home screen returns; workers that are still running stay on `prefix 2-9` and `Tab next`, and the board shows them again with the next claude. Zoom, `prefix c` and the resize keys act as before once the board is there. The window knows the home screen by the title (OSC 2, `ma_core::HOME_TITLE`) the master pane's prompt script sets before it shows it and replaces before it runs the chosen command; a master started with `-- <cmd>` has no home screen and always has the board.
 
 ## Columns
 
@@ -14,7 +14,7 @@ While the master pane shows the home screen (no claude started yet, or its claud
 | Working | busy workers and workers still starting |
 | Needs you | a dialog (trust, permission) or a crash (non-zero or unknown exit) |
 | Idle | alive and waiting for a brief |
-| Done | the 10 workers that ended last, newest first: panes that ended by themselves, and workers the master stopped with `worker_stop` (a card with the summary it gave, no pane); older ended panes stay panes (status bar, `prefix 2-9`) |
+| Done | the 10 workers that ended last, newest first: panes that ended by themselves, and workers the master stopped with `worker_stop` (a card with the summary it gave, no pane); older ended panes stay panes (`prefix 2-9`, `Tab next`) |
 
 A worker card shows the state glyph, name, time since its last output, and a second row: the last output line, the dialog it asks, or `ended (status N)`.
 
@@ -38,7 +38,7 @@ The info box is the open item's box (a reverse-video pop-up, centred, wrapped to
 | --- | --- |
 | 120 columns or more | master left (40 cells at 120, growing with the window), board right, never under 79 cells; the divider drag is clamped to 79 |
 | 100 to 119 | one view at a time behind a tab bar `master | board`; `prefix Tab` or `prefix 1` switch |
-| under 100 | the board takes the whole window and the master pane is hidden (`MASTER_HIDDEN_BELOW` in `layout.rs`). The first row says `▦ board  master hidden: prefix 1`; the status bar keeps the master's tab with its state dot (`!master(trust)` when it needs you). `prefix 1` (or a click on the master in the status bar) shows the master full width behind the tab bar, `prefix Tab` brings the board back. The window puts the keyboard on the board when it gets under 100 columns (a resize, the start, a switch to the dashboard), and leaves it where the user put it until it leaves and comes back. Under 79 columns the lanes stack as bands |
+| under 100 | the board takes the whole window and the master pane is hidden (`MASTER_HIDDEN_BELOW` in `layout.rs`). The first row says `▦ board  master hidden: prefix 1`; the status bar's entry `1 ○master` keeps its state dot (`1 !master(trust)` when it needs you). `prefix 1` (or a click on that entry) shows the master full width behind the tab bar, `prefix Tab` brings the board back. The window puts the keyboard on the board when it gets under 100 columns (a resize, the start, a switch to the dashboard), and leaves it where the user put it until it leaves and comes back. Under 79 columns the lanes stack as bands |
 
 Cards shrink 4-row bordered, 2-row, 1-row; a lane that still overflows scrolls with exact `▲ N` / `▼ N` counts. No paging.
 

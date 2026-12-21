@@ -1,5 +1,6 @@
 //! The window: master pane left, workers right, status bar, prefix keys, mouse, copy mode, overlays.
 use crate::caps::Caps;
+use crate::menu;
 use crate::copymode::{self, Copy};
 use crate::keys;
 use crate::outertty;
@@ -99,16 +100,20 @@ struct Restore {
     since: Instant,
 }
 
+/// An entry of the status bar: its text, what a click does (None: a label), and for the master's entry the session whose dot and state follow the text.
+struct Entry {
+    text: String,
+    act: Option<BarAct>,
+    tab: Option<Info>,
+}
+
 /// What a click on a status bar item does: the same as its key after the prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarAct {
-    /// a session's tab (1-9, Tab)
+    /// a session: the master's entry (1), or a worker named on the "+N more" row
     Focus(u32),
-    /// `z back`: leave the fullscreen pane (z)
-    Back,
-    Quit,
-    Restart,
-    Help,
+    /// a key of the menu, as typed after the prefix
+    Key(KeyCode),
     /// the update chip (u)
     Update,
     /// the `[ grid ]` / `[ dash ]` chip (l)
@@ -263,16 +268,31 @@ fn tab_extra(i: &Info) -> String {
 }
 
 fn bar_act_name(a: BarAct) -> String {
-    match a {
-        BarAct::Focus(id) => format!("focus:{id}"),
-        BarAct::Back => "back".into(),
-        BarAct::Quit => "quit".into(),
-        BarAct::Restart => "restart".into(),
-        BarAct::Help => "help".into(),
-        BarAct::Update => "update".into(),
-        BarAct::Remote => "phone".into(),
-        BarAct::Layout => "layout".into(),
-    }
+    let name = match a {
+        BarAct::Focus(id) => return format!("focus:{id}"),
+        BarAct::Key(KeyCode::Tab) => "next",
+        BarAct::Key(KeyCode::Char(c)) => match c {
+            'z' => "zoom",
+            'l' => "menu:layout",
+            'c' => "column",
+            '[' => "copy",
+            't' => "log",
+            'p' => "paste",
+            ']' => "send_prefix",
+            'r' => "revive",
+            'u' => "menu:update",
+            'm' => "menu:phone",
+            'd' => "detach",
+            'R' => "restart",
+            'q' => "quit",
+            _ => "help",
+        },
+        BarAct::Key(_) => "key",
+        BarAct::Update => "update",
+        BarAct::Remote => "phone",
+        BarAct::Layout => "layout",
+    };
+    name.into()
 }
 
 fn arrange_name(a: Arrange) -> &'static str {
@@ -659,20 +679,20 @@ impl App {
             "notice" => '↑',
             _ => return None,
         };
-        let s = self.layout.status;
+        let s = self.chip_row();
         let label = if s.width < 64 { format!(" {glyph} ") } else { format!(" {glyph} v{} ", u.version.as_deref()?) };
         let w = label.chars().count() as u16;
-        let layout_chip = self.chip_rect().map_or(0, |c| c.width);
+        let layout_chip = self.layout_chip_w();
         (s.width >= 40 + w + layout_chip).then(|| (Rect { x: s.x + s.width - layout_chip - w, width: w, ..s }, label))
     }
 
     /// The phone chip, left of the update chip: only while remote control is on, with how many phones are connected.
     fn remote_chip(&self) -> Option<(Rect, String)> {
         let st = self.remote.as_ref()?.status();
-        let s = self.layout.status;
+        let s = self.chip_row();
         let label = remote::chip(&st, s.width < 64)?;
         let w = label.chars().count() as u16;
-        let right = self.chip_rect().map_or(0, |c| c.width) + self.update_chip().map_or(0, |(c, _)| c.width);
+        let right = self.layout_chip_w() + self.update_chip().map_or(0, |(c, _)| c.width);
         (s.width >= 40 + w + right).then(|| (Rect { x: s.x + s.width - right - w, width: w, ..s }, label))
     }
 
@@ -1033,7 +1053,14 @@ impl App {
         self.small_dash = small_dash;
         // narrow window: the tab the keyboard is on is the one shown
         self.lopts.board_view = self.board_focus;
+        // the bar is as many rows as its menu needs at this width (the chips it leaves room for depend on the layout: computed with one row first)
+        self.lopts.bar_rows = 1;
         self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
+        let rows = self.bar_flow(&self.bar_entries(), area.height).0;
+        if rows > 1 {
+            self.lopts.bar_rows = rows;
+            self.layout = layout::compute(area, self.master, &ws, self.focus, &self.lopts);
+        }
         // the quick look is a pane of the layout, first (the one under the pointer); it goes when what it needs goes (fullscreen, grid, the pane)
         if let Some(pane) = self.popup.as_ref().map(|p| p.pane) {
             match self.popup_geom() {
@@ -1056,6 +1083,7 @@ impl App {
             "tabbed": self.layout.tabbed, "master_hidden": self.layout.master_hidden(), "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended", Mode::Remote(_) => "remote" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
+            "names": self.named_hits().into_iter().map(|(r, id)| serde_json::json!({"pane": id, "rect": rect(r)})).collect::<Vec<_>>(),
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
             "board": self.layout.board.map(rect),
             "board_focus": self.board_keys(),
@@ -1258,8 +1286,9 @@ impl App {
         }
         if self.layout.more > 0 {
             let m = self.layout.more_row;
-            render::put(buf, m.x, m.y, m.x + m.width, &format!(" +{} more: Tab", self.layout.more), Style::default().add_modifier(Modifier::DIM));
+            render::put(buf, m.x, m.y, m.x + m.width, &self.more_text(), Style::default().add_modifier(Modifier::DIM));
         }
+        self.draw_named(buf);
         if let (Some(pu), Some(g)) = (&self.popup, self.popup_geom()) {
             self.draw_popup(buf, pu, &g);
         }
@@ -1505,13 +1534,8 @@ impl App {
         (!busy.is_empty()).then(|| format!("Busy: {} (their turn is cut).", busy.join(", ")))
     }
 
-    /// A pane's header row: its dot, name, state and age, and the fullscreen button.
-    fn header(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, focused: bool) {
-        if r.height == 0 {
-            return;
-        }
-        let base = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
-        render::fill(buf, r, base);
+    /// What a pane's header says after its dot.
+    fn header_text(&self, id: u32) -> String {
         let i = self.info.get(&id).cloned().unwrap_or_default();
         let mut t = format!(" {}  {}", i.name, if i.dead { format!("ended (status {})", i.exit_status.unwrap_or(-1)) } else { format!("{} {}", i.ui, ago(i.since_ms)) });
         if let Some(off) = self.scroll.get(&id).filter(|o| **o > 0) {
@@ -1522,6 +1546,18 @@ impl App {
                 t.push_str("  [copy mode]");
             }
         }
+        t
+    }
+
+    /// A pane's header row: its dot, name, state and age, and the fullscreen button.
+    fn header(&self, buf: &mut ratatui::buffer::Buffer, r: Rect, id: u32, focused: bool) {
+        if r.height == 0 {
+            return;
+        }
+        let base = if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
+        render::fill(buf, r, base);
+        let i = self.info.get(&id).cloned().unwrap_or_default();
+        let t = self.header_text(id);
         let btn = self.button_rect(r);
         let end = btn.map_or(r.x + r.width, |b| b.x.saturating_sub(1));
         let x = render::put(buf, r.x, r.y, end, " ", base);
@@ -1532,91 +1568,160 @@ impl App {
         }
     }
 
-    /// The right text of the status bar, in pieces: the ones that have an action are clickable (the same action as their key after the prefix).
-    fn bar_right(&self) -> Vec<(String, Option<BarAct>)> {
-        let plain = |s: &str| (s.to_string(), None);
-        if self.prefix_pending {
-            return vec![plain(" PREFIX: Tab pane · 1-9 · z fullscreen · l layout · [ copy · t log · c col · q quit · R restart · ? help ")];
+    /// The entries of the status bar, in the order drawn: the menu of the prefix key (every key of the help that is a command), the master's
+    /// entry first with its dot and state. No worker is listed.
+    fn bar_entries(&self) -> Vec<Entry> {
+        let item = |text: &str, act: BarAct| Entry { text: text.to_string(), act: Some(act), tab: None };
+        let key = |text: &str, c: char| item(text, BarAct::Key(KeyCode::Char(c)));
+        let prefix = if self.prefix_pending { "PREFIX" } else { "prefix" };
+        let mut v = vec![
+            Entry { text: format!("{prefix}: {}", prefix_name(self.prefix)), act: None, tab: None },
+            Entry { text: "1".into(), act: Some(BarAct::Focus(self.master)), tab: Some(self.info.get(&self.master).cloned().unwrap_or_default()) },
+            item("Tab next", BarAct::Key(KeyCode::Tab)),
+            key(if self.lopts.zoom { "z back" } else { "z full" }, 'z'),
+            key("c col", 'c'),
+            key("[ copy", '['),
+            key("t log", 't'),
+            key("p paste", 'p'),
+            key("] key", ']'),
+            key("r revive", 'r'),
+            key("u update", 'u'),
+            key("m phone", 'm'),
+        ];
+        // (the grid / dash chip is the "l" of the menu where there is one)
+        if self.chip_rect().is_none() {
+            v.insert(4, key("l layout", 'l'));
         }
-        if let Mode::Copy(c, _) = &self.mode {
-            return vec![match &c.typing {
-                Some((fwd, t)) => (format!(" {}{} ", if *fwd { "/" } else { "?" }, t), None),
-                None => plain(" COPY  j/k move · v/V select · y copy · / search · q quit "),
-            }];
+        if self.m.remote().is_some() {
+            v.push(key("d detach", 'd'));
         }
-        let prefix = (format!(" prefix: {}  ", prefix_name(self.prefix)), None);
-        let help = ("? help".to_string(), Some(BarAct::Help));
-        if self.lopts.zoom {
-            vec![prefix, ("z back".to_string(), Some(BarAct::Back)), plain("  "), help, plain(" ")]
-        } else if self.layout.status.width >= 64 {
-            vec![prefix, ("q quit".to_string(), Some(BarAct::Quit)), plain("  "), ("R restart".to_string(), Some(BarAct::Restart)), plain("  "), help, plain(" ")]
-        } else {
-            vec![prefix, help, plain(" ")] // a narrow bar keeps its room for the panes
-        }
+        v.extend([key("R restart", 'R'), key("q quit", 'q'), key("? help", '?')]);
+        v
     }
 
-    /// Where the status bar is cut: (x of the right text, end of the right text). The sessions are drawn left of the first, the chips sit right of the second.
-    fn bar_cuts(&self, right_w: u16) -> (u16, u16) {
+    fn entry_tab<'a>(&self, id: u32, i: &'a Info) -> dots::Tab<'a> {
+        dots::Tab { name: &i.name, extra: tab_extra(i), state: dot_state(i), focused: id == self.focus }
+    }
+
+    fn entry_width(&self, e: &Entry) -> u16 {
+        let text = e.text.chars().count() as u16;
+        e.tab.as_ref().map_or(text, |i| dots::tab_spans(0, u16::MAX, &[self.entry_tab(self.master, i)]).first().map_or(text, |s| text + s.1))
+    }
+
+    /// Where the entries go in a status bar of the window's width and at most a third of its height (`rows` of `menu::flow`).
+    fn bar_flow(&self, entries: &[Entry], window_rows: u16) -> (u16, Vec<Option<(u16, u16)>>) {
+        let chips = self.layout_chip_w() + self.update_chip().map_or(0, |(c, _)| c.width) + self.remote_chip().map_or(0, |(c, _)| c.width);
+        let widths: Vec<u16> = entries.iter().map(|e| self.entry_width(e)).collect();
+        // the prefix, the master and the help stay whatever the window
+        menu::flow(&widths, self.layout.status.width, chips, window_rows / 3, &[0, 1, entries.len() - 1])
+    }
+
+    /// The last row of the status bar: the chips' row.
+    fn chip_row(&self) -> Rect {
+        let s = self.layout.status;
+        Rect { y: (s.y + s.height).saturating_sub(1), height: s.height.min(1), ..s }
+    }
+
+    /// The entries on screen, with their cells. A banner takes the start of the first row: what it covers is not there.
+    fn bar_cells(&self) -> Vec<(Rect, Entry)> {
         let r = self.layout.status;
-        let end = (r.x + r.width).saturating_sub(self.chip_rect().map_or(0, |c| c.width) + self.update_chip().map_or(0, |(c, _)| c.width) + self.remote_chip().map_or(0, |(c, _)| c.width));
-        (r.x + end.saturating_sub(r.x).saturating_sub(right_w), end)
-    }
-
-    /// The sessions of the bar, left of the text (not while a banner has its place).
-    fn bar_tabs<'a>(&self, infos: &'a [Info]) -> Vec<dots::Tab<'a>> {
-        self.all()
-            .iter()
-            .zip(infos)
-            .map(|(id, i)| {
-                dots::Tab { name: &i.name, extra: tab_extra(i), state: dot_state(i), focused: *id == self.focus }
+        if r.width == 0 || r.height == 0 || matches!(self.mode, Mode::Copy(..)) {
+            return vec![];
+        }
+        let entries = self.bar_entries();
+        let (_, at) = self.bar_flow(&entries, r.y + r.height);
+        let banner = self.banner.as_ref().map_or(0, |(b, _)| unicode_width::UnicodeWidthStr::width(b.as_str()) as u16 + 1 + menu::GAP);
+        entries
+            .into_iter()
+            .zip(at)
+            .filter_map(|(e, p)| {
+                let (x, row) = p?;
+                (row < r.height && !(row == 0 && x < banner)).then(|| (Rect { x: r.x + x, y: r.y + row, width: self.entry_width(&e), height: 1 }, e))
             })
             .collect()
     }
 
-    fn bar_infos(&self) -> Vec<Info> {
-        self.all().iter().map(|id| self.info.get(id).cloned().unwrap_or_default()).collect()
-    }
-
-    /// Everything in the status bar that a click does something with, as drawn: each session's tab (when no banner covers them), the right text's
-    /// items, the update chip and the layout chip.
+    /// Everything in the status bar that a click does something with, as drawn: the chips and the entries of the menu.
     fn bar_hits(&self) -> Vec<(Rect, BarAct)> {
         let r = self.layout.status;
         if r.width == 0 || r.height == 0 {
             return vec![];
         }
-        let cell = |x0: u16, x1: u16, act| (x1 > x0).then_some((Rect { x: x0, width: x1 - x0, height: 1, ..r }, act));
-        let right = self.bar_right();
-        let rw: u16 = right.iter().map(|(s, _)| s.chars().count() as u16).sum();
-        let (left_max, end) = self.bar_cuts(rw);
         let mut hits = vec![];
-        if self.banner.is_none() {
-            let infos = self.bar_infos();
-            let tabs = self.bar_tabs(&infos);
-            let ids = self.all();
-            hits.extend(dots::tab_spans(r.x, left_max, &tabs).into_iter().zip(ids).filter_map(|((x0, x1), id)| cell(x0, x1, BarAct::Focus(id))));
-        }
-        let mut x = left_max;
-        for (s, act) in &right {
-            let x1 = (x + s.chars().count() as u16).min(end);
-            if let Some(act) = act {
-                hits.extend(cell(x.min(end), x1, *act));
-            }
-            x = x1;
-        }
         hits.extend(self.update_chip().map(|(c, _)| (c, BarAct::Update)));
         hits.extend(self.remote_chip().map(|(c, _)| (c, BarAct::Remote)));
         hits.extend(self.chip_rect().map(|c| (c, BarAct::Layout)));
+        hits.extend(self.chip_rect().map(|c| (Rect { x: c.x - 2, width: 2, ..c }, BarAct::Layout)));
+        hits.extend(self.bar_cells().into_iter().filter_map(|(r, e)| e.act.map(|a| (r, a))));
         hits
     }
 
-    /// A click on a bar item.
+    /// The sessions named outside the status bar because nothing else on screen shows them, and where: (x, y, end of the row, the row's style,
+    /// who). The workers of the grid with neither a pane nor a card, on the "+N more" row; and, with no worker side on screen (fullscreen, column
+    /// hidden, the master's tab of a narrow dashboard), the workers that wait for the user, after the title of the shown pane.
+    fn named(&self) -> Option<(u16, u16, u16, Style, Vec<(u32, Info)>)> {
+        let l = &self.layout;
+        let off_screen = || {
+            self.workers()
+                .into_iter()
+                .filter(|w| !l.panes.iter().any(|p| p.id == *w) && !l.cards.iter().any(|c| c.id == *w))
+                .map(|w| (w, self.info.get(&w).cloned().unwrap_or_default()))
+        };
+        if l.more > 0 {
+            let m = l.more_row;
+            let x = m.x + (self.more_text().chars().count() as u16).min(m.width);
+            return Some((x, m.y, m.x + m.width, Style::default(), off_screen().collect()));
+        }
+        // the board shows every worker, and so does the tab bar of a narrow grid
+        if l.board.is_some() || (l.tabbed && !l.dashboard) {
+            return None;
+        }
+        let asking: Vec<(u32, Info)> = off_screen().filter(|(_, i)| !i.dead && matches!(i.ui.as_str(), "trust" | "dialog" | "permission" | "held")).collect();
+        if asking.is_empty() {
+            return None;
+        }
+        let row_style = |focused: bool| if focused { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default().add_modifier(Modifier::DIM) };
+        if let Some(r) = l.tabs_row.filter(|_| l.tabbed) {
+            let x = r.x + self.tab_spans(r.width).0.last().map_or(0, |t| t.2) + 2;
+            return Some((x, r.y, r.x + r.width, row_style(true), asking));
+        }
+        let pane = l.panes.first()?;
+        let h = pane.header;
+        let x = h.x + 2 + self.header_text(pane.id).chars().count() as u16 + 2;
+        let end = self.button_rect(h).map_or(h.x + h.width, |b| b.x.saturating_sub(1));
+        Some((x, h.y, end, row_style(pane.id == self.focus && !self.board_keys()), asking))
+    }
+
+    fn more_text(&self) -> String {
+        format!(" +{} more: Tab ", self.layout.more)
+    }
+
+    /// The cells of the names drawn by `draw_named`.
+    fn named_hits(&self) -> Vec<(Rect, u32)> {
+        let Some((x, y, end, _, who)) = self.named() else { return vec![] };
+        let tabs: Vec<_> = who.iter().map(|(id, i)| self.entry_tab(*id, i)).collect();
+        dots::tab_spans(x, end, &tabs).into_iter().zip(&who).filter(|((a, b), _)| b > a).map(|((x0, x1), (id, _))| (Rect { x: x0, y, width: x1 - x0, height: 1 }, *id)).collect()
+    }
+
+    fn draw_named(&self, buf: &mut ratatui::buffer::Buffer) {
+        let Some((x, y, end, style, who)) = self.named() else { return };
+        let tabs: Vec<_> = who.iter().map(|(id, i)| self.entry_tab(*id, i)).collect();
+        dots::tabs(buf, x, y, end, style, &tabs, self.anim());
+    }
+
+    /// The cells the grid / dash chip takes at the right of the bar, with the "l " that names its key.
+    fn layout_chip_w(&self) -> u16 {
+        self.chip_rect().map_or(0, |c| c.width + 2)
+    }
+
+    /// A click on a bar item: what its key does after the prefix.
     fn bar_click(&mut self, act: BarAct) {
         match act {
             BarAct::Focus(id) => self.goto(id),
-            BarAct::Back => self.toggle_zoom(None),
-            BarAct::Quit => self.mode = Mode::Quit,
-            BarAct::Restart => self.mode = Mode::Restart,
-            BarAct::Help => self.mode = Mode::Help,
+            BarAct::Key(code) => {
+                self.prefix_pending = false;
+                self.prefix_cmd(KeyEvent::new(code, KeyModifiers::NONE));
+            }
             BarAct::Update => self.mode = Mode::Update,
             BarAct::Remote => self.open_remote(),
             BarAct::Layout => self.toggle_arrange(),
@@ -1629,27 +1734,48 @@ impl App {
             return;
         }
         let bar = Style::default().add_modifier(Modifier::REVERSED);
+        let bold = bar.add_modifier(Modifier::BOLD);
         render::fill(buf, r, bar);
-        let right = self.bar_right();
-        let (left_max, end) = self.bar_cuts(right.iter().map(|(s, _)| s.chars().count() as u16).sum());
-        if let Some((b, _)) = &self.banner {
-            render::put(buf, r.x, r.y, left_max, &format!(" {b}"), bar.add_modifier(Modifier::BOLD));
-        } else {
-            let infos = self.bar_infos();
-            dots::tabs(buf, r.x, r.y, left_max, bar, &self.bar_tabs(&infos), self.anim());
+        if let Mode::Copy(c, _) = &self.mode {
+            let t = match &c.typing {
+                Some((fwd, t)) => format!(" {}{} ", if *fwd { "/" } else { "?" }, t),
+                None => " COPY  j/k move · v/V select · y copy · / search · q quit ".to_string(),
+            };
+            render::put(buf, r.x, r.y, r.x + r.width, &t, bar);
         }
-        let mut x = left_max;
-        for (s, _) in &right {
-            x = render::put(buf, x, r.y, end, s, bar);
+        for (c, e) in self.bar_cells() {
+            match &e.tab {
+                Some(i) => {
+                    let x = render::put(buf, c.x, c.y, c.right(), &e.text, bold);
+                    dots::tabs(buf, x, c.y, c.right(), bar, &[self.entry_tab(self.master, i)], self.anim());
+                }
+                None => {
+                    // the key in bold, its name plain; the "PREFIX" that waits for a key stands out from the bar
+                    let style = match e.act {
+                        Some(_) => bar,
+                        None if self.prefix_pending => Style::default().add_modifier(Modifier::BOLD),
+                        None => bar,
+                    };
+                    render::put(buf, c.x, c.y, c.right(), &e.text, style);
+                    if let Some((key, _)) = e.act.and_then(|_| e.text.split_once(' ')) {
+                        render::put(buf, c.x, c.y, c.right(), key, bold);
+                    }
+                }
+            }
+        }
+        if let Some((b, _)) = &self.banner {
+            let chips = if r.height == 1 { self.layout_chip_w() + self.update_chip().map_or(0, |(c, _)| c.width) + self.remote_chip().map_or(0, |(c, _)| c.width) } else { 0 };
+            render::put(buf, r.x, r.y, (r.x + r.width).saturating_sub(chips), &format!(" {b}"), bold);
         }
         if let Some((c, label)) = self.update_chip() {
-            render::put(buf, c.x, c.y, c.x + c.width, &label, bar.add_modifier(Modifier::BOLD));
+            render::put(buf, c.x, c.y, c.x + c.width, &label, bold);
         }
         if let Some((c, label)) = self.remote_chip() {
-            render::put(buf, c.x, c.y, c.x + c.width, &label, bar.add_modifier(Modifier::BOLD));
+            render::put(buf, c.x, c.y, c.x + c.width, &label, bold);
         }
         if let Some(c) = self.chip_rect() {
-            render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", chip_word(self.lopts.arrange)), bar.add_modifier(Modifier::BOLD));
+            render::put(buf, c.x - 2, c.y, c.x, "l ", bold);
+            render::put(buf, c.x, c.y, c.x + c.width, &format!("[ {} ]", chip_word(self.lopts.arrange)), bold);
         }
     }
 
@@ -1688,7 +1814,7 @@ impl App {
     /// The grid / dash chip at the right end of the status bar: shown while the split view is, and while the dashboard is the arrangement (its board
     /// may fill the window, and the chip is then the way back to the grid).
     fn chip_rect(&self) -> Option<Rect> {
-        let s = self.layout.status;
+        let s = self.chip_row();
         (s.width >= 60 && (self.layout.divider.is_some() || self.layout.dashboard)).then(|| Rect { x: s.x + s.width - 8, width: 8, ..s })
     }
 
@@ -2197,6 +2323,15 @@ impl App {
                 }
                 return;
             }
+            // a worker named on the "+N more" row or in a pane's title: it comes on screen (a hidden column too)
+            if let Some((_, id)) = self.named_hits().into_iter().find(|(r, _)| at(*r)) {
+                if !self.lopts.column {
+                    self.lopts.column = true;
+                    self.column_visible.store(true, Ordering::SeqCst);
+                }
+                self.goto(id);
+                return;
+            }
             // a card: that worker takes a pane (C) or the large pane (B)
             if let Some(id) = self.layout.cards.iter().find(|c| at(c.rect)).map(|c| c.id) {
                 self.focus_pane(id);
@@ -2542,7 +2677,7 @@ const HELP: &[&str] = &[
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
     "       click [ full ] (header, quick look) = fullscreen ([ back ] = restore) · [ x ] closes it",
-    "       click a session in the status bar = focus it; its q / R / ? / z items = those keys",
+    "       status bar: every command above is a button there (a click = prefix + its key); 1 = the master",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
     "other keys go to the focused pane unchanged.",
     "Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.",

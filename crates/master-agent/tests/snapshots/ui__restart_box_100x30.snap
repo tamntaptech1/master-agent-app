@@ -11,7 +11,6 @@ expression: snap(&o)
                                                        │
                                                        │
                                                        │
-                                                       │
       ╭─ restart? ──────────────────────────────────────────────────────────────────────────╮
       │ The new binary runs here; the panes go on in a daemon: turns, text, tool processes. │
       │ Closing this terminal then leaves them running (master-agent attach).               │
@@ -31,4 +30,5 @@ expression: snap(&o)
   v2.1.348  ◇ Concise                                  │  v2.1.348  ◇ Concise
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← fo │  ⏵⏵ bypass permissions on (shift+tab to cy
                                                        │
-[○master] ○ana                                    prefix: Ctrl-]  q quit  R restart  ? help [ grid ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive
+u update  m phone  R restart  q quit  ? help                                              l [ grid ]

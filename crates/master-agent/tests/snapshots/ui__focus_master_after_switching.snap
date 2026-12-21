@@ -1,5 +1,5 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: snap(&o).lines().last().unwrap().trim_end()
+expression: bar(&snap(&o))
 ---
-[○master] ○ana                                                                                                prefix: Ctrl-]  q quit  R restart  ? help [ grid ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone  R restart  q quit  ? help            l [ grid ]

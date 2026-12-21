@@ -212,14 +212,17 @@ fn evidence(name: &str, closed: &Grid, open: &Grid) {
 /// Open a pop-up over the busy panes with the prefix + key, check it, close it, check the screen is back.
 fn check_popup(name: &str, key: &[u8], title: &str, close: &[u8], cols: u16, rows: u16) {
     let o = Outer::launch(name, cols, rows);
-    o.wait("the busy master pane", |t| t.contains(FILLER[0]) && t.lines().last().unwrap_or("").contains("prefix:"));
+    o.wait("the busy master pane", |t| t.contains(FILLER[0]) && t.lines().any(|l| l.contains("prefix: ")));
     let closed = o.settled_grid();
     o.prefix(key);
-    o.wait(&format!("the {title:?} box"), |t| t.contains(title));
+    // (the menu of the status bar has the titles' words too: the box is there when its corners are)
+    o.wait(&format!("the {title:?} box"), |t| t.contains('╭') && t.contains(title));
     let open = o.grid();
     evidence(name, &closed, &open);
     let (x0, y0, x1, y1) = open.popup_rect().unwrap_or_else(|| panic!("no box drawn:\n{}", o.text()));
-    let last = rows as usize - 1;
+    // the first row of the status bar: the box and the comparison stay above it
+    let last = closed.0.iter().rposition(|r| r.iter().map(|c| c.ch.as_str()).collect::<String>().contains("prefix:")).expect("the status bar");
+    assert!(last < rows as usize);
     assert!(y0 >= 1 && y1 < last && x1 > x0 && y1 > y0 + 1, "the box lies over the panes, not over the header or the status bar: ({x0},{y0})-({x1},{y1})");
     let mut inside_text = String::new();
     for y in y0..=y1 {
@@ -248,7 +251,7 @@ fn check_popup(name: &str, key: &[u8], title: &str, close: &[u8], cols: u16, row
     }
     assert!(o.text().contains("prefix:"), "the status bar stays under the box");
     o.send(close);
-    o.wait("the box closed", |t| !t.contains(title));
+    o.wait("the box closed", |t| !t.contains('╭'));
     let after = o.settled_grid();
     for y in 1..last {
         assert_eq!(after.0[y], closed.0[y], "row {y} is back to what it was before the box");
@@ -257,7 +260,7 @@ fn check_popup(name: &str, key: &[u8], title: &str, close: &[u8], cols: u16, row
 
 #[test]
 fn the_help_box_has_its_own_background_over_busy_panes() {
-    check_popup("help", b"?", "master-agent keys", b"x", 100, 30);
+    check_popup("help", b"?", "master-agent keys", b"x", 100, 31);
 }
 
 #[test]

@@ -7,9 +7,8 @@ expression: snap_popup(&o)
 ▝▜██████▀  Sonnet 5.5 with high effort  ││╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │┏━━━━━━━━━━━┓│ │╭───────────╮│
  ▝▝   ▝▝   /private<dir>                │││? i3  01-01││ ││● api    Ns││ ││! dlg    Ns││ │┃○ ana    Ns┃│ ││✓ fin    Ns││
                                         │││reply to N…││ ││▝▝   ▝▝   …││ ││trust this…││ │┃▝▝   ▝▝   …┃│ ││ended (sta…││
-❯ [master-agent events: from the window ││╰───────────╯│ │╰───────────╯│ │╰───────────╯│ │┗━━━━━━━━━━━┛│ │╰───────────╯│
-⏺ answered N lines╭─ ana  idle Ns ────────────────────────────────────────────────── [ full ] [ x ] ─╮ │ │             │
-                  │ ▐▛███▛█   Claude Code v2.1.348 (fake)                                            │ │ │             │
+❯ [master-agent ev╭─ ana  idle Ns ────────────────────────────────────────────────── [ full ] [ x ] ─╮┛│ │╰───────────╯│
+⏺ answered N lines│ ▐▛███▛█   Claude Code v2.1.348 (fake)                                            │ │ │             │
                   │▝▜██████▀  Sonnet 5.5 with high effort                                            │ │ │             │
                   │ ▝▝   ▝▝   <dir>                                                                  │ │ │             │
                   │                                                                                  │ │ │             │
@@ -41,4 +40,5 @@ expression: snap_popup(&o)
   v2.1.348  ◇ Concise                   ││             │ │             │ │             │ │             │ │             │
   ⏵⏵ bypass permissions on (shift+tab t ││             │ │             │ │             │ │             │ │             │
                                         │╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
- ○master  ●api  !dlg(trust)  ✓fin(done)  ✗bad(dead) [○ana]            prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone
+R restart  q quit  ? help                                                                                     l [ dash ]

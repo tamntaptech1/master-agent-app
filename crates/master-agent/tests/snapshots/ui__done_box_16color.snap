@@ -1,23 +1,22 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: "format!(\"{text}\\n--- styles (row col-col style text) ---\\n{}\",\ndir_placeholder(&o, mask_ended(&styles)))"
+expression: "format!(\"{text}\\n--- styles (row col-col style text) ---\\n{}\",\ndir_placeholder(&o, mask_ended(&mask_age_runs(&styles))))"
 ---
  ○ master  ▦ board
 ╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
 │● Open items       0│ │● Working         0│ │● Needs you       0│ │● Idle            1│ │● Done            3│
 │none open           │ │                   │ │                   │ │╭─────────────────╮│ │╭─────────────────╮│
 │                    │ │                   │ │                   │ ││○ ana          Ns││ ││✓ web          Ns││
-│                    │ │                   │ │                   │ ││❯ hello ana      ││ ││Shipped 0.5 to t…││
+│                    │ │                   │ │                   │ ││▝▝   ▝▝   /priva…││ ││Shipped 0.5 to t…││
 │                    │ │                   │ │                   │ │╰─────────────────╯│ │╰─────────────────╯│
 │                    │ │                   │ │                   │ │                   │ │┏━━━━━━━━━━━━━━━━━┓│
 │                    │ │                   │ │                   │ │                   │ │┃✓ api          Ns┃│
-│                    │ │                   │ │                   │ │                   │ │┃Fixed the parser.┃│
-│                    │ │               ╭─ api ────────────────────────╮                │ │┗━━━━━━━━━━━━━━━━━┛│
-│                    │ │               │ [ x ]   Esc closes           │                │ │╭─────────────────╮│
-│                    │ │               │                              │                │ ││✓ fin          Ns││
-│                    │ │               │ ended: NN:NN (N ago)         │                │ ││ended (status 0) ││
-│                    │ │               │ how:   stopped by the master │                │ │╰─────────────────╯│
-│                    │ │               │                              │                │ │                   │
+│                    │ │               ╭─ api ────────────────────────╮                │ │┃Fixed the parser.┃│
+│                    │ │               │ [ x ]   Esc closes           │                │ │┗━━━━━━━━━━━━━━━━━┛│
+│                    │ │               │                              │                │ │╭─────────────────╮│
+│                    │ │               │ ended: NN:NN (N ago)         │                │ ││✓ fin          Ns││
+│                    │ │               │ how:   stopped by the master │                │ ││ended (status 0) ││
+│                    │ │               │                              │                │ │╰─────────────────╯│
 │                    │ │               │ Fixed the parser.            │                │ │                   │
 │                    │ │               │ All 12 tests pass.           │                │ │                   │
 │                    │ │               ╰──────────────────────────────╯                │ │                   │
@@ -31,7 +30,8 @@ expression: "format!(\"{text}\\n--- styles (row col-col style text) ---\\n{}\",\
 │                    │ │                   │ │                   │ │                   │ │                   │
 │                    │ │                   │ │                   │ │                   │ │                   │
 ╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
- ○master [○ana] ✓fin(done)                                  prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update
+m phone  R restart  q quit  ? help                                                                  l [ dash ]
 --- styles (row col-col style text) ---
  0   1-1   bold inverse             "○"
  0   3-8   dim inverse              "master"
@@ -53,28 +53,55 @@ expression: "format!(\"{text}\\n--- styles (row col-col style text) ---\\n{}\",\
  4  91-91  fg=2 dim                 "✓"
  4  93-95  dim                      "web"
  4 106-109 dim                      "Ns││"
- 5  69-79  dim                      "❯ hello ana"
+ 5  69-70  dim                      "▝▝"
+ 5  74-75  dim                      "▝▝"
+ 5  79-85  dim                      "/priva…"
  5  89-109 dim                      "││Shipped 0.5 to t…││"
  8  91-91  fg=2 dim inverse         "✓"
  8  93-95  dim inverse              "api"
  8 106-107 dim inverse              "Ns"
+ 9  42-44  bold inverse             "api"
  9  89-109 dim                      "│┃Fixed the parser.┃│"
-10  42-44  bold inverse             "api"
-11  39-70  inverse                  "│ [ x ]   Esc closes           │"
+10  39-70  inverse                  "│ [ x ]   Esc closes           │"
+12  39-70  inverse                  "│ ended: NN:NN (N ago)         │"
 12  91-91  bold                     "✓"
 12  93-95  dim                      "fin"
 12 106-109 dim                      "Ns││"
-13  39-70  inverse                  "│ ended: NN:NN (N ago)         │"
+13  39-70  inverse                  "│ how:   stopped by the master │"
 13  89-109 dim                      "││ended (status 0) ││"
-14  39-70  inverse                  "│ how:   stopped by the master │"
-16  39-70  inverse                  "│ Fixed the parser.            │"
-17  39-70  inverse                  "│ All 12 tests pass.           │"
-29   1-1   bold inverse             "○"
-29   2-9   inverse                  "master ["
-29  10-13  bold inverse             "○ana"
-29  14-15  inverse                  "]"
-29  16-16  bold inverse             "✓"
-29  17-101 inverse                  "fin(done)                                  prefix: Ctrl-]  q quit  R restart  ? help"
+15  39-70  inverse                  "│ Fixed the parser.            │"
+16  39-70  inverse                  "│ All 12 tests pass.           │"
+28   0-15  inverse                  "prefix: Ctrl-]"
+28  16-16  bold inverse             "1"
+28  18-18  bold inverse             "○"
+28  19-27  inverse                  "master"
+28  28-30  bold inverse             "Tab"
+28  31-37  inverse                  " next"
+28  38-38  bold inverse             "z"
+28  39-45  inverse                  " full"
+28  46-46  bold inverse             "c"
+28  47-52  inverse                  " col"
+28  53-53  bold inverse             "["
+28  54-60  inverse                  " copy"
+28  61-61  bold inverse             "t"
+28  62-67  inverse                  " log"
+28  68-68  bold inverse             "p"
+28  69-76  inverse                  " paste"
+28  77-77  bold inverse             "]"
+28  78-83  inverse                  " key"
+28  84-84  bold inverse             "r"
+28  85-93  inverse                  " revive"
+28  94-94  bold inverse             "u"
+28  95-109 inverse                  " update"
+29   0-0   bold inverse             "m"
+29   1-8   inverse                  " phone"
+29   9-9   bold inverse             "R"
+29  10-19  inverse                  " restart"
+29  20-20  bold inverse             "q"
+29  21-27  inverse                  " quit"
+29  28-28  bold inverse             "?"
+29  29-99  inverse                  " help"
+29 100-100 bold inverse             "l"
 29 102-102 bold inverse             "["
 29 104-107 bold inverse             "dash"
 29 109-109 bold inverse             "]"

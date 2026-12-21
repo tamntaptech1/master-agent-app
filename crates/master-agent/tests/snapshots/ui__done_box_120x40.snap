@@ -6,7 +6,7 @@ expression: t
  ▐▛███▛█   Claude Code v2.1.348 (fake)  ││● Items     0│ │● Working   0│ │● Needs you 0│ │● Idle      1│ │● Done      3│
 ▝▜██████▀  Sonnet 5.5 with high effort  ││none open    │ │             │ │             │ │╭───────────╮│ │┏━━━━━━━━━━━┓│
  ▝▝   ▝▝   <dir>                        ││             │ │             │ │             │ ││○ ana    Ns││ │┃✓ web    Ns┃│
-                                        ││             │ │             │ │             │ ││❯ hello ana││ │┃Shipped 0.…┃│
+                                        ││             │ │             │ │             │ ││▝▝   ▝▝   …││ │┃Shipped 0.…┃│
 ❯ [master-agent events: from the window ││             │ │             │ │             │ │╰───────────╯│ │┗━━━━━━━━━━━┛│
 ⏺ answered N lines                      ││             │ │             │ │             │ │             │ │╭───────────╮│
                                         ││             │ │             │ │             │ │             │ ││✓ api    Ns││
@@ -16,7 +16,6 @@ expression: t
                                         ││             │ │             │ │             │ │             │ ││✓ fin    Ns││
                                         ││             │ │             │ │             │ │             │ ││ended (sta…││
                                         ││             │ │             │ │             │ │             │ │╰───────────╯│
-                                        ││             │ │             │ │             │ │             │ │             │
                           ╭─ web ───────────────────────────────────────────────────────────╮          │ │             │
                           │ [ x ]   Esc closes                                              │          │ │             │
                           │                                                                 │          │ │             │
@@ -41,4 +40,5 @@ expression: t
   v2.1.348  ◇ Concise                   ││             │ │             │ │             │ │             │ │             │
   ⏵⏵ bypass permissions on (shift+tab t ││             │ │             │ │             │ │             │ │             │
                                         │╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-[○master] ○ana  ✓fin(done)                                            prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone
+R restart  q quit  ? help                                                                                     l [ dash ]

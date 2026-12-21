@@ -5,9 +5,6 @@ expression: t
  ◌ master  no claude Ns
  ╭────────────────────────────────────╮
  │  master-agent  0.6.0               │
- │                                    │
- │  Start an agent in this folder.    │
- │                                    │
  │    claude                       1  │
  │  ▸ claude-standard  CLAUDE_CONFI…  │
  │    claude-sub  CLAUDE_CONFIG_DIR…  │
@@ -16,4 +13,7 @@ expression: t
  │    Quit                    ctrl+q  │
  ╰────────────────────────────────────╯
 
-[◌master]        prefix: Ctrl-]  ? help
+prefix: Ctrl-]  1[◌master]  Tab next
+z full  l layout  c col  [ copy  t log
+p paste  ] key  r revive  u update
+m phone  R restart  q quit  ? help
