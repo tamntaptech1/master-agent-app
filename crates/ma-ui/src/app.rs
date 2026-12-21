@@ -2677,7 +2677,7 @@ const HELP: &[&str] = &[
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
     "       click [ full ] (header, quick look) = fullscreen ([ back ] = restore) · [ x ] closes it",
-    "       status bar: every command above is a button there (a click = prefix + its key); 1 = the master",
+    "       status bar: click a command above = prefix + its key; 1 = the master",
     "       drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection",
     "other keys go to the focused pane unchanged.",
     "Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.",
