@@ -647,6 +647,16 @@ impl Pane {
         let _ = self.tx.try_send(UiEvent::Dirty(self.id));
     }
 
+    /// Where the pane was started: its folder and the Claude config folder it was given ("" env: none).
+    pub fn launch(&self) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+        let (cwd, env, pid) = {
+            let st = self.st.lock().unwrap();
+            (st.spec.cwd.clone(), st.spec.env.get("CLAUDE_CONFIG_DIR").cloned(), st.pid)
+        };
+        let dir = env.or_else(|| crate::procenv::proc_env_var(pid, "CLAUDE_CONFIG_DIR").flatten()).filter(|d| !d.is_empty());
+        (cwd.into(), dir.map(Into::into))
+    }
+
     pub fn hold(&self, text: String) {
         self.st.lock().unwrap().hold = Some(text);
     }
@@ -697,6 +707,11 @@ impl Pane {
     /// Type one message (bracketed paste, pause, Enter) and wait for proof that the turn started.
     /// Refuses (never types) when the pane is dead, shows a dialog, is busy (unless queue), or holds a typed draft.
     pub fn send(&self, text: &str, queue: bool, force: bool) -> Result<&'static str, ApiErr> {
+        self.send_checked(text, queue, force, false)
+    }
+
+    /// `around_stash`: a prompt of the person's is stashed and comes back the moment this one is submitted.
+    fn send_checked(&self, text: &str, queue: bool, force: bool, around_stash: bool) -> Result<&'static str, ApiErr> {
         let s = self.state();
         if s["proc"] != json!(Proc::Alive) {
             return Err(ApiErr::new(code::DEAD, format!("pane {} is not running", self.id)));
@@ -719,12 +734,62 @@ impl Pane {
             (st.s1.submits, transcript_size(&st.s1), st.screen.modes().bracketed_paste)
         };
         self.set_sending(true);
-        let r = self.deliver(text, bracketed, before_sub, before_size, was_busy);
+        let r = self.deliver(text, bracketed, before_sub, before_size, was_busy, around_stash);
         self.set_sending(false);
         r
     }
 
-    fn deliver(&self, text: &str, bracketed: bool, before_sub: u64, before_size: u64, was_busy: bool) -> Result<&'static str, ApiErr> {
+    /// `send` for a person writing from another device while the input box holds text of its own: the box is set aside with Claude Code's
+    /// own prompt stash (Ctrl+S), the message is submitted as an ordinary prompt, and Claude Code puts the text back by itself (lines,
+    /// pasted blocks and all). Refuses, leaving the box as it was, when it cannot be sure the text is safe.
+    pub fn send_around_draft(&self, text: &str, queue: bool) -> Result<&'static str, ApiErr> {
+        let s = self.state();
+        let ui: Ui = serde_json::from_value(s["ui"].clone()).unwrap_or(Ui::Starting);
+        // every other refusal (dead, dialog, busy) is `send`'s, and comes before the box is touched
+        if s["draft"] != json!(true) || s["proc"] != json!(Proc::Alive) || matches!(ui, Ui::Trust | Ui::Dialog | Ui::Permission | Ui::Held) || (ui == Ui::Busy && !queue) {
+            return self.send(text, queue, false);
+        }
+        let refused = |why: &str| Err(ApiErr::new(code::DRAFT, why.to_string()));
+        if self.screen_says(detect::stash_shown) {
+            return refused("the Mac's input box holds text and another one is already stashed there: nothing was sent. Send or clear one on the Mac");
+        }
+        let stash = ["C-s".to_string()];
+        self.send_keys(&stash)?;
+        let set_aside = self.wait_screen(|s| !detect::draft_shown(s) && detect::stash_shown(s));
+        if !set_aside {
+            // the box emptied without the note: the same key puts it back
+            if !self.screen_says(detect::draft_shown) {
+                self.send_keys(&stash)?;
+            }
+            return refused("the Mac's input box holds text that could not be set aside (Ctrl+S): nothing was sent");
+        }
+        self.send_checked(text, queue, false, true).map_err(|e| {
+            if e.code == code::NOT_SUBMITTED {
+                return ApiErr::new(e.code, "the pane did not start a turn. The text that was in the Mac's box is stashed: Ctrl+S in the empty box brings it back");
+            }
+            // nothing was typed: put the text back
+            let _ = self.send_keys(&stash);
+            e
+        })
+    }
+
+    fn screen_says(&self, f: fn(&dyn Screen) -> bool) -> bool {
+        f(&*self.st.lock().unwrap().screen)
+    }
+
+    /// Wait (about a second and a half) for the screen to show `f`.
+    fn wait_screen(&self, f: fn(&dyn Screen) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_millis(1500);
+        while !self.screen_says(f) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        true
+    }
+
+    fn deliver(&self, text: &str, bracketed: bool, before_sub: u64, before_size: u64, was_busy: bool, around_stash: bool) -> Result<&'static str, ApiErr> {
         let io = |e: std::io::Error| ApiErr::new(code::DEAD, format!("write failed: {e}"));
         // like tmux paste-buffer: a newline in the text is typed as CR
         let body = text.replace("\r\n", "\n").replace('\n', "\r");
@@ -740,11 +805,19 @@ impl Pane {
         std::thread::sleep(Duration::from_millis(self.cfg.paste_pause_ms));
         self.st.lock().unwrap().last_send = Some(Instant::now());
         self.write_raw(b"\r").map_err(io)?;
-        if let Some(a) = self.wait_ack(before_sub, before_size, was_busy) {
+        // a slash command may open a menu and leave no other proof: the box letting go of it is one, and a blind Enter would confirm the menu
+        let slash = text.starts_with('/');
+        if let Some(a) = self.wait_ack(before_sub, before_size, was_busy, around_stash) {
             return Ok(a);
         }
-        self.write_raw(b"\r").map_err(io)?;
-        if let Some(a) = self.wait_ack(before_sub, before_size, was_busy) {
+        if slash && !self.screen_says(detect::draft_shown) {
+            return Ok("box");
+        }
+        // the second Enter: around a stash only while the note says it is still set aside, or it would submit the person's text
+        if !around_stash || self.screen_says(detect::stash_shown) {
+            self.write_raw(b"\r").map_err(io)?;
+        }
+        if let Some(a) = self.wait_ack(before_sub, before_size, was_busy, around_stash) {
             return Ok(a);
         }
         Err(ApiErr::new(code::NOT_SUBMITTED, "the pane did not start a turn"))
@@ -752,7 +825,7 @@ impl Pane {
 
     /// Proof that the Enter took: the hook said so, the transcript grew, the screen shows work (a pane that was
     /// already busy shows work anyway: there the proof is that the input box emptied).
-    fn wait_ack(&self, before_sub: u64, before_size: u64, was_busy: bool) -> Option<&'static str> {
+    fn wait_ack(&self, before_sub: u64, before_size: u64, was_busy: bool, around_stash: bool) -> Option<&'static str> {
         let start = Instant::now();
         let end = start + Duration::from_millis(self.cfg.ack_wait_ms);
         loop {
@@ -772,6 +845,10 @@ impl Pane {
                 }
                 if was_busy && start.elapsed() >= Duration::from_millis(150) && !detect::draft_shown(&*st.screen) {
                     return Some("box");
+                }
+                // Claude Code puts a stashed prompt back only after a submit
+                if around_stash && start.elapsed() >= Duration::from_millis(150) && !detect::stash_shown(&*st.screen) {
+                    return Some("restored");
                 }
             }
             if Instant::now() >= end {

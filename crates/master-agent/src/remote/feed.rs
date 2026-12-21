@@ -6,9 +6,10 @@ use ma_master::worker_redact::redact;
 use ma_master::worker_text::{py_strip, strip_control};
 use ma_master::worker_transcript::{interrupt_mark, new_records, summary};
 use serde_json::{json, Value};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
-/// The first read of a transcript looks at this much of its end (a long session is megabytes), and sends at most this many items / characters.
+/// A page of a transcript (the first read: its end; then older ones) looks at this much of it (a long session is megabytes), and sends at most this many items / characters.
 const TAIL_BYTES: u64 = 256 * 1024;
 const TAIL_ITEMS: usize = 60;
 const TAIL_CHARS: usize = 100_000;
@@ -560,6 +561,8 @@ pub struct Feed {
     pub reset: bool,
     /// older turns exist that were not sent
     pub more: bool,
+    /// where the first item's line starts: ask for the page before it with `read_older` (only of a tail or an older page)
+    pub start: u64,
 }
 
 /// `after` None: the end of the transcript (the last turns). Some(offset): what was written since, or the end again with `reset` when the
@@ -572,37 +575,103 @@ pub fn read(path: &Path, after: Option<u64>) -> Option<Feed> {
 /// `read` with pictures (for a phone that may control): the newest pictures take the budget first.
 pub fn read_with(path: &Path, after: Option<u64>, mut pics: Option<Pics>) -> Option<Feed> {
     let size = std::fs::metadata(path).ok()?.len();
-    let (from, reset) = match after {
-        Some(o) if o <= size => (o, false),
-        Some(_) => (size.saturating_sub(TAIL_BYTES), true),
-        None => (size.saturating_sub(TAIL_BYTES), false),
+    let reset = match after {
+        Some(o) if o <= size => {
+            let (records, offset) = new_records(Some(path), o);
+            let items = items_of_records(records.iter().map(|(o, r)| (*o, r)), pics.as_mut());
+            // more than one answer holds: the phone starts over at the end and pages back, so nothing is skipped in silence
+            if items.len() <= DELTA_ITEMS {
+                return Some(Feed { items, offset, reset: false, more: false, start: o });
+            }
+            true
+        }
+        Some(_) => true,
+        None => false,
     };
-    let (records, offset) = new_records(Some(path), from);
-    let mut items: Vec<Value> = match pics.as_mut() {
+    let (items, start, offset) = page(path, size, pics.as_mut())?;
+    Some(Feed { items, offset, reset, more: start > 0, start })
+}
+
+/// The page of turns before `before` (the `start` of what the phone has). A file now shorter than that is another session: its end again, with `reset`.
+pub fn read_older(path: &Path, before: u64, mut pics: Option<Pics>) -> Option<Feed> {
+    if before > std::fs::metadata(path).ok()?.len() {
+        return read_with(path, Some(before), pics);
+    }
+    let (items, start, _) = page(path, before, pics.as_mut())?;
+    Some(Feed { items, offset: before, reset: false, more: start > 0, start })
+}
+
+fn items_of_records<'a>(records: impl DoubleEndedIterator<Item = (u64, &'a Value)>, pics: Option<&mut Pics>) -> Vec<Value> {
+    match pics {
         Some(p) => {
-            let mut per: Vec<Vec<Value>> = records.iter().rev().map(|(o, r)| items_of_with(*o, r, Some(&mut *p))).collect();
+            let mut per: Vec<Vec<Value>> = records.rev().map(|(o, r)| items_of_with(o, r, Some(&mut *p))).collect();
             per.reverse();
             per.into_iter().flatten().collect()
         }
-        None => records.iter().flat_map(|(o, r)| items_of(*o, r)).collect(),
-    };
-    let tail = after.is_none() || reset;
-    let mut more = tail && from > 0;
-    if tail {
-        let (mut chars, mut keep) = (0usize, 0usize);
-        for v in items.iter().rev() {
-            chars += v["text"].as_str().map_or(0, |t| t.chars().count()) + v["input"].as_str().map_or(0, |t| t.chars().count()) + diff_chars(v);
-            if keep >= TAIL_ITEMS || chars > TAIL_CHARS {
+        None => records.flat_map(|(o, r)| items_of(o, r)).collect(),
+    }
+}
+
+/// The complete lines of the file in `[from, to)` that are records, as (line start, line end, record), and where the last complete line ends.
+/// A line that began before `from` and a half-written one at the end are left out.
+fn lines_in(path: &Path, from: u64, to: u64) -> Option<(Vec<(u64, u64, Value)>, u64)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    // one byte early: it says whether `from` is the start of a line
+    let at = from.saturating_sub(1);
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut data = vec![];
+    f.take(to - at).read_to_end(&mut data).ok()?;
+    let mut skip = from > 0;
+    let (mut records, mut pos) = (vec![], at);
+    for raw in data.split_inclusive(|b| *b == b'\n') {
+        if !raw.ends_with(b"\n") {
+            break;
+        }
+        let start = pos;
+        pos += raw.len() as u64;
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if let Ok(v @ Value::Object(_)) = serde_json::from_slice::<Value>(raw) {
+            records.push((start, pos, v));
+        }
+    }
+    Some((records, pos))
+}
+
+/// The newest whole records that end by `to`, at most TAIL_ITEMS items / TAIL_CHARS characters (one record always fits): their items, where the
+/// first one's line starts (0: nothing older is left) and where the last complete line ends. A record is never split, so pages join exactly.
+fn page(path: &Path, to: u64, pics: Option<&mut Pics>) -> Option<(Vec<Value>, u64, u64)> {
+    let mut span = TAIL_BYTES;
+    loop {
+        let from = to.saturating_sub(span);
+        let (records, end) = lines_in(path, from, to)?;
+        let (mut count, mut chars, mut first, mut full) = (0usize, 0usize, records.len(), false);
+        for (k, (_, o, r)) in records.iter().enumerate().rev() {
+            let items = items_of(*o, r);
+            if items.is_empty() {
+                continue;
+            }
+            chars += items.iter().map(|v| v["text"].as_str().map_or(0, |t| t.chars().count()) + v["input"].as_str().map_or(0, |t| t.chars().count()) + diff_chars(v)).sum::<usize>();
+            count += items.len();
+            if first < records.len() && (count > TAIL_ITEMS || chars > TAIL_CHARS) {
+                full = true;
                 break;
             }
-            keep += 1;
+            first = k;
         }
-        more |= keep < items.len();
-        items.drain(..items.len() - keep);
-    } else if items.len() > DELTA_ITEMS {
-        items.drain(..items.len() - DELTA_ITEMS);
+        // nothing to show in this window (one huge line, or only records that are not turns): look further back
+        if first == records.len() && from > 0 {
+            span = span.saturating_mul(4);
+            continue;
+        }
+        let start = match records.get(first) {
+            Some((s, ..)) if full || from > 0 => *s,
+            _ => 0,
+        };
+        let items = items_of_records(records[first..].iter().map(|(_, o, r)| (*o, r)), pics);
+        return Some((items, start, end));
     }
-    Some(Feed { items, offset, reset, more })
 }
 
 #[cfg(test)]
@@ -941,6 +1010,61 @@ mod tests {
         assert_eq!(reset.items[0]["text"], "prompt 7");
         assert!(read(&p.with_file_name("nope.jsonl"), None).is_none());
     }
+    fn texts_of(f: &Feed) -> Vec<String> {
+        f.items.iter().map(|v| v["text"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    #[test]
+    fn older_pages_join_up_to_the_very_beginning_with_nothing_lost_or_twice() {
+        let line = |i: usize| json!({"type": "user", "message": {"content": format!("prompt {i}")}}).to_string();
+        // two items a record (a page never splits one), and a line bigger than a whole window that is not a turn
+        let pair = |i: usize| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": format!("say {i}")}, {"type": "text", "text": format!("and {i}")}]}}).to_string();
+        let huge = json!({"type": "attachment", "data": "x".repeat(TAIL_BYTES as usize * 2)}).to_string();
+        let mut lines: Vec<String> = (0..100).map(line).collect();
+        lines.push(huge);
+        lines.extend((0..45).map(pair));
+        lines.push(line(100));
+        let p = write_file("older", &lines);
+        use std::io::Write;
+        write!(std::fs::OpenOptions::new().append(true).open(&p).unwrap(), "{{\"type\":\"user\",\"mess").unwrap();
+        let first = read(&p, None).unwrap();
+        assert!(first.more && first.items.len() <= TAIL_ITEMS);
+        let (mut all, mut start, mut pages) = (texts_of(&first), first.start, 0);
+        loop {
+            let f = read_older(&p, start, None).unwrap();
+            assert!(!f.reset && f.items.len() <= TAIL_ITEMS && f.start < start, "each page is small and goes further back");
+            all.splice(0..0, texts_of(&f));
+            start = f.start;
+            pages += 1;
+            assert!(pages < 20);
+            if !f.more {
+                break;
+            }
+        }
+        assert_eq!(start, 0);
+        let want: Vec<String> = (0..100).map(|i| format!("prompt {i}")).chain((0..45).flat_map(|i| [format!("say {i}"), format!("and {i}")])).chain(["prompt 100".to_string()]).collect();
+        assert_eq!(all, want);
+        // the whole of a short transcript: nothing older, at once
+        std::fs::write(&p, format!("{}\n", line(7))).unwrap();
+        let short = read(&p, None).unwrap();
+        assert!(!short.more && short.start == 0);
+        // a cursor past the end of the file: another session, its end again
+        let reset = read_older(&p, first.offset, None).unwrap();
+        assert!(reset.reset);
+        assert_eq!(texts_of(&reset), ["prompt 7"]);
+    }
+
+    #[test]
+    fn more_new_turns_than_one_answer_holds_start_over_instead_of_leaving_a_gap() {
+        let line = |i: usize| json!({"type": "user", "message": {"content": format!("prompt {i}")}}).to_string();
+        let p = write_file("delta", &[line(0)]);
+        let first = read(&p, None).unwrap();
+        std::fs::write(&p, (0..DELTA_ITEMS + 50).map(|i| format!("{}\n", line(i))).collect::<String>()).unwrap();
+        let f = read(&p, Some(first.offset)).unwrap();
+        assert!(f.reset && f.more && f.start > 0);
+        assert_eq!(f.items.last().unwrap()["text"], format!("prompt {}", DELTA_ITEMS + 49));
+    }
+
     fn pic_png(w: u32, h: u32) -> String {
         use base64::Engine as _;
         let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 5 % 256) as u8, (y * 9 % 256) as u8, 90, 255]));

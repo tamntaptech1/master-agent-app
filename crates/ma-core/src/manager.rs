@@ -612,6 +612,16 @@ impl Manager {
         Ok(r)
     }
 
+    /// A person's message from the remote page: sent around whatever the pane's input box holds (see [`Pane::send_around_draft`]).
+    pub fn send_around_draft(&self, id: u32, text: &str) -> Result<Value, ApiErr> {
+        let pane = self.pane(id)?;
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(ApiErr::new(code::BUSY, "the window is restarting after the current turns: nothing new is sent"));
+        }
+        let ack = pane.send_around_draft(text, false)?;
+        Ok(json!({"delivered": true, "ack": ack}))
+    }
+
     /// Named keys into a pane, no Enter added (see [`crate::keys`]); the bytes written.
     pub fn keys(&self, id: u32, keys: &[String]) -> Result<usize, ApiErr> {
         self.pane(id)?.send_keys(keys)

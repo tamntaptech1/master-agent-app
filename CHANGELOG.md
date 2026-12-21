@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- Remote web page: a message can be sent while the pane's input box holds text (typed, or a suggestion accepted with the Right arrow). The box is set aside with Claude Code's own prompt stash (Ctrl+S), the message goes in as an ordinary prompt, and Claude Code puts the text back. Nothing is typed when a stash is already there or the key does not stash. The composer says that the Mac's box holds text. The master's own tools and events still refuse to send over a draft.
+
+### Added
+- Remote web page: pick skills and slash commands. The "/" button (or typing "/" into an empty composer) lists what the pane's Claude Code can run, with a search: built-in commands, custom commands, user, project and enabled plugin skills from the pane's config folder and project, and the skills its transcript lists. A choice goes into the composer as `/name `; sent, it runs as a command. A command that opens a menu takes the phone to the terminal view. Only names and short redacted descriptions reach the phone, and only one that may control.
+- Remote web page, the chat: the whole conversation can be read from the phone. It still opens on the end; older turns load a page at a time (60 items / 100,000 characters) with "Load earlier turns" or by scrolling to the top, the place on screen stays put, and "Start of the conversation" marks the true beginning. It replaces the note "Earlier turns are in the terminal". When more new turns arrive than one answer holds (200 items, after a long disconnect), the chat starts over at the end instead of leaving a gap.
+
 ### Changed
 - The status bar no longer lists the sessions: it is the menu of the prefix key, every entry clickable (`1 ○master`, `Tab next`, `z full`, `c col`, `[ copy`, `t log`, `p paste`, `] key`, `r revive`, `u update`, `m phone`, `d detach` in attach mode, `R restart`, `q quit`, `? help`, and the grid / dash chip as `l`). It never cuts an entry: a narrow window gets more rows (at most a third of its height). Keys are unchanged. Workers are still reached from their panes, cards and the board, `Tab next` / `Ctrl-] Tab` and `Ctrl-] 2-9`; the ones on the "+N more" row are named there, and one that waits for you while off screen (fullscreen, hidden column) is named in the shown pane's title (on a narrow window, at the end of the tab bar when its tab is scrolled away), clickable.
 

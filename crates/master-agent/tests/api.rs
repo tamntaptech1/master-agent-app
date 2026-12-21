@@ -225,6 +225,59 @@ fn draft_refused() {
 }
 
 #[test]
+fn a_message_from_the_phone_goes_around_the_text_in_the_box() {
+    let h = H::new();
+    let mut c = h.client();
+    let p = c.spawn(h.fake("w", "idle", true, &[("FAKE_WORK_S", "0.2")]));
+    c.idle(p);
+    h.pane(p).user_input(b"half a thou");
+    c.wait(p, "draft seen", |s| s["draft"] == true && s["ui"] == "idle");
+    h.pane(p).send_around_draft("from the phone", false).unwrap();
+    c.wait(p, "turn done, the text is back", |s| s["signals"]["stops"] == 1 && s["draft"] == true && s["ui"] == "idle");
+    assert_eq!(h.log("w")[0]["text"], "from the phone", "alone: the box's text did not join it");
+    h.pane(p).user_input(b"ght\r");
+    c.wait(p, "the person's turn", |s| s["signals"]["stops"] == 2);
+    assert_eq!(h.log("w")[1]["text"], "half a thought", "the text came back exactly");
+}
+
+#[test]
+fn no_second_enter_submits_the_text_that_came_back() {
+    let h = H::new();
+    let mut c = h.client();
+    // no hooks and an answer too quick to be seen working: nothing but the stash note says the message went
+    let p = c.spawn(h.fake("w", "idle", false, &[("FAKE_WORK_S", "0")]));
+    c.idle(p);
+    h.pane(p).user_input(b"not ready to send");
+    c.wait(p, "draft", |s| s["draft"] == true && s["ui"] == "idle");
+    h.pane(p).send_around_draft("from the phone", false).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let got: Vec<Value> = h.log("w").iter().map(|l| l["text"].clone()).collect();
+    assert_eq!(got, [json!("from the phone")], "the person's text was not submitted");
+    assert_eq!(c.state(p)["draft"], true);
+}
+
+#[test]
+fn the_box_is_left_alone_when_it_cannot_be_set_aside_safely() {
+    let h = H::new();
+    let mut c = h.client();
+    // a stash of the person's own would be overwritten
+    let p = c.spawn(h.fake("w", "idle", true, &[]));
+    c.idle(p);
+    h.pane(p).user_input(b"older\x13newer");
+    c.wait(p, "stash and draft", |s| s["draft"] == true && s["ui"] == "idle");
+    assert_eq!(h.pane(p).send_around_draft("from the phone", false).unwrap_err().code, "draft");
+    assert_eq!(h.raw("w"), b"older\x13newer", "not one byte was typed");
+    // a claude whose Ctrl+S does nothing: nothing of the message is typed
+    let q = c.spawn(h.fake("n", "idle", true, &[("FAKE_NO_STASH", "1")]));
+    c.idle(q);
+    h.pane(q).user_input(b"mine");
+    c.wait(q, "draft", |s| s["draft"] == true && s["ui"] == "idle");
+    assert_eq!(h.pane(q).send_around_draft("from the phone", false).unwrap_err().code, "draft");
+    assert_eq!(h.raw("n"), b"mine\x13");
+    assert!(h.log("n").is_empty());
+}
+
+#[test]
 fn user_keys_wait_while_a_send_is_in_flight() {
     let h = H::new();
     let mut c = h.client();

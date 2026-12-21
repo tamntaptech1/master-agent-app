@@ -168,7 +168,7 @@ check('a phone renames itself and the device list shows it connected, with its m
   web.send({ t: 'input', pane: ip, b64: b64('half typed on the Mac') });
   await until(() => /half typed on the Mac/.test(screen(A, ip)), 5000); await sleep(400);
   const rt = await sentFor(ip, 'look', [b64(png)]);
-  check('text typed on the Mac refuses the message (draft) and no file is left behind', !!rt && rt.ok === false && rt.code === 'draft' && listImgs().length === n0, rt && rt.code + ' files ' + listImgs().length);
+  check('text typed on the Mac does not stop the message: it goes around it, and the text is back in the box', !!rt && rt.ok === true && listImgs().length === n0 + 1 && !!(await until(() => /half typed on the Mac/.test(screen(A, ip)), 5000)), rt && rt.code + ' files ' + listImgs().length);
   web.send({ t: 'keys', pane: ip, keys: ['C-u'] });
   // a client cannot choose the name or the folder: extra fields are ignored, a path in a name never reaches the disk
   const s3 = await (async () => { await until(() => !/half typed/.test(screen(A, ip)), 5000); const n = web.msgs.length; web.send({ t: 'send', pane: ip, text: 'sneaky', images: [{ name: '../../../tmp/evil.png', type: 'image/png', b64: b64(png) }] }); return web.wait((m) => m.ev === 'sent' && web.msgs.indexOf(m) >= n); })();
