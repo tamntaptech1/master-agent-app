@@ -16,7 +16,6 @@ expression: snap_popup(&o)
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                                                                              │
 │───────────────────────────────────────────────────────────────────────────── │
 │❯ Try "edit <filepath> to…"                                                   │
 │───────────────────────────────────────────────────────────────────────────── │
@@ -25,4 +24,5 @@ expression: snap_popup(&o)
 │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                │
 │                                                                              │
 ╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────╯
- ○master  ●api  !dlg(trust)   prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste
+] key  r revive  u update  m phone  R restart  q quit  ? help         l [ dash ]

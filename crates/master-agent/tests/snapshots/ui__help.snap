@@ -27,7 +27,7 @@ expression: snap(&o)
                             │                                                                                                      │
                             │ mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies                   │
                             │        click [ full ] (header, quick look) = fullscreen ([ back ] = restore) · [ x ] closes it       │
-                            │        click a session in the status bar = focus it; its q / R / ? / z items = those keys            │
+                            │        status bar: click a command above = prefix + its key; 1 = the master                          │
                             │        drag the divider to resize · hold Shift (Option in iTerm2) for the terminal's own selection   │
                             │ other keys go to the focused pane unchanged.                                                         │
                             │ Shift+Enter = newline needs the kitty keyboard protocol; otherwise Option+Enter or Ctrl-J.           │
@@ -41,4 +41,4 @@ expression: snap(&o)
   v2.1.348  ◇ Concise                                                                   │
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                          │
                                                                                         │
-[○master] !ana(trust)                                                                                         prefix: Ctrl-]  q quit  R restart  ? help [ grid ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update  m phone  R restart  q quit  ? help            l [ grid ]

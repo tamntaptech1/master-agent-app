@@ -166,6 +166,20 @@ impl Outer {
         }
     }
 
+    /// The focus is on the session of that name. (The status bar lists no worker: the window itself says, over the control socket.)
+    fn wait_focus(&self, name: &str) {
+        let mut c = self.ctl();
+        let end = Instant::now() + WAIT;
+        loop {
+            let id = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == name).map(|p| p["pane"].clone());
+            if id.is_some_and(|id| info(&mut c)["focus"] == id) {
+                return;
+            }
+            assert!(Instant::now() < end, "{name} never got the focus:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// the screen is the same for 600 ms and no pane is still "starting"
     fn settle(&self) -> String {
         let end = Instant::now() + WAIT;
@@ -290,6 +304,13 @@ fn norm(t: &str) -> String {
     out
 }
 
+/// The status bar as drawn, its rows joined: from the row with "prefix:" down. Empty while a banner has the start of it.
+fn bar(t: &str) -> String {
+    let rows: Vec<&str> = t.lines().collect();
+    let at = rows.iter().rposition(|l| l.contains("prefix: ") || l.contains("PREFIX: "));
+    at.map_or(String::new(), |i| rows[i..].join("  "))
+}
+
 fn snap(o: &Outer) -> String {
     dir_placeholder(o, norm(&o.text()))
 }
@@ -374,7 +395,7 @@ fn ui_three_panes_layout() {
     let t = snap(&o);
     assert!(t.contains(" ○ master  idle"), "{t}");
     assert!(t.contains("ana") && t.contains("bob"));
-    assert!(t.lines().last().unwrap().contains("prefix: Ctrl-]"));
+    assert!(bar(&t).contains("prefix: Ctrl-]"));
     insta::assert_snapshot!("three_panes_160x40", t);
 }
 
@@ -406,7 +427,7 @@ fn ui_focus_and_keys() {
     assert!(contains(&raw_of(&o, "master"), b"hello") && !contains(&raw_of(&o, "ana"), b"hello"), "keys go to the focused pane only");
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait_for("[○ana]");
+    o.wait_focus("ana");
     o.send(b"xyz");
     let end = Instant::now() + Duration::from_secs(5);
     while !contains(&raw_of(&o, "ana"), b"xyz") && Instant::now() < end {
@@ -421,7 +442,7 @@ fn ui_focus_and_keys() {
     o.send(b"1");
     o.wait_for("[○master]");
     o.settle();
-    insta::assert_snapshot!("focus_master_after_switching", snap(&o).lines().last().unwrap().trim_end());
+    insta::assert_snapshot!("focus_master_after_switching", bar(&snap(&o)));
 }
 
 #[test]
@@ -433,7 +454,7 @@ fn ui_zoom_and_column_toggle() {
     o.wait_for("○ ana");
     o.send(PREFIX);
     o.send(b"2");
-    o.wait_for("[○ana]");
+    o.wait_focus("ana");
     o.send(PREFIX);
     o.send(b"z");
     let t = o.wait("zoomed: one pane, no divider", |t| !t.contains('│') && t.contains(" ana "));
@@ -463,7 +484,7 @@ fn ui_scroll_and_copy_over_osc52() {
     o.wait_for("300");
     o.send(PREFIX);
     o.send(b"2");
-    o.wait_for("[◌log]");
+    o.wait_focus("log");
     // wheel up over the worker pane: scrollback, header says so, older lines show
     for _ in 0..3 {
         o.send(&mouse(64, 120, 10, true));
@@ -527,7 +548,7 @@ fn ui_resize_and_narrow_tabs() {
     insta::assert_snapshot!("narrow_90x30", snap(&o));
     o.send(PREFIX);
     o.send(b"2");
-    o.wait("worker tab focused", |t| t.contains("[○ana]"));
+    o.wait_focus("ana");
     o.resize(200, 50);
     let t = o.wait("wide: two columns again", |t| !t.contains('◌') && t.contains('│') && t.lines().any(|l| l.chars().filter(|c| *c == '─').count() >= 80 && l.contains('│')));
     let t = o.settle();
@@ -906,7 +927,7 @@ fn ui_dialog_status_and_help() {
     o.wait_for("○ master");
     let mut c = o.ctl();
     c.worker("ana", "trust", &[]);
-    let t = o.wait("dialog flagged in the status bar and the header", |t| t.contains("!ana(trust)") && t.contains("! ana  trust"));
+    let t = o.wait("dialog flagged in the header", |t| t.contains("! ana  trust"));
     assert!(t.contains("Quick safety check"), "the dialog is visible in the pane for the user: {t}");
     assert!(raw_of(&o, "ana").is_empty(), "nothing was typed into the dialog");
     o.send(PREFIX);
@@ -927,7 +948,7 @@ fn ui_mouse_click_focuses() {
     o.wait_for("○ ana");
     o.send(&mouse(0, 120, 8, true));
     o.send(&mouse(0, 120, 8, false));
-    o.wait_for("[○ana]");
+    o.wait_focus("ana");
     o.send(&mouse(0, 10, 12, true));
     o.send(&mouse(0, 10, 12, false));
     o.wait_for("[○master]");
@@ -1061,7 +1082,7 @@ fn ui_narrow_60x24_is_usable() {
     o.wait_for("❯ xin chào");
     o.send(PREFIX);
     o.send(b"2");
-    o.wait("worker tab focused", |t| t.contains("[○ana]") || t.contains("[ ○ ana ]") || t.contains("ana"));
+    o.wait_focus("ana");
     o.settle();
     insta::assert_snapshot!("narrow_60x24", snap(&o));
 }
@@ -1380,7 +1401,8 @@ fn ui_home_screen_snapshots_100x30_60x20_40x15() {
     let fx = Fx::new("snap");
     fx.config(THREE);
     for (cols, rows) in [(100u16, 30u16), (60, 20), (40, 15)] {
-        let mut o = fx.launch(&format!("{cols}x{rows}"), cols, rows);
+        // (at 40x15 the menu of the status bar leaves no room for the hint line: the box's last row says the screen is up)
+        let mut o = fx.launch_wait(&format!("{cols}x{rows}"), cols, rows, "Quit");
         still(&o);
         let t = snap(&o);
         assert!(t.contains("master-agent") && t.contains("claude-sub") && t.contains("▸ claude-standard"), "{t}");
@@ -2124,7 +2146,7 @@ fn ui_fullscreen_button_zooms_and_restores() {
     o.wait_for("○ ana");
     o.send(PREFIX);
     o.send(b"2");
-    o.wait_for("[○ana]");
+    o.wait_focus("ana");
     let before = o.settle();
     let split = snap(&o);
     assert_eq!(before.matches("[ full ]").count(), 2, "one button per pane header:\n{before}");
@@ -2161,7 +2183,7 @@ fn ui_fullscreen_button_on_unfocused_pane_focuses_then_zooms() {
     let info = fs_info(&mut c);
     let (hx, hy, _) = fs_header_rect(&info, ana);
     fs_click(&mut o, hx + 2, hy);
-    o.wait_for("[○ana]");
+    o.wait_focus("ana");
     assert_eq!(fs_info(&mut c)["zoom"], false);
     let (mx, my, _) = fs_header_rect(&info, info["panes"][0]["pane"].as_u64().unwrap());
     fs_click(&mut o, mx + 2, my);
@@ -2170,7 +2192,7 @@ fn ui_fullscreen_button_on_unfocused_pane_focuses_then_zooms() {
     // one click on the button of the unfocused pane: focused and fullscreen
     let (bx, by) = fs_button(&info, ana).unwrap();
     fs_click(&mut o, bx, by);
-    let t = o.wait("ana focused and fullscreen", |t| !t.contains('│') && t.contains("[○ana]"));
+    let t = o.wait("ana focused and fullscreen", |t| !t.contains('│') && t.contains("○ ana  idle"));
     assert!(t.contains("[ back ]"), "{t}");
     assert_eq!(fs_info(&mut c)["focus"], json!(ana));
 }
@@ -2184,7 +2206,7 @@ fn ui_fullscreen_key_and_button_share_state() {
     o.wait_for("○ ana");
     o.send(PREFIX);
     o.send(b"2");
-    o.wait_for("[○ana]");
+    o.wait_focus("ana");
     let last = |t: &str| t.lines().last().unwrap_or("").to_string();
     assert!(!last(&o.text()).contains("z back"), "no way-back hint while split");
     o.send(PREFIX);
@@ -2259,37 +2281,36 @@ fn ui_fullscreen_other_panes_keep_running_and_dialogs_show() {
     let r = c.call(json!({"op": "kill", "pane": dlg, "remove": false}));
     assert_eq!(r["ok"], true, "{r}");
     // (ended on purpose, so done: the check mark and "(done)" its card has too; a crash is "(dead)", see ui_status_bar_shows_a_clean_exit_as_done_…)
-    o.wait("ended banner or done flag", |t| t.contains("dlg ended") || t.contains("dlg(done)"));
-    o.wait_for("dlg(done)");
+    o.wait("ended banner", |t| t.contains("dlg ended"));
 }
 
-/// Pass: in the status bar a worker that ended with status 0 is a check mark and "(done)", as on its card (a crash keeps the red cross and
-/// "(dead)"); and when the sessions are more than the bar has room for (100 columns), the last one drawn is whole (no "✗bad(dea") and two
-/// spaces stay between it and the key hint.
+/// Pass: the status bar names no worker, whatever their state, and shows every entry of the menu whole at 200, 100, 60 and 40 columns, on as
+/// many rows as that takes; a worker that ended well is a check mark and one that crashed a cross on their pane headers, as before.
 #[test]
-fn ui_status_bar_shows_a_clean_exit_as_done_and_never_cuts_a_session_in_the_middle() {
-    let o = Outer::launch("barstate", 100, 30, &[]);
+fn ui_status_bar_lists_no_worker_and_shows_the_whole_menu_at_every_width() {
+    let o = Outer::launch("barmenu", 200, 30, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let fin = c.worker("fin", "idle", &[]);
     let bad = c.worker("bad", "idle", &[("FAKE_EXIT_CODE", "1")]);
-    c.worker("dlg", "trust", &[]);
     c.worker("ana", "idle", &[]);
-    o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ ana") && t.contains("○ fin") && t.contains("○ bad"));
+    o.wait("panes up", |t| t.contains("○ ana") && t.contains("○ fin") && t.contains("○ bad"));
     for p in [fin, bad] {
         let r = c.call(json!({"op": "send", "pane": p, "text": "/exit"}));
         assert_eq!(r["ok"], true, "{r}");
     }
-    // (the "<name> ended" banner covers the sessions for 4 s: wait for the bar itself)
-    let t = o.wait("the status bar with both ended workers", |t| t.lines().last().is_some_and(|l| l.contains("fin(") && l.contains("bad(") && l.contains("prefix:")));
-    let bar = t.lines().last().unwrap().to_string();
-    assert!(bar.contains("✓fin(done)") && !bar.contains("fin(dead)"), "a clean exit is done, as on its card: {bar}");
-    assert!(bar.contains("✗bad(dead)"), "a crash stays a cross: {bar}");
-    let (tabs, hint) = bar.split_once("prefix:").unwrap();
-    assert!(tabs.ends_with("  "), "a gap before the key hint: {bar:?}");
-    let last = tabs.trim_end();
-    assert!(["[○master]", "✓fin(done)", "✗bad(dead)", "!dlg(trust)", "○ana"].iter().any(|w| last.ends_with(w)), "the last session is whole: {bar:?}");
-    assert!(hint.contains("? help"), "{bar:?}");
+    o.wait("a clean exit is done, a crash a cross", |t| t.contains("✓ fin") && t.contains("✗ bad"));
+    let entries = ["prefix: Ctrl-]", "1[○master]", "Tab next", "z full", "c col", "[ copy", "t log", "p paste", "] key", "r revive", "u update", "m phone", "R restart", "q quit", "? help"];
+    for (cols, rows_wanted) in [(200u16, 1), (100, 2), (60, 3), (40, 4)] {
+        o.resize(cols, 30);
+        // (a narrow grid has no grid / dash chip: "l layout" is an entry of the menu)
+        let chip = if cols >= 100 { "l [ grid ]" } else { "l layout" };
+        let t = o.wait(&format!("the whole menu at {cols} columns"), |t| entries.iter().chain([&chip]).all(|e| bar(t).contains(e)) && t.lines().all(|l| l.chars().count() <= cols as usize));
+        let all = bar(&t);
+        assert!(!["fin", "bad", "ana", "(done)", "(dead)"].iter().any(|w| all.contains(w)), "{cols}: no worker in the bar: {all}");
+        let rows = t.lines().count() - t.lines().position(|l| l.contains("prefix: ")).unwrap();
+        assert_eq!(rows, rows_wanted, "{cols} columns:\n{t}");
+    }
 }
 
 #[test]
@@ -2371,7 +2392,7 @@ fn ui_fullscreen_button_press_is_not_forwarded_or_selected() {
     o.wait_for("ready");
     o.send(PREFIX);
     o.send(b"2");
-    o.wait_for("[◌mouse]");
+    o.wait_focus("mouse");
     std::thread::sleep(Duration::from_millis(300)); // the screen has seen the mode switch
     let info = fs_info(&mut c);
     let (bx, by) = fs_button(&info, pane).unwrap();
@@ -2451,7 +2472,7 @@ fn ui_prefix_R_shows_the_restart_box_and_any_other_key_stays() {
     o.send(PREFIX);
     o.wait_for("PREFIX:");
     o.settle();
-    insta::assert_snapshot!("prefix_hint_100x30", snap(&o).lines().last().unwrap().trim_end());
+    insta::assert_snapshot!("prefix_hint_100x30", bar(&snap(&o)));
     o.send(b"R");
     o.wait_for("restart?");
     o.settle();
@@ -2836,7 +2857,7 @@ fn wait_info(c: &mut Ctl, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
 /// The status bar with the sessions in it. "<name> ended" and the other notices cover them for 4 s (and tell their own time: how long the window took
 /// to see the worker end), and a snapshot or a Tab test is of the bar, not of a notice.
 fn wait_status_bar(o: &Outer) -> String {
-    o.wait("the status bar, not a notice", |t| t.lines().last().is_some_and(|l| l.contains("prefix:") && !l.contains(" ended ")))
+    o.wait("the status bar, not a notice", |t| !bar(t).is_empty() && !bar(t).contains(" ended "))
 }
 
 /// The dashboard as a snapshot is to see it: no notice on the status bar, the screen still, and the master idle. (The master types the window's events
@@ -2847,7 +2868,7 @@ fn calm_dash(o: &Outer) -> String {
         wait_status_bar(o);
         o.settle();
         let s = snap_dash(o);
-        if s.lines().last().is_some_and(|l| l.contains("[○master]")) {
+        if bar(&s).contains("[○master]") {
             return s;
         }
         assert!(Instant::now() < end, "the master was never idle on a still screen:\n{s}");
@@ -3106,6 +3127,7 @@ fn ui_dashboard_columns_by_state_120x40() {
     let o = Outer::launch("cardstates", 120, 40, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
+    let (cols, rows) = one_row_taller(&o, &mut c);
     // (a card's pane is narrow: without FAKE_BUSY_FOOTER the screen of the busy worker does not say "esc to interrupt" where the window looks, and it is
     // healed to idle after 2 s of silence, whatever its hooks say)
     let busy = c.worker("busy", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
@@ -3115,6 +3137,8 @@ fn ui_dashboard_columns_by_state_120x40() {
     c.worker("calm", "idle", &[]);
     o.wait("panes up", |t| t.contains("! dlg") && t.contains("○ calm") && t.contains("○ fin") && t.contains("○ bad"));
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the board", |i| i["arrange"] == json!("dashboard"));
+    o.resize(cols, rows);
     // a card is not a pane: the worker's keys are the control socket's (the same text the window would type)
     for (p, text) in [(busy, "hello"), (fin, "/exit"), (bad, "/exit")] {
         let r = c.call(json!({"op": "send", "pane": p, "text": text}));
@@ -3625,7 +3649,7 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     assert!(!t.contains("Claude Code"), "the master pane is not drawn: {t}");
     assert_eq!((i["board"]["x"].clone(), i["board"]["w"].clone(), i["board_focus"].clone(), i["tabbed"].clone()), (json!(0), json!(80), json!(true), json!(false)), "{i}");
     assert!(t.lines().next().unwrap().contains("master hidden: prefix 1"), "the hint is the first row, not a banner over the board: {t}");
-    assert!(t.lines().last().unwrap().contains("master]") && t.lines().last().unwrap().trim_end().ends_with("[ dash ]"), "the bar keeps the master and the chip: {t}");
+    assert!(bar(&t).contains("master") && t.lines().last().unwrap().trim_end().ends_with("[ dash ]"), "the bar keeps the master and the chip: {t}");
     // prefix 1: the master, full width (like a zoom of it); the board is hidden then, the hint is gone
     o.send(PREFIX);
     o.send(b"1");
@@ -3640,13 +3664,12 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     o.wait("the board again", |t| t.contains("Working") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
     wait_info(&mut c, "hidden again", |i| i["master_hidden"] == json!(true) && i["board_focus"] == json!(true));
     // a click on the master in the status bar brings it up too
-    let bar = o.text().lines().last().unwrap().to_string();
-    let x = bar.find("master").unwrap() as u64;
-    click(&mut o, x + 1, 23);
+    let (x, y) = on_bar(&o, "master");
+    click(&mut o, x + 1, y);
     o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("Working"));
 }
 
-/// The master that needs the user (a trust dialog) stays visible while it is hidden: its dot and the dialog name are on the status bar.
+/// The master that needs the user (a trust dialog) stays visible while it is hidden: its entry of the menu has its dot and the dialog name.
 #[test]
 fn ui_dashboard_small_window_status_bar_chip_shows_the_masters_state() {
     // Pass: at 80x24 the master pane is hidden and the last row says "!master(trust)"; the dialog itself is not drawn
@@ -3658,8 +3681,7 @@ fn ui_dashboard_small_window_status_bar_chip_shows_the_masters_state() {
     o.wait("the board", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
     // (the hint on the first row and the lanes arrive before the rest of the frame: a half-drawn screen still has the dialog's rows in it)
     let t = o.settle();
-    let bar = t.lines().last().unwrap();
-    assert!(bar.contains("!master(trust)"), "the bar shows the master needs the user: {t}");
+    assert!(bar(&t).contains("!master(trust)"), "the bar shows the master needs the user: {t}");
     assert!(!t.to_lowercase().contains("trust the files") && !t.contains("Claude Code"), "the dialog is behind the hidden pane: {t}");
 }
 
@@ -3747,6 +3769,7 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     let mut c = o.ctl();
     wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "dash snap"}));
+    let (cols, rows) = one_row_taller(&o, &mut c);
     let busy = c.worker("api", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
     c.worker("dlg", "trust", &[]);
     let fin = c.worker("fin", "idle", &[]);
@@ -3760,6 +3783,8 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     tool_call(&mut c, "items", json!({"action": "add", "text": "wait: CI fix on main", "due": "2099-12-19"}));
     tool_call(&mut c, "items", json!({"action": "add", "text": "ask: reply to North", "due": "2020-01-01"}));
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the board", |i| i["arrange"] == json!("dashboard"));
+    o.resize(cols, rows);
     wait_info(&mut c, "the scene", |i| {
         lane_counts(i) == [("Open items", 3), ("Working", 1), ("Needs you", 2), ("Idle", 1), ("Done", 1)].map(|(n, c)| (n.to_string(), c))
     });
@@ -3785,12 +3810,25 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     }
 }
 
+/// Make the window one row taller and give its size before. The dashboard scene's workers start in the grid, where their panes must be tall enough
+/// for the fake's trust dialog; the menu of the status bar takes two rows at 120 columns, so the window keeps the extra row until the board has them.
+fn one_row_taller(o: &Outer, c: &mut Ctl) -> (u16, u16) {
+    let (rows, cols) = {
+        let t = o.term.lock().unwrap();
+        (t.screen().size().0.get(), t.screen().size().1.get())
+    };
+    o.resize(cols, rows + 1);
+    wait_info(c, "one row taller", |i| i["rows"] == json!(rows + 1));
+    (cols, rows)
+}
+
 /// The scene of the dashboard snapshots: 1 master, a busy worker, an idle one, a trust dialog, a crash, one that ended well and three open items
 /// (one overdue), every lane filled. Waits until the board and the master are still.
 fn dash_scene(o: &Outer, c: &mut Ctl) {
     o.wait_for("○ master");
     wait_master_sid(c);
     tool_call(c, "master_start", json!({"title": "dash snap"}));
+    let (cols, rows) = one_row_taller(o, c);
     let busy = c.worker("api", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1")]);
     c.worker("dlg", "trust", &[]);
     let fin = c.worker("fin", "idle", &[]);
@@ -3804,6 +3842,8 @@ fn dash_scene(o: &Outer, c: &mut Ctl) {
     tool_call(c, "items", json!({"action": "add", "text": "wait: CI fix on main", "due": "2099-12-19"}));
     tool_call(c, "items", json!({"action": "add", "text": "ask: reply to North", "due": "2020-01-01"}));
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(c, "the board", |i| i["arrange"] == json!("dashboard"));
+    o.resize(cols, rows);
     wait_info(c, "the scene", |i| {
         lane_counts(i) == [("Open items", 3), ("Working", 1), ("Needs you", 2), ("Idle", 1), ("Done", 1)].map(|(n, c)| (n.to_string(), c))
     });
@@ -3889,7 +3929,7 @@ fn ui_dashboard_snapshot_60x20_bands() {
     o.send(PREFIX);
     o.send(b"\t");
     o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
-    o.wait("the status bar, not a notice", |t| t.lines().last().is_some_and(|l| l.contains("!dlg(trust)") && l.contains("prefix:")));
+    o.wait("the status bar, not a notice", |t| !bar(t).is_empty() && t.contains("! dlg"));
     o.settle();
     let t = snap_dash(&o);
     // the bands: one header under the other, in the order of the lanes, all on the screen
@@ -3913,7 +3953,7 @@ fn ui_dashboard_snapshot_16color() {
     o.send(b"\t"); // the board is its own tab here
     o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
     wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
-    o.wait("the status bar, not a notice", |t| t.lines().last().is_some_and(|l| l.contains("✗bad(dead)") && l.contains("prefix:")));
+    o.wait("the status bar, not a notice", |t| !bar(t).is_empty() && t.contains("✗ bad"));
     o.send(b"\x1b[C"); // → : the cursor leaves the open items for the card of the busy worker
     wait_info(&mut c, "the cursor on a worker card", |i| i["cursor"]["kind"] == json!("worker"));
     o.settle();
@@ -3930,7 +3970,7 @@ fn ui_dashboard_snapshot_16color() {
     assert!(line("\"✗").contains("fg=1"), "a crash is red");
     // the cursor is on the busy worker's card: its row is reverse video (the state dot is then the background), and it is the only reversed row of the board
     assert!(line("api").contains("inverse"), "the card under the cursor is reversed");
-    assert!(styles.lines().filter(|l| l.contains("inverse") && !l.starts_with("29 ") && !l.starts_with(" 0 ")).all(|l| l.contains("bg=5") || l.contains("api")), "only the cursor card is reversed:\n{styles}");
+    assert!(styles.lines().filter(|l| l.contains("inverse") && !l.starts_with("28 ") && !l.starts_with("29 ") && !l.starts_with(" 0 ")).all(|l| l.contains("bg=5") || l.contains("api")), "only the cursor card is reversed:\n{styles}");
     insta::assert_snapshot!("dashboard_16color", format!("{}\n--- styles (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, styles)));
 }
 
@@ -4060,7 +4100,7 @@ fn ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane() {
 fn ui_popup_is_70_percent_of_the_body_and_the_pty_has_its_content_while_it_is_open() {
     // Pass: on a big window the popup is 70% of the body (the status bar is not in it), centred, not capped at 102 x 38; the pty of the pane is the
     // box's content (the frame minus its border) while it is open and has the size it had before once it is closed. 200x50 (body 200x49): 140x34;
-    // 120x40 (body 120x39): 84x27 (27.3, rounded).
+    // 120x40 (body 120x38): 84x27 (26.6, rounded).
     let mut o = restorable("popup70", 120, 40, &[]);
     let mut c = o.ctl();
     dash_scene(&o, &mut c);
@@ -4075,7 +4115,8 @@ fn ui_popup_is_70_percent_of_the_body_and_the_pty_has_its_content_while_it_is_op
         let r = i["popup"]["rect"].clone();
         let g = |k: &str| r[k].as_u64().unwrap();
         assert_eq!((g("w"), g("h")), (w, h), "{cols}x{rows}: 70% of the body: {r}");
-        assert_eq!((g("x"), g("y")), ((cols - w) / 2, (rows - 1 - h) / 2), "{cols}x{rows}: centred in the body: {r}");
+        let bar_rows = if cols >= 160 { 1 } else { 2 }; // (the menu of the status bar wraps at 120)
+        assert_eq!((g("x"), g("y")), ((cols - w) / 2, (rows - bar_rows - h) / 2), "{cols}x{rows}: centred in the body: {r}");
         assert_eq!(rows_cols(&i["popup"]["inner"]), (h - 2, w - 2), "{cols}x{rows}: the content is the frame minus its border: {i}");
         assert_eq!(pane_size(&mut c, pane), (h - 2, w - 2), "{cols}x{rows}: the pty has the content's size while the popup is open");
         o.send(PREFIX);
@@ -4373,7 +4414,7 @@ fn ui_popup_snapshots_80x24_120x40_200x50() {
         assert!(fx + fw <= cols as u64 && fy + fh < rows as u64, "{cols}x{rows}: the box is inside the body: {r}");
         // (the pane's resize makes it flicker for a moment, and the master answers that: wait until nobody is busy)
         std::thread::sleep(Duration::from_millis(1500));
-        let idle = |t: &str| t.contains("⏵⏵ bypass") && !t.contains("● master") && !t.contains("●master") && t.lines().last().is_some_and(|l| l.contains("prefix:"));
+        let idle = |t: &str| t.contains("⏵⏵ bypass") && !t.contains("● master") && !t.contains("●master") && !bar(t).is_empty();
         for _ in 0..5 {
             o.wait("the pane redrawn at the box's size, the master idle", idle);
             if idle(&o.settle()) {
@@ -4406,7 +4447,7 @@ fn ui_popup_16color_draws_only_the_16_theme_colours() {
     o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
     wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
     let i = open_popup(&mut o, &mut c, "ana");
-    o.wait("the pane redrawn at the box's size, the status bar and not a notice", |t| t.contains("⏵⏵ bypass") && t.lines().last().is_some_and(|l| l.contains("✗bad(dead)") && l.contains("prefix:")));
+    o.wait("the pane redrawn at the box's size, the status bar and not a notice", |t| t.contains("⏵⏵ bypass") && !bar(t).is_empty());
     o.settle();
     let r = i["popup"]["rect"].clone();
     let (y0, y1) = (r["y"].as_u64().unwrap(), r["y"].as_u64().unwrap() + r["h"].as_u64().unwrap());
@@ -4488,6 +4529,20 @@ fn typed(o: &Outer) -> Vec<(String, String)> {
     std::fs::read_to_string(o.dir.join("master.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).map(|v| (v["sid"].as_str().unwrap_or("").to_string(), v["text"].as_str().unwrap_or("").to_string())).collect()
 }
 
+/// `/exit` to a worker once it has its brief and the turn is over (a pane shows idle before the brief is typed, and refuses text mid-turn).
+fn exit_when_done(c: &mut Ctl, o: &Outer, pane: u64, brief: &str) {
+    until(&format!("{brief:?} was typed"), 30, || typed(o).iter().any(|t| t.1.contains(brief)));
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = c.call(json!({"op": "send", "pane": pane, "text": "/exit"}));
+        if r["ok"] == true {
+            return;
+        }
+        assert!(Instant::now() < end, "{r}\n{}", o.text());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn restart_now(o: &mut Outer) {
     o.send(PREFIX);
     o.send(b"R");
@@ -4517,10 +4572,10 @@ fn ui_restart_restores_every_session_with_the_same_names_and_order() {
     for (n, brief) in [("ana", "hello ana"), ("bob", "hello bob"), ("cy", "work on cy"), ("dee", "hello dee"), ("eve", "hello eve")] {
         sids.push((n.to_string(), start_worker(&mut c, &o, n, brief)));
     }
-    o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
+    o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("! dee") && !bar(t).is_empty()); // (no notice left: the briefs are in)
     let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
-    assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
-    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("eve(done)"));
+    exit_when_done(&mut c, &o, eve, "hello eve");
+    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("✓ eve"));
     let before = pane_order(&mut c);
     assert_eq!(before.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["master", "ana", "bob", "cy", "dee", "eve"]);
     until("six starts logged", 10, || argv_starts(&o).len() == 6);
@@ -5115,10 +5170,10 @@ fn ui_update_then_restart_resumes_every_session_with_the_new_binary() {
     for (n, brief) in [("ana", "hello ana"), ("bob", "hello bob"), ("cy", "work on cy"), ("dee", "hello dee"), ("eve", "hello eve")] {
         sids.push(start_worker(&mut c, &o, n, brief));
     }
-    o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("dee(trust)"));
+    o.wait("ana, bob, eve idle, cy busy, dee at its dialog", |t| t.contains("○ ana") && t.contains("○ bob") && t.contains("○ eve") && t.contains("● cy") && t.contains("! dee") && !bar(t).is_empty()); // (no notice left: the briefs are in)
     let eve = pane_order(&mut c).into_iter().find(|p| p.0 == "eve").unwrap().1;
-    assert_eq!(c.call(json!({"op": "send", "pane": eve, "text": "/exit"}))["ok"], true);
-    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("eve(done)"));
+    exit_when_done(&mut c, &o, eve, "hello eve");
+    o.wait("eve ended (status 0: done, as on its card)", |t| t.contains("✓ eve"));
     o.wait("the chip", |t| t.lines().last().unwrap_or("").contains("↻ v99.0.0"));
     assert_eq!(fake::says(&uw.bin), "master-agent 99.0.0", "the update is on disk");
     until("six starts logged", 10, || argv_starts(&o).len() == 6);
@@ -5189,7 +5244,7 @@ fn ui_update_dev_build_has_no_chip_and_no_u_overlay_noise() {
 
 // ---- state dots: a coloured glyph on the bar's own background, busy spins, a dialog blinks -------------------------------------------
 
-/// One look at the dot before `name` in the status bar (the bottom row): glyph, reverse video, the colours the terminal was told to use,
+/// One look at the dot of the pane header of `name` ("● name  state"): glyph, reverse video, the colours the terminal was told to use,
 /// and the column of the name (it must never move).
 #[derive(Debug, PartialEq)]
 struct Dot {
@@ -5200,28 +5255,55 @@ struct Dot {
     name_col: u16,
 }
 
+impl Dot {
+    /// The colour the glyph is seen in: in reverse video the terminal is told it as the foreground, which it shows as the cell's background.
+    fn color(&self) -> vt100::Color {
+        if self.inverse { self.bg } else { self.fg }
+    }
+
+    /// The other colour of the cell is the terminal's own: the dot paints no block.
+    fn no_block(&self) -> bool {
+        (if self.inverse { self.fg } else { self.bg }) == vt100::Color::Default
+    }
+}
+
 fn dot_of(o: &Outer, name: &str) -> Option<Dot> {
     let t = o.term.lock().unwrap();
     let s = t.screen();
     let (rows, cols) = (s.size().0.get(), s.size().1.get());
-    let cells: Vec<String> = (0..cols).map(|c| s.cell(rows - 1, c).map_or(String::new(), |c| c.contents().to_string())).collect();
-    let chars: Vec<&str> = name.split("").filter(|c| !c.is_empty()).collect();
-    let at = (1..cols as usize).find(|i| chars.iter().enumerate().all(|(k, ch)| cells.get(i + k).map(String::as_str) == Some(*ch)))?;
-    let c = s.cell(rows - 1, at as u16 - 1)?;
-    Some(Dot { glyph: c.contents().to_string(), inverse: c.inverse(), fg: c.fgcolor(), bg: c.bgcolor(), name_col: at as u16 })
+    let want: Vec<String> = format!("{name}  ").chars().map(String::from).collect();
+    let text = |r: u16, c: u16| s.cell(r, c).map_or(String::new(), |c| if c.contents().is_empty() { " ".into() } else { c.contents().to_string() });
+    let (row, at) = (0..rows).flat_map(|r| (2..cols).map(move |c| (r, c))).find(|&(r, c)| want.iter().enumerate().all(|(k, ch)| text(r, c + k as u16) == *ch))?;
+    let c = s.cell(row, at - 2)?;
+    Some(Dot { glyph: c.contents().to_string(), inverse: c.inverse(), fg: c.fgcolor(), bg: c.bgcolor(), name_col: at })
+}
+
+/// The dot of the master's entry of the status bar, and its row.
+fn bar_dot_at(o: &Outer) -> Option<(u16, Dot)> {
+    let t = o.term.lock().unwrap();
+    let s = t.screen();
+    let (rows, cols) = (s.size().0.get(), s.size().1.get());
+    let line = |r: u16| -> String { (0..cols).map(|c| s.cell(r, c).map_or(' ', |c| c.contents().chars().next().unwrap_or(' '))).collect() };
+    let (row, at) = (0..rows).rev().map(|r| (r, line(r))).find(|(_, l)| l.contains("prefix: ")).and_then(|(r, l)| l.find("master").map(|b| (r, l[..b].chars().count() as u16)))?;
+    let c = s.cell(row, at.checked_sub(1)?)?;
+    Some((row, Dot { glyph: c.contents().to_string(), inverse: c.inverse(), fg: c.fgcolor(), bg: c.bgcolor(), name_col: at }))
+}
+
+fn bar_dot(o: &Outer) -> Option<Dot> {
+    bar_dot_at(o).map(|d| d.1)
 }
 
 fn dot_samples(o: &Outer, name: &str, n: usize, gap_ms: u64) -> Vec<Dot> {
     (0..n)
         .map(|_| {
             std::thread::sleep(Duration::from_millis(gap_ms));
-            // a banner ("dlg needs you") takes the bar's room for a few seconds
+            // (a pane that was just opened or redrawn may not have its header yet)
             let end = Instant::now() + Duration::from_secs(10);
             loop {
                 match dot_of(o, name) {
                     Some(d) => break d,
                     None if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
-                    None => panic!("no dot before {name:?} in the status bar:\n{}", o.frames()),
+                    None => panic!("no header of {name:?}:\n{}", o.frames()),
                 }
             }
         })
@@ -5265,16 +5347,18 @@ fn ui_status_dots_are_coloured_glyphs_on_the_bar_and_a_busy_one_spins_in_place()
     let frames: std::collections::BTreeSet<&str> = busy.iter().map(|d| d.glyph.as_str()).collect();
     assert!(frames.len() >= 4 && frames.iter().all(|g| g.chars().all(|c| SPINNER.contains(&c))), "spinner frames over 1.5 s: {frames:?}\n{}", diag(&mut c, "cy"));
     for d in &busy {
-        assert_eq!((d.inverse, d.fg, d.bg), (true, DEFAULT, BUSY), "busy: amber glyph on the bar's background, no block: {d:?}");
+        assert!(d.color() == BUSY && d.no_block(), "busy: an amber glyph, no block: {d:?}");
     }
     assert!(busy.iter().all(|d| d.name_col == busy[0].name_col), "the name does not move while the dot spins");
     for d in &idle {
-        assert_eq!((d.glyph.as_str(), d.inverse, d.fg, d.bg), ("○", true, DEFAULT, IDLE), "idle is still and green: {d:?}\n{}", o.frames());
+        assert!(d.glyph == "○" && d.color() == IDLE && d.no_block(), "idle is still and green: {d:?}\n{}", o.frames());
     }
     assert!(idle.iter().all(|d| d.name_col == idle[0].name_col));
-    // the bar's own cells (the name) carry the plain reverse video the dot's background is compared with
+    // the bar: the master's dot is a glyph on the bar's own plain reverse video
+    let (row, master) = bar_dot_at(&o).expect("the master's entry");
+    assert_eq!((master.glyph.as_str(), master.inverse, master.fg, master.bg), ("○", true, DEFAULT, IDLE), "{master:?}\n{}", o.frames());
     let t = o.term.lock().unwrap();
-    let name = t.screen().cell(29, busy[0].name_col).unwrap();
+    let name = t.screen().cell(row, master.name_col).unwrap();
     assert_eq!((name.inverse(), name.fgcolor(), name.bgcolor()), (true, DEFAULT, DEFAULT));
 }
 
@@ -5285,10 +5369,10 @@ fn ui_status_dot_of_a_dialog_blinks_between_lit_and_dimmed_without_moving() {
     let mut c = o.ctl();
     c.worker("dlg", "trust", &[]);
     o.wait_for("! dlg");
-    let s = dot_samples(&o, "dlg(trust)", 40, 50);
-    assert!(s.iter().all(|d| d.glyph == "!" && d.inverse && d.fg == DEFAULT && d.name_col == s[0].name_col), "{s:?}");
-    let lit = s.iter().filter(|d| d.bg == ASKS).count();
-    let dim = s.iter().filter(|d| d.bg == DEFAULT).count();
+    let s = dot_samples(&o, "dlg", 40, 50);
+    assert!(s.iter().all(|d| d.glyph == "!" && d.no_block() && d.name_col == s[0].name_col), "{s:?}");
+    let lit = s.iter().filter(|d| d.color() == ASKS).count();
+    let dim = s.iter().filter(|d| d.color() == DEFAULT).count();
     assert!(lit >= 5 && dim >= 5 && lit + dim == s.len(), "the dot blinks over 2 s: {lit} lit, {dim} dimmed, the rest {s:?}");
 }
 
@@ -5299,18 +5383,18 @@ fn ui_reduced_motion_keeps_the_dots_still_and_no_color_keeps_them_uncoloured() {
     let mut c = o.ctl();
     busy_worker(&o, &mut c, "cy");
     let s = dot_samples(&o, "cy", 24, 50);
-    assert!(s.iter().all(|d| d.glyph == "●" && d.bg == BUSY && d.inverse && d.fg == DEFAULT), "busy: still and lit: {s:?}\n{}", diag(&mut c, "cy"));
+    assert!(s.iter().all(|d| d.glyph == "●" && d.color() == BUSY && d.no_block()), "busy: still and lit: {s:?}\n{}", diag(&mut c, "cy"));
     c.worker("dlg", "trust", &[]);
     o.wait_for("! dlg");
-    let s = dot_samples(&o, "dlg(trust)", 24, 50);
-    assert!(s.iter().all(|d| d.glyph == "!" && d.bg == ASKS && d.inverse && d.fg == DEFAULT), "dialog: still and lit: {s:?}");
+    let s = dot_samples(&o, "dlg", 24, 50);
+    assert!(s.iter().all(|d| d.glyph == "!" && d.color() == ASKS && d.no_block()), "dialog: still and lit: {s:?}");
     drop(o);
     let o = Outer::launch("dots_nocolor", 120, 30, &[("NO_COLOR", "1")]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     busy_worker(&o, &mut c, "cy");
     let s = dot_samples(&o, "cy", 30, 50);
-    assert!(s.iter().all(|d| d.inverse && d.fg == DEFAULT && d.bg == DEFAULT), "no colour at all: {s:?}");
+    assert!(s.iter().all(|d| d.fg == DEFAULT && d.bg == DEFAULT), "no colour at all: {s:?}");
     assert!(s.iter().map(|d| d.glyph.as_str()).collect::<std::collections::BTreeSet<_>>().len() >= 4, "but it still spins");
 }
 
@@ -5333,7 +5417,8 @@ fn ui_an_idle_window_draws_no_animation_frames_and_a_busy_one_does() {
     assert_eq!(idle_frames, 0, "nothing is busy: no spinner frame is drawn");
     busy_worker(&o, &mut c, "cy");
     let (busy_frames, busy_bytes) = frames_in(&o, 2000);
-    assert!(busy_frames >= 15, "a busy worker is redrawn on the timer: {busy_frames} frames in 2 s ({busy_bytes} bytes)");
+    // (one dot, the pane header's: 20 frames at 10 a second, about 10 on a loaded CI runner; the pane's own repaints alone would be 4)
+    assert!(busy_frames >= 6, "a busy worker is redrawn on the timer: {busy_frames} frames in 2 s ({busy_bytes} bytes)");
     assert!(idle_bytes * 3 < busy_bytes, "idle {idle_bytes} bytes in 2 s (only the age counters), busy {busy_bytes}");
 }
 
@@ -5396,7 +5481,7 @@ fn ui_dots_in_headers_and_cards_are_never_blocks_selected_or_not() {
     }
 }
 
-// ---- the status bar is clickable: every session's tab and every item that has a key (docs/ui: status bar) --------------------------------------
+// ---- the status bar is clickable: the whole menu of the prefix key (docs/ui: status bar) ----------------------------------------------------
 
 /// The clickable items of the status bar as the window says it drew them: (act, x, y, width).
 fn bar_items(c: &mut Ctl) -> Vec<(String, u64, u64, u64)> {
@@ -5418,213 +5503,281 @@ fn mode_of(c: &mut Ctl) -> String {
     info(c)["mode"].as_str().unwrap().to_string()
 }
 
+/// Wait for the clickable item `act` and give its (x, y, width).
+fn bar_item(c: &mut Ctl, act: &str) -> (u64, u64, u64) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(i) = bar_items(c).into_iter().find(|i| i.0 == act) {
+            return (i.1, i.2, i.3);
+        }
+        assert!(Instant::now() < end, "{act} is not a bar item: {:?}", bar_items(c));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
-fn ui_status_bar_tabs_focus_their_pane_on_click_in_every_layout_and_width() {
-    // Pass: in the grid, the dashboard, fullscreen, and at 90 and 60 columns, the tab of the master and of each worker is exactly the cells it is drawn in
-    // (mark, dot, name, mark), a click on its first, dot or last cell focuses that pane, and the cell after the last tab does nothing.
-    let mut o = Outer::launch("bar_tabs", 160, 40, &[]);
+fn ui_status_bar_master_and_next_reach_every_session_in_every_layout_and_width() {
+    // Pass: in the grid, the dashboard, fullscreen, and at 90 and 60 columns, a click on "Tab next" goes on to the next session and a click on the
+    // master's entry comes back to the master: every session the bar used to list is still one click or more away.
+    let mut o = Outer::launch("bar_next", 160, 40, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let names = ["ana", "bob", "cy"];
     let workers = spawn_workers(&mut c, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
     o.wait("workers up", |t| names.iter().all(|n| t.contains(n)));
     let master = info(&mut c)["focus"].as_u64().unwrap();
-    let mut order: Vec<(u64, &str)> = vec![(master, "master")];
-    order.extend(workers.iter().copied().zip(names));
-    for (what, cols, rows) in [("grid", 160, 40), ("dashboard", 160, 40), ("zoom", 160, 40), ("narrow 90", 90, 30), ("narrow 60", 60, 24)] {
+    for (what, cols, rows) in [("grid", 160, 40), ("zoom", 160, 40), ("narrow 90", 90, 30), ("narrow 60", 60, 24)] {
         o.resize(cols, rows);
-        // (a layout command is applied by the window a moment after the call returns: wait for what it changes, never click before)
-        let arrange = if what == "dashboard" { "dashboard" } else { "grid" };
-        c.call(json!({"op": "layout", "action": format!("arrange_{arrange}")}));
-        wait_info(&mut c, "arranged", |i| i["arrange"] == json!(arrange));
-        let zoom = |c: &mut Ctl, on: bool| {
-            let i = info(c);
-            if i["zoom"].as_bool().unwrap() != on {
-                // on: the master goes fullscreen; off: the fullscreen pane (the focused one) is toggled back
-                c.call(json!({"op": "layout", "action": "zoom", "pane": if on { json!(master) } else { i["focus"].clone() }}));
-                wait_info(c, "zoom changed", |i| i["zoom"].as_bool().unwrap() == on);
-            }
-        };
-        zoom(&mut c, what == "zoom");
-        let y = rows as u64 - 1;
-        // drawn text of each tab: mark, dot, name, mark; the tabs follow each other from the first cell (the screen may trail the window's own
-        // report by a frame, so the check is repeated until it holds or 10 s are over)
-        let end = Instant::now() + Duration::from_secs(10);
-        let (items, next) = loop {
-            let items: Vec<_> = bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect();
-            let checked = (|| -> Result<u64, String> {
-                if items.len() != 4 || items[0].2 != y {
-                    return Err(format!("{what}: the tabs are not all there yet: {items:?}"));
-                }
-                let mut next = 0;
-                for (item, (id, name)) in items.iter().zip(&order) {
-                    if item.0 != format!("focus:{id}") || item.1 != next {
-                        return Err(format!("{what}: {name}'s tab is not next to the one before it, in pane order: {items:?}"));
-                    }
-                    next = item.1 + item.3;
-                    let text: Vec<char> = cells_at(&o, item.1, y, item.3).chars().collect();
-                    let framed = matches!(text[0], '[' | ' ') && matches!(text[text.len() - 1], ']' | ' ');
-                    if !framed || text[2..text.len() - 1].iter().collect::<String>() != *name {
-                        return Err(format!("{what}: the rect of {name} is not its mark, dot, name and mark: {text:?}"));
-                    }
-                }
-                match cells_at(&o, next, y, 1).as_str() {
-                    " " => Ok(next),
-                    other => Err(format!("{what}: the cell after the last tab is {other:?}, not blank")),
-                }
-            })();
-            match checked {
-                Ok(next) => break (items, next),
-                Err(e) if Instant::now() > end => panic!("{e}\n{}", o.frames()),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
-        // clicks: every tab, on its first cell, its dot and its last cell, each time a different pane than before
-        zoom(&mut c, what == "zoom");
-        if info(&mut c)["focus"] != json!(master) {
-            c.call(json!({"op": "layout", "action": "focus", "pane": master}));
-            wait_info(&mut c, "master focused", |i| i["focus"] == json!(master));
+        wait_info(&mut c, "resized", |i| i["cols"] == json!(cols));
+        if info(&mut c)["zoom"].as_bool().unwrap() != (what == "zoom") {
+            let focus = info(&mut c)["focus"].clone();
+            c.call(json!({"op": "layout", "action": "zoom", "pane": focus}));
+            wait_info(&mut c, "zoom changed", |i| i["zoom"].as_bool().unwrap() == (what == "zoom"));
         }
-        for (k, item) in items.iter().rev().chain(items.iter().rev()).chain(items.iter().rev()).enumerate() {
-            let want = item.0.trim_start_matches("focus:").parse::<u64>().unwrap();
-            if info(&mut c)["focus"] == json!(want) {
-                continue;
-            }
-            let off = [0, 1, item.3 - 1][k % 3];
-            click(&mut o, item.1 + off, y);
-            wait_info(&mut c, &format!("{what}: a click on cell {off} of the tab focuses pane {want}"), |i| i["focus"] == json!(want));
+        for want in workers.iter().chain([&master]) {
+            let (x, y, _) = bar_item(&mut c, "next");
+            cells_are(&o, x, y, 8, "Tab next");
+            click(&mut o, x + 1, y);
+            wait_info(&mut c, &format!("{what}: the next session is {want}"), |i| i["focus"] == json!(want));
         }
-        // the blank after the last tab (and the text of the bar) does nothing
-        let before = info(&mut c)["focus"].clone();
-        click(&mut o, next, y);
-        std::thread::sleep(Duration::from_millis(200));
-        let i = info(&mut c);
-        assert_eq!((i["focus"].clone(), i["mode"].as_str().unwrap()), (before, "normal"), "{what}: a click beside the tabs does nothing");
+        let (x, y, _) = bar_item(&mut c, "next");
+        click(&mut o, x, y);
+        wait_info(&mut c, "a worker", |i| i["focus"] == json!(workers[0]));
+        let (x, y, w) = bar_item(&mut c, &format!("focus:{master}"));
+        cells_are(&o, x + 2, y, w - 2, if w == 10 { "○master " } else { "" });
+        click(&mut o, x, y);
+        wait_info(&mut c, &format!("{what}: the master's entry"), |i| i["focus"] == json!(master));
     }
-}
-
-#[test]
-fn ui_status_bar_tab_cells_do_not_move_while_a_dot_spins_and_a_click_on_the_dot_focuses() {
-    let mut o = Outer::launch("bar_spin", 120, 30, &[]);
-    o.wait_for("○ master");
-    let mut c = o.ctl();
-    let ana = c.worker("ana", "idle", &[]);
-    o.wait_for("○ ana");
-    busy_worker(&o, &mut c, "cy");
-    let first = bar_items(&mut c);
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(bar_items(&mut c), first, "the hit areas stay put while the dot moves");
-    }
-    let cy = first[2].clone();
-    assert_eq!(first[1].0, format!("focus:{ana}"), "master, ana, cy");
-    let dot = cells_at(&o, cy.1 + 1, cy.2, 1);
-    assert!(dot == "●" || SPINNER.contains(&dot.chars().next().unwrap()), "the dot is in the tab's second cell: {dot:?}\n{}", diag(&mut c, "cy"));
-    cells_are(&o, cy.1 + 2, cy.2, cy.3 - 3, "cy"); // the name in the cells after the dot
-    click(&mut o, cy.1 + 1, cy.2);
-    wait_info(&mut c, "cy focused by a click on its spinning dot", |i| format!("focus:{}", i["focus"]) == cy.0);
 }
 
 #[test]
 fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
-    // Pass: "q quit", "R restart", "? help" and, fullscreen, "z back" are drawn where their hit areas are, and a click does what prefix + the key does;
-    // the chip does what l does. A narrow bar has only "? help". The words around them (prefix: Ctrl-]) do nothing.
+    // Pass: every entry of the menu is drawn where its hit area is, and a click does what prefix + the key does. The label (prefix: Ctrl-]) does nothing.
     let mut o = Outer::launch("bar_items", 160, 40, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let ana = c.worker("ana", "idle", &[]);
-    o.wait_for("[ grid ]");
-    let items = bar_items(&mut c);
+    o.wait_for("l [ grid ]");
     let by = |items: &[(String, u64, u64, u64)], act: &str| items.iter().find(|i| i.0 == act).cloned();
-    for (act, text, mode) in [("quit", "q quit", "quit"), ("restart", "R restart", "restart"), ("help", "? help", "help")] {
-        let (_, x, y, w) = by(&items, act).unwrap_or_else(|| panic!("{act} is not a bar item: {items:?}"));
+    for (act, text, mode) in [("quit", "q quit", "quit"), ("restart", "R restart", "restart"), ("help", "? help", "help"), ("menu:update", "u update", "update")] {
+        let (x, y, w) = bar_item(&mut c, act);
         cells_are(&o, x, y, w, text); // the hit area of each is exactly its text
-        click(&mut o, x + w - 1, y); // the last cell
-        wait_info(&mut c, &format!("{act} opened"), |i| i["mode"] == json!(mode));
-        o.send(b"n"); // any other key closes each of them
-        wait_info(&mut c, &format!("{act} closed"), |i| i["mode"] == json!("normal"));
-        click(&mut o, x, y); // the first cell
-        wait_info(&mut c, &format!("{act} opened again"), |i| i["mode"] == json!(mode));
-        o.send(b"n");
-        wait_info(&mut c, &format!("{act} closed again"), |i| i["mode"] == json!("normal"));
+        for at in [x + w - 1, x] {
+            click(&mut o, at, y);
+            wait_info(&mut c, &format!("{act} opened"), |i| i["mode"] == json!(mode));
+            o.send(b"\x1b"); // closes each of them
+            wait_info(&mut c, &format!("{act} closed"), |i| i["mode"] == json!("normal"));
+        }
         // the cell just before and just after the text is not part of it
-        for edge in [x - 1, x + w] {
-            if !items.iter().any(|i| edge >= i.1 && edge < i.1 + i.3) {
+        for edge in [x.saturating_sub(1), x + w] {
+            if !bar_items(&mut c).iter().any(|i| i.2 == y && edge >= i.1 && edge < i.1 + i.3) {
                 click(&mut o, edge, y);
                 std::thread::sleep(Duration::from_millis(150));
                 assert_eq!(mode_of(&mut c), "normal", "{act}: the cell {edge} next to it does nothing");
             }
         }
     }
-    // the layout chip is the same click as l
-    let (_, x, y, w) = by(&items, "layout").unwrap();
-    cells_are(&o, x, y, w, "[ grid ]");
-    click(&mut o, x + 1, y);
+    // t: the transcript of the focused session ([ copy, ] key, p paste, m phone, r revive: the same dispatch, a banner or their box)
+    let (x, y, _) = bar_item(&mut c, "copy");
+    click(&mut o, x, y);
+    wait_info(&mut c, "copy mode", |i| i["mode"] == json!("copy"));
+    o.send(b"q");
+    wait_info(&mut c, "copy closed", |i| i["mode"] == json!("normal"));
+    let (x, y, _) = bar_item(&mut c, "paste");
+    click(&mut o, x, y);
+    o.wait_for("the register is empty");
+    o.wait("the banner is gone", |t| !bar(t).is_empty());
+    let (x, y, _) = bar_item(&mut c, "revive");
+    click(&mut o, x, y);
+    o.wait_for("r restarts the master pane when it has ended");
+    o.wait("the banner is gone", |t| !bar(t).is_empty());
+    let (x, y, _) = bar_item(&mut c, "column");
+    click(&mut o, x, y);
+    wait_info(&mut c, "column hidden", |i| i["column"] == json!(false));
+    let (x, y, _) = bar_item(&mut c, "column");
+    click(&mut o, x, y);
+    wait_info(&mut c, "column shown", |i| i["column"] == json!(true));
+    // the layout chip and its "l" are the same click as l
+    let (x, y, w) = bar_item(&mut c, "layout");
+    cells_are(&o, x - 2, y, w + 2, "l [ grid ]");
+    click(&mut o, x - 2, y);
     wait_info(&mut c, "dashboard", |i| i["arrange"] == json!("dashboard"));
-    // fullscreen: "z back" replaces quit and restart and leaves the fullscreen
-    c.call(json!({"op": "layout", "action": "zoom", "pane": ana}));
-    let items = loop {
-        let items = bar_items(&mut c);
-        if by(&items, "back").is_some() {
-            break items;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert!(by(&items, "quit").is_none() && by(&items, "restart").is_none(), "{items:?}");
-    let (_, x, y, w) = by(&items, "back").unwrap();
+    let (x, y, _) = bar_item(&mut c, "layout");
+    click(&mut o, x + 1, y);
+    wait_info(&mut c, "grid", |i| i["arrange"] == json!("grid"));
+    // z full: fullscreen of the focused pane, then the same cells read "z back" and leave it
+    c.call(json!({"op": "layout", "action": "focus", "pane": ana}));
+    let (x, y, w) = bar_item(&mut c, "zoom");
+    cells_are(&o, x, y, w, "z full");
+    click(&mut o, x, y);
+    wait_info(&mut c, "fullscreen", |i| i["zoom"] == json!(true));
+    let (x, y, w) = bar_item(&mut c, "zoom");
     cells_are(&o, x, y, w, "z back");
     click(&mut o, x + 2, y);
     wait_info(&mut c, "back from fullscreen", |i| i["zoom"] == json!(false));
-    // the words that have no action
-    let items = bar_items(&mut c);
-    let (_, hx, y, _) = by(&items, "quit").unwrap();
-    for x in [hx - 8, hx - 3, hx + 7] {
-        click(&mut o, x, y);
-    }
+    // the label has no action
+    let (x, y) = on_bar(&o, "prefix:");
+    click(&mut o, x + 1, y);
     std::thread::sleep(Duration::from_millis(200));
     let i = info(&mut c);
-    assert_eq!((i["mode"].as_str().unwrap(), i["zoom"].clone(), i["arrange"].as_str().unwrap()), ("normal", json!(false), "dashboard"), "the prefix hint and the gaps do nothing");
-    // a narrow bar keeps "? help" only
+    assert_eq!((i["mode"].as_str().unwrap(), i["zoom"].clone(), i["arrange"].as_str().unwrap()), ("normal", json!(false), "grid"));
+    // a narrow window has every entry too, on more rows: the last of them still works
     o.resize(60, 24);
+    wait_info(&mut c, "resized", |i| i["cols"] == json!(60));
     let items = loop {
         let items = bar_items(&mut c);
-        if items.iter().all(|i| i.2 == 23) && by(&items, "quit").is_none() && by(&items, "help").is_some() {
+        if by(&items, "help").is_some_and(|h| h.2 == 23) && by(&items, "quit").is_some() {
             break items;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // (the dashboard fills a narrow window, so its chip stays: it is the way back to the grid)
-    assert!(by(&items, "restart").is_none() && by(&items, "layout").is_some(), "{items:?}");
+    // (a narrow grid has no grid / dash chip: "l layout" is an entry of the menu)
+    for act in ["next", "zoom", "menu:layout", "column", "copy", "log", "paste", "send_prefix", "revive", "menu:update", "menu:phone", "restart", "quit", "help"] {
+        assert!(by(&items, act).is_some(), "{act} is missing at 60 columns: {items:?}");
+    }
     let (_, x, y, w) = by(&items, "help").unwrap();
     cells_are(&o, x, y, w, "? help");
     click(&mut o, x, y);
     wait_info(&mut c, "help opened in a narrow bar", |i| i["mode"] == json!("help"));
 }
 
+/// Pass: while the workers are off the screen (fullscreen, the column hidden) one that waits for the user is named in the title of the pane that is
+/// shown, and a click on it there brings it up. (The status bar no longer lists the workers.)
 #[test]
-fn ui_status_bar_has_no_tab_hit_areas_while_a_banner_covers_the_tabs() {
+fn ui_a_worker_off_screen_that_asks_is_named_in_the_pane_title_and_a_click_brings_it_up() {
+    let mut o = Outer::launch("asking", 160, 40, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    let dlg = c.worker("dlg", "trust", &[]);
+    o.wait("both panes", |t| t.contains("○ ana  idle") && t.contains("! dlg  trust"));
+    let master = c.call(json!({"op": "list"}))["panes"][0]["pane"].as_u64().unwrap();
+    for hide in ["zoom", "column_hide"] {
+        c.call(json!({"op": "layout", "action": "focus", "pane": master}));
+        c.call(json!({"op": "layout", "action": hide, "pane": master}));
+        let t = o.wait("named in the title", |t| t.lines().next().is_some_and(|l| l.contains("!dlg(trust)")));
+        let head = t.lines().next().unwrap();
+        assert!(!head.contains("ana"), "only the one that asks: {head}");
+        let x = head[..head.find("!dlg(trust)").unwrap()].chars().count() as u64;
+        click(&mut o, x + 1, 0);
+        wait_info(&mut c, &format!("{hide}: dlg is shown"), |i| i["focus"] == json!(dlg) && i["panes"].as_array().unwrap().iter().any(|p| p["pane"] == json!(dlg)));
+        if info(&mut c)["zoom"] == json!(true) {
+            c.call(json!({"op": "layout", "action": "zoom", "pane": dlg}));
+            wait_info(&mut c, "split again", |i| i["zoom"] == json!(false));
+        }
+    }
+}
+
+/// The cells of the worker named outside the status bar, once it is drawn.
+fn named_cell(c: &mut Ctl, pane: u64) -> (u64, u64) {
+    let i = wait_info(c, "the worker is named", |i| i["names"].as_array().unwrap().iter().any(|n| n["pane"] == json!(pane)));
+    let n = i["names"].as_array().unwrap().iter().find(|n| n["pane"] == json!(pane)).unwrap().clone();
+    (n["rect"]["x"].as_u64().unwrap() + 1, n["rect"]["y"].as_u64().unwrap())
+}
+
+#[test]
+fn ui_a_click_on_a_named_worker_with_the_column_hidden_puts_the_dashboard_on_its_card() {
+    // Pass: dashboard, worker column hidden, a worker asks: one click on its name shows the board with that card selected, at 110 columns
+    // (board behind a tab) and at 160 (board beside the master).
+    for cols in [110u16, 160] {
+        let mut o = Outer::launch(&format!("named_dash{cols}"), cols, 40, &[]);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        c.worker("ana", "idle", &[]);
+        let dlg = c.worker("dlg", "trust", &[]);
+        let master = c.call(json!({"op": "list"}))["panes"][0]["pane"].as_u64().unwrap();
+        o.send(PREFIX);
+        o.send(b"l");
+        wait_info(&mut c, "the dashboard", |i| i["arrange"] == json!("dashboard"));
+        c.call(json!({"op": "layout", "action": "focus", "pane": master}));
+        o.send(PREFIX);
+        o.send(b"c");
+        wait_info(&mut c, "the column is hidden", |i| i["column"] == json!(false));
+        let (x, y) = named_cell(&mut c, dlg);
+        click(&mut o, x, y);
+        wait_info(&mut c, &format!("{cols}: the board, on dlg"), |i| i["board_focus"] == json!(true) && i["cursor"] == json!({"kind": "worker", "id": dlg}) && !i["board"].is_null() && i["focus"] == json!(dlg));
+    }
+}
+
+#[test]
+fn ui_a_click_on_a_named_worker_at_the_home_screen_of_the_dashboard_shows_it() {
+    // Pass: the master's claude is gone (home screen) and the arrangement is the dashboard: there is no board, so a click on the name of a worker
+    // that asks shows it fullscreen.
+    let mut o = home_window("named_home", &[("a", "true")], &[]);
+    let mut c = o.ctl();
+    let dlg = c.worker("dlg", "trust", &[]);
+    c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
+    wait_info(&mut c, "the dashboard", |i| i["arrange"] == json!("dashboard"));
+    let (x, y) = named_cell(&mut c, dlg);
+    click(&mut o, x, y);
+    wait_info(&mut c, "dlg is shown", |i| i["focus"] == json!(dlg) && i["panes"].as_array().unwrap().iter().any(|p| p["pane"] == json!(dlg)));
+}
+
+#[test]
+fn ui_the_prefix_indicator_shows_while_a_banner_is_up() {
+    // Pass: with a banner over the start of the bar, prefix shows "PREFIX" and the whole menu; the banner is back after the key.
+    let mut o = Outer::launch("prefix_banner", 90, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait_for("○ ana");
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait("the dashboard", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ dash ]"));
+    o.send(PREFIX);
+    o.send(b"l");
+    o.wait("the banner", |t| t.contains("layout: grid"));
+    o.send(PREFIX);
+    o.wait("the prefix indicator", |t| t.contains("PREFIX: Ctrl-]"));
+    o.send(b"\t");
+    // (the banner lasts 4 s: it is back only if the indicator showed while it was up)
+    o.wait("the banner again", |t| t.contains("layout: grid") && !t.contains("PREFIX"));
+}
+
+#[test]
+fn ui_a_worker_whose_tab_is_scrolled_away_is_named_on_the_narrow_tab_bar_when_it_asks() {
+    // Pass: 60 columns, more workers than tabs fit, the focus on the last and the first one asks: its name is on the tab row, beside the focused
+    // tab, and a click brings it up.
+    let mut o = Outer::launch("named_tabs", 60, 30, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let dlg = c.worker("dlg", "trust", &[]);
+    let others: Vec<u64> = (1..=6).map(|n| c.worker(&format!("worker-{n}"), "idle", &[])).collect();
+    let last = *others.last().unwrap();
+    c.call(json!({"op": "layout", "action": "focus", "pane": last}));
+    let t = o.wait("named on the tab row", |t| t.lines().next().is_some_and(|l| l.contains("!dlg(trust)") && l.contains("worker-6")));
+    assert!(t.lines().next().unwrap().contains('‹'), "the tabs are windowed: {t}");
+    let (x, y) = named_cell(&mut c, dlg);
+    click(&mut o, x, y);
+    wait_info(&mut c, "dlg is shown", |i| i["focus"] == json!(dlg));
+}
+
+#[test]
+fn ui_status_bar_has_no_hit_areas_where_a_banner_covers_the_menu() {
     let mut o = Outer::launch("bar_banner", 90, 30, &[]);
     o.wait_for("○ master");
     let mut c = o.ctl();
     let ana = c.worker("ana", "idle", &[]);
     o.wait_for("○ ana");
-    let tabs = bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect::<Vec<_>>();
-    assert_eq!(tabs.len(), 2);
+    let before = bar_items(&mut c);
+    let top = before.iter().map(|i| i.2).min().unwrap();
     o.send(PREFIX);
     o.send(b"l"); // the dashboard fills a narrow window: no banner, the chip is there
     o.wait("the dashboard", |t| t.lines().last().unwrap_or("").trim_end().ends_with("[ dash ]"));
     o.send(PREFIX);
-    o.send(b"l"); // back to the grid: narrow, "layout: grid (applies at 100+ columns)" takes the bar's left part for 4 s
-    o.wait("the banner", |t| t.lines().last().unwrap_or("").contains("layout: "));
+    o.send(b"l"); // back to the grid: narrow, "layout: grid (applies at 100+ columns)" takes the start of the bar for 4 s
+    o.wait("the banner", |t| t.contains("layout: grid"));
+    let len = "layout: grid (applies at 100+ columns)".len() as u64 + 1;
     let items = bar_items(&mut c);
-    assert!(items.iter().all(|i| !i.0.starts_with("focus:")), "tabs are not drawn, so they are not clickable: {items:?}");
-    assert!(items.iter().any(|i| i.0 == "help"), "the right text is still there");
-    let before = info(&mut c)["focus"].clone();
-    click(&mut o, tabs[1].1 + 1, tabs[1].2);
+    assert!(items.iter().all(|i| i.2 != top || i.1 >= len), "what the banner covers is not clickable: {items:?}");
+    assert!(items.iter().any(|i| i.0 == "help"), "the rows under it are still there");
+    let focus = info(&mut c)["focus"].clone();
+    let (_, x, ..) = before.iter().find(|i| i.0 == "next").cloned().unwrap();
+    click(&mut o, x + 1, top);
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(info(&mut c)["focus"], before, "a click on the banner focuses nothing (ana {ana})");
-    o.wait("the tabs are back", |t| !t.lines().last().unwrap_or("").contains("layout: "));
-    assert_eq!(bar_items(&mut c).into_iter().filter(|i| i.0.starts_with("focus:")).collect::<Vec<_>>(), tabs);
+    assert_eq!(info(&mut c)["focus"], focus, "a click on the banner does nothing (ana {ana})");
+    o.wait("the menu is back", |t| !t.contains("layout: grid"));
+    assert_eq!(bar_items(&mut c), before);
 }
 
 #[test]
@@ -5665,14 +5818,22 @@ fn ui_a_click_on_the_status_bar_never_reaches_the_pane_below() {
             std::thread::sleep(Duration::from_millis(3)); // one event per read: a sequence cut at a read's end would be typed as keys
         }
     }
-    // and the tabs and items, which act themselves
-    for item in &items {
+    // and the items, which act themselves ("] key" apart: sending the key to the pane is what it does)
+    for item in items.iter().filter(|i| i.0 != "send_prefix") {
+        // (what an entry did can move the others: its place is asked for again)
         c.call(json!({"op": "layout", "action": "focus", "pane": sink_id}));
         wait_info(&mut c, "sink focused again", |i| i["focus"] == json!(sink_id) && i["mode"] == json!("normal"));
-        click(&mut o, item.1 + item.3 / 2, y);
-        std::thread::sleep(Duration::from_millis(150));
-        if mode_of(&mut c) != "normal" {
-            o.send(b"n"); // closes whatever opened (a key meant for the pane would show up in the sink)
+        let Some(now) = bar_items(&mut c).into_iter().find(|i| i.0 == item.0) else { continue };
+        click(&mut o, now.1 + now.3 / 2, now.2);
+        // (a box opens when the window gets to the click: given 2 s, so that a busy machine does not leave it open for the next item)
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut mode = mode_of(&mut c);
+        while mode == "normal" && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+            mode = mode_of(&mut c);
+        }
+        if mode != "normal" {
+            o.send(if mode == "copy" { b"q" } else { b"\x1b" }); // closes whatever opened (a key meant for the pane would show up in the sink)
         }
     }
     std::thread::sleep(Duration::from_millis(500));
@@ -5742,10 +5903,8 @@ fn ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_sel
             c.call(json!({"op": "layout", "action": "focus", "pane": focus}));
             for _ in 0..8 {
                 std::thread::sleep(Duration::from_millis(120));
-                for name in ["cy", "ana", "dlg(trust)"] {
-                    if let Some(d) = dot_of(&o, name) {
-                        check(&format!("status bar {name}"), d.inverse, d.fg, d.bg, &mut seen);
-                    }
+                if let Some(d) = bar_dot(&o) {
+                    check("status bar master", d.inverse, d.fg, d.bg, &mut seen);
                 }
                 for (name, glyph) in [("cy", &(|g: &str| g == "●" || g.chars().all(|c| SPINNER.contains(&c))) as &dyn Fn(&str) -> bool), ("ana", &|g: &str| g == "○"), ("dlg", &|g: &str| g == "!")] {
                     for (inverse, fg, bg) in dots_before(&o, name, glyph) {
@@ -5754,10 +5913,12 @@ fn ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_sel
                 }
             }
         }
-        assert!(seen.iter().any(|s| s.starts_with("status bar cy inverse=true") && s.contains(&format!("{busy:?}"))), "{profile}: the busy dot was given {busy:?}: {seen:#?}");
+        assert!(seen.iter().any(|s| s.starts_with("cy header/card") && s.contains(&format!("{busy:?}"))), "{profile}: the busy dot was given {busy:?}: {seen:#?}");
         assert!(seen.iter().any(|s| s.contains("cy header/card inverse=true")), "{profile}: a reverse-video card or header was checked: {seen:#?}");
         assert!(seen.iter().any(|s| s.contains("cy header/card inverse=false")), "{profile}: a plain row was checked: {seen:#?}");
-        assert!(seen.iter().any(|s| s.starts_with("status bar dlg")), "{profile}: the asking dot was checked");
+        assert!(seen.iter().any(|s| s.starts_with("dlg header/card")), "{profile}: the asking dot was checked");
+        // (at 16 colours an idle dot is the terminal's own text colour: nothing to measure)
+        assert!(profile == "16color" || seen.iter().any(|s| s.starts_with("status bar master inverse=true")), "{profile}: the bar's dot was checked: {seen:#?}");
     }
 }
 
@@ -5844,7 +6005,8 @@ impl Rx {
                            ("FAKE_SESSIONS", &sessions), ("FAKE_CFG_DIR", &cfgdir), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("BRIDGE_CLAUDE", &bridge), ("MA_TEST_CWD", &cwd)];
         env.extend_from_slice(extra);
         let o = Outer::launch_with(&format!("{}-{tag}", self.fx.name), cols, rows, &env, false);
-        o.wait_for(HOME);
+        // (at 40x15 the menu of the status bar leaves no room for the hint line: the box's last row says the screen is up)
+        o.wait_for(if rows > 15 { HOME } else { "▸ " });
         o
     }
 
@@ -6458,14 +6620,15 @@ fn ui_done_a_stop_needs_a_summary_and_the_card_opens_a_box_that_closes_with_esc_
     let i = wait_info(&mut c, "ana in Done", |i| lane_cards(i, "Done") == ["ana"] && lane_cards(i, "Idle").is_empty());
     assert!(!c.call(json!({"op": "list"})).to_string().contains("\"ana\""), "the pane is gone: only the record is left");
     // (the window's own copy drops the pane a moment after the daemon: until then the record is the card of an ended pane, which has [ full ])
-    o.wait("the window dropped the pane", |t| t.lines().last().is_some_and(|l| !l.contains("ana")));
+    o.wait("the window dropped the pane", |t| !t.contains("○ ana") && t.contains("✓ ana"));
     let t = o.wait_for("Fixed the"); // (the lane is 13 cells wide: the first line is cut)
     assert!(t.contains("✓ ana") && !t.contains("All 12 tests pass.") && !t.contains("tests pass"), "the card shows the first line only:\n{t}");
     // a click opens the box
     let (x, y) = card_rect(&i, "ana");
     click(&mut o, x, y);
     let i = wait_ended_box(&mut c);
-    assert!(i["ended_box"]["full"].is_null(), "no pane, no [ full ]: {i}");
+    // (the window drops its own copy of the pane a moment after the daemon does: until then the box has [ full ])
+    wait_info(&mut c, "no pane, no [ full ]", |i| i["ended_box"]["full"].is_null());
     let t = o.wait_for("All 12 tests pass.");
     for want in ["ana", "ended: ", " ago)", "how:   stopped by the master", "Fixed the parser.", "[ x ]   Esc closes"] {
         assert!(t.contains(want), "{want:?} missing:\n{t}");
@@ -6564,7 +6727,8 @@ fn done_scene(o: &Outer, c: &mut Ctl) {
     let fin = c.worker("fin", "idle", &[]);
     o.wait("panes up", |t| t.contains("○ ana") && t.contains("○ api") && t.contains("○ web") && t.contains("○ fin"));
     assert_eq!(c.call(json!({"op": "send", "pane": fin, "text": "/exit"}))["ok"], true);
-    o.wait("fin ended", |t| t.contains("fin(done)"));
+    // (and the "fin ended" notice is gone: seconds pass before api ends, so the Done cards' order by end time is clear)
+    o.wait("fin ended", |t| t.contains("✓ fin") && !bar(t).is_empty() && !bar(t).contains("fin ended"));
     tool_call(c, "worker_stop", json!({"name": "api", "summary": "Fixed the parser.\nAll 12 tests pass."}));
     std::thread::sleep(Duration::from_millis(1100)); // (web ended after api: the order of the cards is by the end time)
     tool_call(c, "worker_stop", json!({"name": "web", "summary": "Shipped 0.5 to the beta channel after the smoke run: login, upload and share all work; the upload retry still needs a look."}));
@@ -6580,7 +6744,7 @@ fn calm_box(o: &Outer) -> String {
         wait_status_bar(o);
         o.settle();
         let s = mask_ended(&snap_dash(o));
-        if s.lines().last().is_some_and(|l| l.contains("○master")) {
+        if bar(&s).contains("○master") {
             return s;
         }
         assert!(Instant::now() < end, "the master was never idle on a still screen:\n{s}");
@@ -7373,9 +7537,10 @@ fn dump_cells(o: &Outer, name: &str) {
 fn on_bar(o: &Outer, needle: &str) -> (u64, u64) {
     let t = o.text();
     let rows: Vec<&str> = t.lines().collect();
-    let line = rows.last().unwrap();
-    let at = line.find(needle).unwrap_or_else(|| panic!("{needle:?} not on the status bar: {line}"));
-    (line[..at].chars().count() as u64, rows.len() as u64 - 1)
+    // (not only below "prefix:": a banner can have the start of the first row)
+    let (y, line) = rows.iter().enumerate().rev().find(|(_, l)| l.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not on the status bar:\n{t}"));
+    let at = line.find(needle).unwrap();
+    (line[..at].chars().count() as u64, y as u64)
 }
 
 /// Wait a little for `pred` on the layout info: false when it never holds (a failure to collect, not a panic).
@@ -7469,7 +7634,7 @@ fn ui_every_popup_closes_on_a_press_outside_it_and_the_press_does_nothing_else()
     assert_eq!(c.call(json!({"op": "send", "pane": busy, "text": "hello"}))["ok"], true);
     wait_worker_busy(&mut c, busy);
     wait_info(&mut c, "the scene", |i| lane_cards(i, "Done") == ["web"] && lane_cards(i, "Open items") == ["i1"]);
-    o.wait("the scene is still", |t| t.contains("○ master  idle") && t.lines().last().is_some_and(|l| l.contains("? help")));
+    o.wait("the scene is still", |t| t.contains("○ master  idle") && bar(t).contains("? help"));
 
     let prefix = |key: &'static [u8]| {
         move |o: &mut Outer, _: &mut Ctl| {

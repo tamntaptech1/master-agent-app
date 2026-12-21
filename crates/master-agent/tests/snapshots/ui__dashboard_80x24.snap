@@ -1,6 +1,6 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: snap_dash(&o)
+expression: calm_dash(&o)
 ---
  ▦ board  master hidden: prefix 1
 ╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
@@ -23,6 +23,6 @@ expression: snap_dash(&o)
 │              │ │             │ │             │ │             │ │             │
 │              │ │             │ │             │ │             │ │             │
 │              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
 ╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-[○master] ●api  !dlg(trust)   prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste
+] key  r revive  u update  m phone  R restart  q quit  ? help         l [ dash ]

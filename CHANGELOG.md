@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- The status bar no longer lists the sessions: it is the menu of the prefix key, every entry clickable (`1 ○master`, `Tab next`, `z full`, `c col`, `[ copy`, `t log`, `p paste`, `] key`, `r revive`, `u update`, `m phone`, `d detach` in attach mode, `R restart`, `q quit`, `? help`, and the grid / dash chip as `l`). It never cuts an entry: a narrow window gets more rows (at most a third of its height). Keys are unchanged. Workers are still reached from their panes, cards and the board, `Tab next` / `Ctrl-] Tab` and `Ctrl-] 2-9`; the ones on the "+N more" row are named there, and one that waits for you while off screen (fullscreen, hidden column) is named in the shown pane's title (on a narrow window, at the end of the tab bar when its tab is scrolled away), clickable.
+
 ## [0.6.1] - 2026-12-21
 
 0.6.0 was tagged but never published (its release run failed on a test that depended on time), so this release also has everything listed under 0.6.0.

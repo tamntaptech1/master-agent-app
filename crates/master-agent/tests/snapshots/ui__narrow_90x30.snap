@@ -23,7 +23,6 @@ expression: snap(&o)
 
 
 
-
 ─────────────────────────────────────────────────────────────────────────────────────────
 ❯ Try "edit <filepath> to…"
 ─────────────────────────────────────────────────────────────────────────────────────────
@@ -31,4 +30,5 @@ expression: snap(&o)
   v2.1.348  ◇ Concise
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
 
-[○master] ○ana                                  prefix: Ctrl-]  q quit  R restart  ? help
+prefix: Ctrl-]  1[○master]  Tab next  z full  l layout  c col  [ copy  t log  p paste
+] key  r revive  u update  m phone  R restart  q quit  ? help

@@ -29,6 +29,6 @@ expression: calm_dash(&o)
 │                  │ │                 │ │                 │ │                 │ │                 │
 │                  │ │                 │ │                 │ │                 │ │                 │
 │                  │ │                 │ │                 │ │                 │ │                 │
-│                  │ │                 │ │                 │ │                 │ │                 │
 ╰──────────────────╯ ╰─────────────────╯ ╰─────────────────╯ ╰─────────────────╯ ╰─────────────────╯
-[○master] ●api  !dlg(trust)  ✓fin(done)           prefix: Ctrl-]  q quit  R restart  ? help [ dash ]
+prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive
+u update  m phone  R restart  q quit  ? help                                              l [ dash ]

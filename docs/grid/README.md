@@ -17,7 +17,8 @@ Plan: PLAN-tui-worker-grid.md (revision 2, paging deleted). Decisions 1-10: the 
 | card | row 1: icon (○ idle, ● working, ! asks you, ✓ done, ✗ dead, ◌ starting; the same dot, colour and animation as the status bar and the pane headers: a working one spins as a braille dot ⠋⠙⠹… at 10 frames a second, one that asks you blinks, the rest are still; `MASTER_AGENT_REDUCE_MOTION=1` or `NO_COLOR=1` turn the motion or the colour off), name, state + age; row 2: the last output line of the pane, `asks you: trust folder / permission / dialog`, or `ended (status N)` |
 | click | on a card of the overflow strip: that worker takes a pane |
 | narrow (< 100 columns) | tab bar as before, now windowed around the focus (`‹` `›`) and a click on a tab focuses it |
-| status bar clicks | every session's tab (master and workers, in every layout and width) focuses its pane; `q quit`, `R restart`, `? help` and, fullscreen, `z back` do what their keys do; the update chip and the layout chip as before. The hit areas are the drawn cells (layout `info` lists them as `bar`), the rest of the bar does nothing and no click on it reaches a pane; a banner that covers the tabs takes their hit areas away |
+| status bar | the menu of the prefix key, no worker list: `prefix: Ctrl-]`, `1 ○master` (the master's dot and state), `Tab next`, `z full` / `z back`, `l layout`, `c col`, `[ copy`, `t log`, `p paste`, `] key`, `r revive`, `u update`, `m phone`, `d detach` (attach mode), `R restart`, `q quit`, `? help`. Where the `[ grid ]` / `[ dash ]` chip shows, it is the `l` entry (`l [ grid ]`). A click does what prefix + the key does. An entry is never cut: the bar takes as many rows as the window's width needs (1 from about 150 columns, 10 more in attach mode; 2 at 100), at most a third of its height (then the last entries before `? help` are left out whole). A banner covers the start of the first row. The hit areas are the drawn cells (layout `info` lists them as `bar`), the rest of the bar does nothing and no click on it reaches a pane |
+| workers off screen | the workers on the "+N more" row are named there; while no worker side is on screen (fullscreen, column hidden, the master's tab of a narrow dashboard) a worker that waits for you is named after the shown pane's title (`!dlg(trust)`). On the tab bar of a narrow grid, a waiting worker whose tab is scrolled away is named at its right end. A click on any of these names brings the worker up (with the column hidden in the dashboard: the board, on its card) |
 | zoom | wins over the grid (and over the dashboard) |
 
 Grid rule (layout.rs `shape`/`grid`): at most (width + 1) / 37 panes per row, at most height / 11 rows, tall-biased (1, 1x2, 2x2, 2x3 ...); the last row stretches
@@ -55,10 +56,15 @@ over the full width; the largest k that fits takes the panes, the rest are 2-row
 | ui_arrange_persists_only_from_the_user | key and chip write ui.toml; ctl / worker_view do not; a new window reads it; garbage = grid |
 | ui_mode_switch_resizes_each_visible_pane_once | C -> B: the large pane gets one SIGWINCH, cards none; B -> C one; focus changes in C none |
 | ui_narrow_tab_bar_follows_the_focus_and_a_click_on_a_tab_focuses_it | decision 9 |
-| ui_status_bar_tabs_focus_their_pane_on_click_in_every_layout_and_width | grid, dashboard, fullscreen, 90 and 60 columns: each tab's rect is exactly its drawn cells; first, dot and last cell focus it; the cell after the tabs does nothing |
-| ui_status_bar_items_with_a_key_open_the_same_action_on_click | quit, restart, help, chip, `z back`; the gaps and the prefix hint do nothing; a narrow bar has only `? help` |
-| ui_status_bar_tab_cells_do_not_move_while_a_dot_spins_and_a_click_on_the_dot_focuses | the animated dot cell shifts no hit area |
-| ui_status_bar_has_no_tab_hit_areas_while_a_banner_covers_the_tabs | no phantom tabs under a banner |
+| ui_status_bar_lists_no_worker_and_shows_the_whole_menu_at_every_width | 200, 100, 60, 40 columns: every entry whole, no worker named |
+| ui_status_bar_master_and_next_reach_every_session_in_every_layout_and_width | grid, fullscreen, 90 and 60 columns: `Tab next` reaches every session, the master's entry comes back |
+| ui_a_worker_off_screen_that_asks_is_named_in_the_pane_title_and_a_click_brings_it_up | fullscreen and column hidden |
+| ui_status_bar_items_with_a_key_open_the_same_action_on_click | each entry and the chip; the label does nothing; 60 columns has every entry |
+| ui_status_bar_has_no_hit_areas_where_a_banner_covers_the_menu | no phantom entries under a banner |
+| ui_the_prefix_indicator_shows_while_a_banner_is_up | the prefix hides the banner until the next key |
+| ui_a_worker_whose_tab_is_scrolled_away_is_named_on_the_narrow_tab_bar_when_it_asks | 60 columns, 8 sessions |
+| ui_a_click_on_a_named_worker_with_the_column_hidden_puts_the_dashboard_on_its_card | 110 and 160 columns, one click |
+| ui_a_click_on_a_named_worker_at_the_home_screen_of_the_dashboard_shows_it | no board there: fullscreen |
 | ui_a_click_on_the_status_bar_never_reaches_the_pane_below | a pane in mouse mode gets the click inside it and nothing from the bar |
 | ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_selected_card | real outer-screen cells, 3 colour depths, 2 themes |
 | ui_resize_fuzz_never_panics | now with 3 workers and `prefix l` (both modes), 5 seeds |

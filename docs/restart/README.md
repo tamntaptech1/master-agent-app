@@ -279,5 +279,5 @@ typed text in the file, mode 0644 -> the daemon test and the unit tests.
 - The box counts every worker pane ("N worker(s) resume"); the banner after the restart says which really resumed.
 - Attach: when the daemon does not end within 15 s the window exits with an error on stderr (the terminal is already restored) instead of a banner.
 - `--resume <sid>` goes before the window's injected flags (right after the command), not at the very end.
-- A narrow status bar (< 64 columns) keeps the short hint so the pane list still fits.
+- A narrow status bar wraps its menu onto more rows (docs/grid: status bar); `R restart` is always an entry.
 - Test 10 (`quit_from_ctl...`) was already green on main: it pins the behaviour.

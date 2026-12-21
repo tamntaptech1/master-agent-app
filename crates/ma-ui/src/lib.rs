@@ -10,6 +10,7 @@ pub mod hyperlink;
 pub mod keys;
 pub mod infobox;
 pub mod layout;
+pub mod menu;
 pub mod openurl;
 pub mod outertty;
 pub mod overlay;
