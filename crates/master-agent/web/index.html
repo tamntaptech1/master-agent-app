@@ -38,14 +38,22 @@
   <div class="toast" id="toast" role="status"></div>
   <div class="dock" id="w-dock">
     <div class="guard" id="w-guard" hidden><span class="dot dialog">!</span><div class="grow" id="w-guard-t"></div></div>
+    <div class="held" id="w-held" hidden>The Mac’s input box holds unsent text. Your message is sent on its own; that text stays there.</div>
     <div class="keys" id="w-keys"></div>
     <div class="thumbs" id="w-thumbs" hidden></div>
     <div class="imgerr" id="w-imgerr" role="alert" hidden></div>
     <div class="compose">
       <button class="attach" id="w-attach" aria-label="Attach pictures">+</button>
+      <button class="attach" id="w-slash" aria-label="Skills and commands">/</button>
       <input type="file" id="w-file" accept="image/*" multiple hidden>
       <textarea rows="1" id="w-msg" aria-label="Message" autocomplete="off" autocapitalize="sentences"></textarea>
       <button class="send" id="w-send" aria-label="Send">↑</button>
+    </div>
+  </div>
+  <div class="sheet-bg" id="w-cmds" hidden>
+    <div class="cmds" role="dialog" aria-modal="true" aria-label="Skills and commands">
+      <div class="cmds-head"><input type="search" id="w-cmds-q" placeholder="Search skills and commands" aria-label="Search skills and commands" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><button class="btn quiet sm" id="w-cmds-x">Close</button></div>
+      <div id="w-cmds-list"></div>
     </div>
   </div>
   <div class="dock" id="w-lock" hidden>

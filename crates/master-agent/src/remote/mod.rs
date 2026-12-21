@@ -6,6 +6,7 @@
 //! connection redeems it for a session secret. The key in the same fragment seals every message (NaCl secretbox), LAN included. The connection handler
 //! (conn.rs) does not know where its bytes come from, so a relay leg that dials out can serve it later.
 mod auth;
+mod catalog;
 mod conn;
 mod feed;
 mod http;

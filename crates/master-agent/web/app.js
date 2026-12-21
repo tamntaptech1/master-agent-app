@@ -9,7 +9,7 @@
     ws: null, authed: false, everAuthed: false, cipher: null, mode: 'control', device: 0, final: false,
     panes: new Map(), master: null, items: { items: [], done: [] }, devices: [], you: 0,
     net: { attempt: 0, lostAt: 0, nextAt: 0, latency: null, timer: 0, ping: 0, lastRx: 0 },
-    feed: new Map(), feedGen: 0, follow: new Map(), unseen: new Map(), att: new Map(), attBusy: 0, imgErr: '', sending: null, tools: new Set(), pair: { state: 'none' }, answered: null, guard: null, kind: 'all', open: new Set(), fontSize: 11,
+    feed: new Map(), feedGen: 0, follow: new Map(), unseen: new Map(), cmds: new Map(), att: new Map(), attBusy: 0, imgErr: '', sending: null, tools: new Set(), pair: { state: 'none' }, answered: null, guard: null, kind: 'all', open: new Set(), fontSize: 11,
   };
   window.__ma = S; // test hook: the headless browser reads this (and S.render() after it sets state the window could not make in a test)
 
@@ -147,6 +147,7 @@
       case 'feed': gotFeed(m); break;
       case 'mode': S.mode = m.mode; render(); break;
       case 'pong': S.net.latency = Math.max(1, Math.round(performance.now() - m.ts)); renderConn(); break;
+      case 'commands': S.cmds.set(m.pane, m.items); renderCmds(); break;
       case 'devices': S.devices = m.devices; S.you = m.you; render(); break;
       case 'bye':
         S.final = true; clearInterval(S.net.ping);
@@ -154,7 +155,9 @@
         break;
       case 'sent':
         S.sending = null;
-        if (m.ok) { S.guard = null; S.att.delete(m.pane); S.imgErr = ''; const t = $('#w-msg'); if (t && S.sentText != null && t.value === S.sentText) { t.value = ''; t.style.height = 'auto'; } toast(m.images ? 'Sent with ' + m.images + (m.images === 1 ? ' picture' : ' pictures') : 'Sent'); } else { S.guard = { pane: m.pane, text: m.error || 'The Mac refused it.' }; }
+        if (m.ok) { S.guard = null; S.att.delete(m.pane); S.imgErr = ''; const t = $('#w-msg'); if (t && S.sentText != null && t.value === S.sentText) { t.value = ''; t.style.height = 'auto'; } toast(m.images ? 'Sent with ' + m.images + (m.images === 1 ? ' picture' : ' pictures') : 'Sent');
+          // a command that opens a menu in the terminal is answered there, with the keys
+          if (opensMenu(m.pane, S.sentText)) location.hash = '#t/' + m.pane; } else { S.guard = { pane: m.pane, text: m.error || 'The Mac refused it.' }; }
         render(); break;
       case 'answered':
         if (!m.ok) { S.answered = null; S.dlgErr = m.code === 'dialog' ? 'The dialog changed while you tapped. Nothing was sent: look at the options again.' : (m.error || 'The Mac refused it.'); }
@@ -259,11 +262,12 @@
   // shows); a send always goes back to the end. Any other list keeps the place the user scrolled to.
   const gap = (el) => el.scrollHeight - el.scrollTop - el.clientHeight;
   const following = (el) => (el.id === 'chat' && S.route?.v === 'w' ? S.follow.get(S.route.id) !== false : gap(el) < 40);
-  const keep = (el, f) => {
+  // `grew`: older turns were put in front, so the place is kept from the END of the list
+  const keep = (el, f, grew) => {
     const y = el.scrollTop, chat = el.classList.contains('chat'), stick = chat && (S.fresh || following(el));
     const h0 = el.scrollHeight; f();
     // touch the scroll position only when it has to move: setting it ends an iOS momentum scroll that is still running
-    if (stick) el.scrollTop = el.scrollHeight; else if (el.scrollHeight !== h0 || el.scrollTop !== y) el.scrollTop = y;
+    if (stick) el.scrollTop = el.scrollHeight; else if (grew) el.scrollTop = y + el.scrollHeight - h0; else if (el.scrollHeight !== h0 || el.scrollTop !== y) el.scrollTop = y;
     if (el.id === 'chat') renderJump();
   };
   const toEnd = (id) => { S.follow.set(id, true); S.unseen.set(id, 0); const c = $('#chat'); c.scrollTop = c.scrollHeight; renderJump(); };
@@ -304,11 +308,11 @@
       const failing = S.net.attempt >= 2;
       const step = (done, busy, t, sm) => '<li>' + (done ? '<span class="stp done" aria-hidden="true">✓</span>' : busy ? '<span class="stp busy" aria-hidden="true"><span class="spin">⠹</span></span>' : '<span class="stp" aria-hidden="true"></span>') + '<div>' + t + '<small>' + sm + '</small></div></li>';
       h = '<div class="head"><div class="hero busy" aria-hidden="true">' + SV(PATH.mac, '') + '</div><h2>Pairing with ' + esc(location.hostname) + '</h2><p>You scanned the QR in the master-agent window. This takes a few seconds.</p></div><ul class="steps">' +
-        step(p.found, !p.found && !failing, 'Found the Mac', esc(location.host) + ' · same Wi-Fi · direct') +
+        step(p.found, !p.found && !failing, 'Found the Mac', esc(location.host) + ' · direct') +
         step(S.gotChallenge, false, 'Encrypted channel (e2e)', 'the key came in the QR, it is never sent over the network') +
         step(S.authed, S.gotChallenge && !S.authed, 'Waiting for the Mac to accept this phone', 'one-time code, used once') +
         step(false, false, 'Load workers', '') + '</ul>' +
-        (failing ? '<div class="note alert">Cannot reach the Mac. Is this phone on the same Wi-Fi as the Mac, and is remote control still on in the window?</div>' : '');
+        (failing ? '<div class="note alert">Cannot reach the Mac. Can this phone’s network reach the Mac, and is remote control still on in the window?</div>' : '');
     } else if (p.state === 'choose') {
       const ctl = p.grant === 'control';
       h = '<h2>Paired with ' + esc(location.hostname) + '</h2><p>The QR on the Mac allowed <b>' + (ctl ? 'control' : 'view only') + '</b>. Pick what this phone may do. You can only go down later, not up.</p>' +
@@ -381,9 +385,11 @@
     const e = $('#w-ended'); e.hidden = !ended; e.innerHTML = ended ? '<span class="dim mono">' + esc(lastLine(p)) + ' · the pane is closed: nothing can be sent</span>' : '';
     const g = S.guard && S.guard.pane === p.id ? S.guard.text : '';
     $('#w-guard').hidden = !g; $('#w-guard-t').innerHTML = g ? '<b>Not sent.</b> ' + esc(g) : '';
+    $('#w-held').hidden = !(p.state.draft && !ended);
     const ta = $('#w-msg'), busy = k === 'busy';
     ta.disabled = busy || ended; ta.placeholder = busy ? 'Busy: wait' : ended ? 'Ended' : 'Message'; ta.setAttribute('aria-label', 'Message ' + p.name);   // one short line: a long worker name would be cut (the name is in the header)
     $('#w-send').disabled = busy || ended || S.sending === p.id;
+    $('#w-slash').disabled = busy || ended;
     $('#w-attach').disabled = busy || ended || (S.att.get(p.id) || []).length >= MAX_PICS;
     renderThumbs(p.id);
     const keys = $('#w-keys'); if (!keys.dataset.on) { keys.dataset.on = 1; keys.innerHTML = KEYS.map(([l, , a, h]) => keyBtn(l, a, h)).join('') + '<button class="key x" aria-label="Fewer keys" data-collapse>▾</button>'; }
@@ -392,7 +398,8 @@
     const f = S.feed.get(p.id);
     if (!f || f.gen !== S.feedGen) askFeed(p.id);
     const chat = f && f.items.length ? chatHtml(p, f) : plainHtml(p, f);
-    keep($('#chat'), () => { if (S.chatHtml !== chat) { $('#chat').innerHTML = chat; S.chatHtml = chat; hydrate($('#chat')); } });
+    const grew = f && f.grew; if (f) f.grew = false;
+    keep($('#chat'), () => { if (S.chatHtml !== chat) { $('#chat').innerHTML = chat; S.chatHtml = chat; hydrate($('#chat')); } }, grew);
   }
   function plainHtml(p, f) {
     const txt = plain(p), why = !f || f.state === 'loading' ? 'Loading the conversation…' : 'No transcript for this worker (yet): the pane’s screen';
@@ -405,6 +412,7 @@
     // another session file (a /clear, a resume, a restart): its records are not a continuation of what the phone has
     const src = S.panes.get(id)?.state.transcript || '';
     if (f.src !== undefined && f.src !== src) { f.items = []; f.offset = null; f.more = false; }
+    if (f.gen !== S.feedGen || f.offset == null) f.loading = 0; // an older page asked for on a lost connection never comes
     f.src = src; f.gen = S.feedGen; f.asked = performance.now(); S.feed.set(id, f);
     tx(f.offset == null ? { t: 'feed', pane: id } : { t: 'feed', pane: id, after: f.offset });
   }
@@ -414,15 +422,32 @@
     const f = S.feed.get(id); if (f && f.state === 'none' && performance.now() - f.asked < 3000) return;
     feedAt.set(id, setTimeout(() => { feedAt.delete(id); if (S.route?.v === 'w' && S.route.id === id && S.authed) askFeed(id); }, 800));
   }
+  // the page of turns before the ones the phone has; one at a time (asked again if no answer came)
+  function askOlder(id) {
+    const f = S.feed.get(id);
+    if (!f || !f.more || !S.authed || (f.loading && performance.now() - f.loading < 8000)) return;
+    if (f.src !== (S.panes.get(id)?.state.transcript || '')) return askFeed(id);
+    f.loading = performance.now(); tx({ t: 'feed', pane: id, before: f.start }); render();
+  }
   function gotFeed(m) {
     const f = S.feed.get(m.pane) || { items: [], offset: null, state: 'loading', gen: S.feedGen, more: false };
     S.feed.set(m.pane, f);
-    if (m.none) { f.state = 'none'; f.items = []; f.offset = null; } else {
+    if (m.older) {
+      if (m.before !== f.start) return; // an answer for what the phone no longer holds
+      const have = new Set(f.items.map((i) => i.o + '.' + i.i));
+      f.items = m.items.filter((i) => !have.has(i.o + '.' + i.i)).concat(f.items); f.start = m.start; f.more = !!m.more; f.loading = 0; f.grew = true;
+    } else if (m.none) { f.state = 'none'; f.items = []; f.offset = null; f.more = false; } else {
       f.state = 'ok'; f.offset = m.offset;
-      if (m.reset) { f.items = m.items; f.more = !!m.more; } else {
+      if (m.reset) { f.items = m.items; f.more = !!m.more; f.start = m.start; f.loading = 0; } else {
         // two asks with the same offset can be in flight together (an answer with pictures takes longer): an item the phone holds is not added twice
         const have = new Set(f.items.map((i) => i.o + '.' + i.i)), add = m.items.filter((i) => !have.has(i.o + '.' + i.i));
-        f.items = f.items.concat(add).slice(-400);
+        f.items = f.items.concat(add);
+        // a reader at the end holds at most about 400 items: whole records leave from the front and can be loaded again
+        let n = f.items.length - 400;
+        if (n > 0 && S.follow.get(m.pane) !== false) {
+          while (n < f.items.length && f.items[n].o === f.items[n - 1].o) n++;
+          f.start = f.items[n - 1].o; f.more = true; f.loading = 0; f.items = f.items.slice(n);
+        }
         const fresh = add.filter((i) => i.k !== 'result').length;
         if (fresh && S.follow.get(m.pane) === false) S.unseen.set(m.pane, (S.unseen.get(m.pane) || 0) + fresh);
       }
@@ -554,7 +579,7 @@
       if (!cur) { cur = { items: [] }; turns.push(cur); }
       cur.items.push(i);
     }
-    let h = f.more ? '<div class="turn-note top">Earlier turns are in the terminal</div>' : '';
+    let h = f.more ? '<div class="turn-note top"><button type="button" class="older" data-older="' + p.id + '">' + (f.loading ? 'Loading earlier turns…' : 'Load earlier turns') + '</button></div>' : '<div class="turn-note top">Start of the conversation</div>';
     const lastPlan = f.items.reduce((a, i, n) => (i.k === 'tool' && i.todos ? n : a), -1);
     for (const t of turns) {
       if (t.note) { h += '<div class="turn-note' + (t.err ? ' err' : '') + '">' + esc(t.note) + '</div>'; continue; }
@@ -724,7 +749,8 @@
     if (e.target.id === 'sheet' && S.sheet) { S.sheet = null; renderSheet(); return; }   // the dimmed area around a sheet closes it, nothing is done
     const t = e.target.closest('button, a');
     if (!t) return;
-    if (t.hasAttribute('data-retry')) { S.net.attempt = 0; connect(); }
+    if (t.dataset.older) askOlder(+t.dataset.older);
+    else if (t.hasAttribute('data-retry')) { S.net.attempt = 0; connect(); }
     else if (t.dataset.pick) { S.pair.pick = t.dataset.pick; S.pair.name = $('#pair-name')?.value; renderPair(); }
     else if (t.hasAttribute('data-done-pair')) {
       const name = ($('#pair-name').value || '').trim(), pick = S.pair.pick || (S.pair.grant === 'control' ? 'control' : 'view');
@@ -748,6 +774,30 @@
     else if (t.dataset.zoom !== undefined) { zoom(+t.dataset.zoom); }
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.getElementById('pic-overlay')) closePic(); else if (e.key === 'Escape' && S.sheet) { S.sheet = null; renderSheet(); } });
+  // --- the slash picker: what the pane's claude can run; a choice goes into the composer as "/name " so arguments can follow ---
+  const opensMenu = (pane, text) => (S.cmds.get(pane) || []).some((c) => c.menu && (text || '').trim() === '/' + c.n);
+  function openCmds() {
+    const id = S.route.id; if (id == null || S.mode === 'view') return;
+    tx({ t: 'commands', pane: id }); $('#w-cmds-q').value = ''; $('#w-cmds').hidden = false; renderCmds(); $('#w-msg').blur();
+  }
+  function renderCmds() {
+    if ($('#w-cmds').hidden) return;
+    const all = S.cmds.get(S.route.id), q = $('#w-cmds-q').value.trim().toLowerCase().replace(/^\//, '');
+    const hit = (all || []).filter((c) => (c.n + ' ' + c.d).toLowerCase().includes(q)).sort((a, b) => b.n.toLowerCase().startsWith(q) - a.n.toLowerCase().startsWith(q));
+    $('#w-cmds-list').innerHTML = !all ? '<p class="dim">Loading…</p>' : !hit.length ? '<p class="dim">Nothing matches.</p>' : hit.map((c) =>
+      '<button type="button" class="cmd" data-cmd="' + esc(c.n) + '"><b>/' + esc(c.n) + '</b><i>' + esc(c.k) + (c.menu ? ' · opens a menu in the terminal' : '') + '</i><span>' + esc(c.d) + '</span></button>').join('');
+  }
+  function pickCmd(name) {
+    const ta = $('#w-msg'), rest = ta.value.replace(/^\/\S*\s*/, '');
+    $('#w-cmds').hidden = true; ta.value = '/' + name + ' ' + rest; ta.dispatchEvent(new Event('input')); ta.focus();
+  }
+  $('#w-slash').addEventListener('click', openCmds);
+  $('#w-cmds-q').addEventListener('input', renderCmds);
+  $('#w-cmds').addEventListener('click', (e) => { const c = e.target.closest('[data-cmd]'); if (c) pickCmd(c.dataset.cmd); else if (e.target.id === 'w-cmds' || e.target.id === 'w-cmds-x') $('#w-cmds').hidden = true; });
+  // "/" typed into an empty composer asks for the list
+  $('#w-msg').addEventListener('input', (e) => { if (e.data === '/' && e.target.value === '/') openCmds(); });
+  addEventListener('hashchange', () => { $('#w-cmds').hidden = true; });
+
   function sendText() {
     const ta = $('#w-msg'), v = ta.value, id = S.route.id, pics = (id != null && S.att.get(id)) || [];
     if ((!v.trim() && !pics.length) || id == null) return toast('Nothing to send');
@@ -866,12 +916,13 @@
   addEventListener('hashchange', () => { S.answered = S.route && parseRoute().v === 'd' ? S.answered : null; render(); });
   setInterval(() => { if (!document.hidden && S.authed && ['home', 'w', 'd'].includes(S.route?.v)) render(); }, 15000); // the ages tick
 
-  S.render = render; S.askFeed = askFeed; S.gotFeed = gotFeed;
+  S.render = render; S.askFeed = askFeed; S.askOlder = askOlder; S.gotFeed = gotFeed;
   // the chat: the reader's own scroll decides whether it follows; a size change (the box grows, the keyboard opens) keeps the end in view while it does
   $('#chat').addEventListener('scroll', () => {
     if (S.route?.v !== 'w') return;
     const at = gap($('#chat')) < 40; S.follow.set(S.route.id, at); if (at) S.unseen.set(S.route.id, 0);
     renderJump();
+    if ($('#chat').scrollTop < 300) askOlder(S.route.id); // near the top: the turns before load by themselves
   }, { passive: true });
   $('#w-jump').addEventListener('click', () => toEnd(S.route.id));
   const pin = () => { const c = $('#chat'); if (S.route?.v === 'w' && S.follow.get(S.route.id) !== false && c.offsetParent) c.scrollTop = c.scrollHeight; };

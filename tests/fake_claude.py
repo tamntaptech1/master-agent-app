@@ -126,6 +126,7 @@ def log_raw(data):
 PERM_OPTS = ["Yes", "Yes, and always allow access to " + os.getcwd() + " from this project", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"]
 state = {"mode": "trust" if MODE == "trust" else "idle", "choice": 0, "busy_until": 0.0, "last": [], "note": "", "dirty": True}
 draft = b""
+stash = b""  # Ctrl+S: the prompt set aside (FAKE_NO_STASH: the key does nothing)
 
 
 def draw():
@@ -188,6 +189,8 @@ def draw():
         put(top - 1, "✶ Working… (3s · esc to interrupt)")
     elif state["note"]:
         put(top - 1, state["note"], "\x1b[2m")
+    if stash:
+        put(top - 1, "draft stashed".rjust(cols - 2))
     put(top, "─" * cols)
     for i, l in enumerate(shown):
         if i == 0 and not draft:
@@ -234,9 +237,9 @@ def describe_image(path):
 
 
 def submit():
-    global draft
+    global draft, stash
     raw = draft
-    draft = b""
+    draft, stash = stash, b""  # the real claude puts a stashed prompt back after a submit
     text = raw.decode("utf-8", "replace").replace("\r", "\n")
     images = []
     if os.environ.get("FAKE_IMAGES"):
@@ -297,7 +300,7 @@ def finish_turn():
 
 
 def on_bytes(data, final=False):
-    global draft
+    global draft, stash
     if data:
         log_raw(data)
     pending = state.setdefault("pending_in", b"") + data
@@ -348,6 +351,9 @@ def on_bytes(data, final=False):
             if ch in (b"\r", b"\n") and not pasting:
                 if draft.strip():
                     submit()
+            elif ch == b"\x13" and not pasting:
+                if not os.environ.get("FAKE_NO_STASH"):
+                    draft, stash = stash if not draft else b"", draft or b""
             elif ch == b"\x15" and not pasting:
                 draft = b""
             elif pasting and ch == b"\r":
