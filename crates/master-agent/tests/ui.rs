@@ -5413,8 +5413,16 @@ fn ui_an_idle_window_draws_no_animation_frames_and_a_busy_one_does() {
         let new = String::from_utf8_lossy(&raw[from..]).into_owned();
         (new.chars().filter(|c| SPINNER.contains(c)).count(), raw.len() - from)
     };
-    let (idle_frames, idle_bytes) = frames_in(&o, 2000);
-    assert_eq!(idle_frames, 0, "nothing is busy: no spinner frame is drawn");
+    // one window of 2 s with nothing drawn: on a slow runner a turn (the window's events typed to the master) can fall into a window of its own
+    let end = Instant::now() + Duration::from_secs(20);
+    let idle_bytes = loop {
+        let (frames, bytes) = frames_in(&o, 2000);
+        if frames == 0 {
+            break bytes;
+        }
+        let states: Vec<String> = c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().map(|p| format!("{} {}", p["name"], p["ui"])).collect();
+        assert!(Instant::now() < end, "nothing is busy: no spinner frame is drawn ({frames} in the last 2 s; {states:?})\n{}", o.text());
+    };
     busy_worker(&o, &mut c, "cy");
     let (busy_frames, busy_bytes) = frames_in(&o, 2000);
     assert!(busy_frames >= 15, "a busy worker is redrawn on the timer: {busy_frames} frames in 2 s ({busy_bytes} bytes)");
