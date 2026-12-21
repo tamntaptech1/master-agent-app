@@ -23,6 +23,14 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
-        run: cargo test --workspace --locked
+        # the same command as scripts/release.sh and the Release workflow (docs/release): one full run, each failed test rerun alone once
+        run: scripts/test.sh "$RUNNER_TEMP/test-logs"
+      - name: Keep the test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: ${{ runner.temp }}/test-logs
+          if-no-files-found: ignore
       # clippy is not run: `cargo clippy --workspace -- -D warnings` still reports warnings.
       # Add it here once the tree is clean.

@@ -13,7 +13,7 @@ cargo test --workspace --locked
 
 Needs macOS, a Rust toolchain and, for the opt-in end-to-end tests only, a logged-in `claude` CLI. Everything else runs against the fake claude in `tests/` and `crates/*/tests/`.
 
-Two UI tests can fail under heavy CPU load (they time out on timing, not on logic); re-run them alone before reporting them.
+`scripts/test.sh` runs the suite the way the release does: a test that fails is rerun alone once and reported FLAKY if it then passes. A FLAKY test is a bug in the test (it depends on timing or load); see [docs/release](docs/release/README.md#tests-that-depend-on-time).
 
 Some tests compare against the original Python implementation and skip themselves unless `MA_ORACLE_DIR` / `MA_SKILL_DIR` point at it. You do not need it.
 

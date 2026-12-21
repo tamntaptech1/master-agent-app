@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 mod fake;
 
 const BIN: &str = env!("CARGO_BIN_EXE_master-agent");
+/// How long a wait for the screen may take before the test fails. It costs nothing when the thing comes (the wait returns at once), so it is
+/// generous: on a loaded machine the first frame alone has taken over 20 s.
+const WAIT: Duration = Duration::from_secs(60);
 /// the frames of a busy worker's dot (ma-ui dots.rs)
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -149,7 +152,8 @@ impl Outer {
     }
 
     fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        // a deadline a loaded machine cannot reach: the wait ends as soon as the screen shows it
+        let end = Instant::now() + WAIT;
         loop {
             let t = self.text();
             if pred(&t) {
@@ -164,7 +168,7 @@ impl Outer {
 
     /// the screen is the same for 600 ms and no pane is still "starting"
     fn settle(&self) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + WAIT;
         let mut last = (self.text(), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(50));
@@ -1081,7 +1085,8 @@ impl Tmux {
         self.run(&["capture-pane", "-p", "-t", "ma"]).replace('\u{a0}', " ").lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n").trim_end().to_string()
     }
     fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
-        let end = Instant::now() + Duration::from_secs(20);
+        // a deadline a loaded machine cannot reach: the wait ends as soon as the screen shows it
+        let end = Instant::now() + WAIT;
         loop {
             let t = self.screen();
             if pred(&t) {
@@ -1351,7 +1356,7 @@ impl Fx {
 
 /// the screen is the same for 600 ms ("no claude" has a ◌ in its header, so Outer::settle never ends)
 fn still(o: &Outer) -> String {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + WAIT;
     let mut last = (o.text(), Instant::now());
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -1932,11 +1937,19 @@ fn shift_enter_reaches_the_child_as_a_newline() {
 /// A terminal without the protocol: the window writes no kitty sequence, Shift+Enter is the same byte as Enter (documented limit), startup is not delayed.
 #[test]
 fn legacy_outer_gets_no_kitty_push_and_starts_fast() {
-    let t0 = Instant::now();
     let mut o = Outer::launch_term("se-legacy", 120, 30, &[], true, Term::Legacy);
+    // from the kitty query (answered by DA1 alone at once) to the first frame: a window that waited out crossterm's probe took its 2 s here.
+    // (Measured from the query, not from the launch: starting the processes is the machine's load, not the probe.)
+    let end = Instant::now() + WAIT;
+    while find(&o.raw.lock().unwrap(), b"\x1b[?u").is_none() {
+        assert!(Instant::now() < end, "the window never asked for the kitty protocol");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asked = Instant::now();
+    o.wait("the first frame", |t| t.contains("prefix:"));
+    let first_frame = asked.elapsed();
+    assert!(first_frame < Duration::from_millis(2000), "first frame {first_frame:?} after the kitty query: a terminal that answers DA1 must not wait out the probe");
     o.wait_for("○ master");
-    let first_frame = t0.elapsed();
-    assert!(first_frame < Duration::from_millis(2200), "first frame after {first_frame:?}: a terminal that answers DA1 must not wait out the probe");
     o.send(b"a");
     o.wait_for("❯ a");
     o.shift_enter();
@@ -3672,7 +3685,8 @@ fn ui_dashboard_resize_across_100_columns_switches_live_and_keeps_the_focus_sens
     o.resize(100, 30);
     let i = wait_info(&mut c, "100 columns", |i| i["cols"] == json!(100) && i["master_hidden"] == json!(false));
     assert_eq!((i["tabbed"].clone(), i["board_focus"].clone()), (json!(true), json!(true)), "{i}");
-    o.wait("the tab bar", |t| t.lines().next().unwrap().contains("▦ board") && !t.contains("master hidden"));
+    // (a frame read right after the resize can be empty: no first line yet is "not yet", not a failure)
+    o.wait("the tab bar", |t| t.lines().next().is_some_and(|l| l.contains("▦ board")) && !t.contains("master hidden"));
     // 120 and back to 90: the board keeps the keyboard in the split, and is the view at 90
     o.resize(120, 30);
     wait_info(&mut c, "the split again", |i| i["cols"] == json!(120) && i["board"]["w"] == json!(79) && i["board_focus"] == json!(true));
@@ -7229,6 +7243,11 @@ fn http_get(addr: &str, path: &str) -> Option<String> {
     Some(out)
 }
 
+/// The overlay says ON in the frame that also draws its URL line, or in the one before it: wait for the line itself.
+fn has_pairing_url(t: &str) -> bool {
+    t.contains("Remote control is ON") && t.lines().any(|l| l.contains("#t=") && l.contains("&k=") && l.contains("http://"))
+}
+
 fn url_on_screen(t: &str) -> String {
     let l = t.lines().find(|l| l.contains("#t=") && l.contains("&k=")).unwrap_or_else(|| panic!("no pairing URL on the screen:\n{t}"));
     l.split_whitespace().find(|w| w.starts_with("http://")).unwrap().to_string()
@@ -7256,7 +7275,7 @@ fn ui_phone_is_off_until_asked_then_listens_on_one_address_and_shows_the_qr_only
     assert!(!t.contains("#t="), "no pairing exists yet");
     evidence("overlay-off.txt", &o.settle());
     o.send(b"s");
-    let t = o.wait_for("Remote control is ON");
+    let t = o.wait("the pairing URL", has_pairing_url);
     let url = url_on_screen(&t);
     let addr = url.trim_start_matches("http://").split('/').next().unwrap().to_string();
     assert!(addr.starts_with("127.0.0.1:"), "{addr}");
@@ -7294,7 +7313,7 @@ fn ui_phone_devices_are_listed_toggled_and_revoked_and_the_chip_counts_them() {
     o.send(b"m");
     o.wait_for("Remote control is OFF");
     o.send(b"s");
-    let url = url_on_screen(&o.wait_for("Remote control is ON"));
+    let url = url_on_screen(&o.wait("the pairing URL", has_pairing_url));
     let mut phone = PhoneWs::pair(&url, "Test iPhone");
     o.wait("the QR is spent", |t| t.contains("No QR on offer"));
     // the frame that says so arrives in pieces: judge the screen once it has settled

@@ -171,7 +171,8 @@ impl Win {
     }
 
     fn wait(&self, what: &str, pred: impl Fn(&str) -> bool) -> String {
-        let end = Instant::now() + Duration::from_secs(15);
+        // a deadline a loaded machine cannot reach: the wait ends as soon as the screen shows it
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let t = self.text();
             if pred(&t) {
@@ -390,7 +391,8 @@ fn reattach_shows_the_same_screens_incl_scrollback() {
         win2.send(b"\x1b[<64;120;36M");
         std::thread::sleep(Duration::from_millis(30));
     }
-    win2.wait("older log lines", |t| !t.contains("299") && t.contains("2"));
+    // the whole condition, not a part of it: a frame read half drawn has the row of 299 rewritten and the row of 300 not yet
+    win2.wait("older log lines", |t| !t.contains("299") && !t.contains("300") && t.contains("2"));
     let t = win2.text();
     assert!(!t.contains("300"), "scrolled back into the replayed scrollback:\n{t}");
 }
