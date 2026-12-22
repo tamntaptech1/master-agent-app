@@ -4,7 +4,7 @@ expression: snap(&o)
 ---
  ◌ master  no claude Ns
  ╭────────────────────────────────────────────────────────╮
- │                     master-agent  0.8.1                │
+ │                     master-agent  0.9.0                │
  │                                                        │
  │      ⡀⠤⠐⠂⠒⠐⠄   ⣀⠂   Start an agent in this folder.     │
  │    ⡰⠊        ⢠⡌                                        │
