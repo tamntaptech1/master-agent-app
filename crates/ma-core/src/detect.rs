@@ -17,7 +17,7 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
-const TRUST_OPTION: &str = r"(?:No, exit|Yes, I trust this folder)";
+const TRUST_OPTION: &str = r"(?:No, exit|Yes, I trust this folder|Yes, I accept)";
 
 fn dialog_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -236,6 +236,15 @@ pub fn stash_shown(s: &dyn Screen) -> bool {
     rows[r].starts_with("        ") && rows[r].trim_end().ends_with("draft stashed")
 }
 
+/// A running turn asks the user something the dialog titles do not name (AskUserQuestion): a list with the cursor on a choice over a footer that
+/// ends in "esc to cancel", or the hook said so (whatever the question looks like), and the input box is gone. Without a running turn it is
+/// a menu that somebody opened (/model).
+fn question_shown(rows: &[String], s1: &S1) -> bool {
+    let tail = live_lines(rows);
+    let list = tail.last().is_some_and(|l| l.to_lowercase().contains("esc to cancel")) && tail.iter().any(|l| cursor_option().is_match(l));
+    s1.busy && (list || s1.asks_user()) && !input_box_shown(rows)
+}
+
 /// A typed, unsent draft in the input box: text after the prompt marker (or on its continuation lines) that is not
 /// the dim placeholder. P0: the empty box shows a dim "Try ..." placeholder with the cursor at column 2.
 pub fn draft_shown(s: &dyn Screen) -> bool {
@@ -275,12 +284,18 @@ pub struct S1 {
     pub stops: u64,
     pub session_id: Option<String>,
     pub transcript: Option<String>,
+    /// what a PermissionRequest or Notification hook said last; one that needs the user stays until the batch of tools or the turn ends (a
+    /// parallel or a subagent's tool goes on while the question stands)
     pub attention: Option<String>,
     pub ended: bool,
     pub last: Option<(String, Instant)>,
 }
 
 impl S1 {
+    fn asks_user(&self) -> bool {
+        self.attention.as_deref().is_some_and(|a| a.contains("needs your"))
+    }
+
     pub fn on_hook(&mut self, event: &str, payload: &Value) {
         if let Some(s) = payload.get("session_id").and_then(Value::as_str) {
             self.session_id = Some(s.to_string());
@@ -297,9 +312,14 @@ impl S1 {
             }
             // a tool hook after Stop (hooks are separate processes) must not make an idle pane busy
             "PreToolUse" | "PostToolUse" => {
-                if self.busy {
+                if self.busy && !self.asks_user() {
                     self.attention = None;
                 }
+            }
+            "PostToolBatch" if payload.get("agent_id").is_none() => self.attention = None,
+            "PermissionRequest" => {
+                let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("a tool");
+                self.attention = Some(format!("Claude needs your permission to use {tool}"));
             }
             "Notification" => self.attention = Some(payload.get("message").and_then(Value::as_str).unwrap_or("").to_string()),
             "Stop" => {
@@ -352,7 +372,7 @@ pub struct Verdict {
 }
 
 pub fn ui(i: &Inputs, t: &Timing) -> Verdict {
-    if let Some(d) = dialog_kind(i.rows) {
+    if let Some(d) = dialog_kind(i.rows).or_else(|| question_shown(i.rows, i.s1).then_some(Ui::Dialog)) {
         return Verdict { ui: d, s3_busy: false, prompt: false, healed: false };
     }
     let prompt = prompt_shown(i.rows) || i.draft;

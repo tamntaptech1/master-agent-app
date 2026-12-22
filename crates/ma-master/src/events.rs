@@ -2,8 +2,9 @@
 //! it (worker Stop / UserPromptSubmit hooks, a pane that ended, a job's report, a detector that shows a dialog, ask_master, the PR
 //! lane and the timers of sweep.rs) and the one delivery: when the master is idle with an empty input box, everything pending is
 //! typed into its pane as ONE message through the window's own send path (msg_id, ack, draft refusal). Busy: it waits for the
-//! next Stop. A draft: it is held. Text of workers is cut to 300 chars and redacted. Tools: events{since?} and notify_user. A worker's
-//! ask_master / report are written to files by lane G's AgentTools, which tells this layer (WorkerCalls) at once.
+//! next Stop. A draft: it is held. A worker that waits for an answer (NEEDS_USER) cannot wait that long: it also reaches a busy master, as
+//! context of its running turn (its PostToolBatch hook) or of the user's prompt, never as typing. Text of workers is cut to 300 chars and
+//! redacted. Tools: events{since?} and notify_user. A worker's ask_master / report are written to files by lane G's AgentTools, which tells this layer (WorkerCalls) at once.
 use crate::pr_seen;
 use crate::sweep::{Line, PrCfg, PrLane};
 use crate::master_agents::WorkerCalls;
@@ -46,6 +47,15 @@ pub fn is_notice(tag: &str) -> bool {
     NOTICES.contains(&tag)
 }
 
+/// A worker waits for an answer: this one does not wait for the end of the master's turn.
+const URGENT: &str = "NEEDS_USER";
+/// The `ui` states of a pane that shows a dialog.
+const DIALOGS: [&str; 4] = ["trust", "dialog", "permission", "held"];
+/// A permission dialog or a question on screen waits this long for its PermissionRequest hook, which says what it asks, before it is told without it.
+const ASK_GRACE: Duration = Duration::from_millis(1500);
+/// An ask whose dialog never showed (a hook of the user's own answered it) is forgotten after this.
+const ASK_KEEP: Duration = Duration::from_secs(5);
+
 /// The session that wrote a notes.md line: `- 2026-12-18 11:35 [main] fact: …` is `main`.
 fn note_author(line: &str) -> Option<&str> {
     let mut w = line.trim_start().strip_prefix("- ")?.split_whitespace();
@@ -68,6 +78,22 @@ pub fn excerpt(text: &str, n: usize) -> String {
         s.push('…');
         s
     }
+}
+
+/// What a PermissionRequest hook asks: the kind of the line, and the tool with its command, file or question.
+fn ask_text(payload: &Value, n: usize) -> (&'static str, String) {
+    let (tool, input) = (payload["tool_name"].as_str().unwrap_or("a tool"), &payload["tool_input"]);
+    let (kind, what) = if tool == "AskUserQuestion" {
+        let one = |q: &Value| {
+            let options: Vec<&str> = q["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str()).collect();
+            format!("{} [{}]", q["question"].as_str().unwrap_or(""), options.join(" | "))
+        };
+        ("question", input["questions"].as_array().into_iter().flatten().map(one).collect::<Vec<_>>().join("; "))
+    } else {
+        let main = ["command", "file_path", "notebook_path", "url"].iter().find_map(|k| input[*k].as_str());
+        ("permission", format!("{tool}: {}", main.map_or_else(|| input.to_string(), String::from)))
+    };
+    (kind, excerpt(&redact(&what), n))
 }
 
 fn field(s: &str) -> String {
@@ -286,7 +312,7 @@ pub struct EventsCfg {
     pub due_every: Duration,
     pub memory_every: Duration,
     pub text_chars: usize,
-    /// a dialog of the master stands this long before the user is notified outside the window (one they answer at once is no news)
+    /// a dialog (the master's or a worker's) stands this long before the user is notified outside the window (one answered at once is no news)
     pub stuck_after: Duration,
     pub pr: PrCfg,
     /// "YYYY-MM-DD HH:MM" now, local (tests pin it)
@@ -340,7 +366,11 @@ struct Inner {
     session: Mutex<Option<SessionAsk>>,
     /// counts the sessions that started (a message id per session)
     session_n: std::sync::atomic::AtomicU64,
-    told: Mutex<HashMap<u32, String>>,
+    told: Mutex<HashMap<u32, Wait>>,
+    /// what the workers' PermissionRequest hooks said and no event told yet
+    asks: Mutex<HashMap<u32, Vec<Ask>>>,
+    /// held while events are typed into the master: a hook of the master does not hand out the same ones
+    typing: Mutex<()>,
     /// panes whose dialog the master's own tool result (worker_start, worker_send, master_status) already named: no NEEDS_USER event for it
     tool_told: Mutex<HashSet<u32>>,
     /// set while this layer reads the worker status for its own NEEDS_USER line (that read tells the master nothing)
@@ -354,6 +384,21 @@ struct Inner {
     master_live: Mutex<Option<bool>>,
     /// that claude ended without its SessionEnd hook: it crashed or was killed (taken by the master watch)
     master_died: AtomicBool,
+}
+
+/// A worker's dialog that was told and still stands.
+struct Wait {
+    ui: String,
+    text: String,
+    since: Instant,
+    /// the user was notified outside the window
+    out: bool,
+}
+
+struct Ask {
+    kind: &'static str,
+    text: String,
+    at: Instant,
 }
 
 /// The text of a notification outside the window.
@@ -414,6 +459,8 @@ impl EventsLayer {
             session: Mutex::new(None),
             session_n: std::sync::atomic::AtomicU64::new(0),
             told: Mutex::new(HashMap::new()),
+            asks: Mutex::new(HashMap::new()),
+            typing: Mutex::new(()),
             tool_told: Mutex::new(HashSet::new()),
             own_status: AtomicBool::new(false),
             called: Mutex::new(HashMap::new()),
@@ -656,6 +703,10 @@ impl Inner {
         if let Some(a) = &due {
             shown.insert(0, Event { seq: 0, ts: String::new(), tag: "SESSION".into(), fields: vec![a.source.clone()] });
         }
+        let _typing = self.typing.lock().unwrap();
+        if bus.zip(pend.first()).is_some_and(|(b, e)| e.seq <= b.cursor()) {
+            return; // a hook of the master took them meanwhile
+        }
         let text = envelope(&shown);
         if let Some(l) = self.ledger.get() {
             l.record_tui_text(master, &text);
@@ -709,7 +760,8 @@ impl Inner {
         }
     }
 
-    /// NEEDS_USER: a worker's pane waits on a dialog only the user answers. Once per change; the user also sees a banner and hears the bell.
+    /// NEEDS_USER: a worker's pane waits on a dialog only the user answers. Once per dialog; the user also sees a banner and hears the bell.
+    /// The pane's state says that it stands; the PermissionRequest hook says what it asks.
     pub(crate) fn needs_user(&self) {
         if !self.ready() {
             return;
@@ -723,18 +775,36 @@ impl Inner {
             }
             let s = p.state();
             let ui = s["ui"].as_str().unwrap_or("").to_string();
-            if s["proc"] != json!("alive") || !["trust", "dialog", "permission", "held"].contains(&ui.as_str()) {
+            let alive = s["proc"] == json!("alive");
+            let dialog = alive && DIALOGS.contains(&ui.as_str());
+            let mut asks = self.asks.lock().unwrap();
+            if !dialog {
                 self.tool_told.lock().unwrap().remove(&p.id); // the dialog is gone: a later one is news again
+                if let Some(a) = asks.get_mut(&p.id) {
+                    a.retain(|a| alive && a.at.elapsed() < ASK_KEEP); // its dialog may not be drawn yet
+                }
                 continue;
             }
-            if s["since_ms"].as_u64().unwrap_or(0) < 300 {
+            let since = s["since_ms"].as_u64().unwrap_or(0);
+            if since < 300 {
                 continue;
             }
             now.push(p.id);
-            if told.get(&p.id) == Some(&ui) {
+            let asked = asks.remove(&p.id).unwrap_or_default();
+            drop(asks);
+            if let Some(first) = asked.first() {
+                self.tool_told.lock().unwrap().remove(&p.id); // a tool result names the dialog, not what it asks
+                told.insert(p.id, Wait { ui, text: format!("{} waits for an answer: {}", p.name, first.text), since: Instant::now(), out: false });
+                for a in &asked {
+                    self.push(URGENT, &[p.name.clone(), a.kind.into(), a.text.clone()]);
+                }
+                self.m.notify(Some(p.id), format!("{} needs you ({})", p.name, first.kind), "warn".into());
                 continue;
             }
-            told.insert(p.id, ui.clone());
+            if told.get(&p.id).is_some_and(|w| w.ui == ui) || (["permission", "dialog"].contains(&ui.as_str()) && since < ASK_GRACE.as_millis() as u64) {
+                continue;
+            }
+            told.insert(p.id, Wait { ui: ui.clone(), text: format!("{} waits for an answer ({ui})", p.name), since: Instant::now(), out: false });
             if self.tool_told.lock().unwrap().remove(&p.id) {
                 // the master's own tool call already said it (NEEDS_USER in its result): the user still gets the banner and the bell
                 self.m.notify(Some(p.id), format!("{} needs you ({ui})", p.name), "warn".into());
@@ -755,7 +825,7 @@ impl Inner {
                 lines.push(vec![p.name.clone(), ui.clone(), "waits on a dialog only the user answers, in its pane".into()]);
             }
             for l in lines {
-                self.push("NEEDS_USER", &l);
+                self.push(URGENT, &l);
             }
             self.m.notify(Some(p.id), format!("{} needs you ({ui})", p.name), "warn".into());
         }
@@ -773,13 +843,28 @@ impl Inner {
         Some(n.push(from, &title, &excerpt(text, NOTICE_CHARS)))
     }
 
-    /// The one automatic case: the master cannot call notify_user, because it is stuck at a dialog or has died. A thread of its own, so a slow
-    /// notification holds up nothing.
+    /// The automatic cases: the master cannot call notify_user, because it is stuck at a dialog or has died, or a worker's dialog still stands.
+    /// A thread of its own, so a slow notification holds up nothing.
     fn master_watch(self: Arc<Self>) {
         let mut stuck: Option<Stuck> = None;
         while !self.done() {
             std::thread::sleep(Duration::from_millis(250));
             self.master_tick(&mut stuck);
+            self.workers_tick();
+        }
+    }
+
+    /// A worker's dialog that nobody answered for a while: once per dialog.
+    fn workers_tick(&self) {
+        let due: Vec<(u32, Instant, String)> =
+            self.told.lock().unwrap().iter().filter(|(_, w)| !w.out && w.since.elapsed() >= self.cfg.stuck_after).map(|(id, w)| (*id, w.since, w.text.clone())).collect();
+        for (id, since, text) in due {
+            if self.done() || self.push_out(Origin::Worker, &text) == Some(Pushed::Limited) {
+                return; // over the limit: later
+            }
+            if let Some(w) = self.told.lock().unwrap().get_mut(&id).filter(|w| w.since == since) {
+                w.out = true;
+            }
         }
     }
 
@@ -800,7 +885,7 @@ impl Inner {
         }
     }
 
-    /// Why the master cannot speak for itself now, and since when (None: only its hook said so).
+    /// Why the master cannot speak for itself now, and since when.
     fn master_stuck(&self) -> Option<(String, Option<Instant>)> {
         let p = self.m.pane(self.m.master.load(Ordering::SeqCst)).ok()?;
         let s = p.state();
@@ -809,14 +894,7 @@ impl Inner {
             let crashed = s["exit_status"] != json!(0) && s["stopped"] != json!(true);
             return crashed.then(|| ("The master ended unexpectedly. Start it again in the window.".into(), ago("ended_ms")));
         }
-        let waits = "The master waits for your answer in its pane.".to_string();
-        if ["trust", "dialog", "permission", "held"].iter().any(|u| s["ui"] == json!(u)) {
-            return Some((waits, ago("since_ms")));
-        }
-        // a question the screen rules do not know (AskUserQuestion): claude's Notification hook said it needs the user, the turn goes on, and
-        // there is no input box (Esc brings the box back and has no hook)
-        let asked = s["signals"]["s1_busy"] == json!(true) && s["signals"]["attention"].as_str().is_some_and(|a| a.contains("needs your"));
-        (asked && !ma_core::detect::input_box_shown(&p.screen_text(200, false))).then_some((waits, None))
+        DIALOGS.iter().any(|u| s["ui"] == json!(u)).then(|| ("The master waits for your answer in its pane.".into(), ago("since_ms")))
     }
 
     /// The master's hooks, for `master_died`: claude's own SessionEnd names its session; the one without is the home screen's, after every run.
@@ -1002,19 +1080,40 @@ impl Inner {
         lines.join("\n")
     }
 
+    /// Everything pending, for a hook of the master to add to its running turn; None while the delivery is typing. What waits for an answer first.
+    fn take_pending(&self, how: &str, wanted: impl Fn(&[Event]) -> bool) -> Option<String> {
+        let bus = self.bus_opt()?;
+        let _typing = self.typing.try_lock().ok()?;
+        let mut pend = bus.pending();
+        if pend.is_empty() || !wanted(&pend) {
+            return None;
+        }
+        bus.mark_delivered(pend.last().map_or(0, |e| e.seq), how);
+        pend.sort_by_key(|e| e.tag != URGENT);
+        Some(envelope(&pend))
+    }
+
+    /// The master works and a worker waits for an answer: the events come as context of the running turn, before its next model call. Claude
+    /// wraps them in a system reminder: no user message, and no UserPromptSubmit, so the quote ledger never sees them. A subagent's hook
+    /// (`agent_id`) would tell the subagent.
+    fn ride_tools(&self, payload: &Value) -> Option<HookReply> {
+        if payload["agent_id"].is_string() {
+            return None;
+        }
+        let text = self.take_pending("tools", |p| p.iter().any(|e| e.tag == URGENT))?;
+        let out = json!({"hookSpecificOutput": {"hookEventName": "PostToolBatch", "additionalContext": text}});
+        Some(HookReply { stdout: Some(out.to_string()), ..Default::default() })
+    }
+
     /// The master's next prompt (the user's word, not our own message): events that only inform wait no longer, they come with it as
-    /// context. Anything that needs the master is typed by the delivery as its own message, with these in it.
+    /// context, and so do all when a worker waits for an answer. Anything else that needs the master is typed by the delivery as its own
+    /// message, with these in it.
     fn ride_prompt(&self, payload: &Value) -> Option<HookReply> {
         if payload["prompt"].as_str().unwrap_or("").contains(HEADER) {
             return None;
         }
-        let bus = self.bus_opt()?;
-        let pend = bus.pending();
-        if pend.is_empty() || !pend.iter().all(|e| is_notice(&e.tag)) {
-            return None;
-        }
-        bus.mark_delivered(pend.last().map_or(0, |e| e.seq), "prompt");
-        Some(HookReply { stdout: Some(envelope(&pend)), ..Default::default() })
+        let text = self.take_pending("prompt", |p| p.iter().all(|e| is_notice(&e.tag)) || p.iter().any(|e| e.tag == URGENT))?;
+        Some(HookReply { stdout: Some(text), ..Default::default() })
     }
 
     fn worker_prompt(&self, pane: u32, payload: &Value) {
@@ -1178,9 +1277,17 @@ impl ToolLayer for EventsLayer {
         if (ctx.role, event) == (Role::Master, "UserPromptSubmit") {
             return i.ride_prompt(payload);
         }
+        if (ctx.role, event) == (Role::Master, "PostToolBatch") {
+            return i.ride_tools(payload);
+        }
         match (ctx.role, event) {
             (Role::Worker, "Stop") => i.worker_stop(ctx.pane, payload),
             (Role::Worker, "UserPromptSubmit") => i.worker_prompt(ctx.pane, payload),
+            // only noted: no reply, so claude shows its dialog as ever
+            (Role::Worker, "PermissionRequest") => {
+                let (kind, text) = ask_text(payload, i.cfg.text_chars);
+                i.asks.lock().unwrap().entry(ctx.pane).or_default().push(Ask { kind, text, at: Instant::now() });
+            }
             (Role::Master, "SessionStart") => {
                 i.poke();
                 return i.session_start(ctx, payload);

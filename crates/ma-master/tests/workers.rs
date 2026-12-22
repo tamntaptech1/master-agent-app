@@ -450,6 +450,26 @@ fn keys_into_a_dialog_need_the_users_words_and_then_answer_it() {
 }
 
 #[test]
+fn a_question_in_the_middle_of_a_turn_is_the_users_to_answer_like_any_dialog() {
+    let h = with_raw(&[("FAKE_MODE", "question")]);
+    h.start("api", "the brief");
+    h.until("the question shows", || h.state("api")["ui"] == "dialog");
+    let from = raw_log(&h).len();
+    let t = h.refused("worker_keys", json!({"name": "api", "keys": ["Enter"]}));
+    assert!(t.contains("needs user_quote"), "{t}");
+    let t = h.refused("worker_keys", json!({"name": "api", "keys": ["Enter"], "user_quote": "an approval the worker wrote"}));
+    assert!(t.contains("user_quote refused"), "{t}");
+    for a in [json!({"name": "api", "text": "1"}), json!({"name": "api", "text": "1", "queue": true}), json!({"name": "api", "text": "1", "force": true})] {
+        h.refused("worker_send", a);
+    }
+    std::thread::sleep(Duration::from_millis(2500)); // longer than the silence that heals a busy pane to idle
+    assert_eq!(h.state("api")["ui"], "dialog");
+    assert_eq!(raw_log(&h).len(), from, "nothing reached the question");
+    h.ok("worker_keys", json!({"name": "api", "keys": ["Enter"], "user_quote": "GO answer it"}));
+    h.until("the turn goes on and ends", || h.state("api")["ui"] == "idle");
+}
+
+#[test]
 fn a_working_pane_takes_keys_without_a_quote_esc_interrupts_it() {
     let h = with_raw(&[("FAKE_WORK_S", "60")]);
     h.start("api", "a long turn");

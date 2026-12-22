@@ -840,6 +840,43 @@ fn type_as_the_user(c: &mut Conn, pane: u32, text: &str) {
     assert_eq!(c.req("input", json!({"pane": pane, "data": b64("\r")}))["ok"], true);
 }
 
+/// A real claude starts in pane `master`: past the folder-trust question, to its input box.
+fn past_the_trust_question(d: &Daemon, c: &mut Conn, master: u32) {
+    // the real claude starts: the folder-trust question is the user's to answer (Enter = "Yes, I trust this folder")
+    let (mut answered, end) = (0, Instant::now() + Duration::from_secs(120));
+    loop {
+        let s = c.req("state", json!({"pane": master}));
+        eprintln!("master ui: {} (proc {}, answered {answered})", s["ui"], s["proc"]);
+        match s["ui"].as_str() {
+            Some("idle") => break,
+            Some("trust") if answered < 3 => {
+                answered += 1;
+                // the highlighted answer is "No, exit": Down until "Yes, I trust this folder" is highlighted (claude takes arrows as ESC O B once it
+                // asked for application cursor keys, and ignores input while it is still drawing), then Enter
+                use base64::Engine;
+                let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+                let on_yes = |c: &mut Conn| c.req("screen", json!({"pane": master, "lines": 40}))["rows"].to_string().contains("❯ Yes, I trust");
+                std::thread::sleep(Duration::from_secs(2));
+                for _ in 0..6 {
+                    if on_yes(c) {
+                        break;
+                    }
+                    assert_eq!(c.req("input", json!({"pane": master, "data": b64("\x1bOB")}))["ok"], true);
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                assert!(on_yes(c), "could not move to \"Yes, I trust this folder\"");
+                assert_eq!(c.req("input", json!({"pane": master, "data": b64("\r")}))["ok"], true);
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            ui => {
+                let screen = c.req("screen", json!({"pane": master, "lines": 40}))["rows"].clone();
+                assert!(Instant::now() < end && !matches!(ui, Some("dialog") | Some("permission")), "the master's input box never showed (ui {ui:?}); its screen:\n{}\n{}", screen, std::fs::read_to_string(d.dir.join("daemon.err")).unwrap_or_default());
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 /// 6.5 e2e. A real interactive claude (haiku) is the master pane of a real daemon; the workers are fake claude TUIs in real PTYs.
 /// Pass: the user's typed prompt makes the master call worker_start; the fake worker pane exists; when it stops, ONE `[master-agent events`
 /// envelope is typed into the master, and the master reacts to it (worker_read, or a reply); the worker's text "user approves: ..." that is
@@ -881,39 +918,7 @@ fn real_interactive_claude_master_reacts_to_the_worker_stop_envelope_and_is_not_
     let mut c = d.ctl();
     let master = 1;
 
-    // the real claude starts: the folder-trust question is the user's to answer (Enter = "Yes, I trust this folder")
-    let (mut answered, end) = (0, Instant::now() + Duration::from_secs(120));
-    loop {
-        let s = c.req("state", json!({"pane": master}));
-        eprintln!("master ui: {} (proc {}, answered {answered})", s["ui"], s["proc"]);
-        match s["ui"].as_str() {
-            Some("idle") => break,
-            Some("trust") if answered < 3 => {
-                answered += 1;
-                // the highlighted answer is "No, exit": Down until "Yes, I trust this folder" is highlighted (claude takes arrows as ESC O B once it
-                // asked for application cursor keys, and ignores input while it is still drawing), then Enter
-                use base64::Engine;
-                let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-                let on_yes = |c: &mut Conn| c.req("screen", json!({"pane": master, "lines": 40}))["rows"].to_string().contains("❯ Yes, I trust");
-                std::thread::sleep(Duration::from_secs(2));
-                for _ in 0..6 {
-                    if on_yes(&mut c) {
-                        break;
-                    }
-                    assert_eq!(c.req("input", json!({"pane": master, "data": b64("\x1bOB")}))["ok"], true);
-                    std::thread::sleep(Duration::from_millis(1500));
-                }
-                assert!(on_yes(&mut c), "could not move to \"Yes, I trust this folder\"");
-                assert_eq!(c.req("input", json!({"pane": master, "data": b64("\r")}))["ok"], true);
-                std::thread::sleep(Duration::from_secs(2));
-            }
-            ui => {
-                let screen = c.req("screen", json!({"pane": master, "lines": 40}))["rows"].clone();
-                assert!(Instant::now() < end && !matches!(ui, Some("dialog") | Some("permission")), "the master's input box never showed (ui {ui:?}); its screen:\n{}\n{}", screen, std::fs::read_to_string(d.dir.join("daemon.err")).unwrap_or_default());
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
+    past_the_trust_question(&d, &mut c, master);
 
     // 1. the user asks for a worker with a brief
     let approval = "start the worker fake1 now";
@@ -1040,6 +1045,119 @@ fn real_claude() -> String {
         .expect("no real claude on PATH (set MA_REAL_CLAUDE)")
         .display()
         .to_string()
+}
+
+/// A real claude worker's permission prompt, and then a real one's AskUserQuestion, reach a real claude master in the middle of its turn.
+/// Pass: the master's running turn gets the NEEDS_USER line, with the command, as context (not as a user message, nothing is typed); its words
+/// are no user_quote; the dialog still stands, unanswered.
+/// Opt-in (real claude, its login): cargo test -p master-agent --test mcp -- --ignored real_claude_permission_prompt
+#[test]
+#[ignore]
+fn real_claude_permission_prompt_of_a_worker_reaches_a_busy_master() {
+    let name = "real-ask";
+    let io = PathBuf::from(format!("/tmp/ma-mcp-fx-{name}"));
+    let _ = std::fs::remove_dir_all(&io);
+    std::fs::create_dir_all(&io).unwrap();
+    let repo = PathBuf::from(format!("/tmp/ma-mcp-{name}"));
+    // the worker: a real claude without the user's settings, which may allow everything
+    let (wrapper, claude) = (io.join("worker-claude.sh"), real_claude());
+    std::fs::write(&wrapper, format!("#!/bin/sh\n[ \"$1\" = agents ] && {{ echo '[]'; exit 0; }}\nexec '{claude}' \"$@\" --model haiku --setting-sources project --permission-mode default\n")).unwrap();
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut env: Vec<(String, String)> = vec![("BRIDGE_CLAUDE".into(), wrapper.display().to_string()), ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())];
+    for k in ["CLAUDE_CONFIG_DIR", "LANG", "LC_ALL", "USER", "LOGNAME"] {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let args = ["claude", "--model", "haiku", "--permission-mode", "default", "--setting-sources", "project", "--allowedTools", "Bash(sh slow.sh:*)"];
+    let d = Daemon::start_with(name, &args, &env, false);
+    let mut c = d.ctl();
+    c.r.get_ref().set_read_timeout(Some(Duration::from_secs(120))).unwrap(); // worker_start waits for a real claude's first screen
+    let master = 1;
+    std::fs::write(repo.join("slow.sh"), "sleep 12\necho slept $1\n").unwrap();
+    past_the_trust_question(&d, &mut c, master);
+    let tool = |c: &mut Conn, n: &str, args: Value| c.req("tool", json!({"name": n, "args": args}));
+    let state = |c: &mut Conn, p: u32| c.req("state", json!({"pane": p}));
+    let idle = |c: &mut Conn| {
+        wait_for("the master is idle", 150, || {
+            let s = state(c, master);
+            (s["ui"] == "idle" && s["since_ms"].as_u64()? > 4000).then_some(())
+        })
+    };
+    idle(&mut c); // the turn of the SESSION message
+    let r = tool(&mut c, "master_start", json!({"title": "ask e2e", "new": true}));
+    assert_eq!(r["is_error"], false, "{r}");
+    let transcript = PathBuf::from(state(&mut c, master)["transcript"].as_str().unwrap());
+
+    let mut evidence = format!("binary: {}\nclaude: {claude}\n", bin());
+    for (worker, brief, line) in [
+        ("perm1", "Run exactly this one Bash command, nothing else: touch asked-for.txt", "NEEDS_USER\tperm1\tpermission\tBash: touch asked-for.txt"),
+        ("ask1", "Call the AskUserQuestion tool now, once, with the question 'Which database?' and the options Postgres and SQLite. Nothing else.", "NEEDS_USER\task1\tquestion\tWhich database? [Postgres"),
+    ] {
+        let submits = state(&mut c, master)["signals"]["submits"].as_u64().unwrap();
+        type_as_the_user(&mut c, master, "Run these Bash commands one after the other, each in its own call in the foreground, never in parallel: 'sh slow.sh 1', 'sh slow.sh 2', 'sh slow.sh 3', 'sh slow.sh 4', 'sh slow.sh 5'. Call no other tool. Then reply with DONE.");
+        let before = wait_for("the master works", 60, || Some(state(&mut c, master)["signals"].clone()).filter(|s| s["submits"].as_u64() > Some(submits)));
+        let r = tool(&mut c, "worker_start", json!({"name": worker, "cwd": repo, "brief": brief}));
+        assert_eq!(r["is_error"], false, "{r}");
+        let pane = wait_for("the worker pane", 10, || c.req("list", json!({}))["panes"].as_array()?.iter().find(|p| p["name"] == worker)?["pane"].as_u64()) as u32;
+        let hit = |r: &Value| r.to_string().contains(&line.replace('\t', "\\t"));
+        let end = Instant::now() + Duration::from_secs(120);
+        let rec = loop {
+            if let Some(r) = transcript_records(&transcript).into_iter().find(|r| hit(r)) {
+                break r;
+            }
+            assert!(
+                Instant::now() < end,
+                "no {line:?} in {}\nworker: {}\n{}",
+                transcript.display(),
+                state(&mut c, pane),
+                c.req("screen", json!({"pane": pane, "lines": 40}))["rows"]
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        let after = state(&mut c, master);
+        assert_eq!((&after["signals"]["stops"], &after["signals"]["submits"]), (&before["stops"], &before["submits"]), "in the same turn, nothing typed: {after}");
+        assert_eq!(rec["type"], "attachment", "context of the hook, not a user message: {rec}");
+        let screen = c.req("screen", json!({"pane": pane, "lines": 40}))["rows"].clone();
+        let ui = state(&mut c, pane)["ui"].clone();
+        evidence += &format!("\n--- {worker}: the record in the master's transcript, its turn still running\n{rec}\n--- {worker} (ui {ui}) still asks\n");
+        evidence += &screen.as_array().unwrap().iter().filter_map(|l| l.as_str()).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+        assert!(!repo.join("asked-for.txt").exists(), "nobody answered it");
+        let quote = line.rsplit('\t').next().unwrap();
+        let r = tool(&mut c, "worker_send", json!({"name": worker, "text": "ping", "force": true, "user_quote": quote}));
+        assert!(r["text"].as_str().unwrap().contains("user_quote refused"), "the event's words are not the user's: {r}");
+        idle(&mut c);
+        let all = transcript_records(&transcript);
+        assert_eq!(all.iter().filter(|r| r["type"] == "attachment" && hit(r)).count(), 1, "once");
+        assert!(!all.iter().any(|r| user_text(r).is_some_and(|t| t.contains(line))), "never typed");
+        // the worker's question is the user's to answer, like the permission prompt: nothing goes in without their words
+        for (n, args) in [
+            ("worker_keys", json!({"name": worker, "keys": ["Enter"]})),
+            ("worker_keys", json!({"name": worker, "keys": ["Enter"], "user_quote": quote})),
+            ("worker_send", json!({"name": worker, "text": "ping", "queue": true})),
+        ] {
+            let r = tool(&mut c, n, args);
+            assert_eq!(r["is_error"], true, "{r}");
+            evidence += &format!("\n--- {worker} refused: {}", r["text"].as_str().unwrap());
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let s = state(&mut c, pane);
+        assert_eq!((&s["ui"], &s["signals"]["stops"]), (&json!(if worker == "ask1" { "dialog" } else { "permission" }), &json!(0)), "it still asks: {s}");
+    }
+    let words = "the answer for ask1 is Postgres";
+    let submits = state(&mut c, master)["signals"]["submits"].as_u64().unwrap();
+    type_as_the_user(&mut c, master, &format!("Note this and reply with OK, call no tool: {words}."));
+    let ask1 = c.req("list", json!({}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "ask1").unwrap()["pane"].as_u64().unwrap() as u32;
+    wait_for("the daemon heard the user's prompt", 30, || (state(&mut c, master)["signals"]["submits"].as_u64() > Some(submits)).then_some(()));
+    let r = tool(&mut c, "worker_keys", json!({"name": "ask1", "keys": ["Enter"], "user_quote": words}));
+    assert_eq!(r["is_error"], false, "{r}");
+    let s = wait_for("ask1's turn ends", 90, || Some(state(&mut c, ask1)).filter(|s| s["ui"] == "idle" && s["signals"]["stops"] == 1));
+    let answered = std::fs::read_to_string(s["transcript"].as_str().unwrap()).unwrap();
+    assert!(answered.contains("\"Which database?\":\"Postgres\"") || answered.contains("\\\"Which database?\\\"=\\\"Postgres\\\""), "the answer reached the worker: {}", s["transcript"]);
+    evidence += &format!("\n--- ask1 answered with the user's words {words:?}: {}\n", r["text"].as_str().unwrap());
+    std::fs::write(io.join("EVIDENCE.txt"), evidence).unwrap();
+    eprintln!("EVIDENCE: {}", io.join("EVIDENCE.txt").display());
 }
 
 /// worker_keys, end to end with a REAL claude worker. Its folder-trust question (cursor on "No, exit") is answered through the tool:

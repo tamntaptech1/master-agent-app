@@ -155,3 +155,27 @@ fn a_master_that_crashed_is_told_and_one_that_was_quit_is_not() {
     ev::until("the notification", || !w.got().is_empty());
     assert_eq!(w.got()[0].1, DIED);
 }
+
+#[test]
+fn a_workers_dialog_that_still_stands_is_told_once_and_leaves_the_masters_own_alert_its_limit() {
+    let w = W::new("exec sleep 600");
+    let show = |name: &str, script: String| {
+        let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())].into();
+        let argv = vec!["/bin/sh".into(), "-c".into(), script];
+        w.m.spawn(SpawnReq { name: name.into(), argv, cwd: "/tmp".into(), env, rows: Some(40), cols: Some(120), ..SpawnReq::default() }).unwrap().id
+    };
+    show("quick", screen("permission").replace("exec sleep 600", "sleep 2; printf '\\033[2J'; exec sleep 600"));
+    w.quiet("answered soon: no news");
+    let api = show("api", screen("permission"));
+    w.events.on_hook(&CallCtx { role: Role::Worker, pane: api }, "PermissionRequest", &json!({"tool_name": "Bash", "tool_input": {"command": "git push token=abcdef1234567890"}}));
+    ev::until("the notification", || !w.got().is_empty());
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(w.got(), [("master-agent: web-aaaa".to_string(), "api waits for an answer: Bash: git push token=[redacted]".to_string())], "once for one dialog");
+    for i in 0..6 {
+        show(&format!("w{i}"), screen("permission"));
+    }
+    ev::until("the limit of the workers' notifications", || w.got().len() == ma_core::desktop::LIMIT);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(w.got().len(), ma_core::desktop::LIMIT);
+    assert!(w.notify("mine").contains("sent via fake"), "the master's limit is its own");
+}

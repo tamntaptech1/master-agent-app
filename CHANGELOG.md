@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- A worker that waits for an answer reaches the master in time and says what it asks. Claude Code's `PermissionRequest` hook gives the event the tool with its command, file or question (`NEEDS_USER api permission Bash: cargo publish`; secrets redacted, cut at 300 characters); this also covers a question (AskUserQuestion), which has no known title on the screen. Folder trust, held messages and a claude without the hook are told from the screen as before. A busy master gets it as context after its running tool call (`PostToolBatch` hook), with the other pending events, instead of after its turn; one with a draft gets it with the prompt the user sends. Nothing is typed, it is no user message and never a `user_quote`, each event comes once, and the window answers nothing itself. Sessions that were already running get the new hooks when their claude starts again (`Ctrl-] R`, then `e`).
+- The window notifies you on this Mac when a worker's dialog still stands after 20 s, once per dialog, with a limit of its own (5 in 5 minutes).
+
+### Fixed
+- A question in the middle of a turn (AskUserQuestion) counts as a dialog: before, the pane read as busy (later idle), so `worker_keys` and a queued `worker_send` could type into a worker's question without the user's words. They are now refused without `user_quote`, as at a trust or permission dialog, the board shows the worker under "Needs you", and events are never typed into a question of the master.
+- Claude Code's warning before a first session in Bypass Permissions mode is seen as a dialog again (its options have no numbers any more): a worker that stood at it looked as if it were still starting.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

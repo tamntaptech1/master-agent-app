@@ -297,3 +297,44 @@ fn attention_title_is_the_question_a_pane_waits_on() {
     assert_eq!(detect::attention_title(&load("idle").rows(), Ui::Permission), "");
     assert!(!detect::permission_shown(&load("idle").rows()));
 }
+
+/// Claude 2.1.355's question before a first session in bypass mode (a worker's default) has unnumbered options, like the trust question.
+#[test]
+fn the_bypass_permissions_warning_is_a_dialog_with_the_cursor_on_either_option() {
+    let title = "WARNING: Claude Code running in Bypass Permissions mode";
+    for (no, yes) in [("❯ ", "  "), ("  ", "❯ ")] {
+        let rows: Vec<String> = ["────", title, "", "By proceeding, you accept all responsibility.", "", &format!("  {no}No, exit"), &format!("  {yes}Yes, I accept"), "", "  enter to confirm · esc to cancel"].map(String::from).into();
+        assert_eq!((detect::dialog_title(&rows).as_str(), detect::dialog_kind(&rows)), (title, Some(Ui::Dialog)));
+    }
+}
+
+/// Claude 2.1.355's AskUserQuestion as captured: no known title, no input box, and "❯ 1." in the last lines, which reads as a prompt.
+fn question() -> Vec<String> {
+    let rule = "─".repeat(120);
+    ["❯ Call the AskUserQuestion tool now", "", rule.as_str(), "  Ask · Database", "", "  Which database?", "", "  ❯ 1. Postgres", "       Client/server relational database", "    2. SQLite", "    3. Type something else", "", "  ↑/↓ to navigate · enter to select · esc to cancel"]
+        .map(String::from)
+        .into()
+}
+
+#[test]
+fn a_question_of_a_running_turn_is_a_dialog_by_its_list_or_by_the_hook_until_the_input_box_is_back() {
+    let ui = |rows: &[String], s1: &S1| detect::ui(&Inputs { rows, s1, quiet_ms: 60_000, since_send_ms: None, draft: false }, &Timing::default()).ui;
+    let mut s1 = S1::default();
+    assert_ne!(ui(&question(), &s1), Ui::Dialog, "no turn runs: a menu somebody opened");
+    s1.on_hook("UserPromptSubmit", &Value::Null);
+    assert_eq!(ui(&question(), &s1), Ui::Dialog, "by the list, however long it stands (it used to heal to idle)");
+    // a question that shows no such list: only the hook knows
+    let other: Vec<String> = ["Your words:", "", "  › type here"].map(String::from).into();
+    assert_ne!(ui(&other, &s1), Ui::Dialog);
+    s1.on_hook("PermissionRequest", &serde_json::json!({"tool_name": "AskUserQuestion"}));
+    assert_eq!(ui(&other, &s1), Ui::Dialog);
+    // another tool of the turn, or a subagent's, answers nothing
+    s1.on_hook("PreToolUse", &serde_json::json!({"tool_name": "Read"}));
+    s1.on_hook("PostToolUse", &serde_json::json!({"tool_name": "Read"}));
+    s1.on_hook("PostToolBatch", &serde_json::json!({"agent_id": "a1"}));
+    assert_eq!(ui(&other, &s1), Ui::Dialog);
+    // answered or refused with Esc (which has no hook): the input box is back
+    assert_eq!(ui(&load("busy_tool").rows(), &s1), Ui::Busy);
+    s1.on_hook("PostToolBatch", &Value::Null);
+    assert_ne!(ui(&other, &s1), Ui::Dialog);
+}

@@ -147,6 +147,8 @@ impl Channel for MacOs {
 pub enum Origin {
     Master,
     Window,
+    /// the window, for a worker's dialog: many of them must not use up the alert for the master's own
+    Worker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

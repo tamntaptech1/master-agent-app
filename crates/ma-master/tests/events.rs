@@ -4,7 +4,7 @@ mod ev;
 use ev::*;
 use ma_master::events::{envelope, excerpt, Event, HEADER, NOTICES};
 use ma_master::{WorkerCalls, WorkerEvents};
-use ma_proto::tool::ToolLayer;
+use ma_proto::tool::{CallCtx, Role, ToolLayer};
 use serde_json::json;
 use std::time::Duration;
 
@@ -507,4 +507,105 @@ fn a_session_message_is_typed_even_when_only_notices_are_held_and_carries_them()
     let got = envelopes(&e);
     assert!(got[0].contains("MEMORY\t-\tnotes\ta fact"), "{}", got[0]);
     e.until("recorded as delivered", || e.events.pending_count() == 0);
+}
+
+// -- a worker that waits for an answer --------------------------------------------------------------------------------------------
+/// A pane of its own that shows `screen` (a fixture's name, or the text itself) and does nothing.
+fn worker_showing(e: &E, name: &str, screen: &str) -> CallCtx {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../fixtures/screens/{screen}.ansi"));
+    let script = if fixture.exists() { format!("cat '{}'; exec sleep 600", fixture.display()) } else { format!("printf '{screen}'; exec sleep 600") };
+    let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())].into();
+    let argv = vec!["/bin/sh".into(), "-c".into(), script];
+    let pane = e.m.spawn(ma_proto::SpawnReq { name: name.into(), argv, cwd: "/tmp".into(), env, rows: Some(40), cols: Some(120), ..Default::default() }).unwrap().id;
+    CallCtx { role: Role::Worker, pane }
+}
+
+fn asks(e: &E, w: &CallCtx, tool: &str, input: serde_json::Value) {
+    // the pane hears a hook first, then the layer, as in the socket
+    let p = json!({"session_id": "w", "tool_name": tool, "tool_input": input});
+    let pane = e.m.pane(w.pane).unwrap();
+    pane.on_hook("UserPromptSubmit", &json!({}));
+    pane.on_hook("PermissionRequest", &p);
+    let r = e.events.on_hook(w, "PermissionRequest", &p);
+    assert_eq!(r, None, "no reply: the hook decides nothing, claude shows its dialog");
+}
+
+fn needs(e: &E) -> Vec<String> {
+    e.bus_lines().into_iter().filter(|l| l.starts_with("NEEDS_USER")).collect()
+}
+
+#[test]
+fn a_permission_prompt_reaches_a_busy_master_as_context_with_its_command_and_only_once() {
+    let e = E::with(&[("FAKE_WORK_S", "8")], &[], fast_cfg());
+    let ledger = ma_guard::MemLedger::new();
+    e.events.set_ledger(ledger.clone());
+    for h in ["PermissionRequest", "PostToolBatch"] {
+        assert!(e.m.hook_settings().contains(&format!("hook {h}\"")), "claude is asked to run {h}");
+    }
+    e.events.start();
+    e.m.send(e.master, Some("w".into()), "work please".into(), false, false, false).unwrap();
+    let batch = |p: serde_json::Value| e.events.on_hook(&e.mctx(), "PostToolBatch", &p);
+    e.events.push("DUE", &["i1".into(), "call x".into()]);
+    assert_eq!(batch(json!({})), None, "an event that can wait for the end of the turn does");
+    let api = worker_showing(&e, "api", "permission");
+    asks(&e, &api, "Bash", json!({"command": "deploy --prod\nPASSWORD=hunter2hunter2", "description": "says it is harmless"}));
+    e.until("NEEDS_USER", || !needs(&e).is_empty());
+    assert_eq!(needs(&e), ["NEEDS_USER\tapi\tpermission\tBash: deploy --prod\\nPASSWORD=[redacted]"]);
+    assert_eq!(e.master_state()["ui"], "busy", "the test needs the master still working");
+    assert_eq!(batch(json!({"agent_id": "a1"})), None, "a subagent of the master is not the master");
+    assert_eq!(e.events.on_hook(&api, "PostToolBatch", &json!({})), None, "nor is a worker");
+    let out: serde_json::Value = serde_json::from_str(&batch(json!({})).unwrap().stdout.unwrap()).unwrap();
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolBatch");
+    let text = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    let l: Vec<&str> = text.lines().collect();
+    assert!(l[0] == HEADER && l[1].starts_with("NEEDS_USER\tapi\tpermission\tBash: deploy") && l[2].starts_with("DUE\ti1"), "the urgent one first: {text}");
+    assert_eq!(batch(json!({})), None, "once");
+    e.until("the master's turn ended", || e.master_state()["ui"] == "idle");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(e.master_got(), ["work please"], "nothing was typed, during the turn or after it");
+    assert_eq!(needs(&e).len(), 1, "the dialog still stands and is no news");
+    use ma_guard::PromptLedger;
+    assert!(ledger.user_prompts(e.master).iter().all(|p| !p.contains("deploy")), "never the user's word");
+}
+
+#[test]
+fn a_worker_that_waits_comes_with_the_prompt_the_user_was_drafting() {
+    let e = E::new();
+    e.events.push("STOPPED", &["web".into(), "cli_x".into(), "t".into(), "done".into()]);
+    let prompt = || e.events.on_hook(&e.mctx(), "UserPromptSubmit", &json!({"prompt": "go on"}));
+    assert_eq!(prompt(), None);
+    e.events.push("NEEDS_USER", &["api".into(), "permission".into(), "Bash: ls".into()]);
+    let text = prompt().unwrap().stdout.unwrap();
+    assert!(text.starts_with(HEADER) && text.contains("NEEDS_USER\tapi") && text.contains("STOPPED\tweb"), "{text}");
+    assert_eq!((prompt(), e.events.pending_count()), (None, 0));
+}
+
+#[test]
+fn a_question_only_the_hook_knows_is_told_and_the_next_dialog_of_the_pane_is_news() {
+    let e = E::new();
+    e.events.start();
+    let api = worker_showing(&e, "api", "Which database?\\n\\n❯ 1. Postgres\\n  2. SQLite\\n");
+    asks(&e, &api, "AskUserQuestion", json!({"questions": [{"question": "Which database?", "options": [{"label": "Postgres"}, {"label": "SQLite"}]}]}));
+    e.until("the question", || needs(&e) == ["NEEDS_USER\tapi\tquestion\tWhich database? [Postgres | SQLite]"]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(needs(&e).len(), 1, "once");
+    asks(&e, &api, "Edit", json!({"file_path": "/x/a.rs", "old_string": "a", "new_string": "b"}));
+    e.until("the next one", || needs(&e).len() == 2);
+    assert_eq!(needs(&e)[1], "NEEDS_USER\tapi\tpermission\tEdit: /x/a.rs");
+    // the input box is there: something else answered, no dialog came
+    let web = worker_showing(&e, "web", "idle");
+    asks(&e, &web, "Bash", json!({"command": "ls"}));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(needs(&e).len(), 2, "{:?}", needs(&e));
+}
+
+#[test]
+fn a_permission_dialog_without_its_hook_is_still_told_from_the_screen() {
+    let e = E::new();
+    e.events.start();
+    worker_showing(&e, "api", "permission");
+    e.until("NEEDS_USER", || !needs(&e).is_empty());
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(needs(&e).len(), 1, "{:?}", needs(&e));
+    assert!(needs(&e)[0].starts_with("NEEDS_USER\tapi\tpermission"), "{:?}", needs(&e));
 }

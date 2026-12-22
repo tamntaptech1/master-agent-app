@@ -6,7 +6,7 @@ Bracketed paste on; a "❯<NBSP>" input box (dim placeholder when empty, cursor 
 
 Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbytes": N}
      FAKE_RAW        every byte read from stdin, appended (proves nothing was typed into a dialog)
-     FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (asks before answering)
+     FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | question (each turn asks an AskUserQuestion; Enter answers it)
      FAKE_WORK_S     seconds a turn takes (default 1)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
      FAKE_SOURCE=x   the "source" of the SessionStart hook (default startup; startup and clear make the window ask for master_start)
@@ -109,6 +109,14 @@ def draw():
         sys.stdout.write("".join(out))
         sys.stdout.flush()
         return
+    if state["mode"] == "question":
+        for i, line in enumerate(["─" * cols, "  Ask · Database", "", "  Which database?", "", "  ❯ 1. Postgres", "    2. SQLite", "",
+                                  "  ↑/↓ to navigate · enter to select · esc to cancel"]):
+            put(4 + i, line)
+        out.append("\x1b[?2026l")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        return
     put(1, " ▐▛███▛█   Claude Code v2.1.348 (fake)")
     put(2, "▝▜██████▀  Sonnet 5.5 with high effort")
     put(3, " ▝▝   ▝▝   " + os.getcwd())
@@ -166,6 +174,9 @@ def submit():
     state["busy_until"] = time.time() + WORK
     state["pending_answer"] = len(text.split("\n"))
     state["note"] = ""
+    if MODE == "question":
+        state["mode"], state["busy_until"] = "question", 0.0
+        hook("PermissionRequest", tool_name="AskUserQuestion", tool_input={"questions": [{"question": "Which database?", "options": [{"label": "Postgres"}, {"label": "SQLite"}]}]})
 
 
 def finish_turn():
@@ -205,6 +216,11 @@ def on_bytes(data, final=False):
                         sys.exit(1)
                     state["mode"] = "idle"
                     hook("SessionStart", source=os.environ.get("FAKE_SOURCE", "startup"))
+                continue
+            if state["mode"] == "question":
+                if ch == b"\r" and not pasting:
+                    state["mode"] = "idle"
+                    finish_turn()
                 continue
             busy = time.time() < state["busy_until"]
             if ch == b"\x1b" and not pasting:
