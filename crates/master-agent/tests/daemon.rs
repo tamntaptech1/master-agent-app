@@ -65,6 +65,7 @@ impl World {
             ("FAKE_LOG".into(), self.dir.join("master.log").display().to_string()),
             ("FAKE_RAW".into(), self.dir.join("master.raw").display().to_string()),
             ("FAKE_HOOKS".into(), "1".into()),
+            ("MASTER_AGENT_NO_NOTIFY".into(), "1".into()), // never a real notification on the Mac that runs the tests
         ]
     }
 
@@ -97,18 +98,20 @@ impl World {
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().unwrap();
         let term = Arc::new(Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)));
-        let t2 = term.clone();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (t2, o2) = (term.clone(), out.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                o2.lock().unwrap().extend_from_slice(&buf[..n]);
                 t2.lock().unwrap().process(&buf[..n]);
             }
         });
         let writer = pty.master.take_writer().unwrap();
-        Win { master: Some(pty.master), writer: Some(writer), term, child }
+        Win { master: Some(pty.master), writer: Some(writer), term, out, child }
     }
 
     fn state(&self) -> Value {
@@ -162,6 +165,8 @@ struct Win {
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Option<Box<dyn Write + Send>>,
     term: Arc<Mutex<vt100::Parser>>,
+    /// every byte the window wrote to its terminal
+    out: Arc<Mutex<Vec<u8>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 
@@ -659,7 +664,7 @@ fn fullscreen_button_works_through_attach() {
             && info["panes"][0]["pane"] == ana
             && c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"] == json!([rect["h"], rect["w"]])
     });
-    assert_eq!(c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"], json!([38, 160]));
+    assert_eq!(c.list().iter().find(|p| p["name"] == "ana").unwrap()["size"], json!([37, 160])); // (the menu of the status bar takes two rows here)
     win.wait("[ back ] in the window", |t| t.contains("[ back ]") && !t.contains('│'));
     // detach + attach: a fresh window starts split again (layout state is not persisted)
     win.prefixed(b"d");
@@ -1652,4 +1657,52 @@ fn the_window_only_restart_keeps_the_home_screen_masters_shim_dir() {
     assert_eq!(w.daemon_pid(), daemon1);
     assert!(shim.join("claude").exists(), "the shim dir is still there");
     assert_eq!(pane_pids(&mut w.ctl())["master"].0, master_pid, "the master pane is the same process");
+}
+
+/// Pass: a daemon notifies through the terminal of the window attached to it now, each time once; with no window, or one that does not answer, it is
+/// osascript, and a window that wakes up later does not show it again.
+#[test]
+fn notifications_go_through_the_attached_windows_terminal_and_through_osascript_without_one() {
+    let w = World::new("notify");
+    let (osa, log) = (w.dir.join("osa").display().to_string(), w.dir.join("osa.log"));
+    std::fs::write(&osa, format!("#!/bin/sh\necho x >> {}\n", log.display())).unwrap();
+    std::fs::set_permissions(&osa, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let osascripts = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let attach = |term: &[(&str, &str)]| w.attach_env(120, 40, Some(w.wrapper.clone()), &[&[("MASTER_AGENT_NO_NOTIFY", ""), ("MASTER_AGENT_OSASCRIPT", osa.as_str())], term].concat());
+    let count = |win: &Win, needle: &str| win.out.lock().unwrap().windows(needle.len()).filter(|b| *b == needle.as_bytes()).count();
+    let ghostty = attach(&[("TERM_PROGRAM", "ghostty")]);
+    ghostty.wait_for("Claude Code");
+    let mut c = w.ctl();
+    let mut say = |text: &str| tool(&mut c, "notify_user", json!({"text": text}));
+    assert_eq!(say("one"), "NOTIFIED\tinfo\tmac: sent via Ghostty");
+    let shown = || count(&ghostty, ";one\x1b\\");
+    let end = Instant::now() + Duration::from_secs(20);
+    while shown() == 0 {
+        assert!(Instant::now() < end, "the sequence never reached the terminal");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!((count(&ghostty, "\x1b]777;notify;master-agent"), shown()), (1, 1));
+
+    // another window takes over: its terminal is the one
+    let mut kitty = attach(&[("TERM", "xterm-kitty")]);
+    kitty.wait_for("Claude Code");
+    assert_eq!(say("two"), "NOTIFIED\tinfo\tmac: sent via kitty");
+    assert_eq!(count(&ghostty, "\x1b]777;"), 1);
+    assert_eq!(osascripts(), 0, "never both");
+
+    // the window hangs: osascript, and the window does not show it when it goes on
+    let pid = kitty.child.process_id().unwrap() as i32;
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    assert_eq!(say("three"), "NOTIFIED\tinfo\tmac: sent via osascript");
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    assert_eq!(say("four"), "NOTIFIED\tinfo\tmac: sent via kitty");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(count(&kitty, ":p=body:e=1;"), 2, "two and four, not three");
+    assert_eq!(osascripts(), 1);
+
+    // detached: osascript
+    kitty.prefixed(b"d");
+    assert_eq!(kitty.exited(20), Some(0));
+    assert_eq!(say("five"), "NOTIFIED\tinfo\tmac: sent via osascript");
+    assert_eq!(osascripts(), 2);
 }

@@ -205,6 +205,13 @@ impl vt100::Callbacks for Cb {
 
 pub struct Vt100Screen {
     p: vt100::Parser<Cb>,
+    /// the start of a character whose other bytes are in the next read
+    cut: Vec<u8>,
+}
+
+/// How many bytes at the end are the start of a UTF-8 character that is not complete yet.
+fn cut_char(b: &[u8]) -> usize {
+    (1..=b.len().min(3)).find(|n| std::str::from_utf8(&b[b.len() - n..]).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())).unwrap_or(0)
 }
 
 /// The plain http(s) URL that covers byte `at` of the text. Ends before whitespace, quotes, angle brackets and box-drawing characters
@@ -243,7 +250,7 @@ fn nz(n: u16) -> NonZeroU16 {
 
 impl Vt100Screen {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
-        Vt100Screen { p: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, Cb::default()) }
+        Vt100Screen { p: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, Cb::default()), cut: vec![] }
     }
 }
 
@@ -257,7 +264,12 @@ fn color(c: vt100::Color) -> Color {
 
 impl Screen for Vt100Screen {
     fn process(&mut self, bytes: &[u8]) {
-        self.p.process(bytes);
+        // whole characters only: vte 0.15 loses the character behind one that was cut between two reads ("· ←" became "·←")
+        let mut all = std::mem::take(&mut self.cut);
+        all.extend_from_slice(bytes);
+        let n = all.len() - cut_char(&all);
+        self.cut = all.split_off(n);
+        self.p.process(&all);
     }
     fn set_size(&mut self, rows: u16, cols: u16) {
         self.p.screen_mut().set_size(nz(rows), nz(cols));
@@ -439,5 +451,32 @@ impl Screen for Vt100Screen {
             out.extend(std::iter::repeat(b"\r\n").take((rows as usize).saturating_sub(1)).flatten());
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_ends_inside_a_character_loses_nothing() {
+        let text = "cycle) · ← for ⚡é 🎉 x\u{a0}y".as_bytes();
+        let mut whole = Vt100Screen::new(2, 60, 0);
+        whole.process(text);
+        assert!(whole.rows()[0].starts_with("cycle) · ← for ⚡é 🎉 x"));
+        for i in 0..=text.len() {
+            for j in i..=text.len() {
+                let mut s = Vt100Screen::new(2, 60, 0);
+                for part in [&text[..i], &text[i..j], &text[j..]] {
+                    s.process(part);
+                }
+                assert_eq!(s.rows(), whole.rows(), "cut at {i} and {j}");
+            }
+        }
+        let mut s = Vt100Screen::new(2, 60, 0);
+        s.process(b"a\xc2");
+        s.process(b"\x1b[1mb\xff");
+        s.process(b"c");
+        assert!(s.rows()[0].ends_with('c') && s.rows()[0].contains('b'), "bytes that are no character hold nothing up: {:?}", s.rows());
     }
 }

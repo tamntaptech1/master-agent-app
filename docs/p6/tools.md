@@ -183,14 +183,14 @@ Callable by: master.
 
 ## notify_user
 
-Show the user a banner in the window and ring the bell.
+Call the user: a banner and the bell in the window, and a macOS notification (they may be looking at another app). Use it when you need their decision, are blocked, or finished something they wait for; not for progress or chatter. The result says whether the macOS notification went out (mac: sent via which way / not sent and why); do not repeat the call.
 
 Callable by: master.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `level` | one of `info`, `warn`, `error` | no | urgency |
-| `text` | string | yes | the message |
+| `text` | string | yes | one short line: the worker's name and what is needed or done; no secrets, no transcript text (the macOS notification is cut at 140 characters) |
 
 ## ask_master
 

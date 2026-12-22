@@ -95,6 +95,7 @@ impl Outer {
             cmd.env(k, v);
         }
         cmd.env("MASTER_AGENT_CONFIG", dir.join("commands.toml")); // never the user's own commands file
+        cmd.env("MASTER_AGENT_NO_NOTIFY", "1"); // never a real notification on the Mac that runs the tests
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -1147,7 +1148,7 @@ fn ui_inside_tmux() {
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::write(dir.join("ui.toml"), "arrange = \"dashboard\"\n").unwrap();
     let cmd = format!(
-        "cd {d}; exec env -i PATH=\"$PATH\" HOME={d}/home MASTER_AGENT_CONFIG={d}/commands.toml TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+        "cd {d}; exec env -i PATH=\"$PATH\" HOME={d}/home MASTER_AGENT_CONFIG={d}/commands.toml TERM=\"$TERM\" LANG=en_US.UTF-8 MASTER_AGENT_NO_NOTIFY=1 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
         d = dir.display(), bin = BIN, w = wrapper.display()
     );
     let o = std::process::Command::new(&t.bin)
@@ -1213,7 +1214,7 @@ fn ui_inside_tmux_shift_enter_needs_the_documented_tmux_settings() {
         let conf_path = dir.join("tmux.conf");
         std::fs::write(&conf_path, format!("set -g default-terminal tmux-256color\n{conf}")).unwrap();
         let cmd = format!(
-            "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+            "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 MASTER_AGENT_NO_NOTIFY=1 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
             d = dir.display(), bin = BIN, w = wrapper.display()
         );
         let o = std::process::Command::new(&t.bin)
@@ -2300,8 +2301,8 @@ fn ui_status_bar_lists_no_worker_and_shows_the_whole_menu_at_every_width() {
         assert_eq!(r["ok"], true, "{r}");
     }
     o.wait("a clean exit is done, a crash a cross", |t| t.contains("✓ fin") && t.contains("✗ bad"));
-    let entries = ["prefix: Ctrl-]", "1[○master]", "Tab next", "z full", "c col", "[ copy", "t log", "p paste", "] key", "r revive", "u update", "m phone", "R restart", "q quit", "? help"];
-    for (cols, rows_wanted) in [(200u16, 1), (100, 2), (60, 3), (40, 4)] {
+    let entries = ["prefix: Ctrl-]", "1[○master]", "Tab next", "z full", "c col", "[ copy", "t log", "p paste", "] key", "r revive", "u update", "m phone", "b bell", "R restart", "q quit", "? help"];
+    for (cols, rows_wanted) in [(200u16, 1), (100, 2), (60, 3), (40, 5)] {
         o.resize(cols, 30);
         // (a narrow grid has no grid / dash chip: "l layout" is an entry of the menu)
         let chip = if cols >= 100 { "l [ grid ]" } else { "l layout" };
@@ -5559,7 +5560,7 @@ fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
     let ana = c.worker("ana", "idle", &[]);
     o.wait_for("l [ grid ]");
     let by = |items: &[(String, u64, u64, u64)], act: &str| items.iter().find(|i| i.0 == act).cloned();
-    for (act, text, mode) in [("quit", "q quit", "quit"), ("restart", "R restart", "restart"), ("help", "? help", "help"), ("menu:update", "u update", "update")] {
+    for (act, text, mode) in [("quit", "q quit", "quit"), ("restart", "R restart", "restart"), ("help", "? help", "help"), ("menu:update", "u update", "update"), ("menu:notify", "b bell", "notify")] {
         let (x, y, w) = bar_item(&mut c, act);
         cells_are(&o, x, y, w, text); // the hit area of each is exactly its text
         for at in [x + w - 1, x] {
@@ -5632,7 +5633,7 @@ fn ui_status_bar_items_with_a_key_open_the_same_action_on_click() {
         std::thread::sleep(Duration::from_millis(50));
     };
     // (a narrow grid has no grid / dash chip: "l layout" is an entry of the menu)
-    for act in ["next", "zoom", "menu:layout", "column", "copy", "log", "paste", "send_prefix", "revive", "menu:update", "menu:phone", "restart", "quit", "help"] {
+    for act in ["next", "zoom", "menu:layout", "column", "copy", "log", "paste", "send_prefix", "revive", "menu:update", "menu:phone", "menu:notify", "restart", "quit", "help"] {
         assert!(by(&items, act).is_some(), "{act} is missing at 60 columns: {items:?}");
     }
     let (_, x, y, w) = by(&items, "help").unwrap();
@@ -7005,7 +7006,7 @@ fn type_into(c: &mut Ctl, pane: u64, s: &str) {
 fn standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running() {
     let d = format!("/tmp/ma-ui-{}-hand1", std::process::id());
     let bridge = format!("{d}/claude");
-    let mut o = restartable("hand1", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
+    let mut o = restartable("hand1", 180, 40, &[("BRIDGE_CLAUDE", &bridge)]); // (wide: the status bar keeps one row when attach adds "d detach")
     let _left = Leftovers(PathBuf::from(&d), vec![]);
     o.wait_for("○ master");
     assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
@@ -7717,4 +7718,212 @@ fn ui_a_box_longer_than_the_window_scrolls_to_its_last_line() {
     o.wait("one row up", |t| !t.contains("row30") && t.contains("row28") && t.contains('…'));
     o.send(b"\x1b");
     wait_info(&mut c, "Esc closes it", |i| i["mode"] == json!("normal"));
+}
+
+// ---- notifications outside the window (prefix b, notify_user); a script stands in for osascript ----------------------------------------------
+
+/// Pass: on from the start, notify_user reaches the notifier and says so; prefix b shows it, sends a test, and turns it off for the master's next
+/// call too (ui.toml keeps its other keys); the environment variable beats the switch.
+#[test]
+fn ui_notifications_reach_macos_and_prefix_b_tests_and_switches_them() {
+    let d = format!("/tmp/ma-ui-{}-notify-osa", std::process::id());
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let (osa, log) = (format!("{d}/osa"), format!("{d}/log"));
+    std::fs::write(&osa, format!("#!/bin/sh\nshift 6\necho \"$1|$2\" >> {log}\n")).unwrap();
+    std::fs::set_permissions(&osa, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let mut o = Outer::launch("notify", 100, 30, &[("MASTER_AGENT_NO_NOTIFY", ""), ("MASTER_AGENT_OSASCRIPT", &osa)]);
+    std::fs::write(o.dir.join("ui.toml"), "extra = 1\n").unwrap();
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let r = tool_call(&mut c, "notify_user", json!({"text": "ana needs a decision", "level": "warn"}));
+    assert_eq!(r, "NOTIFIED\twarn\tmac: sent via osascript");
+    assert!(sent().starts_with("master-agent") && sent().trim_end().ends_with("|ana needs a decision"), "{}", sent());
+    o.wait("the banner went", |t| !t.contains("ana needs a decision"));
+    o.send(PREFIX);
+    o.send(b"b");
+    o.wait_for("Notifications on this Mac are ON");
+    o.settle();
+    insta::assert_snapshot!("notify_overlay_100x30", snap(&o));
+    o.send(b"t");
+    o.wait_for("test notification: sent via osascript");
+    assert!(sent().contains("master-agent: test|This is a test notification."), "{}", sent());
+    o.send(b"a");
+    o.wait_for("Notifications on this Mac are OFF (turned off by the user)");
+    assert_eq!(std::fs::read_to_string(o.dir.join("ui.toml")).unwrap(), "extra = 1\nnotify = false\n");
+    let before = sent();
+    let r = tool_call(&mut c, "notify_user", json!({"text": "ana is done"}));
+    assert_eq!(r, "NOTIFIED\tinfo\tmac: not sent (off: turned off by the user)");
+    o.send(b"t"); // there is no test while it is off
+    o.send(b"a");
+    o.wait_for("Notifications on this Mac are ON");
+    assert_eq!(sent(), before, "nothing went out while it was off");
+    o.send(b"\x1b");
+    o.wait("closed", |t| !t.contains("[Esc] close"));
+    drop(o);
+    let o = Outer::launch("notify-env", 100, 30, &[("MASTER_AGENT_NO_NOTIFY", "1"), ("MASTER_AGENT_OSASCRIPT", &osa)]);
+    o.wait_for("○ master");
+    let r = tool_call(&mut o.ctl(), "notify_user", json!({"text": "ana is done"}));
+    assert_eq!(r, "NOTIFIED\tinfo\tmac: not sent (off: MASTER_AGENT_NO_NOTIFY is set)");
+    assert_eq!(sent(), before);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Pass: in iTerm2 the notification is iTerm2's own sequence on the window's terminal, once, and osascript is not called; inside tmux it is osascript.
+#[test]
+fn ui_notifications_go_through_iterm2_when_the_window_is_in_it_and_through_osascript_in_tmux() {
+    let d = format!("/tmp/ma-ui-{}-notify-term-osa", std::process::id());
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let (osa, log) = (format!("{d}/osa"), format!("{d}/log"));
+    std::fs::write(&osa, format!("#!/bin/sh\necho x >> {log}\n")).unwrap();
+    std::fs::set_permissions(&osa, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let count = |o: &Outer, needle: &[u8]| o.raw.lock().unwrap().windows(needle.len()).filter(|w| *w == needle).count();
+    let iterm = [("MASTER_AGENT_NO_NOTIFY", ""), ("MASTER_AGENT_OSASCRIPT", osa.as_str()), ("TERM_PROGRAM", "iTerm.app"), ("TERM_PROGRAM_VERSION", "3.7.10")];
+    let mut o = Outer::launch("notify-iterm", 100, 30, &iterm);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    assert_eq!(tool_call(&mut c, "notify_user", json!({"text": "ana needs a decision"})), "NOTIFIED\tinfo\tmac: sent via iTerm2");
+    use base64::Engine;
+    let body = format!(";message={}\x1b\\", base64::engine::general_purpose::STANDARD.encode("ana needs a decision"));
+    until("the sequence on the terminal", 20, || count(&o, body.as_bytes()) == 1);
+    assert_eq!(count(&o, b"\x1b]1337;Notification=title="), 1);
+    o.wait("the banner went", |t| !t.contains("ana needs a decision"));
+    o.send(PREFIX);
+    o.send(b"b");
+    o.wait_for("They go through iTerm2");
+    o.settle();
+    insta::assert_snapshot!("notify_overlay_iterm2_100x30", snap(&o));
+    o.send(b"t");
+    o.wait_for("test notification: sent via iTerm2");
+    assert_eq!(count(&o, b"\x1b]1337;Notification=title="), 2);
+    assert!(!Path::new(&log).exists(), "never both");
+    drop(o);
+    let o = Outer::launch("notify-tmux", 100, 30, &[&iterm[..], &[("TMUX", "/tmp/none,1,0")]].concat());
+    o.wait_for("○ master");
+    assert_eq!(tool_call(&mut o.ctl(), "notify_user", json!({"text": "ana is done"})), "NOTIFIED\tinfo\tmac: sent via osascript");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "x\n");
+    assert_eq!(count(&o, b"Notification="), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Pass: the binary the tests run has no real sender, also where a test forgets MASTER_AGENT_NO_NOTIFY.
+#[test]
+fn ui_a_debug_build_never_sends_a_real_notification() {
+    if !cfg!(debug_assertions) {
+        return; // (cargo test --release: the harness's MASTER_AGENT_NO_NOTIFY is what holds it back)
+    }
+    let o = Outer::launch("notify-debug", 100, 30, &[("MASTER_AGENT_NO_NOTIFY", "")]);
+    o.wait_for("○ master");
+    let r = tool_call(&mut o.ctl(), "notify_user", json!({"text": "nobody should see this"}));
+    assert!(r.starts_with("NOTIFIED\tinfo\tmac: not sent (off: a debug build"), "{r}");
+}
+
+/// Opt-in (real claude, its login; about 5 minutes): CLAUDE_CONFIG_DIR=... cargo test -p master-agent --test ui -- --ignored --nocapture real_claude_master_that_is_stuck
+/// Pass: a real master at the folder-trust dialog, at its own AskUserQuestion and killed with SIGKILL gives one notification each; a permission
+/// question answered with Esc, claude's idle reminder and /exit give none. A script stands in for osascript.
+#[test]
+#[ignore]
+fn real_claude_master_that_is_stuck_or_killed_is_notified_and_one_that_is_not_is_quiet() {
+    let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR").expect("CLAUDE_CONFIG_DIR: the existing claude login");
+    let real_home = std::env::var("HOME").unwrap();
+    let tag = format!("/tmp/ma-ui-{}-rstuck", std::process::id());
+    let _left = Leftovers(PathBuf::from(format!("{tag}-side")), vec![]);
+    let side = format!("{tag}-side");
+    std::fs::create_dir_all(format!("{side}/home/Library")).unwrap();
+    std::os::unix::fs::symlink(format!("{real_home}/Library/Keychains"), format!("{side}/home/Library/Keychains")).unwrap();
+    let (home, cfg, osa, log, sock_dir) = (format!("{side}/home"), format!("{side}/commands.toml"), format!("{side}/osa"), format!("{side}/sent"), format!("{side}/ma"));
+    std::fs::write(&cfg, "[[command]]\nname = \"haiku\"\nline = \"claude --model haiku --permission-mode default --setting-sources project\"\n").unwrap();
+    std::fs::write(&osa, format!("#!/bin/sh\nshift 6\necho \"$1|$2\" >> {log}\n")).unwrap();
+    std::fs::set_permissions(&osa, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+    let (user, logname) = (std::env::var("USER").unwrap_or_default(), std::env::var("LOGNAME").unwrap_or_default());
+    let env = [("HOME", home.as_str()), ("CLAUDE_CONFIG_DIR", &cfg_dir), ("USER", &user), ("LOGNAME", &logname), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("MASTER_AGENT_NO_NOTIFY", ""), ("MASTER_AGENT_OSASCRIPT", &osa)];
+    let mut o = Outer::launch_with("rstuck", 140, 40, &env, false);
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    o.wait_for(HOME);
+    o.send(b"\r");
+    let mut c = o.ctl();
+    let state = |c: &mut Ctl| c.call(json!({"op": "state", "pane": 1}));
+    let say = |what: &str, c: &mut Ctl| {
+        let s = state(c);
+        println!("EVIDENCE {what}: ui {} attention {} sent {:?}", s["ui"], s["signals"]["attention"], sent());
+    };
+    // idle, and for a while (the window's SESSION message starts a turn of its own)
+    let settled = |o: &mut Outer, c: &mut Ctl| {
+        let (end, mut since) = (Instant::now() + Duration::from_secs(180), Instant::now());
+        while since.elapsed() < Duration::from_secs(8) {
+            let ui = state(c)["ui"].as_str().unwrap_or("").to_string();
+            if ui == "trust" {
+                let t = o.text();
+                if t.contains("❯ Yes, I trust") || t.contains("❯ 1. Yes, I trust") { o.send(b"\r") } else { o.send(DOWN) }
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            if ui != "idle" {
+                since = Instant::now();
+            }
+            assert!(Instant::now() < end, "the master never settled ({ui}):\n{}", o.text());
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let type_line = |o: &mut Outer, text: &str| {
+        o.send(text.as_bytes());
+        std::thread::sleep(Duration::from_millis(700));
+        o.send(b"\r");
+    };
+    // 1. the folder-trust dialog
+    until("the trust dialog", 60, || state(&mut c)["ui"] == "trust");
+    until("its notification", 60, || !sent().is_empty());
+    say("trust dialog", &mut c);
+    settled(&mut o, &mut c);
+    assert_eq!(sent().len(), 1, "{:?}", sent());
+    // 2. the master's own question
+    type_line(&mut o, "Use the AskUserQuestion tool now, once, to ask me which database to use: Postgres or SQLite. Call no other tool. After my answer reply OK.");
+    o.wait("the question", |t| t.contains("SQLite") && t.contains("1. "));
+    until("its notification", 90, || sent().len() == 2);
+    say("AskUserQuestion", &mut c);
+    println!("{}", o.text());
+    o.send(b"\r");
+    settled(&mut o, &mut c);
+    // 3. a permission question the user denies at once with Esc, then a minute and a half of nothing (claude's idle reminder comes after one)
+    type_line(&mut o, "Run exactly this with the Bash tool: touch permission-probe.txt");
+    until("the permission question", 90, || state(&mut c)["ui"] == "permission");
+    o.send(b"\x1b");
+    std::thread::sleep(Duration::from_secs(90));
+    say("90 s after Esc", &mut c);
+    assert_eq!(sent().len(), 2, "no false notification: {:?}\n{}", sent(), o.text());
+    // 4. SIGKILL: the home screen comes back, and claude never said goodbye
+    let descend = |mut pid: i64| {
+        while let Some(k) = children_of(pid).into_iter().find(|p| cmd_of(*p).contains("--model haiku") || cmd_of(*p).contains("claude")) {
+            pid = k;
+            if cmd_of(pid).contains("--mcp-config") {
+                break;
+            }
+        }
+        pid
+    };
+    let shell = state(&mut c)["pid"].as_i64().unwrap();
+    let claude = descend(shell);
+    assert!(claude != shell && cmd_of(claude).contains("--mcp-config"), "the claude of the pane: {}", cmd_of(claude));
+    unsafe { libc::kill(claude as i32, libc::SIGKILL) };
+    until("the notification of its death", 60, || sent().len() == 3);
+    say("SIGKILL", &mut c);
+    assert!(sent()[2].ends_with("|The master ended unexpectedly. Start it again in the window."), "{:?}", sent());
+    // 5. started again and quit: nothing
+    o.wait_for(HOME);
+    std::thread::sleep(Duration::from_secs(2));
+    o.send(b"\r");
+    until("claude is back", 60, || state(&mut c)["ui"] == "idle" || state(&mut c)["ui"] == "busy");
+    settled(&mut o, &mut c);
+    type_line(&mut o, "/exit");
+    o.wait_for(HOME);
+    std::thread::sleep(Duration::from_secs(8));
+    say("/exit", &mut c);
+    assert_eq!(sent().len(), 3, "{:?}", sent());
+}
+
+fn cmd_of(pid: i64) -> String {
+    let out = std::process::Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

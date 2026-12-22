@@ -158,12 +158,12 @@ fn client(m: Arc<Manager>, tools: Arc<dyn ToolLayer>, conn: UnixStream) {
         let reply = match serde_json::from_str::<Envelope>(&line) {
             Err(e) => err(&Value::Null, code::BAD_REQUEST, e),
             Ok(env) => {
-                if matches!(env.req, Request::Attach {}) {
+                if let Request::Attach { terminal } = &env.req {
                     if !authed {
                         let _ = writeln!(out, "{}", err(&env.id, code::UNAUTHORIZED, "say hello first (with the token)"));
                         continue;
                     }
-                    attach_session(&m, &env.id, &mut out);
+                    attach_session(&m, &env.id, terminal.as_deref(), &mut out);
                     return;
                 }
                 // frozen (the panes are being handed to another process): the request was not looked at; the client sends it again to the new owner
@@ -329,7 +329,7 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             Ok(json!({}))
         }
         Request::Whoami {} | Request::Tool { .. } => unreachable!(),
-        Request::Hello { .. } | Request::Hook { .. } | Request::Attach {} => unreachable!(),
+        Request::Hello { .. } | Request::Hook { .. } | Request::Attach { .. } => unreachable!(),
     })();
     match r {
         Ok(v) => ok(id, v),
@@ -342,9 +342,12 @@ fn fail(id: &Value, e: ApiErr) -> Value {
 }
 
 /// The UI takes over this connection: the reply holds every pane's snapshot, then frames stream until it closes.
-fn attach_session(m: &Arc<Manager>, id: &Value, out: &mut UnixStream) {
+fn attach_session(m: &Arc<Manager>, id: &Value, terminal: Option<&str>, out: &mut UnixStream) {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let (tap, rx) = Tap::new(8192);
+    if let Some(t) = terminal.and_then(crate::desktop::Terminal::known) {
+        let _ = tap.terminal.set(t);
+    }
     let panes: Vec<Value> = m
         .attach(tap.clone())
         .into_iter()

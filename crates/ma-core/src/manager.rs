@@ -22,11 +22,42 @@ pub enum UiEvent {
     Removed(u32),
     Screen(u32, ScreenEvent),
     Notify { pane: Option<u32>, text: String, level: String },
+    /// Show a notification through the terminal the window is in (see `Manager::alert`)
+    Alert(Alert),
     /// The updater's status changed (see `Manager::set_update`)
     Update(Value),
     /// UI side of an attach: the daemon is gone, or another UI took over (the reason)
     Detached(String),
 }
+
+/// A notification for the window's terminal, and the way back to who sent it. After `until` (ms since the epoch) the sender has gone another way.
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub title: String,
+    pub body: String,
+    until: u64,
+    taken: Sender<()>,
+}
+
+impl Alert {
+    pub fn new(title: &str, body: &str, until: u64) -> (Alert, Receiver<()>) {
+        let (taken, rx) = bounded(1);
+        (Alert { title: title.into(), body: body.into(), until, taken }, rx)
+    }
+
+    /// The window, right before it writes: false when it is too late.
+    pub fn take(&self) -> bool {
+        now_ms() < self.until && self.taken.try_send(()).is_ok()
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// How long a window may take to show an alert, and how much longer its answer may take (an answer is never late, only missing).
+const ALERT_MS: u64 = 1500;
+const ALERT_ANSWER: Duration = Duration::from_millis(ALERT_MS + 1000);
 
 /// What the window's updater does when the UI asks (`check`, `auto_on`, `auto_off`, `dismiss`).
 pub type UpdateFn = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -44,6 +75,8 @@ pub struct Manager {
     rx: Mutex<Option<Receiver<UiEvent>>>,
     sent: Mutex<HashMap<(u32, String), Arc<Mutex<Option<Value>>>>>,
     pub layout: Mutex<Option<LayoutFn>>,
+    /// the terminal this process's window is in, when notifications can go through it (set by the UI while it runs)
+    pub terminal: Mutex<Option<crate::desktop::Terminal>>,
     /// daemon: the attached UI's queue
     attach: Mutex<Option<Arc<Tap>>>,
     /// extra viewers (the remote web page), next to the attached UI
@@ -128,6 +161,7 @@ impl Manager {
             rx: Mutex::new(Some(rx)),
             sent: Mutex::new(HashMap::new()),
             layout: Mutex::new(None),
+            terminal: Mutex::new(None),
             attach: Mutex::new(None),
             watchers: Mutex::new(vec![]),
             pending_layout: Mutex::new(HashMap::new()),
@@ -391,13 +425,38 @@ impl Manager {
     /// A layout action for the UI that is attached to this daemon: it runs there, the answer comes back as a layout_reply.
     pub fn remote_layout(&self, action: &str, pane: Option<u32>) -> Result<Value, String> {
         let tap = self.attach.lock().unwrap().clone().ok_or("no UI attached: layout is not available")?;
+        self.ask_window(&tap, json!({"ev": "layout", "action": action, "pane": pane}), Duration::from_secs(3))
+    }
+
+    /// Send the attached UI an event with a `rid` and wait for its layout_reply.
+    fn ask_window(&self, tap: &Tap, mut ev: Value, wait: Duration) -> Result<Value, String> {
         let rid = self.next_rid.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = bounded(1);
         self.pending_layout.lock().unwrap().insert(rid, tx);
-        tap.send(Frame::Json(json!({"ev": "layout", "rid": rid, "action": action, "pane": pane})));
-        let r = rx.recv_timeout(std::time::Duration::from_secs(3)).map_err(|_| "the attached UI did not answer".to_string());
+        ev["rid"] = rid.into();
+        tap.send(Frame::Json(ev));
+        let r = rx.recv_timeout(wait).map_err(|_| "the attached UI did not answer".to_string());
         self.pending_layout.lock().unwrap().remove(&rid);
         r?
+    }
+
+    /// Show a notification through the terminal of the window: this process's own, else the one attached to this daemon. The answer names the terminal;
+    /// None: there is no such window, or it did not take it in time (and it will not show it later). Never called from the UI thread.
+    pub fn alert(&self, title: &str, body: &str) -> Option<&'static str> {
+        let until = now_ms() + ALERT_MS;
+        let own = *self.terminal.lock().unwrap();
+        if let Some(t) = own {
+            return self.alert_here(title, body, until).then(|| t.name());
+        }
+        let tap = self.attach.lock().unwrap().clone()?;
+        let name = *tap.terminal.get()?;
+        self.ask_window(&tap, json!({"ev": "alert", "title": title, "body": body, "until": until}), ALERT_ANSWER).ok().map(|_| name)
+    }
+
+    /// The window's side: hand it to the UI thread; true once that has taken it.
+    pub fn alert_here(&self, title: &str, body: &str, until: u64) -> bool {
+        let (a, taken) = Alert::new(title, body, until);
+        self.tx.try_send(UiEvent::Alert(a)).is_ok() && taken.recv_timeout(ALERT_ANSWER).is_ok()
     }
 
     pub fn layout_reply(&self, rid: u64, r: Result<Value, String>) {

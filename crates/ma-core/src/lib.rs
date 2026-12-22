@@ -1,4 +1,5 @@
 pub mod config;
+pub mod desktop;
 pub mod detect;
 pub mod handoff;
 pub mod keys;

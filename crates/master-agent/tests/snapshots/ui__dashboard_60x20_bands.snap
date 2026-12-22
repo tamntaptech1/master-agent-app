@@ -20,5 +20,5 @@ expression: t
 
 
 prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy
-t log  p paste  ] key  r revive  u update  m phone
+t log  p paste  ] key  r revive  u update  m phone  b bell
 R restart  q quit  ? help                         l [ dash ]

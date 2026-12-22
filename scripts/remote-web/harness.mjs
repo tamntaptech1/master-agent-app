@@ -18,7 +18,7 @@ export { keyOf, sealer };
 export async function startMA(name, extra = [], env = {}) {
   const dir = fs.mkdtempSync(path.join('/tmp', 'rw-' + name + '-'));
   const sock = path.join(dir, 'w.sock'), state = path.join(dir, 'state.json');
-  const p = spawn(BIN, ['serve', '--headless', '--sock', sock, '--state-file', state, '--remote-web', '127.0.0.1:0', ...extra], { env: { ...process.env, MASTER_AGENT_DIR: dir, ...env } });
+  const p = spawn(BIN, ['serve', '--headless', '--sock', sock, '--state-file', state, '--remote-web', '127.0.0.1:0', ...extra], { env: { ...process.env, MASTER_AGENT_DIR: dir, MASTER_AGENT_NO_NOTIFY: '1', ...env } });
   let stdout = ''; p.stdout.on('data', (d) => (stdout += d)); p.stderr.on('data', (d) => (stdout += d));
   const ma = { name, dir, sock, state, p, get stdout() { return stdout; } };
   await until(() => fs.existsSync(state));

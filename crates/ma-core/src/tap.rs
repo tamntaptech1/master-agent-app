@@ -2,7 +2,7 @@
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub enum Frame {
     /// raw bytes a pane's child wrote (the UI feeds its own emulator with them)
@@ -16,12 +16,14 @@ pub enum Frame {
 pub struct Tap {
     tx: Sender<Frame>,
     pub overflow: AtomicBool,
+    /// the terminal this client is in, when it can show notifications (said in its attach request)
+    pub terminal: OnceLock<&'static str>,
 }
 
 impl Tap {
     pub fn new(cap: usize) -> (Arc<Tap>, Receiver<Frame>) {
         let (tx, rx) = bounded(cap);
-        (Arc::new(Tap { tx, overflow: AtomicBool::new(false) }), rx)
+        (Arc::new(Tap { tx, overflow: AtomicBool::new(false), terminal: OnceLock::new() }), rx)
     }
 
     /// false when the client is gone or too slow

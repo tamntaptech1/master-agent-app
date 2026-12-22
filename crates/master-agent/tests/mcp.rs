@@ -74,7 +74,7 @@ impl Daemon {
         if !inherit {
             c.env_clear();
         }
-        c.env("PATH", std::env::var("PATH").unwrap()).env("HOME", std::env::var("HOME").unwrap()).env("MASTER_AGENT_DIR", &dir);
+        c.env("PATH", std::env::var("PATH").unwrap()).env("HOME", std::env::var("HOME").unwrap()).env("MASTER_AGENT_DIR", &dir).env("MASTER_AGENT_NO_NOTIFY", "1");
         for (k, v) in extra_env {
             c.env(k, v);
         }

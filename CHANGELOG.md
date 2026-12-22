@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Notifications on this Mac: `notify_user` also sends a macOS notification, so the master can call you while you look at another app; its result says whether it went out. The window sends one itself only when the master cannot: it has waited at a dialog for 20 s, or it died. One short redacted line, no repeats, at most 5 in 5 minutes. In iTerm2, Ghostty, WezTerm and kitty it goes through the terminal's own notification sequence and carries its name and icon; elsewhere, in tmux and with no window attached, through `osascript` (listed as Script Editor). iTerm2 needs "Send escape sequence-generated alerts" on. On by default, no server involved; `Ctrl-] b` sends a test and switches them, `MASTER_AGENT_NO_NOTIFY=1` turns them off for a run.
+
+### Fixed
+- A pane could lose one character (often a space) when the program's output was cut inside a UTF-8 character between two reads, so the rest of that line stood one column too far left.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
