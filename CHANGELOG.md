@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-23
+
 ### Fixed
 - 0.9.0 was tagged and not released: a test that depended on timing failed in its release run. This release is 0.9.0 with that test fixed.
 
@@ -193,6 +195,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.9.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.1
 [0.9.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.0
 [0.8.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.8.1
 [0.8.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.8.0
