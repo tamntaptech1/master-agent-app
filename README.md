@@ -9,13 +9,19 @@
 ![Platform: macOS](https://img.shields.io/badge/platform-macOS-8d93a3)
 ![Made with Rust](https://img.shields.io/badge/made_with-Rust-e08f5e)
 
-[Install](#install) · [Quick start](#quick-start) · [Dashboard](#the-dashboard) · [Keys](#keys) · [How it works](#how-it-works) · [FAQ](#faq) · [Roadmap](docs/ROADMAP.md)
+[Tutorial](#tutorial) · [Install](#install) · [Quick start](#quick-start) · [Dashboard](#the-dashboard) · [Keys](#keys) · [How it works](#how-it-works) · [FAQ](#faq) · [Roadmap](docs/ROADMAP.md)
 
 <img src="docs/assets/demo.webp" alt="Animation: six workers start on the board, the one that needs an answer moves to the Needs you column, and all six finish" width="900">
 
 <sub>Animated illustration. The screenshots below are the real window, running a scripted mock of <code>claude</code>, so no real session or account data is shown.</sub>
 
 </div>
+
+## Tutorial
+
+Four short chapters in 2:25: talking to the master, the dashboard, checking on progress, and remote control from a phone. The window and phone page are real captures of v0.7.0 with demo data; what `claude` says and does is scripted.
+
+https://github.com/user-attachments/assets/46cb9bfe-959c-4635-ac3a-ddee23bca555
 
 ## Why
 
