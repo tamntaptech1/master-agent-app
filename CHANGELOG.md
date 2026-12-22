@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- The window's events wake the master's Claude Code instead of being typed into its input box: your draft stays where it is, and a busy master reads them between two tool calls instead of after its turn. It uses Claude Code's documented background hooks (`asyncRewake`): `master-agent wait-events` waits beside the master and hands the message over. An event counts as delivered only when Claude's own prompt hook brings it back; without that, or without such a hook, it is typed as before. In the terminal the master shows `Stop hook feedback` where the text of the events stood; the phone page shows the text. They stay data, never a `user_quote`. On by default; `wake_events = false` in `ui.toml` types them again. Messages between sessions (`worker_send`, briefs) and from the phone are typed as before. A master that was already running gets it when its claude starts again.
+
 ## [0.8.1] - 2026-12-22
 
 ### Added

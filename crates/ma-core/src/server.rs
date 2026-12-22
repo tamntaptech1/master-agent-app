@@ -206,7 +206,9 @@ fn handle(m: &Arc<Manager>, tools: &dyn ToolLayer, peer: Option<u32>, id: &Value
             }
             return match m.pane(pane) {
                 Ok(p) => {
-                    p.on_hook(&event, &payload);
+                    if event != tool::WAIT_EVENTS {
+                        p.on_hook(&event, &payload);
+                    }
                     let master = m.master.load(std::sync::atomic::Ordering::SeqCst);
                     let ctx = CallCtx { role: if master != 0 && pane == master { Role::Master } else { Role::Worker }, pane };
                     match tools.on_hook(&ctx, &event, &payload) {

@@ -631,6 +631,55 @@ fn hook_reply_is_printed_and_its_exit_code_is_the_hooks() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Answers the background hook: nothing twice, then a message.
+struct Waker(std::sync::Mutex<Vec<Value>>);
+impl ToolLayer for Waker {
+    fn call(&self, _: &CallCtx, _: &str, _: &Value) -> ToolOut {
+        ToolOut::err("no")
+    }
+    fn on_hook(&self, _: &CallCtx, event: &str, payload: &Value) -> Option<HookReply> {
+        assert_eq!(event, ma_proto::tool::WAIT_EVENTS);
+        let mut seen = self.0.lock().unwrap();
+        seen.push(payload.clone());
+        (seen.len() > 2).then(|| HookReply { stderr: Some("the events".into()), exit: 2, ..Default::default() })
+    }
+}
+
+/// Pass: `wait-events` asks until there is a message, prints it on stderr and exits 2 (what wakes claude); a subagent's leaves without asking, one whose
+/// parent ended leaves, and one without its window leaves with nothing said.
+#[test]
+fn wait_events_waits_for_the_message_and_ends_with_its_claude() {
+    use ma_core::{server, Config, Manager};
+    let dir = PathBuf::from(format!("/tmp/ma-mcp-fx-wait-events-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("s.sock");
+    let m = Manager::new(Config { exe: PathBuf::from(BIN), sock: Some(sock.clone()), token: None, ..Config::default() });
+    let waker = std::sync::Arc::new(Waker(Default::default()));
+    server::serve_with(m.clone(), server::bind(&sock).unwrap(), waker.clone());
+    let pane = m.spawn(ma_proto::SpawnReq { name: "master".into(), argv: vec!["sleep".into(), "60".into()], cwd: "/tmp".into(), env: [("PATH".to_string(), std::env::var("PATH").unwrap())].into(), ..Default::default() }).unwrap().id;
+    let before = m.pane(pane).unwrap().state()["signals"].clone();
+    let run = |payload: &str| {
+        let mut c = Command::new(BIN).arg("wait-events").env("MASTER_AGENT_SOCK", &sock).env("MASTER_AGENT_PANE", pane.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let o = run(r#"{"agent_id":"a1"}"#);
+    assert!(o.status.success() && o.stderr.is_empty() && waker.0.lock().unwrap().is_empty(), "a subagent's: {o:?}");
+    let o = run("{}");
+    assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).as_ref()), (Some(2), "the events"));
+    let seen = waker.0.lock().unwrap().clone();
+    assert_eq!(seen.iter().map(|p| p["first"] == true).collect::<Vec<_>>(), [true, false, false]);
+    assert!(seen.iter().all(|p| p["claude"] == std::process::id()), "{seen:?}");
+    let after = m.pane(pane).unwrap().state()["signals"].clone();
+    assert_eq!((&before["submits"], &before["stops"]), (&after["submits"], &after["stops"]), "no event of claude's");
+    // the parent (a shell that puts it in the background) is gone; the window's answers never come
+    std::fs::remove_file(&sock).unwrap();
+    let out = Command::new("sh").arg("-c").arg(format!("'{BIN}' wait-events </dev/null >/dev/null 2>&1 & echo $!; sleep 1")).env("MASTER_AGENT_SOCK", &sock).env("MASTER_AGENT_PANE", "1").output().unwrap();
+    let pid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    wait_for("the orphan to leave", 10, || (!Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success()).then_some(()));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 // ---- real claude (opt-in: cargo test -p master-agent --test mcp -- --ignored) ----------------------------------------------------
 
 fn env_pairs() -> Vec<(String, String)> {

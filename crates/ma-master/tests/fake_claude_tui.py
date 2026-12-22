@@ -10,6 +10,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_WORK_S     seconds a turn takes (default 1)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
      FAKE_SOURCE=x   the "source" of the SessionStart hook (default startup; startup and clear make the window ask for master_start)
+     FAKE_WAKE       what a background hook (asyncRewake) that exits 2 does: "batch" (default) wakes claude, mid-turn after FAKE_BATCH_S (default 0.3)
+                     as between two tool calls; "lost" nothing; logged like a submitted message, with "woken": true
      FAKE_HOOKS=1    run the hooks of the --settings JSON argument like claude does (stdin JSON payload)
      FAKE_TRANSCRIPT the transcript (default ~/.claude/projects/fake/<session id>.jsonl, the id from --session-id/--resume):
                      a user record on every submit, an assistant end_turn record (FAKE_ANSWER) when the turn ends
@@ -28,6 +30,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import uuid
@@ -68,7 +71,10 @@ def size():
 def hook(event, **extra):
     for group in HOOKS.get(event, []):
         for h in group.get("hooks", []):
-            p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wakes = h.get("asyncRewake")
+            p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE if wakes else subprocess.DEVNULL)
+            if wakes:
+                threading.Thread(target=wait_wake, args=(event, p), daemon=True).start()
             payload = {"session_id": SID, "transcript_path": TRANSCRIPT, "cwd": os.getcwd(),
                        "hook_event_name": event, **extra}
             try:
@@ -76,6 +82,32 @@ def hook(event, **extra):
                 p.stdin.close()
             except OSError:
                 pass
+
+
+wakes = []  # (time, text) of background hooks that exited 2
+
+
+def wait_wake(event, p):
+    err = p.stderr.read().decode("utf-8", "replace")
+    if p.wait() == 2 and os.environ.get("FAKE_WAKE") != "lost":
+        wakes.append((time.time(), "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n"
+                      'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (event, err)))
+
+
+def take_wake():
+    """Between two tool calls, or at once when idle: the input box is not touched."""
+    busy = state["busy_until"] > 0
+    if not wakes or state["mode"] != "idle" or (busy and time.time() - wakes[0][0] < float(os.environ.get("FAKE_BATCH_S", "0.3"))):
+        return
+    text = wakes.pop(0)[1]
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"text": text, "nbytes": 0, "sid": SID, "woken": True, "busy": busy, "draft": draft.decode("utf-8", "replace")}, ensure_ascii=False) + "\n")
+    hook("UserPromptSubmit", prompt=text)
+    state["last"].append("⏺ Stop hook feedback")
+    if not busy:
+        state["busy_until"] = time.time() + WORK
+        state["text"] = text
+    state["dirty"] = True
 
 
 def log_raw(data):
@@ -271,6 +303,7 @@ while True:
             draft = _f.read()
         os.remove(os.environ["FAKE_DRAFT_FILE"])
         state["dirty"] = True
+    take_wake()
     if state["busy_until"] and time.time() >= state["busy_until"]:
         finish_turn()
         state["dirty"] = True

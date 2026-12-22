@@ -37,6 +37,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import uuid
@@ -84,6 +85,25 @@ def size():
     return r or 24, c or 80
 
 
+wakes = []  # what background hooks (asyncRewake) that exited 2 had to say: the next message once no turn runs, the input box is not touched
+
+
+def background_hook(event, command, payload):
+    p = subprocess.run(command, shell=True, input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if p.returncode == 2:
+        wakes.append("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n"
+                     'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (event, p.stderr.decode("utf-8", "replace")))
+
+
+def take_wake():
+    global draft, stash
+    kept = draft, stash
+    draft, stash = wakes.pop(0).encode(), b""
+    submit(woken=True)
+    draft, stash = kept
+    state["dirty"] = True
+
+
 def hook(event, **extra):
     """Run the hooks of the --settings JSON. A SessionStart hook's stdout may carry hookSpecificOutput.initialUserMessage: like claude,
     that is the first message of the session (submitted once the input box is up). Returns it, or None."""
@@ -92,6 +112,9 @@ def hook(event, **extra):
         for h in group.get("hooks", []):
             payload = {"session_id": SID, "transcript_path": TRANSCRIPT, "cwd": os.getcwd(),
                        "hook_event_name": event, **extra}
+            if h.get("asyncRewake"):  # in the background, like claude's
+                threading.Thread(target=background_hook, args=(event, h["command"], payload), daemon=True).start()
+                continue
             if event == "SessionStart":
                 try:
                     out = subprocess.run(h["command"], shell=True, input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout
@@ -236,7 +259,7 @@ def describe_image(path):
     return {"path": path, "bytes": len(data), "kind": kind, "size": size, "mode": oct(os.stat(path).st_mode & 0o777)}
 
 
-def submit():
+def submit(woken=False):
     global draft, stash
     raw = draft
     draft, stash = stash, b""  # the real claude puts a stashed prompt back after a submit
@@ -262,10 +285,10 @@ def submit():
     if text.strip() == "/exit":
         hook("SessionEnd")
         sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))
-    hook("UserPromptSubmit", prompt=text[:50])
-    state["last"] = ["❯ " + text.split("\n")[0][:80]]
+    hook("UserPromptSubmit", prompt=text if woken else text[:50])
+    state["last"] = ["⏺ Stop hook feedback" if woken else "❯ " + text.split("\n")[0][:80]]
     state["busy_until"] = time.time() + WORK
-    state["pending_answer"] = len(text.split("\n"))
+    state["pending_answer"] = 1 if woken else len(text.split("\n"))
     state["note"] = ""
     if MODE == "permission":  # the turn works for a moment, then the tool call needs the user's yes (the dialog opens when the work time is up)
         state["perm_pending"] = text.split("\n")[0]
@@ -392,6 +415,8 @@ while True:
         on_bytes(data)
     elif state.get("pending_in"):  # a lone ESC: no more bytes came
         on_bytes(b"", final=True)
+    if wakes and state["mode"] == "idle" and not state["busy_until"]:
+        take_wake()
     if state["busy_until"] and time.time() >= state["busy_until"]:
         if state.get("perm_pending"):
             state.update(mode="permission", choice=0, busy_until=0.0, perm_text=state.pop("perm_pending"), dirty=True)

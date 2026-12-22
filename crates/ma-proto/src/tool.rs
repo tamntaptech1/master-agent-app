@@ -51,6 +51,9 @@ impl ToolOut {
     }
 }
 
+/// The hook event `master-agent wait-events` sends: not one of claude's. No reply: ask again; exit 0: leave; exit 2: stderr is the message that wakes claude.
+pub const WAIT_EVENTS: &str = "WaitEvents";
+
 /// What a hook run by claude (`master-agent hook <event>`) prints and exits with. All parts optional.
 /// A PreToolUse deny is `{exit: 2, stderr: "why"}`, or a JSON `stdout` per claude's hook protocol.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

@@ -116,6 +116,9 @@ enum Cmd {
     },
     /// Run by claude's hooks: forward the event (stdin JSON) to the pane's master-agent; never fails
     Hook { event: String },
+    /// Run by the master's claude as a background hook (asyncRewake): waits for the window's events, then prints them and exits 2, which wakes claude
+    #[command(hide = true)]
+    WaitEvents,
     /// The MCP server (stdio) a claude of this window is configured with: the master or worker tools, by the pane it runs in
     Mcp,
     /// Why the master tools are (not) there: claude, window, shim and MCP checks, one line each
@@ -227,7 +230,7 @@ pub(crate) fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_p
 fn boot_with(sock: Option<PathBuf>, state_file: &Option<PathBuf>, base: Config) -> Result<(std::sync::Arc<Manager>, PathBuf, String)> {
     let sock = sock.unwrap_or_else(|| server::socket_dir().join(format!("{}.sock", std::process::id())));
     let token = random_token()?;
-    let m = Manager::new(Config { sock: Some(sock.clone()), token: Some(token.clone()), ..base });
+    let m = Manager::new(Config { sock: Some(sock.clone()), token: Some(token.clone()), wake_events: wake_events(), ..base });
     let listener = server::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     server::serve_with(m.clone(), listener, tool_layer(&m));
     if let Some(f) = state_file {
@@ -312,6 +315,54 @@ fn hook(event: String) -> i32 {
         })
     })()
     .unwrap_or(0)
+}
+
+/// The background hook of the master's claude. Every way out but a message is silent (exit 0): the window then types its events.
+fn wait_events() -> i32 {
+    let claude = std::os::unix::process::parent_id();
+    let env = |k: &str| std::env::var(k).ok();
+    let (Some(sock), Some(pane)) = (env("MASTER_AGENT_SOCK"), env("MASTER_AGENT_PANE").and_then(|p| p.parse::<u32>().ok())) else { return 0 };
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw).ok();
+    if claude <= 1 {
+        return 0; // it ended already
+    }
+    if serde_json::from_str::<Value>(&raw).is_ok_and(|p| p["agent_id"].is_string()) {
+        return 0; // a subagent's hook would wake the subagent
+    }
+    let ask = |first: bool| -> Result<Value> {
+        let mut s = ma_mcp::client::connect_retry(std::path::Path::new(&sock), ma_mcp::client::CONNECT_BUDGET)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.set_write_timeout(Some(Duration::from_millis(500)))?;
+        let payload = json!({"pid": std::process::id(), "claude": claude, "first": first});
+        writeln!(s, "{}", json!({"id": 0, "op": "hook", "pane": pane, "event": ma_proto::tool::WAIT_EVENTS, "payload": payload}))?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    let (mut first, mut heard) = (true, std::time::Instant::now());
+    // claude is gone, or the window is (a restart takes seconds): leave
+    while std::os::unix::process::parent_id() == claude && heard.elapsed() < Duration::from_secs(60) {
+        match ask(first) {
+            Ok(v) => {
+                if let Ok(r) = serde_json::from_value::<ma_proto::tool::HookReply>(v["reply"].clone()) {
+                    eprint!("{}", r.stderr.unwrap_or_default());
+                    return r.exit;
+                }
+                if v["ok"] == true {
+                    (first, heard) = (false, std::time::Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(100)); // not ok: the panes are being handed to a daemon, or the pane is gone
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+    0
+}
+
+/// Events wake the master's claude (see `Manager::master_hook_settings`) unless `wake_events = false` in ui.toml: then they are typed.
+pub(crate) fn wake_events() -> bool {
+    ma_update::settings::on(&ui_prefs_file(), "wake_events")
 }
 
 /// ui.toml next to commands.toml: the window's one saved choice (grid / dashboard).
@@ -422,6 +473,7 @@ fn main() -> Result<()> {
         Some(Cmd::Adopt { fd }) => handoff::adopt_cmd(fd),
         Some(Cmd::Attach { prefix, master_pct, claude }) => attach_cmd(prefix, master_pct, claude, cli.no_auto_update),
         Some(Cmd::Hook { event }) => std::process::exit(hook(event)),
+        Some(Cmd::WaitEvents) => std::process::exit(wait_events()),
         Some(Cmd::Update { check, rollback, args }) => std::process::exit(update::run(cli.no_auto_update, check, rollback, &args)),
         Some(Cmd::Home { out }) => home_cmd(out),
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
@@ -554,7 +606,7 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     let is_claude = std::path::Path::new(&argv[0]).file_name().map_or(false, |n| n == "claude");
     if is_claude {
         // the window's hooks, the master MCP server and its allow rule, merged into the user's own --settings / --mcp-config
-        let rest = ma_guard::finish_args(ma_mcp::inject::inject_args(&argv[1..], Some(&m.hook_settings()), &m.cfg.exe));
+        let rest = ma_guard::finish_args(ma_mcp::inject::inject_args(&argv[1..], Some(&m.master_hook_settings()), &m.cfg.exe));
         argv.truncate(1);
         argv.extend(rest);
     }
@@ -563,7 +615,7 @@ fn spawn_master(m: &std::sync::Arc<Manager>, token: &str, claude: &[String], siz
     if ask {
         make_shim(&shim, &m.cfg.exe)?;
         env.insert("PATH".into(), format!("{}:{}", shim.display(), env.get("PATH").cloned().unwrap_or_else(|| "/usr/bin:/bin".into())));
-        env.insert("MASTER_AGENT_SETTINGS".into(), m.hook_settings());
+        env.insert("MASTER_AGENT_SETTINGS".into(), m.master_hook_settings());
     }
     let cwd = std::env::current_dir()?.display().to_string();
     let pane = m
