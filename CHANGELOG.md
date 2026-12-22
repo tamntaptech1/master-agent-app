@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Added
 - Phone control over Tailscale: the phone page (prefix m) has a network choice, `[1]` Wi-Fi (as before, the default), `[2]` Tailscale, `[3]` both, kept until the window ends; `--remote-web-net lan|tailscale|both` sets it at start. Only the chosen addresses are listened on, never every interface, and nothing is exposed to the public internet. The QR uses the MagicDNS name (`[t]` switches to the 100.x address or the Wi-Fi one). Pairing and sealing are unchanged.
 - Remote web page: pick skills and slash commands. The "/" button (or typing "/" into an empty composer) lists what the pane's Claude Code can run, with a search: built-in commands, custom commands, user, project and enabled plugin skills from the pane's config folder and project, and the skills its transcript lists. A choice goes into the composer as `/name `; sent, it runs as a command. A command that opens a menu takes the phone to the terminal view. Only names and short redacted descriptions reach the phone, and only one that may control.
@@ -162,6 +164,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.7.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.7.0
 [0.6.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.1
 [0.6.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.0
 [0.5.4]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.5.4
