@@ -43,21 +43,28 @@ pub trait PromptLedger: Send + Sync {
 
 /// The blocks the harness puts into a prompt that are not the user's typing: another session's message, a side-sessions or CI event, a
 /// background task's notification, a reminder (the window's own events arrive in one), text the user pasted. The tags may carry attributes; a block that is never closed runs to the end.
+/// A paste is closed only by a tag that repeats the opening tag's attributes (`</pasted_content id="1a2b">`): text inside the paste cannot
+/// know the id, so it cannot end the block early.
 pub const FOREIGN_BLOCKS: [&str; 6] = ["cross-session-message", "side-sessions-event", "ci-monitor-event", "task-notification", "system-reminder", "pasted_content"];
 
 /// `text` without those blocks (tags included): what is left is what the user typed.
+/// One pass, left to right: the first opening tag wins, and whatever stands inside its block is not read as a tag.
 pub fn strip_foreign_blocks(text: &str) -> String {
-    static RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
-    let res = RES.get_or_init(|| {
-        FOREIGN_BLOCKS
-            .iter()
-            .map(|t| regex::Regex::new(&format!(r"(?is)<{t}(?:\s[^>]*)?>.*?(?:</{t}\s*>|\z)")).unwrap())
-            .collect()
-    });
-    let mut out = text.to_string();
-    for re in res {
-        out = re.replace_all(&out, " ").into_owned();
+    static OPEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let open = OPEN.get_or_init(|| regex::Regex::new(&format!(r"(?i)<({})(\s[^>]*)?>", FOREIGN_BLOCKS.join("|"))).unwrap());
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = open.captures(rest) {
+        let tag = c.get(0).unwrap();
+        let name = &c[1];
+        let attrs = if name.eq_ignore_ascii_case("pasted_content") { c.get(2).map_or("", |m| m.as_str().trim_end()) } else { "" };
+        let close = regex::Regex::new(&format!(r"(?i)</{name}{}\s*>", regex::escape(attrs))).unwrap();
+        out.push_str(&rest[..tag.start()]);
+        out.push(' ');
+        let inside = &rest[tag.end()..];
+        rest = close.find(inside).map_or("", |m| &inside[m.end()..]);
     }
+    out.push_str(rest);
     out
 }
 
