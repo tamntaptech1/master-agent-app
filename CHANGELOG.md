@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
 ### Added
 - Notifications on this Mac: `notify_user` also sends a macOS notification, so the master can call you while you look at another app; its result says whether it went out. The window sends one itself only when the master cannot: it has waited at a dialog for 20 s, or it died. One short redacted line, no repeats, at most 5 in 5 minutes. In iTerm2, Ghostty, WezTerm and kitty it goes through the terminal's own notification sequence and carries its name and icon; elsewhere, in tmux and with no window attached, through `osascript` (listed as Script Editor). iTerm2 needs "Send escape sequence-generated alerts" on. On by default, no server involved; `Ctrl-] b` sends a test and switches them, `MASTER_AGENT_NO_NOTIFY=1` turns them off for a run.
 
@@ -170,6 +172,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.8.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.8.0
 [0.7.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.7.0
 [0.6.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.1
 [0.6.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.0
