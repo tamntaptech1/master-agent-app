@@ -28,7 +28,13 @@ Tests: `scripts/test.sh`, see below. A red run leaves the edits in the tree (`gi
 
 `scripts/release.sh`, the Release workflow (on the tag) and the CI workflow (by hand) all run `scripts/test.sh [LOGDIR]`, so a release cannot pass on the Mac
 and fail on the runner for a reason of the gate's own. One full run (`cargo test --workspace --locked --no-fail-fast`), then each test that failed in it is
-rerun alone, once:
+rerun alone, once.
+
+The CI and Release workflows leave out the tests named in [`scripts/ci-skip.txt`](../../scripts/ci-skip.txt) (`MA_TEST_SKIP`): they failed or
+flaked on GitHub runners. `scripts/release.sh` and a plain `scripts/test.sh` run them all, so **the local run is their only gate**: do not
+publish a release without it.
+
+Results:
 
 | Result | Exit | What it means |
 | --- | --- | --- |

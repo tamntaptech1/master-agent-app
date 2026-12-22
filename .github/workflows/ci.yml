@@ -24,6 +24,8 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         # the same command as scripts/release.sh and the Release workflow (docs/release): one full run, each failed test rerun alone once
+        env:
+          MA_TEST_SKIP: scripts/ci-skip.txt # tests that fail on runners; the local run before a release has them (docs/release)
         run: scripts/test.sh "$RUNNER_TEMP/test-logs"
       - name: Keep the test logs
         if: always()

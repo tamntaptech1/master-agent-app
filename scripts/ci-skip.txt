@@ -1,0 +1,14 @@
+# Tests the CI and Release workflows leave out: each failed, or passed only on its rerun, on a GitHub runner. scripts/test.sh still runs
+# every one of them on a developer's Mac (release.sh too), and a release needs that local run to pass.
+# One exact test name a line; "#" starts a comment. Take a line out when the test no longer depends on the machine's speed.
+#
+# failed twice: Release v0.9.0 (run 51116355776), CI 50297327508. A fix went in with #43 and it passed one run since.
+ui_the_saved_state_follows_every_change_of_the_work
+# failed twice: CI 50753333208, 50755581334
+ui_an_idle_window_draws_no_animation_frames_and_a_busy_one_does
+# flaky: CI 50701078091; failed: CI 50297327508
+ui_dashboard_snapshots_80x24_120x40_200x50
+# flaky: CI 50699001487
+reattach_shows_the_same_screens_incl_scrollback
+# flaky: Release v0.9.1 (run 51143760704)
+ui_notifications_go_through_iterm2_when_the_window_is_in_it_and_through_osascript_in_tmux

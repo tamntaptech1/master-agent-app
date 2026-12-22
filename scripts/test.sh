@@ -4,6 +4,8 @@
 #
 #   scripts/test.sh [LOGDIR]
 #
+# MA_TEST_SKIP=FILE leaves out the tests the file names (the CI and Release workflows set it to scripts/ci-skip.txt; unset runs everything).
+#
 # One full run (cargo test --workspace --locked --no-fail-fast), then each test that failed in it is rerun alone, once. A test that passes alone is
 # FLAKY: it is listed (on GitHub Actions also as a warning and in the job summary) and does not fail the run; it still needs a fix. A test that fails
 # twice, or a cargo failure with no failing test (a build error, a crash), exits 1. The logs go to LOGDIR (default: a new temporary folder):
@@ -19,8 +21,21 @@ gh_note() { [ -z "${GITHUB_ACTIONS:-}" ] || printf '%s\n' "$1"; }
 summary() { [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"; }
 passed() { awk '/^test result:/ { n += $4 } END { print n + 0 }' "$1"; }
 
+# the test harness's own arguments: nothing, or --exact with one --skip for each name in $MA_TEST_SKIP
+set --
+if [ -n "${MA_TEST_SKIP:-}" ]; then
+  [ -r "$MA_TEST_SKIP" ] || { say "FAIL: cannot read MA_TEST_SKIP=$MA_TEST_SKIP"; exit 1; }
+  set -- --exact
+  summary "Left out here (they run locally, see $MA_TEST_SKIP):"
+  for t in $(sed 's/#.*//' "$MA_TEST_SKIP"); do
+    set -- "$@" --skip "$t"
+    say "left out: $t"
+    summary "- \`$t\`"
+  done
+fi
+
 say "cargo test --workspace --locked --no-fail-fast (log $LOG/test.log) ..."
-if cargo test --workspace --locked --no-fail-fast </dev/null >"$LOG/test.log" 2>&1; then
+if cargo test --workspace --locked --no-fail-fast -- "$@" </dev/null >"$LOG/test.log" 2>&1; then
   say "$(passed "$LOG/test.log") passed, none needed a rerun"
   summary "Tests: $(passed "$LOG/test.log") passed, none needed a rerun."
   exit 0
