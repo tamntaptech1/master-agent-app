@@ -6282,10 +6282,17 @@ fn ui_the_saved_state_follows_every_change_of_the_work() {
     // the session of the master changes (a /clear): the new id. (A hook of the old session that is still on its way would take the id back, as a hook
     // of any session does; the fake claude goes on with its own id, a real one reports the new id from here on: so no turn of the master may be open)
     wait_master_quiet(&mut c);
-    let r = c.call(json!({"op": "hook", "pane": 1, "event": "SessionStart", "payload": {"session_id": "NEW-MASTER-SID", "source": "clear"}}));
+    let new_session = json!({"op": "hook", "pane": 1, "event": "SessionStart", "payload": {"session_id": "NEW-MASTER-SID", "source": "clear"}});
+    let r = c.call(new_session.clone());
     assert_eq!(r["ok"], true, "{r}");
     let submits = c.call(json!({"op": "state", "pane": 1}))["signals"]["submits"].as_u64().unwrap();
-    saved_until(&rx, "the new master session", |v| v["master"]["sid"] == "NEW-MASTER-SID");
+    // the workers' events wake the master 1.5 s or more after them, so a turn of the old session can still come and take the id back: say the new one again
+    until("the new master session is saved", 30, || {
+        if master_sid(&mut c).as_deref() != Some("NEW-MASTER-SID") {
+            c.call(new_session.clone());
+        }
+        rx.saved().is_some_and(|v| v["master"]["sid"] == "NEW-MASTER-SID")
+    });
     // the master's claude ends, the home screen is back: the session stays resumable; another command is chosen: its line is saved
     // (typed into a master that is writing the window's events, "/exit" would not be a line of its own; and an event typed after the exit would be typed
     // into the home screen and choose a command). The new session is an event of its own: the window gathers it for 1.5 s, then types it as a turn. The

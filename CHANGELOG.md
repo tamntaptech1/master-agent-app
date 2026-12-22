@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- 0.9.0 was tagged and not released: a test that depended on timing failed in its release run. This release is 0.9.0 with that test fixed.
+
 ## [0.9.0] - 2026-12-22
 
 ### Changed
