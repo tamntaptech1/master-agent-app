@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-22
+
 ### Added
 - A worker that waits for an answer reaches the master in time and says what it asks. Claude Code's `PermissionRequest` hook gives the event the tool with its command, file or question (`NEEDS_USER api permission Bash: cargo publish`; secrets redacted, cut at 300 characters); this also covers a question (AskUserQuestion), which has no known title on the screen. Folder trust, held messages and a claude without the hook are told from the screen as before. A busy master gets it as context after its running tool call (`PostToolBatch` hook), with the other pending events, instead of after its turn; one with a draft gets it with the prompt the user sends. Nothing is typed, it is no user message and never a `user_quote`, each event comes once, and the window answers nothing itself. Sessions that were already running get the new hooks when their claude starts again (`Ctrl-] R`, then `e`).
 - The window notifies you on this Mac when a worker's dialog still stands after 20 s, once per dialog, with a limit of its own (5 in 5 minutes).
@@ -180,6 +182,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.8.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.8.1
 [0.8.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.8.0
 [0.7.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.7.0
 [0.6.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.6.1
