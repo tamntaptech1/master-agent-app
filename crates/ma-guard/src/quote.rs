@@ -43,26 +43,44 @@ pub trait PromptLedger: Send + Sync {
 
 /// The blocks the harness puts into a prompt that are not the user's typing: another session's message, a side-sessions or CI event, a
 /// background task's notification, a reminder (the window's own events arrive in one), text the user pasted. The tags may carry attributes; a block that is never closed runs to the end.
-/// A paste is closed only by a tag that repeats the opening tag's attributes (`</pasted_content id="1a2b">`): text inside the paste cannot
-/// know the id, so it cannot end the block early.
+/// A paste is closed only by the exact tag that repeats the opening tag's attributes (`</pasted_content id="1a2b">`). The id can be computed from
+/// the session id, so it is no secret: what keeps a paste's text from ending it is that Claude Code writes a closer found there as `<\/pasted_content`.
 pub const FOREIGN_BLOCKS: [&str; 6] = ["cross-session-message", "side-sessions-event", "ci-monitor-event", "task-notification", "system-reminder", "pasted_content"];
 
-/// `text` without those blocks (tags included): what is left is what the user typed.
-/// One pass, left to right: the first opening tag wins, and whatever stands inside its block is not read as a tag.
+/// `text` (raw, as the hook reported it) without those blocks (tags included): what is left is what the user typed.
+/// One pass, left to right: the first opening tag wins, and whatever stands inside its block is not read as a tag. A block that holds the
+/// opening of a paste and not its end (a tag the user only mentioned, closed by a tag inside the paste) hides everything after it.
 pub fn strip_foreign_blocks(text: &str) -> String {
-    static OPEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let open = OPEN.get_or_init(|| regex::Regex::new(&format!(r"(?i)<({})(\s[^>]*)?>", FOREIGN_BLOCKS.join("|"))).unwrap());
+    static RES: std::sync::OnceLock<(regex::Regex, regex::Regex, Vec<regex::Regex>)> = std::sync::OnceLock::new();
+    let (open, paste, closers) = RES.get_or_init(|| {
+        let re = |s: String| regex::Regex::new(&s).unwrap();
+        (
+            // ASCII case only in the names: Unicode folding would also take `ſ` for `s`
+            re(format!(r"<((?i-u:{}))(\s[^>]*)?>", FOREIGN_BLOCKS.join("|"))),
+            re(r"<((?i-u:pasted_content))(\s[^<>]*)?>".into()),
+            FOREIGN_BLOCKS.iter().map(|t| re(format!(r"</(?i-u:{t})\s*>"))).collect(),
+        )
+    });
+    // the paste's closer, exactly: not another case, spacing or id
+    let paste_closer = |c: &regex::Captures| format!("</{}{}>", &c[1], c.get(2).map_or("", |m| m.as_str()));
     let mut out = String::new();
     let mut rest = text;
     while let Some(c) = open.captures(rest) {
         let tag = c.get(0).unwrap();
-        let name = &c[1];
-        let attrs = if name.eq_ignore_ascii_case("pasted_content") { c.get(2).map_or("", |m| m.as_str().trim_end()) } else { "" };
-        let close = regex::Regex::new(&format!(r"(?i)</{name}{}\s*>", regex::escape(attrs))).unwrap();
         out.push_str(&rest[..tag.start()]);
         out.push(' ');
         let inside = &rest[tag.end()..];
-        rest = close.find(inside).map_or("", |m| &inside[m.end()..]);
+        let kind = FOREIGN_BLOCKS.iter().position(|t| c[1].eq_ignore_ascii_case(t)).unwrap();
+        let end = if FOREIGN_BLOCKS[kind] == "pasted_content" {
+            let close = paste_closer(&c);
+            inside.find(&close).map(|at| at + close.len())
+        } else {
+            closers[kind].find(inside).map(|m| m.end()).filter(|end| {
+                let block = &rest[tag.start()..tag.end() + end];
+                paste.captures_iter(block).all(|p| block[p.get(0).unwrap().end()..].contains(&paste_closer(&p)))
+            })
+        };
+        rest = end.map_or("", |end| &inside[end..]);
     }
     out.push_str(rest);
     out
@@ -109,12 +127,19 @@ fn push_capped(q: &mut VecDeque<String>, s: String, cap: usize) {
 
 impl PromptLedger for MemLedger {
     fn record_prompt(&self, pane: u32, text: &str) {
-        let mut p = normalize(text);
+        // the blocks are cut from the text as reported: normalizing first would turn a near miss (another case, a zero-width character) into a closer
+        let mut raw = text;
         // in the message that woke claude, the envelope first: a worker's text in it that closes a block must not put its next words outside
-        if let Some(at) = p.find(ENVELOPE_HEADER).filter(|at| p[..*at].ends_with("\": ") && p[..*at].contains("hook blocking error from command")) {
-            p.truncate(at);
+        static WAKE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let wake = WAKE.get_or_init(|| regex::Regex::new(&format!("(?i){}", regex::escape(ENVELOPE_HEADER))).unwrap());
+        if let Some(m) = wake.find(raw) {
+            let before = &raw[..m.start()];
+            let n = normalize(before);
+            if before.ends_with(char::is_whitespace) && n.ends_with("\":") && n.contains("hook blocking error from command") {
+                raw = before;
+            }
         }
-        p = normalize(&strip_foreign_blocks(&p));
+        let mut p = normalize(&strip_foreign_blocks(raw));
         if let Some(at) = p.find(ENVELOPE_HEADER) {
             p.truncate(at);
         }
