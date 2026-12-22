@@ -1,8 +1,12 @@
 //! Lane D (6.3): the events of the window. A bus of TAG lines (state/events.jsonl, one cursor, no repeat after a restart), what feeds
 //! it (worker Stop / UserPromptSubmit hooks, a pane that ended, a job's report, a detector that shows a dialog, ask_master, the PR
-//! lane and the timers of sweep.rs) and the one delivery: when the master is idle with an empty input box, everything pending is
-//! typed into its pane as ONE message through the window's own send path (msg_id, ack, draft refusal). Busy: it waits for the
-//! next Stop. A draft: it is held. A worker that waits for an answer (NEEDS_USER) cannot wait that long: it also reaches a busy master, as
+//! lane and the timers of sweep.rs) and the one delivery. Everything pending is ONE message, and it goes one of two ways:
+//! 1. claude is woken with it: a background hook of the master (`asyncRewake`, `master-agent wait-events`) waits for it, prints it and exits 2.
+//!    No input box: a draft stays, a busy claude reads it between two tool calls. Claude's prompt hook brings the message's id back; only
+//!    that counts as delivered. No id although claude sits idle: way 2, and that claude is not woken again.
+//! 2. no such hook (`wake_events = false`, a claude started before): when the master is idle with an empty input box, it is typed into its
+//!    pane through the window's own send path (msg_id, ack, draft refusal). Busy: it waits for the next Stop. A draft: it is held.
+//! A worker that waits for an answer (NEEDS_USER) cannot wait that long: it also reaches a busy master, as
 //! context of its running turn (its PostToolBatch hook) or of the user's prompt, never as typing. Text of workers is cut to 300 chars and
 //! redacted. Tools: events{since?} and notify_user. A worker's ask_master / report are written to files by lane G's AgentTools, which tells this layer (WorkerCalls) at once.
 use crate::pr_seen;
@@ -19,7 +23,7 @@ use crate::worker_text::{echo_hash, one_line, py_strip};
 use crate::worker_transcript::last_finished_turn;
 use ma_core::desktop::{Notifier, Origin, Pushed};
 use ma_core::Manager;
-use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut};
+use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut, WAIT_EVENTS};
 use ma_proto::code;
 use std::sync::OnceLock;
 use serde_json::{json, Value};
@@ -96,6 +100,12 @@ fn ask_text(payload: &Value, n: usize) -> (&'static str, String) {
     (kind, excerpt(&redact(&what), n))
 }
 
+/// Claude wraps a message that wakes it in tags of its own: a worker's text must not close them.
+fn plain_tags(s: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)<(\s*/?\s*(?:system-reminder|task-notification))").unwrap()).replace_all(s, "‹$1").into_owned()
+}
+
 fn field(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
@@ -121,13 +131,27 @@ impl Event {
     }
 }
 
+/// A message given to claude's background hook that claude has not confirmed yet: its prompt hook brings `id` back when it takes the message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handed {
+    pub upto: u64,
+    pub id: String,
+    at: Instant,
+    /// the claude (pid) it is meant for, then the one whose hook took it
+    claude: u32,
+    /// its hook took it. Before that no claude can have seen it, so the journal does not know it
+    taken: bool,
+}
+
 struct Bus {
     events: Vec<Event>,
     next: u64,
     delivered: u64,
+    handed: Option<Handed>,
 }
 
-/// state/events.jsonl: `{"seq","ts","tag","f":[…]}` per event and `{"delivered":N}` per delivery. The cursor is the largest delivered seq:
+/// state/events.jsonl: `{"seq","ts","tag","f":[…]}` per event, `{"handed":N,"id","claude"}` per message a background hook took (N 0: given
+/// up) and `{"delivered":N}` per delivery. The cursor is the largest delivered seq:
 /// what lies beyond it is still pending after a restart, what lies below it is never typed again.
 pub struct EventBus {
     path: PathBuf,
@@ -140,12 +164,14 @@ const COMPACT_BYTES: u64 = 256 * 1024;
 impl EventBus {
     pub fn open(path: impl Into<PathBuf>) -> EventBus {
         let path = path.into();
-        let mut bus = Bus { events: vec![], next: 1, delivered: 0 };
+        let mut bus = Bus { events: vec![], next: 1, delivered: 0, handed: None };
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         for l in text.lines() {
             let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
             if let Some(d) = v["delivered"].as_u64() {
                 bus.delivered = bus.delivered.max(d);
+            } else if let Some(upto) = v["handed"].as_u64() {
+                bus.handed = Some(Handed { upto, id: v["id"].as_str().unwrap_or("").into(), at: Instant::now(), claude: v["claude"].as_u64().unwrap_or(0) as u32, taken: true });
             } else if let (Some(seq), Some(tag)) = (v["seq"].as_u64(), v["tag"].as_str()) {
                 let fields = v["f"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
                 bus.next = bus.next.max(seq + 1);
@@ -153,6 +179,8 @@ impl EventBus {
             }
         }
         bus.next = bus.next.max(bus.delivered + 1);
+        let delivered = bus.delivered;
+        bus.handed = bus.handed.take().filter(|h| h.upto > delivered);
         let n = bus.events.len();
         if n > KEEP_EVENTS {
             bus.events.drain(..n - KEEP_EVENTS);
@@ -185,6 +213,10 @@ impl EventBus {
         }
         out.push_str(&format!("{}
 ", json!({"delivered": st.delivered})));
+        if let Some(h) = st.handed.as_ref().filter(|h| h.taken) {
+            out.push_str(&format!("{}
+", json!({"handed": h.upto, "id": h.id, "claude": h.claude})));
+        }
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
@@ -224,8 +256,39 @@ impl EventBus {
         let mut st = self.st.lock().unwrap();
         if upto > st.delivered {
             st.delivered = upto;
+            st.handed = st.handed.take().filter(|h| h.upto > upto);
             self.append(&json!({"delivered": upto, "ts": local_stamp(), "via": how}));
         }
+    }
+
+    pub fn handed(&self) -> Option<Handed> {
+        self.st.lock().unwrap().handed.clone()
+    }
+
+    fn set_handed(&self, h: Handed) {
+        self.st.lock().unwrap().handed = Some(h);
+    }
+
+    fn taken_by(&self, claude: u32) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(h) = st.handed.as_mut() {
+            (h.claude, h.taken) = (claude, true);
+            let line = json!({"handed": h.upto, "id": h.id, "claude": claude, "ts": local_stamp()});
+            self.append(&line);
+        }
+    }
+
+    /// Give `h` up; false: it was confirmed or taken by another claude meanwhile.
+    fn drop_handed(&self, h: &Handed) -> bool {
+        let mut st = self.st.lock().unwrap();
+        if st.handed.as_ref() != Some(h) {
+            return false;
+        }
+        if h.taken {
+            self.append(&json!({"handed": 0}));
+        }
+        st.handed = None;
+        true
     }
 
     pub fn cursor(&self) -> u64 {
@@ -306,6 +369,8 @@ pub struct EventsCfg {
     pub coalesce: Duration,
     /// the master must have shown its idle input box for this long
     pub settle: Duration,
+    /// a message that woke claude is unconfirmed this long, the last of it with claude idle: it did not arrive
+    pub confirm: Duration,
     /// the PR lane (BRIDGE_PR_POLL_EVERY, seconds; 0 = off)
     pub pr_every: Duration,
     /// DUE items and notes.md
@@ -326,6 +391,7 @@ impl Default for EventsCfg {
             tick: Duration::from_millis(100),
             coalesce: Duration::from_millis(1500),
             settle: Duration::from_millis(600),
+            confirm: Duration::from_secs(6),
             pr_every: Duration::from_secs_f64(every.max(0.0)),
             due_every: Duration::from_secs(10),
             memory_every: Duration::from_secs(2),
@@ -371,6 +437,14 @@ struct Inner {
     asks: Mutex<HashMap<u32, Vec<Ask>>>,
     /// held while events are typed into the master: a hook of the master does not hand out the same ones
     typing: Mutex<()>,
+    /// the background hook of the master's claude that waits for events (`master-agent wait-events`)
+    waiter: Mutex<Option<Waiter>>,
+    /// the message for it
+    offer: Mutex<Option<String>>,
+    /// a claude (pid) that did not confirm a message: its events are typed from then on
+    unconfirmed: Mutex<Option<u32>>,
+    /// messages in a row that went out soon after their hook was armed
+    quick_wakes: std::sync::atomic::AtomicU64,
     /// panes whose dialog the master's own tool result (worker_start, worker_send, master_status) already named: no NEEDS_USER event for it
     tool_told: Mutex<HashSet<u32>>,
     /// set while this layer reads the worker status for its own NEEDS_USER line (that read tells the master nothing)
@@ -385,6 +459,22 @@ struct Inner {
     /// that claude ended without its SessionEnd hook: it crashed or was killed (taken by the master watch)
     master_died: AtomicBool,
 }
+
+struct Waiter {
+    pid: u32,
+    /// its parent
+    claude: u32,
+    since: Instant,
+    seen: Instant,
+}
+
+/// Claude Code stops waking after 8 background hooks in a row that ended soon after they started, and keeps their words for the next prompt
+/// (2.1.355: 1 s counts, 4 s does not and starts the count again). After QUICK_WAKES of them the next message waits until its hook is this old.
+const QUICK_WAKES: u64 = 5;
+const NOT_QUICK: Duration = Duration::from_secs(6);
+
+/// One request of the waiter is held this long at most.
+const WAIT_HOLD: Duration = Duration::from_secs(2);
 
 /// A worker's dialog that was told and still stands.
 struct Wait {
@@ -461,6 +551,10 @@ impl EventsLayer {
             told: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
             typing: Mutex::new(()),
+            waiter: Mutex::new(None),
+            offer: Mutex::new(None),
+            unconfirmed: Mutex::new(None),
+            quick_wakes: std::sync::atomic::AtomicU64::new(0),
             tool_told: Mutex::new(HashSet::new()),
             own_status: AtomicBool::new(false),
             called: Mutex::new(HashMap::new()),
@@ -547,6 +641,15 @@ impl EventsLayer {
         self.0.self_edit(before);
     }
 
+    /// The claude (pid) whose background hook waits for events (0: none).
+    pub fn waiting_claude(&self) -> u32 {
+        self.0.wakeable().unwrap_or(0)
+    }
+
+    pub fn waits(&self) -> bool {
+        self.waiting_claude() != 0
+    }
+
     /// Push one event (what the threads and the tests use).
     pub fn push(&self, tag: &str, fields: &[String]) -> u64 {
         let s = self.0.bus().push(tag, fields);
@@ -584,6 +687,16 @@ impl EventsLayer {
 
 fn read_lines(p: &Path) -> Vec<String> {
     std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect()
+}
+
+impl Waiter {
+    fn live(&self) -> bool {
+        self.seen.elapsed() < Duration::from_secs(3) && alive(self.pid)
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 impl Inner {
@@ -643,8 +756,87 @@ impl Inner {
         }
     }
 
-    /// One look at the master: type the pending events when it is idle with an empty input box; otherwise wait (busy: its next Stop).
+    // -- waking claude: the background hook (asyncRewake) ----------------------------------------------------------------
+    /// A request of `master-agent wait-events`: held until there is a message for it. One waiter per claude; the others leave.
+    fn wait_events(&self, ctx: &CallCtx, payload: &Value) -> Option<HookReply> {
+        let leave = Some(HookReply::default());
+        let n = |k: &str| payload[k].as_u64().unwrap_or(0) as u32;
+        let (pid, claude) = (n("pid"), n("claude"));
+        if ctx.role != Role::Master || !self.m.cfg.wake_events || pid == 0 || *self.unconfirmed.lock().unwrap() == Some(claude) {
+            return leave;
+        }
+        {
+            let mut w = self.waiter.lock().unwrap();
+            if let Some(x) = w.as_ref().filter(|x| x.pid != pid) {
+                if payload["first"] != json!(true) || (x.claude == claude && x.live()) {
+                    return leave;
+                }
+            }
+            let since = w.as_ref().filter(|x| x.pid == pid).map_or_else(Instant::now, |x| x.since);
+            *w = Some(Waiter { pid, claude, since, seen: Instant::now() });
+        }
+        let end = Instant::now() + WAIT_HOLD;
+        // frozen: the panes are being handed to a daemon, which waits for the requests in flight
+        while Instant::now() < end && !self.done() && !self.m.frozen() {
+            {
+                let mut w = self.waiter.lock().unwrap();
+                match w.as_mut().filter(|x| x.pid == pid) {
+                    Some(x) => x.seen = Instant::now(),
+                    None => return leave,
+                }
+                if let Some(text) = self.offer.lock().unwrap().take() {
+                    let quick = w.take().is_some_and(|x| x.since.elapsed() < NOT_QUICK);
+                    let n = if quick { self.quick_wakes.load(Ordering::SeqCst) + 1 } else { 0 };
+                    self.quick_wakes.store(n, Ordering::SeqCst);
+                    self.bus().taken_by(claude);
+                    return Some(HookReply { stdout: None, stderr: Some(text), exit: 2 });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// The claude that can be woken now.
+    fn wakeable(&self) -> Option<u32> {
+        let w = self.waiter.lock().unwrap();
+        w.as_ref().filter(|w| w.live() && *self.unconfirmed.lock().unwrap() != Some(w.claude)).map(|w| w.claude)
+    }
+
+    /// Claude would count one more message as one too many: wait until the hook is older.
+    fn too_quick(&self) -> bool {
+        self.quick_wakes.load(Ordering::SeqCst) >= QUICK_WAKES && self.waiter.lock().unwrap().as_ref().is_some_and(|w| w.since.elapsed() < NOT_QUICK)
+    }
+
+    /// The master's prompt hook: claude took the message it was woken with.
+    fn confirm(&self, prompt: &str) {
+        if let Some((b, h)) = self.bus_opt().and_then(|b| b.handed().map(|h| (b, h))) {
+            if prompt.contains(&h.id) {
+                b.mark_delivered(h.upto, "woken");
+                *self.first_pending.lock().unwrap() = None;
+            }
+        }
+    }
+
+    /// Give `shown` to the waiter. Busy, a draft or a dialog do not matter: claude reads it between two tool calls, or starts a turn.
+    fn wake(&self, bus: &EventBus, claude: u32, master: u32, shown: &[Event], upto: u64) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let id = format!("ev-{upto}-{nanos:x}");
+        let text = format!("{}\n(message {id})", plain_tags(&envelope(shown)));
+        if let Some(l) = self.ledger.get() {
+            l.record_tui_text(master, &text);
+        }
+        bus.set_handed(Handed { upto, id, at: Instant::now(), claude, taken: false });
+        *self.offer.lock().unwrap() = Some(text);
+        self.held.store(false, Ordering::SeqCst);
+    }
+
+    /// One look at the master: wake it with the pending events; without a waiter type them when it is idle with an empty input box, otherwise
+    /// wait (busy: its next Stop).
     pub(crate) fn deliver_tick(&self) {
+        if self.m.frozen() {
+            return; // the daemon that takes the panes over delivers
+        }
         let bus = self.bus_opt();
         let pend = bus.map(|b| b.pending()).unwrap_or_default();
         let ask = self.session.lock().unwrap().clone();
@@ -666,6 +858,26 @@ impl Inner {
         }
         let Ok(p) = self.m.pane(master) else { return };
         let s = p.state();
+        if let Some((b, h)) = bus.and_then(|b| b.handed().map(|h| (b, h))) {
+            let idle = s["proc"] == json!("alive") && s["ui"] == json!("idle") && s["since_ms"].as_u64().unwrap_or(0) >= self.cfg.confirm.as_millis() as u64;
+            // a claude that ended took the message with it: the next one is woken with it, at once
+            let lives = alive(h.claude);
+            if lives && (!idle || h.at.elapsed() < self.cfg.confirm) {
+                return; // claude may still take it
+            }
+            {
+                let _w = self.waiter.lock().unwrap(); // no hook takes it now
+                if !b.drop_handed(&h) {
+                    return;
+                }
+                *self.offer.lock().unwrap() = None;
+            }
+            // one that lives and did not confirm (another Claude Code version?) is typed to from now on
+            if lives {
+                *self.unconfirmed.lock().unwrap() = Some(h.claude);
+                self.m.notify(None, "claude did not confirm the window's events: they are typed into its pane again".into(), "info".into());
+            }
+        }
         // the hook's first message was taken (claude submitted a prompt since the session began): nothing to type, ever
         let ask = ask.filter(|a| {
             let taken = s["signals"]["submits"].as_u64().unwrap_or(0) > a.submits0;
@@ -677,6 +889,23 @@ impl Inner {
         if pend.is_empty() && ask.is_none() {
             *self.first_pending.lock().unwrap() = None;
             return;
+        }
+        if let (Some(b), Some(claude)) = (bus.filter(|_| s["proc"] == json!("alive") && !p.is_sending()), self.wakeable()) {
+            // a SESSION ask goes in the same message: a prompt of this session would count as its answer
+            let waits = first.elapsed() < self.cfg.coalesce || ask.as_ref().is_some_and(|a| a.at.elapsed() < SESSION_GRACE);
+            if pend.iter().any(|e| !is_notice(&e.tag)) {
+                if waits || self.too_quick() {
+                    return;
+                }
+                let _typing = self.typing.lock().unwrap();
+                let pend = b.pending(); // a hook of the master may have taken some meanwhile
+                if let Some(last) = pend.last().filter(|_| pend.iter().any(|e| !is_notice(&e.tag))) {
+                    let session = ask.iter().map(|a| Event { seq: 0, ts: String::new(), tag: "SESSION".into(), fields: vec![a.source.clone()] });
+                    let shown: Vec<Event> = session.chain(pend.iter().cloned()).collect();
+                    self.wake(b, claude, master, &shown, last.seq);
+                }
+                return;
+            }
         }
         if s["proc"] != json!("alive") || s["ui"] != json!("idle") {
             return;
@@ -1084,6 +1313,9 @@ impl Inner {
     fn take_pending(&self, how: &str, wanted: impl Fn(&[Event]) -> bool) -> Option<String> {
         let bus = self.bus_opt()?;
         let _typing = self.typing.try_lock().ok()?;
+        if bus.handed().is_some() {
+            return None; // they are on their way to claude
+        }
         let mut pend = bus.pending();
         if pend.is_empty() || !wanted(&pend) {
             return None;
@@ -1225,10 +1457,13 @@ impl ToolLayer for EventsLayer {
         let i = &self.0;
         match name {
             "events" => {
-                let evs = match args["since"].as_u64() {
-                    Some(n) => i.bus().since(n),
-                    None => i.bus().pending(),
-                };
+                let _typing = i.typing.lock().unwrap(); // nothing goes out while these are read
+                let mut evs = args["since"].as_u64().map_or_else(|| i.bus().pending(), |n| i.bus().since(n));
+                if i.bus().handed().is_some() {
+                    // the pending ones are on their way to claude: the message comes after this tool call
+                    let told = i.bus().cursor();
+                    evs.retain(|e| e.seq <= told);
+                }
                 if let Some(e) = evs.last() {
                     i.bus().mark_delivered(e.seq, "pulled");
                 }
@@ -1274,7 +1509,11 @@ impl ToolLayer for EventsLayer {
         if ctx.role == Role::Master {
             i.master_hook(ctx, event, payload);
         }
+        if event == WAIT_EVENTS {
+            return i.wait_events(ctx, payload);
+        }
         if (ctx.role, event) == (Role::Master, "UserPromptSubmit") {
+            i.confirm(payload["prompt"].as_str().unwrap_or(""));
             return i.ride_prompt(payload);
         }
         if (ctx.role, event) == (Role::Master, "PostToolBatch") {

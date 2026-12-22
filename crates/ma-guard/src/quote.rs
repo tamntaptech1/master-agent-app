@@ -10,7 +10,7 @@
 //! * anything from the first line of an event envelope on (`[master-agent events`): a user prompt that quotes an envelope keeps only
 //!   what was typed before it;
 //! * the blocks of a prompt that are not the user's typing (`<cross-session-message>`, `<side-sessions-event>`, `<ci-monitor-event>`,
-//!   `<task-notification>`, `<pasted_content>`, see [`strip_foreign_blocks`]): the ledger keeps what is left;
+//!   `<task-notification>`, `<system-reminder>`, `<pasted_content>`, see [`strip_foreign_blocks`]): the ledger keeps what is left;
 //! * text of a worker pane, a tool result, or anything else: only the master pane's UserPromptSubmit feeds the ledger.
 //!
 //! Normalization (both sides): lower case, curly quotes and dashes made plain, zero-width characters dropped, whitespace runs one
@@ -42,8 +42,8 @@ pub trait PromptLedger: Send + Sync {
 }
 
 /// The blocks the harness puts into a prompt that are not the user's typing: another session's message, a side-sessions or CI event, a
-/// background task's notification, text the user pasted. The tags may carry attributes; a block that is never closed runs to the end.
-pub const FOREIGN_BLOCKS: [&str; 5] = ["cross-session-message", "side-sessions-event", "ci-monitor-event", "task-notification", "pasted_content"];
+/// background task's notification, a reminder (the window's own events arrive in one), text the user pasted. The tags may carry attributes; a block that is never closed runs to the end.
+pub const FOREIGN_BLOCKS: [&str; 6] = ["cross-session-message", "side-sessions-event", "ci-monitor-event", "task-notification", "system-reminder", "pasted_content"];
 
 /// `text` without those blocks (tags included): what is left is what the user typed.
 pub fn strip_foreign_blocks(text: &str) -> String {
@@ -102,7 +102,12 @@ fn push_capped(q: &mut VecDeque<String>, s: String, cap: usize) {
 
 impl PromptLedger for MemLedger {
     fn record_prompt(&self, pane: u32, text: &str) {
-        let mut p = normalize(&strip_foreign_blocks(text));
+        let mut p = normalize(text);
+        // in the message that woke claude, the envelope first: a worker's text in it that closes a block must not put its next words outside
+        if let Some(at) = p.find(ENVELOPE_HEADER).filter(|at| p[..*at].ends_with("\": ") && p[..*at].contains("hook blocking error from command")) {
+            p.truncate(at);
+        }
+        p = normalize(&strip_foreign_blocks(&p));
         if let Some(at) = p.find(ENVELOPE_HEADER) {
             p.truncate(at);
         }

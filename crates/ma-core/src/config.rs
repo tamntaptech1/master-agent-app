@@ -26,6 +26,8 @@ pub struct Config {
     pub ack_wait_ms: u64,
     /// SIGTERM -> SIGKILL grace on kill
     pub kill_grace_ms: u64,
+    /// the master's claude also runs `master-agent wait-events` in the background: the window's events wake it instead of being typed
+    pub wake_events: bool,
     pub timing: Timing,
 }
 
@@ -45,6 +47,7 @@ impl Default for Config {
             paste_pause_ms: 400,
             ack_wait_ms: 3000,
             kill_grace_ms: 3000,
+            wake_events: false,
             timing: Timing::default(),
         }
     }

@@ -694,4 +694,19 @@ impl Manager {
         }
         json!({"hooks": hooks}).to_string()
     }
+
+    /// [`Manager::hook_settings`] for the master's claude: with `wake_events`, a background hook (`asyncRewake`) that waits for the window's
+    /// events and wakes claude with them. It is armed wherever claude may have used up the last one; one too many leaves at once.
+    pub fn master_hook_settings(&self) -> String {
+        let mut s: Value = serde_json::from_str(&self.hook_settings()).unwrap();
+        if self.cfg.wake_events {
+            let exe = self.cfg.exe.display().to_string().replace('\'', r"'\''");
+            // exec: the waiter's parent is claude itself, so it sees claude end. A week: the waiter of an idle master must not run out over night
+            let wait = json!({"hooks": [{"type": "command", "command": format!("exec '{exe}' wait-events"), "asyncRewake": true, "timeout": 604_800}]});
+            for ev in ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"] {
+                s["hooks"][ev].as_array_mut().unwrap().push(wait.clone());
+            }
+        }
+        s.to_string()
+    }
 }

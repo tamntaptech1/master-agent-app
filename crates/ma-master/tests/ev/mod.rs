@@ -61,6 +61,15 @@ impl E {
 
     /// extra environment of the fake master and of the fake workers, and the events configuration
     pub fn with(master_extra: &[(&str, &str)], worker_extra: &[(&str, &str)], cfg: EventsCfg) -> E {
+        E::build(master_extra, worker_extra, cfg, false)
+    }
+
+    /// The master's claude runs the background hook that wakes it with the events.
+    pub fn waking(master_extra: &[(&str, &str)]) -> E {
+        E::build(master_extra, &[], EventsCfg { confirm: Duration::from_millis(1500), ..fast_cfg() }, true)
+    }
+
+    fn build(master_extra: &[(&str, &str)], worker_extra: &[(&str, &str)], cfg: EventsCfg, wake_events: bool) -> E {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let hook = root.join("hook");
@@ -69,7 +78,7 @@ impl E {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let sock = root.join("s.sock");
-        let m = Manager::new(Config { exe: hook, sock: Some(sock.clone()), paste_pause_ms: 150, ..Config::default() });
+        let m = Manager::new(Config { exe: hook, sock: Some(sock.clone()), paste_pause_ms: 150, wake_events, ..Config::default() });
         let notes = Arc::new(FakeNotes::new(repo.join(".claude/session-bridge-notes"), FOCUS));
         let base = |log: &str| -> BTreeMap<String, String> {
             let mut env = BTreeMap::new();
@@ -91,7 +100,7 @@ impl E {
         master_env.insert("FAKE_SOURCE".into(), "resume".into()); // a startup would make the window type its own SESSION message
         master_env.insert("FAKE_TRANSCRIPT".into(), root.join("master.jsonl").display().to_string());
         for (k, v) in master_extra {
-            master_env.insert((*k).into(), (*v).into());
+            master_env.insert((*k).into(), v.replace("@ROOT", &root.display().to_string()));
         }
         for (k, v) in worker_extra {
             worker_env.insert((*k).into(), (*v).into());
@@ -126,7 +135,7 @@ impl E {
         let master = m
             .spawn(SpawnReq {
                 name: "master".into(),
-                argv: vec!["python3".into(), "-I".into(), fake_path().display().to_string(), "--settings".into(), m.hook_settings()],
+                argv: vec!["python3".into(), "-I".into(), fake_path().display().to_string(), "--settings".into(), m.master_hook_settings()],
                 cwd: root.display().to_string(),
                 env: master_env.clone(),
                 ..SpawnReq::default()

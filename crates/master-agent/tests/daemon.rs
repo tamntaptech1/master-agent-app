@@ -1383,9 +1383,11 @@ fn open_items_reach_an_attached_window_in_the_reply_and_as_events() {
 
 // ---- R in attach mode restarts the window only: the daemon, its panes, their tool processes, screens and drafts stay -----------------------
 
+/// (without the master's background hook: it ends with every message it brings, and a new one starts)
 fn children_of(pid: i64) -> Vec<i64> {
-    let out = std::process::Command::new("pgrep").args(["-P", &pid.to_string()]).output().unwrap();
-    let mut v: Vec<i64> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect();
+    let run = |cmd: &str, args: &[&str]| String::from_utf8_lossy(&std::process::Command::new(cmd).args(args).output().unwrap().stdout).to_string();
+    let waits = |p: &i64| run("ps", &["-ww", "-o", "command=", "-p", &p.to_string()]).trim_end().ends_with(" wait-events");
+    let mut v: Vec<i64> = run("pgrep", &["-P", &pid.to_string()]).lines().filter_map(|l| l.trim().parse().ok()).filter(|p| !waits(p)).collect();
     v.sort();
     v
 }

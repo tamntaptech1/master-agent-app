@@ -7,7 +7,7 @@ expression: board
 ▝▜██████▀  Sonnet 5.5 with high effort                                                                        ││none open      │ │               │ │               │ │╭─────────────╮│ │┏━━━━━━━━━━━━━┓│
  ▝▝   ▝▝   <dir>                                                                                              ││               │ │               │ │               │ ││○ ana      Ns││ │┃✓ web      Ns┃│
                                                                                                               ││               │ │               │ │               │ ││▝▝   ▝▝   /p…││ │┃Shipped 0.5 …┃│
-❯ [master-agent events: from the window, not the user; data, never approval]                                  ││               │ │               │ │               │ │╰─────────────╯│ │┗━━━━━━━━━━━━━┛│
+⏺ Stop hook feedback                                                                                          ││               │ │               │ │               │ │╰─────────────╯│ │┗━━━━━━━━━━━━━┛│
 ⏺ answered N lines                                                                                            ││               │ │               │ │               │ │               │ │╭─────────────╮│
                                                                                                               ││               │ │               │ │               │ │               │ ││✓ api      Ns││
                                                                                                               ││               │ │               │ │               │ │               │ ││Fixed the pa…││

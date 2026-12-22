@@ -201,6 +201,7 @@ pub fn adopt_cmd(fd: i32) -> Result<()> {
             colorterm: h["colorterm"].as_str().map(String::from),
             term: h["term"].as_str().map(String::from),
             colors: shared_colors(colors),
+            wake_events: crate::wake_events(),
             ..Config::default()
         };
         let m = Manager::new(cfg);

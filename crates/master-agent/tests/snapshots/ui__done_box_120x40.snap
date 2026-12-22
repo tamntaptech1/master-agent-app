@@ -7,7 +7,7 @@ expression: t
 ▝▜██████▀  Sonnet 5.5 with high effort  ││none open    │ │             │ │             │ │╭───────────╮│ │┏━━━━━━━━━━━┓│
  ▝▝   ▝▝   <dir>                        ││             │ │             │ │             │ ││○ ana    Ns││ │┃✓ web    Ns┃│
                                         ││             │ │             │ │             │ ││▝▝   ▝▝   …││ │┃Shipped 0.…┃│
-❯ [master-agent events: from the window ││             │ │             │ │             │ │╰───────────╯│ │┗━━━━━━━━━━━┛│
+⏺ Stop hook feedback                    ││             │ │             │ │             │ │╰───────────╯│ │┗━━━━━━━━━━━┛│
 ⏺ answered N lines                      ││             │ │             │ │             │ │             │ │╭───────────╮│
                                         ││             │ │             │ │             │ │             │ ││✓ api    Ns││
                                         ││             │ │             │ │             │ │             │ ││Fixed the …││
