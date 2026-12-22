@@ -16,6 +16,7 @@ use crate::worker_notes::WorkerNotes;
 use crate::worker_redact::redact;
 use crate::worker_text::{echo_hash, one_line, py_strip};
 use crate::worker_transcript::last_finished_turn;
+use ma_core::desktop::{Notifier, Origin, Pushed};
 use ma_core::Manager;
 use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut};
 use ma_proto::code;
@@ -285,6 +286,8 @@ pub struct EventsCfg {
     pub due_every: Duration,
     pub memory_every: Duration,
     pub text_chars: usize,
+    /// a dialog of the master stands this long before the user is notified outside the window (one they answer at once is no news)
+    pub stuck_after: Duration,
     pub pr: PrCfg,
     /// "YYYY-MM-DD HH:MM" now, local (tests pin it)
     pub now_local: Option<Arc<dyn Fn() -> String + Send + Sync>>,
@@ -301,6 +304,7 @@ impl Default for EventsCfg {
             due_every: Duration::from_secs(10),
             memory_every: Duration::from_secs(2),
             text_chars: TEXT_CHARS,
+            stuck_after: Duration::from_secs(20),
             pr: PrCfg::default(),
             now_local: None,
         }
@@ -344,6 +348,23 @@ struct Inner {
     /// per worker, what it sent to the master in its current turn (ask_master / report): its Stop would only repeat it
     called: Mutex<HashMap<String, Called>>,
     mem: Mutex<MemWatch>,
+    /// notifications outside the window (None: none; the binary sets it)
+    notifier: OnceLock<Arc<Notifier>>,
+    /// a claude runs in the master pane, by its hooks (None: none seen yet by this process)
+    master_live: Mutex<Option<bool>>,
+    /// that claude ended without its SessionEnd hook: it crashed or was killed (taken by the master watch)
+    master_died: AtomicBool,
+}
+
+/// The text of a notification outside the window.
+pub const NOTICE_CHARS: usize = 140;
+
+/// What keeps the master from calling notify_user itself.
+#[derive(Debug, PartialEq)]
+struct Stuck {
+    text: String,
+    since: Instant,
+    told: bool,
 }
 
 /// Where a permission may come from, said first in the context of every master session (startup, resume, clear, compact).
@@ -397,6 +418,9 @@ impl EventsLayer {
             own_status: AtomicBool::new(false),
             called: Mutex::new(HashMap::new()),
             mem: Mutex::new(MemWatch { mtime: None, lines: None }),
+            notifier: OnceLock::new(),
+            master_live: Mutex::new(None),
+            master_died: AtomicBool::new(false),
         }))
     }
 
@@ -427,6 +451,11 @@ impl EventsLayer {
     /// Lane E's ledger: every message typed into the master pane is recorded there first, so its UserPromptSubmit is not the user's word.
     pub fn set_ledger(&self, l: Arc<dyn ma_guard::PromptLedger>) {
         let _ = self.0.ledger.set(l);
+    }
+
+    /// Where notify_user and the master watch notify the user outside the window. Set it before `start`.
+    pub fn set_notifier(&self, n: Arc<Notifier>) {
+        let _ = self.0.notifier.set(n);
     }
 
     /// What the daemon's assembly gives this layer: the worker layer's status lines and the prompt ledger.
@@ -489,6 +518,10 @@ impl EventsLayer {
         std::thread::spawn(move || me.delivery_loop(rx));
         let me = i.clone();
         std::thread::spawn(move || me.watch_loop());
+        if i.notifier.get().is_some() {
+            let me = i.clone();
+            std::thread::spawn(move || me.master_watch());
+        }
         if !i.cfg.pr_every.is_zero() {
             let me = i.clone();
             std::thread::spawn(move || me.pr_loop());
@@ -727,6 +760,81 @@ impl Inner {
             self.m.notify(Some(p.id), format!("{} needs you ({ui})", p.name), "warn".into());
         }
         told.retain(|id, _| now.contains(id));
+    }
+
+    // -- the master watch -----------------------------------------------------------------------------------------------------
+    /// A notification outside the window: the focus (else the project's folder) and one short redacted line.
+    fn push_out(&self, from: Origin, text: &str) -> Option<Pushed> {
+        let n = self.notifier.get()?;
+        let ctx = CallCtx { role: Role::Master, pane: self.m.master.load(Ordering::SeqCst) };
+        let focus = if self.ready() { self.notes.my_focus(&ctx).ok().filter(|f| !f.is_empty()) } else { None };
+        let folder = || self.notes.root().ancestors().nth(2).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let title = focus.or_else(folder).map_or("master-agent".into(), |w| format!("master-agent: {}", excerpt(&w, 40)));
+        Some(n.push(from, &title, &excerpt(text, NOTICE_CHARS)))
+    }
+
+    /// The one automatic case: the master cannot call notify_user, because it is stuck at a dialog or has died. A thread of its own, so a slow
+    /// notification holds up nothing.
+    fn master_watch(self: Arc<Self>) {
+        let mut stuck: Option<Stuck> = None;
+        while !self.done() {
+            std::thread::sleep(Duration::from_millis(250));
+            self.master_tick(&mut stuck);
+        }
+    }
+
+    fn master_tick(&self, stuck: &mut Option<Stuck>) {
+        if self.master_died.swap(false, Ordering::SeqCst) {
+            self.push_out(Origin::Window, "The master ended unexpectedly. Start it again in the window.");
+        }
+        let Some((text, since)) = self.master_stuck() else { return *stuck = None };
+        match stuck {
+            // the same dialog: one that began later is another one, although nothing was seen in between
+            Some(s) if s.text == text && since.map_or(true, |at| at <= s.since + Duration::from_secs(1)) => {}
+            _ => *stuck = Some(Stuck { text, since: since.unwrap_or_else(Instant::now), told: false }),
+        }
+        let s = stuck.as_mut().unwrap();
+        // done() again: a window that is closing ends its master itself
+        if !s.told && s.since.elapsed() >= self.cfg.stuck_after && !self.done() {
+            s.told = self.push_out(Origin::Window, &s.text) != Some(Pushed::Limited); // over the limit: later
+        }
+    }
+
+    /// Why the master cannot speak for itself now, and since when (None: only its hook said so).
+    fn master_stuck(&self) -> Option<(String, Option<Instant>)> {
+        let p = self.m.pane(self.m.master.load(Ordering::SeqCst)).ok()?;
+        let s = p.state();
+        let ago = |k: &str| s[k].as_u64().and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms)));
+        if s["proc"] == json!("dead") {
+            let crashed = s["exit_status"] != json!(0) && s["stopped"] != json!(true);
+            return crashed.then(|| ("The master ended unexpectedly. Start it again in the window.".into(), ago("ended_ms")));
+        }
+        let waits = "The master waits for your answer in its pane.".to_string();
+        if ["trust", "dialog", "permission", "held"].iter().any(|u| s["ui"] == json!(u)) {
+            return Some((waits, ago("since_ms")));
+        }
+        // a question the screen rules do not know (AskUserQuestion): claude's Notification hook said it needs the user, the turn goes on, and
+        // there is no input box (Esc brings the box back and has no hook)
+        let asked = s["signals"]["s1_busy"] == json!(true) && s["signals"]["attention"].as_str().is_some_and(|a| a.contains("needs your"));
+        (asked && !ma_core::detect::input_box_shown(&p.screen_text(200, false))).then_some((waits, None))
+    }
+
+    /// The master's hooks, for `master_died`: claude's own SessionEnd names its session; the one without is the home screen's, after every run.
+    fn master_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) {
+        let named = payload["session_id"].as_str().is_some_and(|s| !s.is_empty());
+        let mut live = self.master_live.lock().unwrap();
+        match event {
+            "SessionStart" => *live = Some(true),
+            "SessionEnd" if named => *live = Some(false),
+            "SessionEnd" => {
+                // no hook seen by this process (it took the panes over): the pane knows whether a claude was there
+                let was = live.replace(false).unwrap_or_else(|| self.m.pane(ctx.pane).is_ok_and(|p| p.state()["session_id"].is_string()));
+                if was {
+                    self.master_died.store(true, Ordering::SeqCst);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn self_edit(&self, before: &str) {
@@ -1054,8 +1162,9 @@ impl ToolLayer for EventsLayer {
                 if !["info", "warn", "error"].contains(&level) {
                     return ToolOut::err(format!("ERROR	level must be info, warn or error, not {level}"));
                 }
-                i.m.notify(None, text, level.into());
-                ToolOut::ok(format!("NOTIFIED	{level}"))
+                i.m.notify(None, text.clone(), level.into());
+                let out = i.push_out(Origin::Master, &text).map_or(String::new(), |p| format!("	mac: {p}"));
+                ToolOut::ok(format!("NOTIFIED	{level}{out}"))
             }
             other => ToolOut::err(format!("{other}: not an events tool")),
         }
@@ -1063,6 +1172,9 @@ impl ToolLayer for EventsLayer {
 
     fn on_hook(&self, ctx: &CallCtx, event: &str, payload: &Value) -> Option<HookReply> {
         let i = &self.0;
+        if ctx.role == Role::Master {
+            i.master_hook(ctx, event, payload);
+        }
         if (ctx.role, event) == (Role::Master, "UserPromptSubmit") {
             return i.ride_prompt(payload);
         }

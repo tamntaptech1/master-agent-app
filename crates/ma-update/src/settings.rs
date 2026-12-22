@@ -54,9 +54,17 @@ pub fn set(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// `auto_update`: false only when the file says `false` (or `"false"`, `0`, `off`, `no`); anything else, garbage included, is on.
+/// A switch that is on by default: false only when the file says `false` (or `"false"`, `0`, `off`, `no`); anything else, garbage included, is on.
+pub fn on_in(text: &str, key: &str) -> bool {
+    !matches!(get_in(text, key).as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "0" | "off" | "no"))
+}
+
+pub fn on(path: &Path, key: &str) -> bool {
+    std::fs::read_to_string(path).map_or(true, |t| on_in(&t, key))
+}
+
 pub fn auto_update_in(text: &str) -> bool {
-    !matches!(get_in(text, "auto_update").as_deref().map(str::to_ascii_lowercase).as_deref(), Some("false" | "0" | "off" | "no"))
+    on_in(text, "auto_update")
 }
 
 pub fn auto_update(path: &Path) -> bool {
@@ -108,6 +116,7 @@ mod tests {
             assert!(!auto_update_in(t), "{t:?}");
         }
         assert!(auto_update(Path::new("/nonexistent/ui.toml")));
+        assert!(on(Path::new("/nonexistent/ui.toml"), "notify") && on_in("auto_update = false", "notify") && !on_in("notify = false", "notify"));
     }
 
     #[test]

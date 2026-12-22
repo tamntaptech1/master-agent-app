@@ -1,5 +1,5 @@
 //! The user preferences of the window, kept in `ui.toml` next to commands.toml, one `key = value` per line: how the worker side is arranged
-//! (`arrange = "dashboard"`; a missing or unreadable file means the grid) and, for the updater, `auto_update`. A write replaces its own line and keeps
+//! (`arrange = "dashboard"`; a missing or unreadable file means the grid) and, for the updater, `auto_update`, for the notifications, `notify`. A write replaces its own line and keeps
 //! every other (ma_update::settings). A file an older version wrote (`arrange = "rail"`) is read as the dashboard and left as it is.
 use crate::layout::Arrange;
 use std::path::Path;

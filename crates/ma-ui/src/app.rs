@@ -11,6 +11,7 @@ use crate::remote::{self, RemoteCtl};
 use crate::{board, cards, clipboard, dots, infobox, openurl, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
+use ma_core::desktop::{Notifier, Terminal};
 use ma_core::screen::{MouseMode, ScreenEvent};
 use ma_core::{Manager, UiEvent};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -41,6 +42,8 @@ pub struct UiOpts {
     pub notice: Option<String>,
     /// The phone server of this window (None in attach mode: the daemon owns the panes, the server would have to live there)
     pub remote: Option<Arc<dyn RemoteCtl>>,
+    /// notifications outside the window: `prefix b` shows, tests and switches them (the switch is kept in `arrange_file`, ui.toml)
+    pub notifier: Option<Arc<Notifier>>,
 }
 
 /// How `run` ended. Restart: the panes are still running (standalone) or the daemon was told to restart (attach); the caller winds
@@ -87,6 +90,8 @@ enum Mode {
     Ended(String),
     /// `prefix m`, or a click on the phone chip: remote control from a phone (start / stop, the QR, the paired phones)
     Remote(remote::View),
+    /// `prefix b`: notifications on this Mac: on / off, send a test
+    Notify,
 }
 
 /// What a restart's layout still has to put back, by pane name (the ids are new).
@@ -195,6 +200,7 @@ struct App {
     /// (state, version) of the last `update` event: a change to "installed" is announced once
     update_seen: Option<(String, Option<String>)>,
     remote: Option<Arc<dyn RemoteCtl>>,
+    notifier: Option<Arc<Notifier>>,
     /// the banner stays until a key (the restart report: a failure must not scroll away in 4 s)
     sticky: bool,
     restore: Option<Restore>,
@@ -287,6 +293,7 @@ fn bar_act_name(a: BarAct) -> String {
             'r' => "revive",
             'u' => "menu:update",
             'm' => "menu:phone",
+            'b' => "menu:notify",
             'd' => "detach",
             'R' => "restart",
             'q' => "quit",
@@ -883,6 +890,26 @@ impl App {
         }
     }
 
+    fn on_notify_key(&mut self, k: KeyEvent) {
+        let Some(n) = self.notifier.clone() else { return self.mode = Mode::Normal };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+            KeyCode::Char('a') => {
+                let to = if n.why_off().is_none() { "false" } else { "true" };
+                let r = self.arrange_file.as_ref().map(|f| ma_update::settings::set(f, "notify", to));
+                if let Some(Err(e)) = r {
+                    self.banner(format!("notifications: cannot write the setting: {e}"));
+                }
+            }
+            KeyCode::Char('t') if n.why_off().is_none() => {
+                // off the window's thread: osascript may take its time
+                let m = self.m.clone();
+                std::thread::spawn(move || m.notify(None, format!("test notification: {}", n.test()), "info".into()));
+            }
+            _ => {}
+        }
+    }
+
     fn pane_named(&self, name: &str) -> Option<u32> {
         self.info.iter().find(|(_, i)| i.name == name).map(|(id, _)| *id)
     }
@@ -1091,7 +1118,7 @@ impl App {
         let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.width, "h": r.height});
         *self.info_json.lock().unwrap() = serde_json::json!({
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
-            "tabbed": self.layout.tabbed, "master_hidden": self.layout.master_hidden(), "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended", Mode::Remote(_) => "remote" },
+            "tabbed": self.layout.tabbed, "master_hidden": self.layout.master_hidden(), "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended", Mode::Remote(_) => "remote", Mode::Notify => "notify" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
             "names": self.named_hits().into_iter().map(|(r, id)| serde_json::json!({"pane": id, "rect": rect(r)})).collect::<Vec<_>>(),
@@ -1317,6 +1344,10 @@ impl App {
                 Some(render::popup(buf, body, "update", &l.iter().map(String::as_str).collect::<Vec<_>>()))
             }
             Mode::Remote(v) => Some(self.draw_remote(buf, body, v)),
+            Mode::Notify => {
+                let l = notify_lines(self.notifier.as_ref().map(|n| n.why_off()), *self.m.terminal.lock().unwrap());
+                Some(render::popup(buf, body, "notifications", &l.iter().map(String::as_str).collect::<Vec<_>>()))
+            }
             Mode::Quit => {
                 let n = self.workers().len();
                 let mut l = vec![format!("Ends the master and {n} worker(s) now.")];
@@ -1599,6 +1630,7 @@ impl App {
             key("r revive", 'r'),
             key("u update", 'u'),
             key("m phone", 'm'),
+            key("b bell", 'b'),
         ];
         // (the grid / dash chip is the "l" of the menu where there is one)
         if self.chip_rect().is_none() {
@@ -2050,6 +2082,10 @@ impl App {
                 self.on_remote_key(k);
                 return;
             }
+            Mode::Notify => {
+                self.on_notify_key(k);
+                return;
+            }
             Mode::Quit => {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     self.quit = true;
@@ -2221,6 +2257,7 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('u') => self.mode = Mode::Update,
             KeyCode::Char('m') => self.open_remote(),
+            KeyCode::Char('b') => self.mode = Mode::Notify,
             KeyCode::Char('r') => {
                 let dead = self.info.get(&self.focus).map_or(false, |i| i.dead);
                 if dead && self.focus == self.master {
@@ -2621,6 +2658,14 @@ impl App {
                 self.sticky = level == "report";
                 true
             }
+            UiEvent::Alert(a) => {
+                let t = *self.m.terminal.lock().unwrap();
+                if let Some(t) = t.filter(|_| a.take()) {
+                    let _ = self.out.write_all(t.sequence(&a.title, &a.body, ma_core::manager::now_ms()).as_bytes());
+                    let _ = self.out.flush();
+                }
+                false
+            }
             UiEvent::Screen(id, ev) => {
                 match ev {
                     ScreenEvent::Title(t) if id == self.focus => {
@@ -2702,6 +2747,50 @@ impl App {
     }
 }
 
+/// The lines of the notifications overlay. `off`: None, no notifier; Some(None), on; Some(Some(why)), off.
+fn notify_lines(off: Option<Option<String>>, terminal: Option<Terminal>) -> Vec<String> {
+    let mut l: Vec<String> = vec![];
+    let keys = match off {
+        None => return vec!["No notifications in this window.".into(), String::new(), "[Esc] close".into()],
+        Some(None) => {
+            l.push("Notifications on this Mac are ON.".into());
+            "[a] turn off   [t] send a test   [Esc] close"
+        }
+        Some(Some(why)) => {
+            l.push(format!("Notifications on this Mac are OFF ({why})."));
+            "[a] turn on   [Esc] close"
+        }
+    };
+    l.extend(
+        [
+            "",
+            "From the master: it needs your decision, is blocked, or finished your task.",
+            "From the window: the master is stuck at a dialog or died.",
+            "No server is involved. One short line, secrets removed.",
+            "",
+        ]
+        .map(String::from),
+    );
+    match terminal {
+        Some(t) => {
+            l.push(format!("They go through {}, with its name and icon.", t.name()));
+            l.push(format!("Nothing shows? {} may hide them while its window is in front;", t.name()));
+            l.push("macOS: System Settings > Notifications; no Focus.".into());
+            if matches!(t, Terminal::ITerm2 { .. }) {
+                l.push("iTerm2: Settings > Profiles > Terminal: Notification Center alerts on,".into());
+                l.push("and in Filter Alerts \"Send escape sequence-generated alerts\" on.".into());
+            }
+        }
+        None => {
+            l.push("They go through osascript: macOS lists them as Script Editor.".into());
+            l.push("Nothing shows? System Settings > Notifications > Script Editor; Focus.".into());
+        }
+    }
+    l.push(String::new());
+    l.push(keys.into());
+    l
+}
+
 /// A line of the phone overlay cut to `w` cells: at the spaces when it has some, else (the address) at any character.
 fn fit_line(l: &str, w: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
@@ -2720,7 +2809,7 @@ const HELP: &[&str] = &[
     "  z           fullscreen the focused pane / the card's worker / the quick look (again: back)",
     "  l           layout: grid of panes / dashboard board (or click the chip)",
     "  dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master",
-    "  c           show / hide the worker column",
+    "  c           show / hide the worker column     b  bell: notifications on this Mac (on / off, test)",
     "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
     "  t           transcript of the focused session (clean history)",
     "  ]           send the prefix key itself to the pane     p  paste the in-app register (last copy)",
@@ -2831,7 +2920,10 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
         KEYS_PUSHED.store(true, Ordering::SeqCst);
     }
     enable_modes(&mut out, &opts.caps)?;
-    let r = run_loop(&mut terminal, m, opts);
+    // notifications go through this terminal while the window runs (none it knows: osascript)
+    *m.terminal.lock().unwrap() = Terminal::from_env();
+    let r = run_loop(&mut terminal, m.clone(), opts);
+    *m.terminal.lock().unwrap() = None;
     restore_modes(&mut std::io::stdout());
     ratatui::restore();
     r
@@ -2908,6 +3000,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         banner_ttl: Duration::from_secs(4),
         update_seen: None,
         remote: opts.remote.clone(),
+        notifier: opts.notifier.clone(),
         sticky: false,
         restore: None,
         register: String::new(),

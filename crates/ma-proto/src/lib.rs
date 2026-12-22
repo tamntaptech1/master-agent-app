@@ -97,8 +97,10 @@ pub enum Request {
     Layout { action: String, pane: Option<u32> },
     Notify { pane: Option<u32>, text: String, #[serde(default)] level: String },
     /// A UI client takes over the screens: the reply carries every pane's snapshot, then this connection streams
-    /// {"ev":"out"|"added"|"removed"|"exit"|"reset"|"state"|"notify"|"layout"|"bye",...} lines until it closes.
-    Attach {},
+    /// {"ev":"out"|"added"|"removed"|"exit"|"reset"|"state"|"notify"|"alert"|"layout"|"bye",...} lines until it closes.
+    /// `terminal`: the client's terminal by name, when notifications can go through it ({"ev":"alert","rid","title","body","until"}, answered by a
+    /// layout_reply); a client that does not say gets no such event.
+    Attach { #[serde(default)] terminal: Option<String> },
     /// Raw bytes (base64) from the attached UI's keyboard to a pane.
     Input { pane: u32, data: String },
     Resize { pane: u32, rows: u16, cols: u16 },

@@ -1,0 +1,34 @@
+---
+source: crates/master-agent/tests/ui.rs
+expression: snap(&o)
+---
+ ○ master  idle Ns
+ ▐▛███▛█   Claude Code v2.1.348 (fake)
+▝▜██████▀  Sonnet 5.5 with high effort
+ ▝▝   ▝▝   <dir>
+
+
+          ╭─ notifications ─────────────────────────────────────────────────────────────╮
+          │ Notifications on this Mac are ON.                                           │
+          │                                                                             │
+          │ From the master: it needs your decision, is blocked, or finished your task. │
+          │ From the window: the master is stuck at a dialog or died.                   │
+          │ No server is involved. One short line, secrets removed.                     │
+          │                                                                             │
+          │ They go through iTerm2, with its name and icon.                             │
+          │ Nothing shows? iTerm2 may hide them while its window is in front;           │
+          │ macOS: System Settings > Notifications; no Focus.                           │
+          │ iTerm2: Settings > Profiles > Terminal: Notification Center alerts on,      │
+          │ and in Filter Alerts "Send escape sequence-generated alerts" on.            │
+          │                                                                             │
+          │ [a] turn off   [t] send a test   [Esc] close                                │
+          ╰─────────────────────────────────────────────────────────────────────────────╯
+───────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Try "edit <filepath> to…"
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  ➜  proj  ⎇ main  ◆ Sonnet 5.5  ⚡high
+  v2.1.348  ◇ Concise
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+
+prefix: Ctrl-]  1[○master]  Tab next  z full  l layout  c col  [ copy  t log  p paste  ] key
+r revive  u update  m phone  b bell  R restart  q quit  ? help

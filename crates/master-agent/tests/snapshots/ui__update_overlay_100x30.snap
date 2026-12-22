@@ -31,4 +31,4 @@ expression: snap(&o)
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
 
 prefix: Ctrl-]  1[○master]  Tab next  z full  l layout  c col  [ copy  t log  p paste  ] key
-r revive  u update  m phone  R restart  q quit  ? help                                    ↻ v99.0.0
+r revive  u update  m phone  b bell  R restart  q quit  ? help                            ↻ v99.0.0

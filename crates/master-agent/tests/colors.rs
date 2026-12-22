@@ -129,7 +129,7 @@ impl Outer {
         cmd.cwd(&dir);
         cmd.env_clear();
         let mut vars: Vec<(String, String)> = vec![("PATH".into(), std::env::var("PATH").unwrap()), ("HOME".into(), std::env::var("HOME").unwrap()),
-            ("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into()), ("LANG".into(), "en_US.UTF-8".into()), ("OUTDIR".into(), dir.display().to_string()), ("MASTER_AGENT_DIR".into(), dir.display().to_string())];
+            ("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into()), ("LANG".into(), "en_US.UTF-8".into()), ("OUTDIR".into(), dir.display().to_string()), ("MASTER_AGENT_NO_NOTIFY".into(), "1".into()), ("MASTER_AGENT_DIR".into(), dir.display().to_string())];
         for (k, v) in env {
             vars.retain(|(k2, _)| k2 != k);
             if *v != "-" {

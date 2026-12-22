@@ -31,7 +31,7 @@ expression: "format!(\"{text}\\n--- styles (row col-col style text) ---\\n{}\",\
 │                    │ │                   │ │                   │ │                   │ │                   │
 ╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
 prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update
-m phone  R restart  q quit  ? help                                                                  l [ dash ]
+m phone  b bell  R restart  q quit  ? help                                                          l [ dash ]
 --- styles (row col-col style text) ---
  0   1-1   bold inverse             "○"
  0   3-8   dim inverse              "master"
@@ -95,12 +95,14 @@ m phone  R restart  q quit  ? help                                              
 28  95-109 inverse                  " update"
 29   0-0   bold inverse             "m"
 29   1-8   inverse                  " phone"
-29   9-9   bold inverse             "R"
-29  10-19  inverse                  " restart"
-29  20-20  bold inverse             "q"
-29  21-27  inverse                  " quit"
-29  28-28  bold inverse             "?"
-29  29-99  inverse                  " help"
+29   9-9   bold inverse             "b"
+29  10-16  inverse                  " bell"
+29  17-17  bold inverse             "R"
+29  18-27  inverse                  " restart"
+29  28-28  bold inverse             "q"
+29  29-35  inverse                  " quit"
+29  36-36  bold inverse             "?"
+29  37-99  inverse                  " help"
 29 100-100 bold inverse             "l"
 29 102-102 bold inverse             "["
 29 104-107 bold inverse             "dash"

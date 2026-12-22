@@ -189,6 +189,22 @@ fn boot(sock: Option<PathBuf>, state_file: &Option<PathBuf>, truecolor: bool) ->
     boot_with(sock, state_file, Config { truecolor, ..Config::default() })
 }
 
+/// Notifications outside the window (ma_core::desktop): on unless `notify = false` in ui.toml (prefix b) or MASTER_AGENT_NO_NOTIFY says no. A debug
+/// build, which is what `cargo test` runs, sends none unless MASTER_AGENT_OSASCRIPT names the sender: no test can notify the person at the Mac.
+/// The window and the daemon each make one; the file they ask is the same.
+fn notifier(m: std::sync::Arc<Manager>) -> std::sync::Arc<ma_core::desktop::Notifier> {
+    use ma_core::desktop::{MacOs, Notifier, Outside};
+    std::sync::Arc::new(Notifier::new(Outside { m, mac: MacOs::from_env() }, || {
+        if ma_update::settings::env_says_no(std::env::var("MASTER_AGENT_NO_NOTIFY").ok().as_deref()) {
+            return Some("MASTER_AGENT_NO_NOTIFY is set".into());
+        }
+        if cfg!(debug_assertions) && std::env::var_os("MASTER_AGENT_OSASCRIPT").map_or(true, |v| v.is_empty()) {
+            return Some("a debug build; MASTER_AGENT_OSASCRIPT names a sender".into());
+        }
+        (!ma_update::settings::on(&ui_prefs_file(), "notify")).then(|| "turned off by the user".into())
+    }))
+}
+
 /// The tools the control socket answers: the master tools (ma-notes), the worker tools, ask_master / report, behind ma-guard's redaction
 /// and user_quote gate (`ma_master::assemble`), with the events lane (lane D) in its slots: events, notify_user, the bus, delivery to the master pane,
 /// the PR lane and the timers. What nobody routed is answered by the stub.
@@ -198,6 +214,7 @@ pub(crate) fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_p
     let events = ma_master::EventsLayer::for_daemon(m.clone(), project.clone());
     let assembled = ma_master::assemble(m.clone(), ma_master::MasterOpts::new(project, Some(m.cfg.exe.clone())), events.slots(), stub);
     events.attach(&assembled);
+    events.set_notifier(notifier(m.clone()));
     events.start();
     // the open items of the master's focus, for the board: one thread that only reads (standalone window, daemon and `serve` all come through here)
     assembled.items.start();
@@ -599,7 +616,7 @@ fn ui(cli: Cli) -> Result<()> {
     if let Some(mf) = restarted {
         restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
-    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: Some(remote_ctl) });
+    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: Some(remote_ctl), notifier: Some(notifier(m.clone())) });
     let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
     let ui_file = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
     if window {
@@ -816,7 +833,7 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: b
     let notice = ma_core::mirror::version_skew(a.daemon_version.as_deref(), ma_core::mirror::VERSION)
         .or(handed)
         .or_else(|| window_restarted.then(|| format!("window restarted; the daemon and every pane kept running (daemon {})", a.daemon_version.as_deref().unwrap_or("?"))));
-    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: None };
+    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: None, notifier: Some(notifier(a.manager.clone())) };
     let mgr = a.manager.clone();
     let exit = ma_ui::run(a.manager, opts)?;
     if exit == ma_ui::Exit::RestartWindow {

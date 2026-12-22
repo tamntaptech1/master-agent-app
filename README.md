@@ -124,6 +124,7 @@ The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), the
 | `c` | show / hide the worker column |
 | `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
 | `t` | clean transcript of the focused session |
+| `b` | notifications on this Mac: turn off / on, send a test |
 | `d` | detach (attach mode) |
 | `R`, then `y` | restart the app, asks first. `y`: the new binary runs in this terminal and the panes keep running (turns, unsent text, tool processes; standalone hands them to a daemon, so closing the terminal then leaves them running); `e`: restart everything, the master and workers resume their sessions |
 | `q`, then `y` | quit: ends the master and every worker (sessions stay on disk) |
@@ -148,6 +149,33 @@ flowchart TB
 3. The MCP server (`master-agent mcp`) turns the master's tool calls into daemon requests: start a worker pane, type into it, read its screen or transcript (secrets redacted), stop it.
 4. Claude Code hooks (`master-agent hook <event>`) tell the daemon when a worker stops, asks or ends; that arrives at the master as a message starting with `[master-agent events`, which is data, never the user.
 5. Notes (focus, claims, open items, memory) are plain files under `.claude/session-bridge-notes` in the project, so a restart or a new master picks up where the last one stopped. The notes hold the master's rules too: every master session, also after a compaction, starts with the rules it was given (never from the conversation summary), and rotation never archives one. `notes.md` keeps a size budget: over it the master must rewrite it shorter before adding more, and a rewrite may not drop a rule without the user's agreement.
+
+## Notifications
+
+You can look at another app: a macOS notification calls you back. It is on from the start, and no server is involved.
+
+| Sent by | When |
+| --- | --- |
+| the master (`notify_user`) | it needs your decision, is blocked, or finished something you wait for; it decides |
+| the window | the master cannot call you itself: it has waited at a dialog for 20 seconds, or it died |
+
+The title is the focus (or the project folder), the text one line of at most 140 characters with secrets redacted. The same text goes out once in 5 minutes, and at most 5 from each sender. The master's tool result says whether it went out and which way; a failure stops nothing.
+
+`Ctrl-] b` sends a test, says which way they go, and turns them off or on (`notify = false` in `ui.toml`); `MASTER_AGENT_NO_NOTIFY=1` turns them off for one run. A debug build (`cargo run`, `cargo test`) sends none.
+
+Each one goes one way, never two:
+
+| The window is in | Sent through | Listed as |
+| --- | --- | --- |
+| iTerm2, Ghostty, WezTerm, kitty | the terminal's own notification sequence | the terminal |
+| any other terminal, tmux, screen or Zellij; or no window is attached, or it does not answer | `osascript` | Script Editor (a click opens that app) |
+
+If a test does not show:
+- iTerm2: Settings > Profiles > Terminal: "Notification Center alerts" must be on, and "Send escape sequence-generated alerts" in its Filter Alerts.
+- Terminals often show none while their window is in front.
+- Allow the terminal (or Script Editor) in System Settings > Notifications, and check that no Focus mode is on.
+
+"sent" means that the terminal or macOS was given it; neither says whether it was shown.
 
 ## Updating
 

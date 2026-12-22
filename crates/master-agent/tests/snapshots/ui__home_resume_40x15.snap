@@ -11,9 +11,9 @@ expression: snap(&o)
  │    claude-sub  CLAUDE_CONFIG_DIR…  │
  │    New command…            ctrl+n  │
  │    Run a one-off command…  ctrl+o  │
- │    Quit                    ctrl+q  │
  ╰────────────────────────────────────╯
 prefix: Ctrl-]  1[◌master]  Tab next
 z full  l layout  c col  [ copy  t log
 p paste  ] key  r revive  u update
-m phone  R restart  q quit  ? help
+m phone  b bell  R restart  q quit
+? help

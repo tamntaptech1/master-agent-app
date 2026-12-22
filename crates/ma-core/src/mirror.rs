@@ -135,7 +135,7 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
     let mut ss = UnixStream::connect(sock).map_err(|e| e.to_string())?;
     let mut sr = BufReader::new(ss.try_clone().map_err(|e| e.to_string())?);
     hello(&mut ss, &mut sr, token)?;
-    writeln!(ss, "{}", json!({"id": 1, "op": "attach"})).map_err(|e| e.to_string())?;
+    writeln!(ss, "{}", json!({"id": 1, "op": "attach", "terminal": crate::desktop::Terminal::from_env().map(|t| t.name())})).map_err(|e| e.to_string())?;
     let mut line = String::new();
     sr.read_line(&mut line).map_err(|e| e.to_string())?;
     let reply: Value = serde_json::from_str(&line).map_err(|e| format!("bad attach reply: {e}"))?;
@@ -202,6 +202,16 @@ pub fn attach(sock: &Path, token: &str, cfg: Config) -> Result<Attached, String>
                     if let Ok(items) = serde_json::from_value::<ma_proto::BoardItems>(v.clone()) {
                         m2.mirror_items(items);
                     }
+                }
+                "alert" => {
+                    // off this thread: the panes' output does not wait for the UI
+                    let (m3, remote, v) = (m2.clone(), remote.clone(), v.clone());
+                    std::thread::spawn(move || {
+                        let t = |k: &str| v[k].as_str().unwrap_or("");
+                        if m3.alert_here(t("title"), t("body"), v["until"].as_u64().unwrap_or(0)) {
+                            remote.layout_reply(v["rid"].as_u64().unwrap_or(0), Ok(json!({})));
+                        }
+                    });
                 }
                 "layout" => {
                     let rid = v["rid"].as_u64().unwrap_or(0);
