@@ -74,7 +74,7 @@ def hook(event, **extra):
             wakes = h.get("asyncRewake")
             p = subprocess.Popen(h["command"], shell=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE if wakes else subprocess.DEVNULL)
             if wakes:
-                threading.Thread(target=wait_wake, args=(event, p), daemon=True).start()
+                threading.Thread(target=wait_wake, args=(event, p, h.get("rewakeSummary", "Stop hook feedback")), daemon=True).start()
             payload = {"session_id": SID, "transcript_path": TRANSCRIPT, "cwd": os.getcwd(),
                        "hook_event_name": event, **extra}
             try:
@@ -84,19 +84,19 @@ def hook(event, **extra):
                 pass
 
 
-wakes = []  # (time, text) of background hooks that exited 2
+wakes = []  # (time, text, the line it shows) of background hooks that exited 2
 quick = 0  # of them, in a row, those that ended soon after they started: like claude, the 9th wakes nobody
 kept = []  # and its words come with the next prompt
 
 
-def wait_wake(event, p):
+def wait_wake(event, p, summary):
     global quick
     started = time.time()
     err = p.stderr.read().decode("utf-8", "replace")
     if p.wait() == 2 and os.environ.get("FAKE_WAKE") != "lost":
         quick = quick + 1 if time.time() - started < 4 else 0
-        (kept if quick > 8 else wakes).append((time.time(), "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n"
-                      'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (event, err)))
+        (kept if quick > 8 else wakes).append((time.time(), "<task-notification>\n<summary>%s</summary>\n</task-notification>\n<system-reminder>\n"
+                      'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (summary, event, err), summary))
 
 
 def take_wake():
@@ -104,11 +104,11 @@ def take_wake():
     busy = state["busy_until"] > 0
     if not wakes or state["mode"] != "idle" or (busy and time.time() - wakes[0][0] < float(os.environ.get("FAKE_BATCH_S", "0.3"))):
         return
-    text = wakes.pop(0)[1]
+    _, text, summary = wakes.pop(0)
     with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps({"text": text, "nbytes": 0, "sid": SID, "woken": True, "busy": busy, "draft": draft.decode("utf-8", "replace")}, ensure_ascii=False) + "\n")
     hook("UserPromptSubmit", prompt=text)
-    state["last"].append("⏺ Stop hook feedback")
+    state["last"].append("⏺ " + summary)
     if not busy:
         state["busy_until"] = time.time() + WORK
         state["text"] = text

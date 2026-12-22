@@ -216,6 +216,7 @@ fn one_waiter_only_the_masters_and_only_when_switched_on() {
     for ev in ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"] {
         let g = &hooks["hooks"][ev][1]["hooks"][0];
         assert!(g["asyncRewake"] == true && g["command"].as_str().unwrap().ends_with(" wait-events"), "{ev}: {g}");
+        assert_eq!(g["rewakeSummary"], "master-agent events", "{ev}: what the user reads in the terminal; without it claude says \"Stop hook feedback\"");
     }
     assert!(!on.m.hook_settings().contains("wait-events"), "a worker has none");
     hooked(&on);

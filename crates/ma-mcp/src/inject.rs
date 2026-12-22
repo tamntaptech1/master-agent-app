@@ -6,6 +6,8 @@
 //! * `permissions.allow: ["mcp__master__*"]` and the window's hooks go into `--settings`. claude keeps only the LAST `--settings`
 //!   (measured, 2.1.348), so the user's own `--settings` (inline JSON or a file) is MERGED, never followed by a second one.
 //! * Adding twice changes nothing.
+//! * A single-shot claude (`-p`) gets no background hook (`asyncRewake`): it runs such a hook in the foreground, so the master's, which waits for
+//!   events, would hold it before its first turn (measured, 2.1.356).
 use ma_proto::tool::{ALLOW_RULE, SERVER_NAME};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -75,7 +77,12 @@ pub fn inject_args(args: &[String], hooks_json: Option<&str>, exe: &Path) -> Vec
     if args.first().map_or(false, |a| NO_SESSION.contains(&a.as_str())) {
         return args.to_vec();
     }
-    let hooks: Option<Value> = hooks_json.and_then(|h| serde_json::from_str(h).ok());
+    let mut hooks: Option<Value> = hooks_json.and_then(|h| serde_json::from_str(h).ok());
+    if args.iter().any(|a| a == "-p" || a == "--print") {
+        for groups in hooks.iter_mut().filter_map(|h| h["hooks"].as_object_mut()).flat_map(|h| h.values_mut()).filter_map(Value::as_array_mut) {
+            groups.retain(|g| !g["hooks"].as_array().is_some_and(|h| h.iter().any(|h| h["asyncRewake"] == true)));
+        }
+    }
     let mut out = args.to_vec();
     // --settings: merge into the last one (claude uses only that one), or add ours
     let last = out.iter().rposition(|a| a == "--settings" || a.starts_with("--settings="));
@@ -131,6 +138,18 @@ mod tests {
         assert_eq!(s["permissions"]["allow"], json!(["mcp__master__*"]));
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
         assert_eq!(&out[3..], ["-p", "hi"], "the user's arguments follow untouched");
+    }
+
+    /// Protects: `claude -p` as the master hung, its first turn never came (0.9.0 and 0.9.1).
+    #[test]
+    fn a_single_shot_claude_gets_no_background_hook() {
+        let hooks = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"hook Stop"}]},{"hooks":[{"type":"command","command":"wait-events","asyncRewake":true}]}]}}"#;
+        let stop = |args: &[&str]| setting_of(&inject_args(&v(args), Some(hooks), &exe()))["hooks"]["Stop"].to_string();
+        for print in ["-p", "--print"] {
+            let s = stop(&["--model", "haiku", print, "hi"]);
+            assert!(s.contains("hook Stop") && !s.contains("wait-events"), "{print}: {s}");
+        }
+        assert!(stop(&["hi"]).contains("wait-events"), "an interactive one keeps it");
     }
 
     #[test]

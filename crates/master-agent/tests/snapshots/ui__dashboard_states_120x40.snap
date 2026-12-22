@@ -7,7 +7,7 @@ expression: calm_dash(&o)
 ▝▜██████▀  Sonnet 5.5 with high effort  ││none open    │ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│
  ▝▝   ▝▝   <dir>                        ││             │ ││● busy   Ns││ ││! dlg    Ns││ ││○ calm   Ns││ ││✓ fin    Ns││
                                         ││             │ ││▝▝   ▝▝   …││ ││trust this…││ ││▝▝   ▝▝   …││ ││ended (sta…││
-⏺ Stop hook feedback                    ││             │ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│
+⏺ master-agent events                   ││             │ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│
 ⏺ answered N lines                      ││             │ │             │ │╭───────────╮│ │             │ │             │
                                         ││             │ │             │ ││✗ bad    Ns││ │             │ │             │
                                         ││             │ │             │ ││ended (sta…││ │             │ │             │

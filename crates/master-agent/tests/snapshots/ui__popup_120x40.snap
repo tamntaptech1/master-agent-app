@@ -7,7 +7,7 @@ expression: snap_popup(&o)
 ▝▜██████▀  Sonnet 5.5 with high effort  ││╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │┏━━━━━━━━━━━┓│ │╭───────────╮│
  ▝▝   ▝▝   /private<dir>                │││? i3  01-01││ ││● api    Ns││ ││! dlg    Ns││ │┃○ ana    Ns┃│ ││✓ fin    Ns││
                                         │││reply to N…││ ││▝▝   ▝▝   …││ ││trust this…││ │┃▝▝   ▝▝   …┃│ ││ended (sta…││
-⏺ Stop hook feedba╭─ ana  idle Ns ────────────────────────────────────────────────── [ full ] [ x ] ─╮┛│ │╰───────────╯│
+⏺ master-agent eve╭─ ana  idle Ns ────────────────────────────────────────────────── [ full ] [ x ] ─╮┛│ │╰───────────╯│
 ⏺ answered N lines│ ▐▛███▛█   Claude Code v2.1.348 (fake)                                            │ │ │             │
                   │▝▜██████▀  Sonnet 5.5 with high effort                                            │ │ │             │
                   │ ▝▝   ▝▝   <dir>                                                                  │ │ │             │
