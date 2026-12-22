@@ -117,7 +117,7 @@ if [ "$RUN_TESTS" = 1 ]; then
   say "release binary says: $GOT"
 
   # the same command as the Release and CI workflows (scripts/test.sh): one full run, each failed test rerun alone once, FLAKY ones listed
-  scripts/test.sh "$LOG" || die "the suite is red (edits left in the tree; $LOG/test.log). If the machine is busy, rerun on a quiet one before suspecting the code"
+  MA_TEST_SKIP= scripts/test.sh "$LOG" || die "the suite is red (edits left in the tree; $LOG/test.log). If the machine is busy, rerun on a quiet one before suspecting the code"
 else
   say "--no-test: the release build and the tests were skipped"
 fi

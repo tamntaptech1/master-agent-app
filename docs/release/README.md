@@ -6,7 +6,7 @@ One command makes the version commit and proves it; a person pushes, tags and wa
 | --- | --- | --- |
 | 1 | `scripts/release.sh X.Y.Z` | from a clean `development`: the "Version X.Y.Z" edits, release build, `--version` check, the suite (`scripts/test.sh`), then the commit |
 | 2 | you | run the three commands it prints: push `development`, tag `vX.Y.Z`, push the tag; nothing is pushed or tagged by the script |
-| 3 | Release workflow (`.github/workflows/release.yml`) | tag = crate version, the suite again on a runner with the same command (`scripts/test.sh`), then the arm64 and x86_64 archives and the GitHub release; no `gh run rerun`: a flaky test is already rerun inside the job |
+| 3 | Release workflow (`.github/workflows/release.yml`) | tag = crate version, the suite again on a runner with the same command (`scripts/test.sh`, less `scripts/ci-skip.txt`), then the arm64 and x86_64 archives and the GitHub release; no `gh run rerun`: a flaky test is already rerun inside the job |
 | 4 | you, after 3 succeeded and the assets are verified | fast-forward `main` to the released commit (`git push origin vX.Y.Z^{commit}:refs/heads/main`), then install from the archive with `install -m 755`, never `cp`; `main` never moves before this |
 | - | optional | `scripts/ship-check.sh`, when step 1's verdict says RECOMMENDED |
 
@@ -28,7 +28,13 @@ Tests: `scripts/test.sh`, see below. A red run leaves the edits in the tree (`gi
 
 `scripts/release.sh`, the Release workflow (on the tag) and the CI workflow (by hand) all run `scripts/test.sh [LOGDIR]`, so a release cannot pass on the Mac
 and fail on the runner for a reason of the gate's own. One full run (`cargo test --workspace --locked --no-fail-fast`), then each test that failed in it is
-rerun alone, once:
+rerun alone, once.
+
+The CI and Release workflows leave out the tests named in [`scripts/ci-skip.txt`](../../scripts/ci-skip.txt) (`MA_TEST_SKIP`): they failed or
+flaked on GitHub runners. `scripts/release.sh` and a plain `scripts/test.sh` run them all, so **the local run is their only gate**: do not
+publish a release without it.
+
+Results:
 
 | Result | Exit | What it means |
 | --- | --- | --- |
@@ -56,7 +62,7 @@ and earlier (#8, #22, #23) `api::serve_headless_binary`, `ui_done_snapshot_16col
 `ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane`, `ui_a_click_on_the_status_bar_never_reaches_the_pane_below`,
 `ui_dashboard_small_window_status_bar_chip_shows_the_masters_state`, `ui_restart_box_warns_about_an_unsent_draft_and_never_writes_it`.
 
-Known flaky on the runner: `ui_dashboard_snapshots_80x24_120x40_200x50` (1 of 7 CI runs of the change that added this section: at 80x24 the
+Flaky on the runner, and now in `scripts/ci-skip.txt`: `ui_dashboard_snapshots_80x24_120x40_200x50` (1 of 7 CI runs of the change that added this section: at 80x24 the
 board's item cursor sat on `i1` instead of the first card `i3`; it passed alone). Far above the runner's load (the suite under `taskpolicy -c utility` with 12 busy loops on a 10-core Mac, 2.8 times
 slower) about a dozen UI tests that drive keys, restarts and snapshots still fail in a run, a different set each time (`ui_done_snapshots_80x24_120x40_200x50`,
 the one named here before, is one of them). A FLAKY line in a run names the next one to fix.

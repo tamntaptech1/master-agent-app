@@ -38,6 +38,8 @@ jobs:
       - name: Test
         # the same command as scripts/release.sh and the CI workflow: one full run, each failed test rerun alone once; a test that passes
         # alone is a FLAKY warning (in the summary, it needs a fix) and does not stop the release; a test that fails twice does (docs/release)
+        env:
+          MA_TEST_SKIP: scripts/ci-skip.txt # tests that fail on runners; the local run before a release has them (docs/release)
         run: scripts/test.sh "$RUNNER_TEMP/test-logs"
       - name: Keep the test logs
         if: always()
