@@ -588,7 +588,10 @@ fn claude_shim(real: &str, args: &[String]) -> ! {
         Ok(exe) => ma_guard::finish_args(ma_mcp::inject::inject_args(args, hooks.as_deref(), &exe)),
         Err(_) => args.to_vec(),
     };
-    let e = std::os::unix::process::CommandExt::exec(std::process::Command::new(real).args(&args));
+    let e = std::os::unix::process::CommandExt::exec(
+        // a claude that this one starts in its Bash is not the master: it must not get the master's hooks (it would take its events)
+        std::process::Command::new(real).args(&args).env_remove("MASTER_AGENT_SETTINGS"),
+    );
     eprintln!("claude: cannot start {real}: {e}");
     std::process::exit(127)
 }

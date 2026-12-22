@@ -351,6 +351,12 @@ fn the_claude_shim_adds_the_flags_once_and_keeps_the_users_own() {
     // a claude started by a claude that already got the flags gets them once more only if they are missing
     let again = run(&a.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(again, a, "adding twice changes nothing");
+    // a claude that this claude starts in its Bash gets no hooks of the master: it would take the master's events
+    let env = dir.join("print-env");
+    std::fs::write(&env, "#!/bin/sh\necho \"[$MASTER_AGENT_SETTINGS]\"\n").unwrap();
+    std::fs::set_permissions(&env, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let o = Command::new(BIN).arg("claude-shim").arg(&env).env("MASTER_AGENT_SETTINGS", hooks).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "[]\n");
     // subcommands and --version pass through untouched
     assert_eq!(run(&["--version"]), ["--version"]);
     assert_eq!(run(&["mcp", "list"]), ["mcp", "list"]);

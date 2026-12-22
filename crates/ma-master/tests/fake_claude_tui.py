@@ -85,12 +85,17 @@ def hook(event, **extra):
 
 
 wakes = []  # (time, text) of background hooks that exited 2
+quick = 0  # of them, in a row, those that ended soon after they started: like claude, the 9th wakes nobody
+kept = []  # and its words come with the next prompt
 
 
 def wait_wake(event, p):
+    global quick
+    started = time.time()
     err = p.stderr.read().decode("utf-8", "replace")
     if p.wait() == 2 and os.environ.get("FAKE_WAKE") != "lost":
-        wakes.append((time.time(), "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n"
+        quick = quick + 1 if time.time() - started < 4 else 0
+        (kept if quick > 8 else wakes).append((time.time(), "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n"
                       'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (event, err)))
 
 
@@ -198,6 +203,8 @@ def submit():
     with open(TRANSCRIPT, "a") as f:
         f.write(json.dumps({"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": text}}) + "\n")
     state["text"] = text
+    wakes.extend(kept)
+    kept.clear()
     if text.strip() == "/exit":
         hook("SessionEnd")
         sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))

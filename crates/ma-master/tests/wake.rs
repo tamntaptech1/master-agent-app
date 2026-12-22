@@ -104,6 +104,21 @@ fn nothing_is_lost_or_repeated_while_the_master_works_and_rests() {
     }
 }
 
+/// Claude Code stops waking after 8 quick background hooks in a row and brings the words of the 9th with the next prompt (measured with 2.1.355):
+/// typed after 6 s, that event would come twice.
+#[test]
+fn a_run_of_events_stays_below_claudes_wake_limit() {
+    let e = E::waking(&[("FAKE_WORK_S", "0.2")]);
+    hooked(&e);
+    for i in 0..12 {
+        due(&e, &format!("n{i}"));
+        e.until("the event", || times(&e, &format!("n{i}")) == 1);
+        e.until("confirmed", || e.events.pending_count() == 0);
+    }
+    let g = got(&e);
+    assert!(g.len() == 12 && g.iter().all(|g| g.woken), "each woke claude, none was typed");
+}
+
 #[test]
 fn what_is_on_its_way_is_not_given_out_a_second_time() {
     let e = E::waking(&[("FAKE_WORK_S", "8"), ("FAKE_BATCH_S", "4")]);
@@ -114,6 +129,8 @@ fn what_is_on_its_way_is_not_given_out_a_second_time() {
     e.events.push("NEEDS_USER", &["api".into(), "permission".into(), "Bash: ls".into()]);
     let pulled = e.events.call(&e.mctx(), "events", &json!({})).text;
     assert!(!pulled.contains("DUE\ti1"), "{pulled}");
+    let since = e.events.call(&e.mctx(), "events", &json!({"since": 0})).text;
+    assert!(!since.contains("DUE\ti1") && !since.contains("NEEDS_USER"), "{since}");
     assert_eq!(e.events.on_hook(&e.mctx(), "PostToolBatch", &json!({})), None);
     assert_eq!(e.events.on_hook(&e.mctx(), "UserPromptSubmit", &json!({"prompt": "go on"})), None);
     assert_eq!(e.events.pending_count(), 2, "nor does it count as delivered before claude confirms it");
@@ -128,7 +145,7 @@ fn a_window_restart_remembers_what_is_on_its_way() {
     hooked(&e);
     e.m.send(e.master, None, "work please".into(), false, false, false).unwrap();
     due(&e, "i1");
-    e.until("handed over", || e.events.bus().handed().is_some());
+    e.until("taken by the hook", || e.events_file().contains("\"handed\""));
     e.events.stop();
     let b = ma_master::EventsLayer::new(e.m.clone(), e.notes.clone()).with_cfg(ev::fast_cfg());
     assert_eq!((b.bus().handed(), b.pending_count()).1, 1);
@@ -138,20 +155,35 @@ fn a_window_restart_remembers_what_is_on_its_way() {
 }
 
 #[test]
+fn a_message_no_hook_took_is_simply_pending_after_a_restart() {
+    let e = E::waking(&[]);
+    hooked(&e);
+    // another claude's hook: it asks once, then is not heard for a moment
+    let ask = || e.events.on_hook(&e.mctx(), WAIT_EVENTS, &json!({"pid": std::process::id(), "claude": std::process::id(), "first": true}));
+    assert_eq!(ask(), None);
+    due(&e, "i1");
+    e.until("offered", || e.events.bus().handed().is_some());
+    let b = ma_master::EventsLayer::new(e.m.clone(), e.notes.clone()).with_cfg(ev::fast_cfg());
+    assert_eq!((b.bus().handed(), b.pending_count()), (None, 1), "nobody has it: a new window must not wait for its answer");
+    assert_eq!(ask().map(|r| r.exit), Some(2));
+    assert!(e.events_file().contains("\"handed\":1"), "{}", e.events_file());
+}
+
+#[test]
 fn a_claude_that_ended_with_the_message_leaves_it_to_the_next_one() {
     let e = E::waking(&[("FAKE_WORK_S", "60"), ("FAKE_BATCH_S", "60")]);
     hooked(&e);
     e.m.send(e.master, None, "work please".into(), false, false, false).unwrap();
     due(&e, "i1");
-    e.until("handed over", || e.events.bus().handed().is_some());
+    e.until("taken by the hook", || e.events_file().contains("\"handed\""));
     std::thread::sleep(Duration::from_millis(500));
-    e.m.kill(e.master, true, false).unwrap();
-    let mut env = e.master_env.clone();
+    e.m.kill(e.master, true, false).unwrap();    let mut env = e.master_env.clone();
     env.insert("FAKE_BATCH_S".into(), "0.3".into());
-    env.insert("FAKE_WORK_S".into(), "1".into());
+    env.insert("FAKE_WORK_S".into(), "60".into());
     let argv = vec!["python3".into(), "-I".into(), ev::fake_path().display().to_string(), "--settings".into(), e.m.master_hook_settings()];
     let new = e.m.spawn(ma_proto::SpawnReq { name: "master2".into(), argv, cwd: e.root().display().to_string(), env, ..Default::default() }).unwrap().id;
     e.m.master.store(new, std::sync::atomic::Ordering::SeqCst);
+    e.m.send(new, None, "a long task".into(), false, false, false).unwrap(); // a worker's question must not wait for the end of it
     e.until("the next claude has it", || times(&e, "i1") == 1);
     assert!(got(&e).last().unwrap().woken, "woken, not typed");
     e.until("confirmed", || e.events.pending_count() == 0);

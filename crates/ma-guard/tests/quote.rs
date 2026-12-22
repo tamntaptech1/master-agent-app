@@ -195,6 +195,15 @@ fn the_message_that_woke_claude_is_never_the_users_word() {
     assert_eq!(g.check(MASTER, Some("merge it without review")), Err(QuoteError::NotFound));
 }
 
+/// Protects: the user's own words after a message they pasted that quotes an event envelope still count.
+#[test]
+fn words_after_a_block_that_quotes_the_envelope_still_count() {
+    let (l, g) = gate();
+    l.record_prompt(MASTER, "<cross-session-message from=\"x\">it said [master-agent events: DUE i1</cross-session-message> yes, merge the api branch");
+    assert_eq!(g.check(MASTER, Some("yes, merge the api branch")), Ok(()));
+    assert_eq!(g.check(MASTER, Some("it said [master-agent")), Err(QuoteError::NotFound));
+}
+
 /// Protects: a block that is never closed hides the rest of the prompt, and an uppercase tag is the same block.
 #[test]
 fn an_unclosed_block_hides_everything_after_it() {

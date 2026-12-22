@@ -137,8 +137,10 @@ pub struct Handed {
     pub upto: u64,
     pub id: String,
     at: Instant,
-    /// the claude (pid) whose hook took it; None after a restart of the window
-    claude: Option<u32>,
+    /// the claude (pid) it is meant for, then the one whose hook took it
+    claude: u32,
+    /// its hook took it. Before that no claude can have seen it, so the journal does not know it
+    taken: bool,
 }
 
 struct Bus {
@@ -148,7 +150,7 @@ struct Bus {
     handed: Option<Handed>,
 }
 
-/// state/events.jsonl: `{"seq","ts","tag","f":[…]}` per event, `{"handed":N,"id"}` per message on its way through the background hook (N 0: given
+/// state/events.jsonl: `{"seq","ts","tag","f":[…]}` per event, `{"handed":N,"id","claude"}` per message a background hook took (N 0: given
 /// up) and `{"delivered":N}` per delivery. The cursor is the largest delivered seq:
 /// what lies beyond it is still pending after a restart, what lies below it is never typed again.
 pub struct EventBus {
@@ -169,7 +171,7 @@ impl EventBus {
             if let Some(d) = v["delivered"].as_u64() {
                 bus.delivered = bus.delivered.max(d);
             } else if let Some(upto) = v["handed"].as_u64() {
-                bus.handed = Some(Handed { upto, id: v["id"].as_str().unwrap_or("").into(), at: Instant::now(), claude: None });
+                bus.handed = Some(Handed { upto, id: v["id"].as_str().unwrap_or("").into(), at: Instant::now(), claude: v["claude"].as_u64().unwrap_or(0) as u32, taken: true });
             } else if let (Some(seq), Some(tag)) = (v["seq"].as_u64(), v["tag"].as_str()) {
                 let fields = v["f"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
                 bus.next = bus.next.max(seq + 1);
@@ -211,9 +213,9 @@ impl EventBus {
         }
         out.push_str(&format!("{}
 ", json!({"delivered": st.delivered})));
-        if let Some(h) = &st.handed {
+        if let Some(h) = st.handed.as_ref().filter(|h| h.taken) {
             out.push_str(&format!("{}
-", json!({"handed": h.upto, "id": h.id})));
+", json!({"handed": h.upto, "id": h.id, "claude": h.claude})));
         }
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&tmp, out).is_ok() {
@@ -263,11 +265,30 @@ impl EventBus {
         self.st.lock().unwrap().handed.clone()
     }
 
-    fn set_handed(&self, h: Option<Handed>) {
-        let line = h.as_ref().map_or(json!({"handed": 0}), |h| json!({"handed": h.upto, "id": h.id, "ts": local_stamp()}));
+    fn set_handed(&self, h: Handed) {
+        self.st.lock().unwrap().handed = Some(h);
+    }
+
+    fn taken_by(&self, claude: u32) {
         let mut st = self.st.lock().unwrap();
-        self.append(&line);
-        st.handed = h;
+        if let Some(h) = st.handed.as_mut() {
+            (h.claude, h.taken) = (claude, true);
+            let line = json!({"handed": h.upto, "id": h.id, "claude": claude, "ts": local_stamp()});
+            self.append(&line);
+        }
+    }
+
+    /// Give `h` up; false: it was confirmed or taken by another claude meanwhile.
+    fn drop_handed(&self, h: &Handed) -> bool {
+        let mut st = self.st.lock().unwrap();
+        if st.handed.as_ref() != Some(h) {
+            return false;
+        }
+        if h.taken {
+            self.append(&json!({"handed": 0}));
+        }
+        st.handed = None;
+        true
     }
 
     pub fn cursor(&self) -> u64 {
@@ -422,6 +443,8 @@ struct Inner {
     offer: Mutex<Option<String>>,
     /// a claude (pid) that did not confirm a message: its events are typed from then on
     unconfirmed: Mutex<Option<u32>>,
+    /// messages in a row that went out soon after their hook was armed
+    quick_wakes: std::sync::atomic::AtomicU64,
     /// panes whose dialog the master's own tool result (worker_start, worker_send, master_status) already named: no NEEDS_USER event for it
     tool_told: Mutex<HashSet<u32>>,
     /// set while this layer reads the worker status for its own NEEDS_USER line (that read tells the master nothing)
@@ -441,8 +464,14 @@ struct Waiter {
     pid: u32,
     /// its parent
     claude: u32,
+    since: Instant,
     seen: Instant,
 }
+
+/// Claude Code stops waking after 8 background hooks in a row that ended soon after they started, and keeps their words for the next prompt
+/// (2.1.355: 1 s counts, 4 s does not and starts the count again). After QUICK_WAKES of them the next message waits until its hook is this old.
+const QUICK_WAKES: u64 = 5;
+const NOT_QUICK: Duration = Duration::from_secs(6);
 
 /// One request of the waiter is held this long at most.
 const WAIT_HOLD: Duration = Duration::from_secs(2);
@@ -525,6 +554,7 @@ impl EventsLayer {
             waiter: Mutex::new(None),
             offer: Mutex::new(None),
             unconfirmed: Mutex::new(None),
+            quick_wakes: std::sync::atomic::AtomicU64::new(0),
             tool_told: Mutex::new(HashSet::new()),
             own_status: AtomicBool::new(false),
             called: Mutex::new(HashMap::new()),
@@ -742,7 +772,8 @@ impl Inner {
                     return leave;
                 }
             }
-            *w = Some(Waiter { pid, claude, seen: Instant::now() });
+            let since = w.as_ref().filter(|x| x.pid == pid).map_or_else(Instant::now, |x| x.since);
+            *w = Some(Waiter { pid, claude, since, seen: Instant::now() });
         }
         let end = Instant::now() + WAIT_HOLD;
         // frozen: the panes are being handed to a daemon, which waits for the requests in flight
@@ -754,7 +785,10 @@ impl Inner {
                     None => return leave,
                 }
                 if let Some(text) = self.offer.lock().unwrap().take() {
-                    *w = None;
+                    let quick = w.take().is_some_and(|x| x.since.elapsed() < NOT_QUICK);
+                    let n = if quick { self.quick_wakes.load(Ordering::SeqCst) + 1 } else { 0 };
+                    self.quick_wakes.store(n, Ordering::SeqCst);
+                    self.bus().taken_by(claude);
                     return Some(HookReply { stdout: None, stderr: Some(text), exit: 2 });
                 }
             }
@@ -767,6 +801,11 @@ impl Inner {
     fn wakeable(&self) -> Option<u32> {
         let w = self.waiter.lock().unwrap();
         w.as_ref().filter(|w| w.live() && *self.unconfirmed.lock().unwrap() != Some(w.claude)).map(|w| w.claude)
+    }
+
+    /// Claude would count one more message as one too many: wait until the hook is older.
+    fn too_quick(&self) -> bool {
+        self.quick_wakes.load(Ordering::SeqCst) >= QUICK_WAKES && self.waiter.lock().unwrap().as_ref().is_some_and(|w| w.since.elapsed() < NOT_QUICK)
     }
 
     /// The master's prompt hook: claude took the message it was woken with.
@@ -787,7 +826,7 @@ impl Inner {
         if let Some(l) = self.ledger.get() {
             l.record_tui_text(master, &text);
         }
-        bus.set_handed(Some(Handed { upto, id, at: Instant::now(), claude: Some(claude) }));
+        bus.set_handed(Handed { upto, id, at: Instant::now(), claude, taken: false });
         *self.offer.lock().unwrap() = Some(text);
         self.held.store(false, Ordering::SeqCst);
     }
@@ -795,6 +834,9 @@ impl Inner {
     /// One look at the master: wake it with the pending events; without a waiter type them when it is idle with an empty input box, otherwise
     /// wait (busy: its next Stop).
     pub(crate) fn deliver_tick(&self) {
+        if self.m.frozen() {
+            return; // the daemon that takes the panes over delivers
+        }
         let bus = self.bus_opt();
         let pend = bus.map(|b| b.pending()).unwrap_or_default();
         let ask = self.session.lock().unwrap().clone();
@@ -818,18 +860,21 @@ impl Inner {
         let s = p.state();
         if let Some((b, h)) = bus.and_then(|b| b.handed().map(|h| (b, h))) {
             let idle = s["proc"] == json!("alive") && s["ui"] == json!("idle") && s["since_ms"].as_u64().unwrap_or(0) >= self.cfg.confirm.as_millis() as u64;
-            if !idle || h.at.elapsed() < self.cfg.confirm {
+            // a claude that ended took the message with it: the next one is woken with it, at once
+            let lives = alive(h.claude);
+            if lives && (!idle || h.at.elapsed() < self.cfg.confirm) {
                 return; // claude may still take it
             }
-            if b.handed().as_ref() != Some(&h) {
-                return; // confirmed this moment
+            {
+                let _w = self.waiter.lock().unwrap(); // no hook takes it now
+                if !b.drop_handed(&h) {
+                    return;
+                }
+                *self.offer.lock().unwrap() = None;
             }
-            *self.offer.lock().unwrap() = None;
-            b.set_handed(None);
-            // a claude that ended took the message with it: the next one is woken with it. One that lives and did not confirm (another Claude
-            // Code version?) is typed to from now on
-            if let Some(c) = h.claude.filter(|c| alive(*c)) {
-                *self.unconfirmed.lock().unwrap() = Some(c);
+            // one that lives and did not confirm (another Claude Code version?) is typed to from now on
+            if lives {
+                *self.unconfirmed.lock().unwrap() = Some(h.claude);
                 self.m.notify(None, "claude did not confirm the window's events: they are typed into its pane again".into(), "info".into());
             }
         }
@@ -849,7 +894,7 @@ impl Inner {
             // a SESSION ask goes in the same message: a prompt of this session would count as its answer
             let waits = first.elapsed() < self.cfg.coalesce || ask.as_ref().is_some_and(|a| a.at.elapsed() < SESSION_GRACE);
             if pend.iter().any(|e| !is_notice(&e.tag)) {
-                if waits {
+                if waits || self.too_quick() {
                     return;
                 }
                 let _typing = self.typing.lock().unwrap();
@@ -1412,12 +1457,13 @@ impl ToolLayer for EventsLayer {
         let i = &self.0;
         match name {
             "events" => {
-                let evs = match args["since"].as_u64() {
-                    Some(n) => i.bus().since(n),
-                    // on their way to claude already: the message comes after this tool call
-                    None if i.bus().handed().is_some() => vec![],
-                    None => i.bus().pending(),
-                };
+                let _typing = i.typing.lock().unwrap(); // nothing goes out while these are read
+                let mut evs = args["since"].as_u64().map_or_else(|| i.bus().pending(), |n| i.bus().since(n));
+                if i.bus().handed().is_some() {
+                    // the pending ones are on their way to claude: the message comes after this tool call
+                    let told = i.bus().cursor();
+                    evs.retain(|e| e.seq <= told);
+                }
                 if let Some(e) = evs.last() {
                     i.bus().mark_delivered(e.seq, "pulled");
                 }

@@ -102,12 +102,15 @@ fn push_capped(q: &mut VecDeque<String>, s: String, cap: usize) {
 
 impl PromptLedger for MemLedger {
     fn record_prompt(&self, pane: u32, text: &str) {
-        // the envelope first: a worker's text in it that closes a block must not put its next words outside
         let mut p = normalize(text);
-        if let Some(at) = p.find(ENVELOPE_HEADER) {
+        // in the message that woke claude, the envelope first: a worker's text in it that closes a block must not put its next words outside
+        if let Some(at) = p.find(ENVELOPE_HEADER).filter(|at| p[..*at].ends_with("\": ") && p[..*at].contains("hook blocking error from command")) {
             p.truncate(at);
         }
         p = normalize(&strip_foreign_blocks(&p));
+        if let Some(at) = p.find(ENVELOPE_HEADER) {
+            p.truncate(at);
+        }
         let mut panes = self.panes.lock().unwrap();
         let l = panes.entry(pane).or_default();
         for s in &l.sent {
