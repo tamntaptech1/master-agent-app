@@ -754,12 +754,92 @@ mod tests {
         let init = p.recv_until(|v| v["t"] == "init").unwrap();
         let shown = init["panes"].as_array().unwrap().iter().find(|x| x["pane"] == pane).unwrap();
         assert_eq!(shown["state"]["dialog_options"].as_array().unwrap().len(), 4);
-        p.send(json!({"t": "answer", "pane": pane, "title": title, "choice": 1, "text": text}));
+        p.send(json!({"t": "answer", "pane": pane, "ask": st["ask"]["id"], "title": title, "choice": 1, "text": text}));
         let a = p.recv_until(|v| v["ev"] == "answered").unwrap();
         assert_eq!((a["ok"].as_bool(), a["text"].as_str()), (Some(true), Some(text)));
-        p.send(json!({"t": "answer", "pane": pane, "title": title, "choice": 1, "text": "Yes, but another question"}));
+        p.send(json!({"t": "answer", "pane": pane, "ask": "0123", "title": title, "choice": 1, "text": text}));
         let a = p.recv_until(|v| v["ev"] == "answered").unwrap();
         assert_eq!((a["ok"].as_bool(), a["code"].as_str()), (Some(false), Some("dialog")), "a button of another screen types nothing");
+    }
+
+    /// The permission dialog of `dialog_pane` again, about another command: the same question line, the same choices.
+    fn swap_command(m: &Arc<Manager>, pane: u32) {
+        let fixture = std::fs::read(format!("{}/../../fixtures/screens/permission.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let other = String::from_utf8(fixture).unwrap().replace("echo\x1b[Chello", "rm\x1b[C-rf");
+        let p = m.pane(pane).unwrap();
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(other.as_bytes());
+        assert!(p.screen_text(40, false).join("\n").contains(" rm -rf > out.txt"), "the command inside the dialog changed");
+    }
+
+    /// A phone that was shown `dialog_pane`'s question, and that pane's state as it saw it.
+    fn phone_at_a_dialog() -> (Arc<Remote>, Arc<Manager>, u32, Phone, Value) {
+        let (r, m, _cat, addr) = started(Mode::Control);
+        let pane = dialog_pane(&m);
+        let (mut p, _, _) = pair(&r, addr, "x");
+        let init = p.recv_until(|v| v["t"] == "init").unwrap();
+        let seen = init["panes"].as_array().unwrap().iter().find(|x| x["pane"] == pane).unwrap()["state"].clone();
+        (r, m, pane, p, seen)
+    }
+
+    /// What the window said about what was sent before this: everything up to the error for a pane that is not there, which goes through
+    /// the same queue as the answers (a pong does not: it can pass them).
+    fn said(p: &mut Phone) -> Vec<Value> {
+        p.send(json!({"t": "keys", "pane": 999, "keys": ["Enter"]}));
+        let mut all = vec![];
+        p.recv_until(|v| {
+            all.push(v.clone());
+            v["ev"] == "error"
+        });
+        all
+    }
+
+    #[test]
+    fn a_yes_for_a_command_that_was_replaced_is_refused_and_the_new_question_is_sent() {
+        let (_r, m, pane, mut p, seen) = phone_at_a_dialog();
+        swap_command(&m, pane);
+        p.send(json!({"t": "answer", "pane": pane, "ask": seen["ask"]["id"], "title": seen["dialog_title"], "choice": 0, "text": seen["dialog_options"][0]["text"]}));
+        let all = said(&mut p);
+        let a = all.iter().find(|v| v["ev"] == "answered").expect("an answer");
+        assert_eq!((a["ok"].as_bool(), a["code"].as_str()), (Some(false), Some("dialog")), "a Yes to a command the phone never showed");
+        let new = all.iter().filter(|v| v["ev"] == "state").flat_map(|v| v["panes"].as_array().unwrap()).filter(|s| s["pane"] == pane).last().expect("the pane's new state");
+        assert!(new["ask"]["lines"].to_string().contains("rm -rf > out.txt") && new["ask"]["id"] != seen["ask"]["id"], "{new}");
+    }
+
+    #[test]
+    fn a_key_for_a_question_that_was_replaced_or_never_shown_types_nothing() {
+        let (_r, m, pane, mut p, seen) = phone_at_a_dialog();
+        swap_command(&m, pane);
+        for msg in [
+            json!({"t": "keys", "pane": pane, "ask": seen["ask"]["id"], "keys": ["Enter"]}),
+            json!({"t": "keys", "pane": pane, "keys": ["1"]}),
+            json!({"t": "input", "pane": pane, "ask": seen["ask"]["id"], "b64": B64.encode(b"\r")}),
+        ] {
+            p.send(msg.clone());
+            let all = said(&mut p);
+            assert!(all.iter().any(|v| v["ev"] == "answered" && v["ok"] == false && v["code"] == "dialog"), "accepted: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_forced_send_from_a_phone_does_not_answer_a_dialog() {
+        let (_r, _m, pane, mut p, _) = phone_at_a_dialog();
+        p.send(json!({"t": "send", "pane": pane, "text": "yes", "force": true}));
+        let s = p.recv_until(|v| v["ev"] == "sent").unwrap();
+        assert_eq!((s["ok"].as_bool(), s["code"].as_str()), (Some(false), Some("dialog")), "{s}");
+    }
+
+    #[test]
+    fn no_enter_goes_into_a_question_that_opened_while_the_message_was_typed() {
+        let m = Manager::new(ma_core::config::Config { paste_pause_ms: 2000, ..ma_core::config::Config::default() });
+        // the size the dialog was captured at, or it does not read as one
+        let p = m.spawn(ma_proto::SpawnReq { name: "cat".into(), argv: vec!["cat".into()], cwd: "/tmp".into(), env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(), rows: Some(40), cols: Some(120), on_exit: None }).unwrap();
+        let (m2, p2) = (m.clone(), p.clone());
+        let sending = std::thread::spawn(move || m2.send(p2.id, None, "go on".into(), false, false, false));
+        assert!(until(30_000, || p.screen_text(10, false).join("\n").contains("go on")), "the text is in the pane, its Enter not yet");
+        p.feed(&std::fs::read(format!("{}/../../fixtures/screens/permission.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap());
+        let e = sending.join().unwrap().unwrap_err();
+        assert!(e.code == ma_proto::code::NOT_SUBMITTED && e.msg.contains("a question opened"), "{}: {}", e.code, e.msg);
     }
 
     #[test]

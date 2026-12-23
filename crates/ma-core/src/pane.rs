@@ -638,9 +638,13 @@ impl Pane {
     fn state_at(&self, now: Instant) -> Value {
         let age = |t: Instant| now.saturating_duration_since(t).as_millis() as u64;
         if self.remote.is_some() {
-            let (v, at) = &*self.cached.lock().unwrap();
-            let mut v = v.clone();
-            let since = age(*at);
+            let (mut v, at) = self.cached.lock().unwrap().clone();
+            let since = age(at);
+            // from this copy's own screen, which is what an answer is checked against
+            let ask = shown(self.ask());
+            if !ask.is_null() || v.get("ask").is_some() {
+                v["ask"] = ask;
+            }
             if let Some(q) = v["signals"]["quiet_ms"].as_u64() {
                 v["signals"]["quiet_ms"] = (q + since).into();
             }
@@ -672,6 +676,7 @@ impl Pane {
         json!({
             "pane": self.id, "name": self.name, "proc": st.proc, "ui": ui, "size": [st.screen.size().0, st.screen.size().1],
             "since_ms": age(st.ui_last.1),
+            "ask": shown(detect::ask(&rows, &st.s1)),
             "dialog_title": detect::attention_title(&rows, ui),
             "dialog_options": detect::dialog_options(&rows, ui).iter().map(|o| json!({"n": o.n, "text": o.text, "cursor": o.cursor})).collect::<Vec<_>>(),
             "ended_ms": st.ended_at.map(age),
@@ -731,28 +736,57 @@ impl Pane {
         Ok(bytes.len())
     }
 
-    /// Answer the dialog on screen by moving the highlight to choice `choice` and pressing Enter (arrows work whether or not the dialog takes digits).
-    /// `title` and `text` are what the asker saw: when the screen shows another dialog, other options, or another text at that place, nothing is typed
-    /// (a button tapped on a screen that has moved on must not answer a different question). Returns how many keys were sent.
-    pub fn answer_dialog(&self, title: &str, choice: usize, text: &str) -> Result<usize, ApiErr> {
-        let keys = {
-            let st = self.st.lock().unwrap();
-            if st.proc != Proc::Alive {
-                return Err(ApiErr::new(code::DEAD, format!("pane {} is not running", self.id)));
-            }
-            let rows = st.screen.rows();
-            let gone = || ApiErr::new(code::DIALOG, "the dialog changed: look again before answering".to_string());
-            let Some(kind) = detect::dialog_kind(&rows) else { return Err(gone()) };
-            let opts = detect::dialog_options(&rows, kind);
-            let (Some(want), Some(at)) = (opts.get(choice), opts.iter().position(|o| o.cursor)) else { return Err(gone()) };
-            if detect::attention_title(&rows, kind) != title || want.text != text {
-                return Err(gone());
-            }
-            let mut keys: Vec<String> = vec![(if choice > at { "Down" } else { "Up" }).to_string(); choice.abs_diff(at)];
-            keys.push("Enter".into());
-            keys
-        };
+    /// The question the pane waits on, with an identity of its content; None when it waits for nothing.
+    pub fn ask(&self) -> Option<detect::Ask> {
+        // a window's copy of a daemon's pane gets no hooks: the daemon's word says that a question without a title line is up
+        let told = self.remote.is_some() && self.cached.lock().unwrap().0["ui"] == "dialog";
+        let st = self.st.lock().unwrap();
+        if st.proc != Proc::Alive {
+            return None;
+        }
+        let rows = st.screen.rows();
+        detect::ask(&rows, &st.s1).or_else(|| (told && !detect::input_box_shown(&rows)).then(|| detect::ask_as(&rows, Ui::Dialog)))
+    }
+
+    /// The guard of everything that types on behalf of somebody who is not at this screen: `seen` is the id of the question they were shown
+    /// (None: they were shown none). Refused when the screen asks anything else by now, and then nothing may be typed.
+    fn check_seen(&self, seen: Option<&str>) -> Result<Option<detect::Ask>, ApiErr> {
+        if self.st.lock().unwrap().proc != Proc::Alive {
+            return Err(ApiErr::new(code::DEAD, format!("pane {} is not running", self.id)));
+        }
+        let ask = self.ask();
+        if ask.as_ref().map(|a| a.id.as_str()) != seen {
+            return Err(changed());
+        }
+        // keys are held back while a message is being typed, and would reach a later screen
+        if ask.is_some() && self.is_sending() {
+            return Err(ApiErr::new(code::BUSY, "a message is being typed into the pane: try again"));
+        }
+        Ok(ask)
+    }
+
+    /// Answer the question with identity `id` by moving the highlight to its choice `choice` and pressing Enter (arrows work whether or
+    /// not the dialog takes digits). Another command under the same title and choices is another question: nothing is typed. Returns how
+    /// many keys were sent.
+    pub fn answer_ask(&self, id: &str, choice: usize) -> Result<usize, ApiErr> {
+        let ask = self.check_seen(Some(id))?.ok_or_else(changed)?;
+        let (Some(_), Some(at)) = (ask.options.get(choice), ask.options.iter().position(|o| o.cursor)) else { return Err(changed()) };
+        let mut keys: Vec<String> = vec![(if choice > at { "Down" } else { "Up" }).to_string(); choice.abs_diff(at)];
+        keys.push("Enter".into());
         self.send_keys(&keys)
+    }
+
+    /// [`Pane::send_keys`] for somebody who is not at this screen (see [`Pane::check_seen`]).
+    pub fn send_keys_seen(&self, seen: Option<&str>, keys: &[String]) -> Result<usize, ApiErr> {
+        self.check_seen(seen)?;
+        self.send_keys(keys)
+    }
+
+    /// [`Pane::user_input`] for somebody who is not at this screen (see [`Pane::check_seen`]).
+    pub fn input_seen(&self, seen: Option<&str>, bytes: &[u8]) -> Result<(), ApiErr> {
+        self.check_seen(seen)?;
+        self.user_input(bytes);
+        Ok(())
     }
 
     // ---- send ------------------------------------------------------------------------------------------------
@@ -842,8 +876,14 @@ impl Pane {
         true
     }
 
+    /// A question has taken the place of the input box (a message that quotes one stands inside the box).
+    fn question_up(&self) -> bool {
+        self.ask().is_some() && !self.screen_says(|s| detect::input_box_shown(&s.rows()))
+    }
+
     fn deliver(&self, text: &str, bracketed: bool, before_sub: u64, before_size: u64, was_busy: bool, around_stash: bool) -> Result<&'static str, ApiErr> {
         let io = |e: std::io::Error| ApiErr::new(code::DEAD, format!("write failed: {e}"));
+        let asked = self.question_up();
         // like tmux paste-buffer: a newline in the text is typed as CR
         let body = text.replace("\r\n", "\n").replace('\n', "\r");
         if bracketed {
@@ -857,6 +897,12 @@ impl Pane {
         }
         std::thread::sleep(Duration::from_millis(self.cfg.paste_pause_ms));
         self.st.lock().unwrap().last_send = Some(Instant::now());
+        // an Enter would answer a question nobody has seen: one that was not up when the message was accepted
+        let opened = || !asked && self.question_up();
+        let unconfirmed = || ApiErr::new(code::NOT_SUBMITTED, "a question opened while the message was typed: it was not confirmed");
+        if opened() {
+            return Err(unconfirmed());
+        }
         self.write_raw(b"\r").map_err(io)?;
         // a slash command may open a menu and leave no other proof: the box letting go of it is one, and a blind Enter would confirm the menu
         let slash = text.starts_with('/');
@@ -865,6 +911,9 @@ impl Pane {
         }
         if slash && !self.screen_says(detect::draft_shown) {
             return Ok("box");
+        }
+        if opened() {
+            return Err(unconfirmed());
         }
         // the second Enter: around a stash only while the note says it is still set aside, or it would submit the person's text
         if !around_stash || self.screen_says(detect::stash_shown) {
@@ -947,6 +996,15 @@ impl Pane {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
+}
+
+/// The question as a state carries it to whoever answers it from elsewhere: its identity and what it asks about.
+fn shown(ask: Option<detect::Ask>) -> Value {
+    ask.map_or(Value::Null, |a| json!({"id": a.id, "lines": a.body}))
+}
+
+fn changed() -> ApiErr {
+    ApiErr::new(code::DIALOG, "the question changed: look again before answering".to_string())
 }
 
 fn transcript_size(s1: &S1) -> u64 {
@@ -1094,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dialog_is_answered_by_moving_the_highlight_and_only_when_the_screen_is_still_the_one_that_was_seen() {
+    fn a_dialog_is_answered_by_moving_the_highlight_and_only_for_the_question_that_was_seen() {
         let p = local();
         p.st.lock().unwrap().proc = super::Proc::Alive; // no child behind it: the keys go nowhere, the count of bytes is what is checked
         p.feed(&fixture("permission"));
@@ -1102,15 +1160,19 @@ mod tests {
         let opts = s["dialog_options"].as_array().unwrap();
         assert_eq!(opts.len(), 4);
         assert_eq!((opts[0]["cursor"].as_bool(), opts[0]["n"].as_u64(), opts[0]["text"].as_str()), (Some(true), Some(1), Some("Yes")));
-        let title = s["dialog_title"].as_str().unwrap().to_string();
-        let text = |i: usize| opts[i]["text"].as_str().unwrap().to_string();
+        let id = s["ask"]["id"].as_str().unwrap().to_string();
+        assert!(s["ask"]["lines"].to_string().contains("echo hello > out.txt"));
         // the cursor is on 1: choice 3 is two Downs and Enter, choice 1 is just Enter
-        assert_eq!(p.answer_dialog(&title, 2, &text(2)).unwrap(), b"\x1b[B\x1b[B\r".len());
-        assert_eq!(p.answer_dialog(&title, 0, &text(0)).unwrap(), 1);
-        // a button of another screen: nothing is typed
-        assert_eq!(p.answer_dialog("Do you want to delete everything?", 0, "Yes").unwrap_err().code, ma_proto::code::DIALOG);
-        assert_eq!(p.answer_dialog(&title, 0, "Yes, and wipe the disk").unwrap_err().code, ma_proto::code::DIALOG);
-        assert_eq!(p.answer_dialog(&title, 9, "Yes").unwrap_err().code, ma_proto::code::DIALOG);
+        assert_eq!(p.answer_ask(&id, 2).unwrap(), b"\x1b[B\x1b[B\r".len());
+        assert_eq!(p.answer_ask(&id, 0).unwrap(), 1);
+        // another question, no such choice, keys or bytes without the id of this one: nothing is typed
+        assert_eq!(p.answer_ask("0123", 0).unwrap_err().code, ma_proto::code::DIALOG);
+        assert_eq!(p.answer_ask(&id, 9).unwrap_err().code, ma_proto::code::DIALOG);
+        for seen in [None, Some("0123")] {
+            assert_eq!(p.send_keys_seen(seen, &["Enter".into()]).unwrap_err().code, ma_proto::code::DIALOG);
+            assert_eq!(p.input_seen(seen, b"\r").unwrap_err().code, ma_proto::code::DIALOG);
+        }
+        assert_eq!(p.send_keys_seen(Some(&id), &["Enter".into()]).unwrap(), 1);
         // the highlight on the last choice: choice 1 is three Ups and Enter
         p.feed(b"\x1b[2J\x1b[H");
         p.feed(&fixture("trust_2_1_353_yes"));
@@ -1118,12 +1180,15 @@ mod tests {
         assert_eq!(s["ui"], "trust");
         let o = s["dialog_options"].as_array().unwrap();
         assert_eq!((o[0]["text"].as_str(), o[1]["cursor"].as_bool()), (Some("No, exit"), Some(true)));
-        assert_eq!(p.answer_dialog(s["dialog_title"].as_str().unwrap(), 0, "No, exit").unwrap(), b"\x1b[A\r".len());
-        // no dialog on screen: refused
+        assert_eq!(p.answer_ask(&id, 0).unwrap_err().code, ma_proto::code::DIALOG, "the earlier question's id");
+        assert_eq!(p.answer_ask(s["ask"]["id"].as_str().unwrap(), 0).unwrap(), b"\x1b[A\r".len());
+        // no dialog on screen: an answer is refused, and keys go without an id only
         p.feed(b"\x1b[2J\x1b[H");
         p.feed(&fixture("idle"));
-        assert_eq!(p.answer_dialog("x", 0, "Yes").unwrap_err().code, ma_proto::code::DIALOG);
-        assert_eq!(p.state()["dialog_options"].as_array().unwrap().len(), 0);
+        assert_eq!(p.answer_ask(&id, 0).unwrap_err().code, ma_proto::code::DIALOG);
+        assert_eq!(p.send_keys_seen(Some(&id), &["Enter".into()]).unwrap_err().code, ma_proto::code::DIALOG);
+        assert_eq!(p.send_keys_seen(None, &["Enter".into()]).unwrap(), 1);
+        assert_eq!((p.state()["ask"].is_null(), p.state()["dialog_options"].as_array().unwrap().len()), (true, 0));
     }
 
     fn local() -> std::sync::Arc<super::Pane> {

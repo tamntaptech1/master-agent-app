@@ -70,8 +70,9 @@ Callable by: master.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `any_focus` | boolean | no | another focus's worker (needs user_quote) |
+| `ask` | string | no | force into a dialog: the ASK id of the question as worker_read showed it |
 | `buffered` | boolean | no | type the brief held for a trust dialog instead of text |
-| `force` | boolean | no | send into a dialog or a held screen (needs user_quote) |
+| `force` | boolean | no | send into a dialog or a held screen (needs user_quote, and `ask` for a dialog) |
 | `name` | string | yes | worker name |
 | `queue` | boolean | no | send even when busy: it is read after the current turn |
 | `text` | string | yes | the message |
@@ -79,19 +80,20 @@ Callable by: master.
 
 ## worker_keys
 
-Type named keys into a worker's pane, with no Enter of its own: Up Down Left Right Enter Esc Tab Space Backspace, C-<letter> (Ctrl), or literal text. Arrows follow the pane's keyboard mode. While the pane shows a dialog (folder trust, permission, ...) it is refused without user_quote: use it there only on the user's explicit word, never to answer a dialog on your own.
+Type named keys into a worker's pane, with no Enter of its own: Up Down Left Right Enter Esc Tab Space Backspace, C-<letter> (Ctrl), or literal text. Arrows follow the pane's keyboard mode. While the pane shows a dialog (folder trust, permission, ...) it is refused without user_quote and `ask` (the ASK id worker_read gave for that dialog: refused if the dialog changed since): use it there only on the user's explicit word, never to answer a dialog on your own.
 
 Callable by: master.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
+| `ask` | string | no | keys into a dialog: the ASK id of the question as worker_read showed it |
 | `keys` | array of string | yes | keys in order, e.g. ["Down", "Enter"]; an entry that is exactly a key name is that key, any other entry is typed as text |
 | `name` | string | yes | worker name |
 | `user_quote` | string | no | the user's own words that allow keys into a dialog |
 
 ## worker_read
 
-Read a worker: its screen, its last full turn, or its transcript. Redacted.
+Read a worker: its screen, its last full turn, or its transcript. Redacted. A screen that shows a dialog ends with its ASK id (see worker_keys).
 
 Callable by: master.
 

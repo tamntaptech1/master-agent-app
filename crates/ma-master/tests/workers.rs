@@ -441,12 +441,36 @@ fn keys_into_a_dialog_need_the_users_words_and_then_answer_it() {
     assert!(raw_log(&h).is_empty(), "nothing reached the dialog: {:?}", raw_log(&h));
     assert_eq!(h.state("api")["ui"], "trust");
     // the user's word: Down moves to "Yes", Enter takes it
-    assert_eq!(h.ok("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"], "user_quote": "GO answer the trust question"})), ["KEYS\tapi\t2"]);
+    assert_eq!(h.ok("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"], "user_quote": "GO answer the trust question", "ask": ask_id(&h, "api")})), ["KEYS\tapi\t2"]);
     h.until("the dialog is gone", || h.state("api")["ui"] == "idle");
     assert_eq!(raw_log(&h), b"\x1b[B\r");
     // and the held brief is still typed the usual way
     assert!(h.ok("worker_send", json!({"name": "api", "text": "", "buffered": true})).contains(&"SENT\tapi".to_string()));
     h.until("typed", || h.typed().last().map_or(false, |t| t == "the brief"));
+}
+
+/// The ASK id at the end of a worker's screen read.
+fn ask_id(h: &H, name: &str) -> String {
+    let read = h.ok("worker_read", json!({"name": name}));
+    read.iter().find_map(|l| l.strip_prefix(&format!("ASK\t{name}\t"))).expect("an ASK line").to_string()
+}
+
+#[test]
+fn keys_and_a_forced_send_into_a_dialog_name_the_question_that_was_read() {
+    let h = with_raw(&[("FAKE_MODE", "trust")]);
+    h.start("api", "the brief");
+    h.until("the dialog shows", || h.state("api")["ui"] == "trust");
+    let words = "GO answer the trust question";
+    // the user's word alone does not say which question it was given for
+    for ask in [json!(null), json!("0123456789abcdef0123456789abcdef")] {
+        h.refused("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"], "user_quote": words, "ask": ask}));
+        h.refused("worker_send", json!({"name": "api", "text": "yes", "force": true, "user_quote": words, "ask": ask}));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(raw_log(&h).is_empty(), "nothing reached the dialog: {:?}", raw_log(&h));
+    // the screen read names it
+    h.ok("worker_keys", json!({"name": "api", "keys": ["Down", "Enter"], "user_quote": words, "ask": ask_id(&h, "api")}));
+    h.until("the dialog is gone", || h.state("api")["ui"] == "idle");
 }
 
 #[test]
@@ -465,7 +489,7 @@ fn a_question_in_the_middle_of_a_turn_is_the_users_to_answer_like_any_dialog() {
     std::thread::sleep(Duration::from_millis(2500)); // longer than the silence that heals a busy pane to idle
     assert_eq!(h.state("api")["ui"], "dialog");
     assert_eq!(raw_log(&h).len(), from, "nothing reached the question");
-    h.ok("worker_keys", json!({"name": "api", "keys": ["Enter"], "user_quote": "GO answer it"}));
+    h.ok("worker_keys", json!({"name": "api", "keys": ["Enter"], "user_quote": "GO answer it", "ask": ask_id(&h, "api")}));
     h.until("the turn goes on and ends", || h.state("api")["ui"] == "idle");
 }
 

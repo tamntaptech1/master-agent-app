@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 - A window whose terminal was gone (its tmux server killed, the pane or tab closed, an ssh dropped, the shell that ran it killed) could stay behind with its panes, one core busy, and `kill` did not end it: the terminal library reads a gone terminal forever. It now ends, and ends its panes (a window attached to a daemon only detaches; the daemon and its panes run on).
+- Security: the phone could approve a command it never showed. An answer was checked against the dialog's title and the text of the choice only, and a permission question reads "Do you want to proceed?" / "Yes" whatever the command: when the dialog on the Mac had changed since the phone drew it, the tap answered the new one. Every answer, key and byte from the phone now names the exact question it was shown (all of the dialog) and is refused, nothing typed, when another one stands there; the page shows the new question. A message from the phone can no longer be forced into a dialog, and a question that opens while a message is being typed is not confirmed by its Enter.
+- The same for the master: `worker_keys` into a dialog, and a forced `worker_send` into one, also need `ask`, the ASK id that `worker_read` prints for the dialog it showed.
 
 ## [0.9.2] - 2026-12-23
 

@@ -529,9 +529,26 @@ impl Inner {
         if buffered {
             update_meta(&d, &[("buffered", json!(false))])?;
         }
+        // a forced message into a dialog ends in an Enter that answers it
+        if force && self.state_and_busy(&meta).0 == "dialog" {
+            self.need_ask(a, name, &meta)?;
+        }
         self.send_to(o, &meta, &d, &text, flag(a, "queue"), force, buffered)?;
         o.out(&["SENT", name]);
         Ok(())
+    }
+
+    /// Typing into a worker's dialog names the question it was decided on (the ASK id of `worker_read`'s screen): the dialog on screen
+    /// may be another one by now, under the same title and choices.
+    fn need_ask(&self, a: &Value, name: &str, meta: &Value) -> R<String> {
+        let now = meta["pane"].as_u64().and_then(|p| self.m.pane(p as u32).ok()).and_then(|p| p.ask()).map(|q| q.id);
+        match (sarg(a, "ask"), now) {
+            (Some(seen), Some(now)) if py_strip(seen) == now => Ok(now),
+            (seen, _) => Err(BErr(format!(
+                "worker {name}'s dialog {}: read it with worker_read (mode=screen), check what it asks, and pass its ASK id as `ask`",
+                if seen.is_some() { "is not the one that `ask` names (it changed)" } else { "needs `ask`, the question you answer" }
+            ))),
+        }
     }
 
     // -- worker_keys -------------------------------------------------------------------------------------------------------
@@ -548,16 +565,17 @@ impl Inner {
             return Err(BErr(format!("worker {name} is not a window worker (backend {})", meta["backend"].as_str().unwrap_or("?"))));
         }
         let (state, _) = self.state_and_busy(&meta);
-        match state {
-            "alive" => {}
+        let seen = match state {
+            "alive" => None,
             "dialog" => {
                 let ui = self.pane_info(&meta).and_then(|i| i["ui"].as_str().map(String::from)).unwrap_or_default();
                 self.need_quote(ctx, a, &format!("keys into worker {name}'s {ui} dialog (only the user answers it: use this on their explicit word)"))?;
+                Some(self.need_ask(a, name, &meta)?)
             }
             other => return Err(BErr(format!("worker {name} is {other}: `worker.py resume --name {name}` continues it"))),
-        }
+        };
         let pane = meta["pane"].as_u64().unwrap_or(0) as u32;
-        match self.m.keys(pane, &keys) {
+        match self.m.pane(pane).and_then(|p| p.send_keys_seen(seen.as_deref(), &keys)) {
             Ok(_) => {
                 o.out(&["KEYS", name, &keys.len().to_string()]);
                 Ok(())
@@ -890,13 +908,28 @@ impl Inner {
                 if self.pane_info(&meta).is_none() {
                     return Err(BErr(format!("worker {name} is {state}: no screen; `worker.py read --name {name} --history` shows its transcript")));
                 }
-                let text = redact(&self.screen_text(&meta, lines.unwrap_or(60), true));
+                let pane = meta["pane"].as_u64().and_then(|p| self.m.pane(p as u32).ok());
+                let asks = || pane.as_ref().and_then(|p| p.ask());
+                let before = asks();
+                // a question is shown whole: the whole screen at least, however few lines were asked for
+                let want = lines.unwrap_or(60);
+                let want = match (&before, &pane) {
+                    (Some(_), Some(p)) => want.max(p.state()["size"][0].as_u64().unwrap_or(0) as usize),
+                    _ => want,
+                };
+                let text = redact(&self.screen_text(&meta, want, true));
                 let mut n = 0;
                 for line in text.trim_end().lines() {
                     o.out(&["SCREEN", name, &one_line(line.trim_end())]);
                     n += 1;
                 }
                 shown = n;
+                // the id only when the same question stood before and after the lines above were taken
+                if let (Some(a), Some(b)) = (before, asks()) {
+                    if a.id == b.id {
+                        o.out(&["ASK", name, &a.id]);
+                    }
+                }
             }
         }
         o.out(&["READ", name, state, &format!("lines={shown}")]);

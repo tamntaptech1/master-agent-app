@@ -9,6 +9,7 @@ use super::{Shared, Tick};
 use base64::Engine as _;
 use crossbeam_channel::{after, never, select, unbounded, Receiver};
 use ma_core::tap::{Frame, Tap};
+use ma_core::pane::{ApiErr, Pane};
 use ma_core::Manager;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -419,23 +420,29 @@ impl Conn {
                 let at = super::catalog::Places::of(transcript.as_deref(), cwd, config);
                 return self.link.put(&json!({"ev": "commands", "pane": pane.id, "items": super::catalog::catalog(&at)}));
             }
+            // Whatever can answer a dialog says which question the phone showed (`ask`, none for a screen that asked nothing): the pane refuses it
+            // when the screen asks anything else by now, and the phone is sent the question that stands there
             "input" => match v["b64"].as_str().and_then(|s| B64.decode(s).ok()) {
-                Some(b) if b.len() <= MAX_INPUT => pane.user_input(&b),
+                Some(b) if b.len() <= MAX_INPUT => {
+                    if let Err(e) = pane.input_seen(v["ask"].as_str(), &b) {
+                        refused(&tap, &pane, e);
+                    }
+                }
                 _ => reply(t, "bad or too long input".into()),
             },
-            // a button of the dialog the phone showed: the pane moves its highlight there and confirms, unless the screen has moved on
-            "answer" => {
-                let (title, text) = (v["title"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""));
-                let ev = match pane.answer_dialog(title, v["choice"].as_u64().unwrap_or(u64::MAX) as usize, text) {
-                    Ok(_) => json!({"ev": "answered", "pane": pane.id, "ok": true, "text": text}),
-                    Err(e) => json!({"ev": "answered", "pane": pane.id, "ok": false, "code": e.code, "error": e.msg}),
-                };
-                tap.send(Frame::Json(ev));
-            }
+            // a button of the dialog the phone showed: the pane moves its highlight there and confirms
+            "answer" => match pane.answer_ask(v["ask"].as_str().unwrap_or(""), v["choice"].as_u64().unwrap_or(u64::MAX) as usize) {
+                Ok(_) => {
+                    tap.send(Frame::Json(json!({"ev": "answered", "pane": pane.id, "ok": true, "text": v["text"].as_str().unwrap_or("")})));
+                }
+                Err(e) => refused(&tap, &pane, e),
+            },
             "keys" => {
                 let keys: Vec<String> = v["keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
-                if let Err(e) = pane.send_keys(&keys) {
-                    reply(t, e.msg);
+                match pane.send_keys_seen(v["ask"].as_str(), &keys) {
+                    Err(e) if e.code == ma_proto::code::DIALOG || e.code == ma_proto::code::BUSY => refused(&tap, &pane, e),
+                    Err(e) => reply(t, e.msg),
+                    Ok(_) => {}
                 }
             }
             _ => {
@@ -443,13 +450,13 @@ impl Conn {
                 // Images ride in the same message: judged by their bytes, saved, and named in the text; a send the guard refuses leaves no file behind.
                 let text = v["text"].as_str().unwrap_or("").to_string();
                 let images: Vec<Value> = v["images"].as_array().cloned().unwrap_or_default();
-                let (m, tap, id, force) = (sh.m.clone(), tap.clone(), pane.id, v["force"].as_bool().unwrap_or(false));
+                let (m, tap, id) = (sh.m.clone(), tap.clone(), pane.id);
                 if text.len() > images::MAX_TEXT {
                     reply(t, "the message is too long".into());
                     return true;
                 }
                 std::thread::spawn(move || {
-                    let r = send_with_images(&m, &sh.images, id, text, &images, force);
+                    let r = send_with_images(&m, &sh.images, id, text, &images);
                     tap.send(Frame::Json(r));
                 });
             }
@@ -458,8 +465,14 @@ impl Conn {
     }
 }
 
+/// The pane took nothing: the pane as it stands now (its new question, if one is up) and why.
+fn refused(tap: &Tap, pane: &Pane, e: ApiErr) {
+    tap.send(Frame::Json(json!({"ev": "state", "panes": [pane.state()]})));
+    tap.send(Frame::Json(json!({"ev": "answered", "pane": pane.id, "ok": false, "code": e.code, "error": e.msg})));
+}
+
 /// One message of the page: its words and its images (checked, saved, named by path), through the guarded send. The reply is the page's "sent" event.
-fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, images: &[Value], force: bool) -> Value {
+fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, images: &[Value]) -> Value {
     let refused = |code: &str, error: String| json!({"ev": "sent", "pane": id, "ok": false, "code": code, "error": error});
     if images.is_empty() && text.trim().is_empty() {
         return refused("empty", "nothing to send".into());
@@ -473,7 +486,8 @@ fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, i
         }
     };
     let message = images::message(&text, &saved);
-    let sent = if force { m.send(id, None, message, false, true, false) } else { m.send_around_draft(id, &message) };
+    // never forced: a message typed past a dialog ends in an Enter that answers it
+    let sent = m.send_around_draft(id, &message);
     match sent {
         Ok(v) => json!({"ev": "sent", "pane": id, "ok": true, "result": v, "images": saved.len()}),
         Err(e) => {
