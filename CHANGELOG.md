@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- The line the master's terminal shows when the window's events wake it reads `master-agent events` instead of Claude Code's `Stop hook feedback`. A master that was already running gets it when its claude starts again.
+
+### Fixed
+- A master started as a single-shot claude (`claude -p …`, also as a saved command of the home screen) hung before its first turn since 0.9.0: Claude Code runs a background hook in the foreground there. It gets no such hook now; its events are typed as before.
+
 ## [0.9.1] - 2026-12-23
 
 ### Fixed

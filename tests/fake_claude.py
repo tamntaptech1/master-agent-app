@@ -85,21 +85,23 @@ def size():
     return r or 24, c or 80
 
 
-wakes = []  # what background hooks (asyncRewake) that exited 2 had to say: the next message once no turn runs, the input box is not touched
+wakes = []  # (the line it shows, what it had to say) of background hooks (asyncRewake) that exited 2: the next message once no turn runs, the input box is not touched
 
 
-def background_hook(event, command, payload):
-    p = subprocess.run(command, shell=True, input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+def background_hook(event, h, payload):
+    p = subprocess.run(h["command"], shell=True, input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if p.returncode == 2:
-        wakes.append("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n"
-                     'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (event, p.stderr.decode("utf-8", "replace")))
+        summary = h.get("rewakeSummary", "Stop hook feedback")
+        wakes.append((summary, "<task-notification>\n<summary>%s</summary>\n</task-notification>\n<system-reminder>\n"
+                      'Stop hook blocking error from command "%s": %s\n\n</system-reminder>' % (summary, event, p.stderr.decode("utf-8", "replace"))))
 
 
 def take_wake():
     global draft, stash
     kept = draft, stash
-    draft, stash = wakes.pop(0).encode(), b""
-    submit(woken=True)
+    summary, text = wakes.pop(0)
+    draft, stash = text.encode(), b""
+    submit(woken=summary)
     draft, stash = kept
     state["dirty"] = True
 
@@ -113,7 +115,7 @@ def hook(event, **extra):
             payload = {"session_id": SID, "transcript_path": TRANSCRIPT, "cwd": os.getcwd(),
                        "hook_event_name": event, **extra}
             if h.get("asyncRewake"):  # in the background, like claude's
-                threading.Thread(target=background_hook, args=(event, h["command"], payload), daemon=True).start()
+                threading.Thread(target=background_hook, args=(event, h, payload), daemon=True).start()
                 continue
             if event == "SessionStart":
                 try:
@@ -259,7 +261,7 @@ def describe_image(path):
     return {"path": path, "bytes": len(data), "kind": kind, "size": size, "mode": oct(os.stat(path).st_mode & 0o777)}
 
 
-def submit(woken=False):
+def submit(woken=None):
     global draft, stash
     raw = draft
     draft, stash = stash, b""  # the real claude puts a stashed prompt back after a submit
@@ -286,7 +288,7 @@ def submit(woken=False):
         hook("SessionEnd")
         sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))
     hook("UserPromptSubmit", prompt=text if woken else text[:50])
-    state["last"] = ["⏺ Stop hook feedback" if woken else "❯ " + text.split("\n")[0][:80]]
+    state["last"] = ["⏺ " + woken if woken else "❯ " + text.split("\n")[0][:80]]
     state["busy_until"] = time.time() + WORK
     state["pending_answer"] = 1 if woken else len(text.split("\n"))
     state["note"] = ""

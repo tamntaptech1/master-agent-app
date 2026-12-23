@@ -701,8 +701,9 @@ impl Manager {
         let mut s: Value = serde_json::from_str(&self.hook_settings()).unwrap();
         if self.cfg.wake_events {
             let exe = self.cfg.exe.display().to_string().replace('\'', r"'\''");
+            // rewakeSummary: the line claude's terminal shows for the message ("Stop hook feedback" without it); undocumented, checked with 2.1.356
             // exec: the waiter's parent is claude itself, so it sees claude end. A week: the waiter of an idle master must not run out over night
-            let wait = json!({"hooks": [{"type": "command", "command": format!("exec '{exe}' wait-events"), "asyncRewake": true, "timeout": 604_800}]});
+            let wait = json!({"hooks": [{"type": "command", "command": format!("exec '{exe}' wait-events"), "asyncRewake": true, "rewakeSummary": "master-agent events", "timeout": 604_800}]});
             for ev in ["SessionStart", "UserPromptSubmit", "PostToolBatch", "Stop"] {
                 s["hooks"][ev].as_array_mut().unwrap().push(wait.clone());
             }
