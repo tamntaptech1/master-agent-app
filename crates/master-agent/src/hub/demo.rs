@@ -75,7 +75,7 @@ fn windows() -> Vec<Window> {
                 pane(5, "price-api", "busy", 18_000, "Running cargo test -p price"),
                 pane(6, "copy-review", "idle", 23 * MIN, "Xong: 12 chuỗi đã rà, 3 chuỗi cần chốt"),
             ],
-            items: json!([item("i1", "asks", "Chốt giá ship cho đơn dưới 200k", "2026-12-23"), item("i2", "waiting", "Khoá API bản đồ từ đối tác", "2026-12-24"), item("i3", "later", "Đổi icon màn hình trống", "")]),
+            items: json!([item("i1", "ask", "Chốt giá ship cho đơn dưới 200k", "2026-12-23"), item("i2", "wait", "Khoá API bản đồ từ đối tác", "2026-12-24"), item("i3", "later", "Đổi icon màn hình trống", "")]),
             done: json!([{"name": "icon-export", "summary": "Exported 24 icons", "ended_ms": remote::unix_ms() - 60 * MIN, "how": "stopped", "status": null}]),
             refused: false,
         },
@@ -83,7 +83,7 @@ fn windows() -> Vec<Window> {
             id: "docs",
             name: "docs-site",
             panes: vec![pane(1, "master", "busy", MIN, "Chờ 3 worker"), pane(2, "api-pages", "busy", MIN, "Viết trang API"), pane(3, "search", "busy", 2 * MIN, "Đánh chỉ mục tìm kiếm"), pane(4, "screenshots", "busy", 4 * MIN, "Chụp lại ảnh")],
-            items: json!([item("i4", "waiting", "Ảnh chụp màn hình bản mới", "2026-12-26")]),
+            items: json!([item("i4", "wait", "Ảnh chụp màn hình bản mới", "2026-12-26")]),
             done: json!([]),
             refused: false,
         },
@@ -169,7 +169,7 @@ impl Window {
                 }
             }
             "screen" => (json!({"ok": true, "rows": ["$ cargo test -p price", "running 48 tests", p["line"].clone()]}), None),
-            "commands" => (json!({"ok": true, "items": [{"name": "compact", "desc": "Summarise the conversation so far", "kind": "builtin"}, {"name": "clear", "desc": "Start a new conversation", "kind": "builtin"}]}), None),
+            "commands" => (json!({"ok": true, "items": [{"n": "compact", "d": "Summarise the conversation so far", "k": "builtin"}, {"n": "clear", "d": "Start a new conversation", "k": "builtin"}]}), None),
             "send" => {
                 if p["ask"].is_object() {
                     return no("dialog", "permission");

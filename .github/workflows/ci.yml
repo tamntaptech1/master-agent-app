@@ -47,6 +47,7 @@ jobs:
           tar -xzf audit.tgz
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/$name/cargo-audit" audit
+          "$RUNNER_TEMP/$name/cargo-audit" audit --file mobile/Cargo.lock
 
   test:
     if: github.event_name == 'workflow_dispatch'

@@ -1,0 +1,54 @@
+[package]
+name = "ma_mobile"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# its own workspace: the app builds with the RustCanvas checkout that setup.sh links, the rest of the repo does not need it
+[workspace]
+# path dependencies under this folder would otherwise join this workspace
+exclude = ["vendor"]
+
+[lib]
+name = "ma_mobile"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[[bin]]
+name = "reflex"
+path = "src/bin/reflex.rs"
+
+[features]
+# the screenshot command of the reflex CLI (headless PNG renderer); the app is built without it
+default = ["render"]
+render = ["rustcanvas/render"]
+
+[dependencies]
+rustcanvas = { path = "vendor/rustcanvas/rustcanvas" }
+rustcanvas-plugin-qr = { path = "vendor/rustcanvas/plugins/qr" }
+rustcanvas-plugin-secure = { path = "vendor/rustcanvas/plugins/secure" }
+rustcanvas-plugin-biometric = { path = "vendor/rustcanvas/plugins/biometric" }
+rustcanvas-plugin-push = { path = "vendor/rustcanvas/plugins/push" }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+uniffi = { version = "0.29", features = ["cli"] }
+zune-jpeg = "0.5.19"
+png = "0.18"
+
+# Off the phone (tests, the reflex CLI). The iPhone build uses CryptoKit instead (src/native.rs), so the app ships no cipher of its own.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

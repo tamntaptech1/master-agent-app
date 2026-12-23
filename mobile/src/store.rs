@@ -1,0 +1,97 @@
+//! What the app keeps between launches, in one JSON file of its data folder. No secret is in it: the device keys are in the Keychain.
+use crate::model::Master;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedMac {
+    /// The Mac's id from its `welcome`.
+    pub id: String,
+    pub name: String,
+    pub addrs: Vec<String>,
+    pub relay: Option<String>,
+    pub mode: String,
+    /// This phone's id at that Mac.
+    pub device: String,
+    /// The last time it was heard, unix ms.
+    pub seen: u64,
+    /// What it said then, to show while it does not answer.
+    pub masters: Vec<Master>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Look {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub face_id: bool,
+    pub notify: bool,
+    /// off: the notification of this kind arrives without sound or banner
+    pub notify_workers: bool,
+    pub notify_master: bool,
+    pub look: Look,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { face_id: true, notify: false, notify_workers: true, notify_master: true, look: Look::System }
+    }
+}
+
+/// A relay's ticket for this phone's device token.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ticket {
+    pub ticket: String,
+    pub token: String,
+    /// unix ms
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub macs: Vec<SavedMac>,
+    pub settings: Settings,
+    pub consent_asked: bool,
+    /// by relay address
+    pub tickets: BTreeMap<String, Ticket>,
+}
+
+pub struct Store {
+    path: Option<PathBuf>,
+}
+
+impl Store {
+    pub fn new(data_dir: &str) -> Store {
+        Store { path: (!data_dir.is_empty()).then(|| PathBuf::from(data_dir).join("state.json")) }
+    }
+
+    /// No state was ever written here: a new install.
+    pub fn fresh(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| !p.exists())
+    }
+
+    pub fn load(&self) -> State {
+        self.path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Written whole, then renamed over the old one.
+    pub fn save(&self, state: &State) {
+        let Some(path) = &self.path else { return };
+        let tmp = path.with_extension("tmp");
+        if let Ok(b) = serde_json::to_vec(state) {
+            if std::fs::write(&tmp, b).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+}

@@ -10,7 +10,7 @@
 {"from":"device","msg":{"lines":20,"master":"shop","op":"screen","pane":5,"rid":3}}
 {"from":"mac","msg":{"ev":"reply","ok":true,"rid":3,"rows":["$ cargo test -p price","running 48 tests","Running cargo test -p price"]}}
 {"from":"device","msg":{"master":"shop","op":"commands","pane":1,"rid":4}}
-{"from":"mac","msg":{"ev":"reply","items":[{"desc":"Summarise the conversation so far","kind":"builtin","name":"compact"},{"desc":"Start a new conversation","kind":"builtin","name":"clear"}],"ok":true,"rid":4}}
+{"from":"mac","msg":{"ev":"reply","items":[{"d":"Summarise the conversation so far","k":"builtin","n":"compact"},{"d":"Start a new conversation","k":"builtin","n":"clear"}],"ok":true,"rid":4}}
 {"from":"device","msg":{"ask":"demo-migrate","choice":0,"master":"shop","op":"answer","pane":3,"rid":5}}
 {"from":"mac","msg":{"code":"dialog","error":"the question changed: look again before answering","ev":"reply","ok":false,"rid":5}}
 {"from":"device","msg":{"ask":"demo-migrate-2","choice":0,"master":"shop","op":"answer","pane":3,"rid":6}}
