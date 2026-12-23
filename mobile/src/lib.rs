@@ -109,9 +109,10 @@ pub enum Action {
     LeaveSample,
     OpenMaster(String, String),
     OpenChat(Key),
-    Answer(usize),
-    /// A plain key at a question whose choices could not be read, or in the key row.
-    Key(String),
+    /// A choice of the question the card showed when it was drawn, named by its id: never the one that stands there at the tap.
+    Answer(usize, String),
+    /// A plain key at a question whose choices could not be read, or in the key row, with the question on screen when it was drawn.
+    Key(String, Option<String>),
     Send,
     Commands,
     Pick(usize),
@@ -456,8 +457,9 @@ impl App for Phone {
             A::LeaveSample => "leave-sample".into(),
             A::OpenMaster(m, w) => format!("master:{m}/{w}"),
             A::OpenChat(k) => format!("chat:{}", k.id()),
-            A::Answer(n) => format!("answer:{n}"),
-            A::Key(k) => format!("key:{k}"),
+            A::Answer(n, ask) => format!("answer:{n}:{ask}"),
+            A::Key(k, Some(ask)) => format!("key:{k}:{ask}"),
+            A::Key(k, None) => format!("key:{k}"),
             A::Send => "send".into(),
             A::Commands => "commands".into(),
             A::Pick(n) => format!("pick:{n}"),
@@ -503,8 +505,11 @@ impl App for Phone {
             "leave-sample" => A::LeaveSample,
             "master" => arg.split_once('/').map(|(m, w)| A::OpenMaster(m.into(), w.into()))?,
             "chat" => A::OpenChat(Key::parse(arg)?),
-            "answer" => A::Answer(arg.parse().ok()?),
-            "key" => A::Key(arg_s()),
+            "answer" => arg.split_once(':').and_then(|(n, ask)| Some(A::Answer(n.parse().ok()?, ask.into())))?,
+            "key" => match arg.split_once(':') {
+                Some((k, ask)) => A::Key(k.into(), Some(ask.into())),
+                None => A::Key(arg_s(), None),
+            },
             "send" => A::Send,
             "commands" => A::Commands,
             "pick" => A::Pick(arg.parse().ok()?),
@@ -733,14 +738,12 @@ impl Phone {
                 }
             }
             Action::OpenChat(key) => self.show_chat(key, cx),
-            Action::Answer(choice) => {
+            Action::Answer(choice, ask) => {
                 let Some(key) = self.open_chat().cloned() else { return };
-                let Some(ask) = self.pane(&key).and_then(|(_, _, p)| p.ask.as_ref()).map(|a| a.id.clone()) else { return };
                 self.guard(Guarded::Answer { key, ask, choice }, cx);
             }
-            Action::Key(k) => {
+            Action::Key(k, ask) => {
                 let Some(key) = self.open_chat().cloned() else { return };
-                let ask = self.pane(&key).and_then(|(_, _, p)| p.ask.as_ref()).map(|a| a.id.clone());
                 self.guard(Guarded::Keys { key, ask, keys: vec![k] }, cx);
             }
             Action::Send => self.send(cx),

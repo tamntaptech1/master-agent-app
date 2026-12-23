@@ -59,6 +59,12 @@ impl App {
         self.rt.app.pane(key).and_then(|(_, _, p)| p.ask.as_ref().map(|a| a.id.clone()))
     }
 
+    /// Taps choice `n` of the question that `key`'s card shows.
+    pub fn answer(&mut self, key: &Key, n: usize) {
+        let ask = self.ask_of(key).expect("no question to answer");
+        self.tap(&format!("answer:{n}:{ask}"));
+    }
+
     /// Runs the app until `done`, for what another thread or process has to bring.
     pub fn until(&mut self, what: &str, mut done: impl FnMut(&mut App) -> bool) {
         let t = Instant::now();

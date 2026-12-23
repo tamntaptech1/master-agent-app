@@ -18,7 +18,7 @@ fn an_answer_after_face_id_is_sent() {
     let mut app = sample("answer");
     app.chat(&shop(2));
     assert!(app.ask_of(&shop(2)).is_some());
-    app.tap("answer:0");
+    app.answer(&shop(2), 0);
     assert_eq!(app.ask_of(&shop(2)), None, "{}", app.see());
 }
 
@@ -27,7 +27,7 @@ fn without_face_id_nothing_is_sent() {
     let mut app = sample("face");
     app.chat(&shop(2));
     app.cmd("plugin biometric set {\"fail\":\"cancelled\"}");
-    app.tap("answer:0");
+    app.answer(&shop(2), 0);
     assert!(app.ask_of(&shop(2)).is_some(), "an answer went out without Face ID");
 }
 
@@ -36,11 +36,11 @@ fn a_question_that_changed_is_refused_and_said() {
     let mut app = sample("changed");
     app.chat(&shop(3));
     let first = app.ask_of(&shop(3)).unwrap();
-    app.tap("answer:0");
+    app.answer(&shop(3), 0);
     let second = app.ask_of(&shop(3)).expect("the new question stays open");
     assert_ne!(first, second);
     assert!(app.see().contains("The question changed"), "{}", app.see());
-    app.tap("answer:0");
+    app.answer(&shop(3), 0);
     assert_eq!(app.ask_of(&shop(3)), None);
     assert!(!app.rt.app.chats[&shop(3)].stale, "the warning stays after the new question was answered");
 }
@@ -135,4 +135,16 @@ fn a_picture_sent_alone_is_not_an_empty_bubble() {
     assert_eq!(app.rt.app.photos.len(), 1);
     app.tap("send");
     app.until("the message is in the chat", |a| a.rt.app.chats[&shop(4)].items.iter().any(|e| e.k == "user" && e.text == "1 photo"));
+}
+
+#[test]
+fn a_tap_answers_the_question_its_card_showed_never_a_newer_one() {
+    let mut app = sample("drawn");
+    app.chat(&shop(3));
+    let first = app.ask_of(&shop(3)).unwrap();
+    app.answer(&shop(3), 0);
+    let second = app.ask_of(&shop(3)).expect("the new question stays open");
+    // a tap that was drawn with the first question arrives when the second one stands there
+    app.act(Action::Answer(0, first));
+    assert_eq!(app.ask_of(&shop(3)), Some(second), "{}", app.see());
 }

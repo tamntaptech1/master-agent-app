@@ -53,7 +53,7 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
     if pane.ask.is_some() {
         answer_block(app, p, r, y, key, mac, master, pane, chat);
     } else {
-        keys_row(p, r.x + 14.0, y + 6.0, mac.can_control() && mac.net == Net::Online && pane.alive());
+        keys_row(p, r.x + 14.0, y + 6.0, mac.can_control() && mac.net == Net::Online && pane.alive(), pane.ask.as_ref().map(|a| a.id.as_str()));
         composer(app, p, key, r.x + 12.0, y + 50.0, r.w - 24.0, if pane.busy() { "Message (waits for the turn)" } else { "Message" });
     }
 }
@@ -554,7 +554,7 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
             p.fill(kx, at, kw, 50.0, 12.0, c.row);
             p.t(label, kx, at + 15.0, kw, 15.0, true, if can { c.fg } else { c.faint }, C);
             if can {
-                p.hit(kx, at, kw, 50.0, k, Action::Key(k.into()));
+                p.hit(kx, at, kw, 50.0, k, Action::Key(k.into(), Some(ask.id.clone())));
             }
         }
     } else {
@@ -569,7 +569,7 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
             let n = wrap(&o.text, w - 78.0, 15.0, false).len().clamp(1, 4) as f32;
             p.para(&o.text, x + 48.0, at + (h - n * 21.0) / 2.0, w - 78.0, 15.0, first, if can { c.fg } else { c.faint }, 4, L);
             if can {
-                p.hit(x + 12.0, at, w - 24.0, *h, &o.text, Action::Answer(i));
+                p.hit(x + 12.0, at, w - 24.0, *h, &o.text, Action::Answer(i, ask.id.clone()));
             }
             at += h + 8.0;
         }
@@ -594,10 +594,11 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
 
 const LINE_H: f32 = 21.0;
 
-fn keys_row(p: &mut P, x: f32, y: f32, on: bool) {
+fn keys_row(p: &mut P, x: f32, y: f32, on: bool, ask: Option<&str>) {
     let c = p.c;
     let mut x = x;
-    for (label, a) in [("Esc", Action::Key("Esc".into())), ("Tab", Action::Key("Tab".into())), ("New line", Action::NewLine), ("/", Action::Commands), ("^C", Action::Key("C-c".into()))] {
+    let key = |k: &str| Action::Key(k.into(), ask.map(String::from));
+    for (label, a) in [("Esc", key("Esc")), ("Tab", key("Tab")), ("New line", Action::NewLine), ("/", Action::Commands), ("^C", key("C-c"))] {
         let kw = (measure(label, 13.0, true) + 26.0).max(44.0);
         p.boxed(x, y, kw, 34.0, 17.0, c.surface, c.line);
         p.t(label, x, y + 8.2, kw, 13.0, true, if on { c.dim } else { c.faint }, C);

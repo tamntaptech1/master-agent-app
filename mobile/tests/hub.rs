@@ -79,16 +79,16 @@ fn pair_read_answer_and_send_over_a_real_hub() {
     app.chat(&publish);
     app.until("the chat loads", |a| a.rt.app.chats.get(&publish).is_some_and(|c| !c.items.is_empty()));
     assert!(app.ask_of(&publish).is_some());
-    app.tap("answer:0");
+    app.answer(&publish, 0);
     app.until("the question goes away", |a| a.ask_of(&publish).is_none());
 
     // one that changed under the finger: refused, said, and nothing sent
     let migrate = key(&app, "schema-migrate");
     app.chat(&migrate);
     let first = app.ask_of(&migrate).unwrap();
-    app.tap("answer:0");
+    app.answer(&migrate, 0);
     app.until("the refusal and the new question", |a| a.rt.app.chats.get(&migrate).is_some_and(|c| c.stale) && a.ask_of(&migrate).is_some_and(|id| id != first));
-    app.tap("answer:0");
+    app.answer(&migrate, 0);
     app.until("the new question is answered", |a| a.ask_of(&migrate).is_none());
 
     // a message and its reply
