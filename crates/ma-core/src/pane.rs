@@ -230,8 +230,16 @@ impl Pane {
     /// call `thaw`): its reader did not park in time (it sits in a write its child does not read), or a write is still going on.
     pub fn freeze(&self, timeout: Duration) -> Result<(), FreezeStop> {
         let end = Instant::now() + timeout;
+        // A write in flight first, while the reader still runs: its child may have to print before it reads again (its output fills the pty
+        // when nobody reads it), so parking the reader first could keep the write from ever ending.
+        while self.writer.try_lock().is_err() {
+            if Instant::now() >= end {
+                return Err(FreezeStop::Writing);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let gate = self.gate.lock().unwrap().clone();
-        if !gate.map_or(true, |g| g.pause(timeout)) {
+        if !gate.map_or(true, |g| g.pause(end.saturating_duration_since(Instant::now()).max(Duration::from_millis(500)))) {
             return Err(FreezeStop::Reader);
         }
         // a write that is in flight holds the writer: wait for it (its bytes must reach the child before the new owner writes), then close
@@ -587,10 +595,16 @@ impl Pane {
     fn set_sending(&self, on: bool) {
         let mut i = self.input.lock().unwrap();
         i.sending = on;
-        self.sending_now.store(on, Ordering::SeqCst);
+        if on {
+            self.sending_now.store(true, Ordering::SeqCst);
+        }
         if !on && !i.pending.is_empty() {
             let p = std::mem::take(&mut i.pending);
             let _ = self.write_raw(&p);
+        }
+        // (after the flush: a freeze must not see the send as over while the keys held back are still to be written)
+        if !on {
+            self.sending_now.store(false, Ordering::SeqCst);
         }
     }
 

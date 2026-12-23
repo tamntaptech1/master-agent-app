@@ -61,8 +61,11 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 /// A window that goes on after a restart that did not happen (the panes could not be paused) starts a new `run`: a Ctrl-C typed while it waited
 /// (the terminal was cooked, the handler of the first run still installed) is not a request to quit, and what was typed meanwhile is not for a pane.
+/// A SIGTERM or SIGHUP that came meanwhile is kept: the new `run` ends at once, as it always does after one.
 pub fn forget_input_and_signals() {
-    STOP.store(false, Ordering::SeqCst);
+    if !STOP_BY_OTHER.load(Ordering::SeqCst) {
+        STOP.store(false, Ordering::SeqCst);
+    }
     unsafe {
         libc::tcflush(0, libc::TCIFLUSH);
     }
@@ -71,7 +74,12 @@ pub fn forget_input_and_signals() {
 static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 /// SIGCONT arrived (the window was stopped and continued): whatever ran meanwhile may have changed the terminal, so it is checked at once.
 static CONT: AtomicBool = AtomicBool::new(false);
-extern "C" fn on_signal(_: libc::c_int) {
+/// STOP was raised by a signal other than SIGINT (a terminal that closed, a kill): that one is never forgotten.
+static STOP_BY_OTHER: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(sig: libc::c_int) {
+    if sig != libc::SIGINT {
+        STOP_BY_OTHER.store(true, Ordering::SeqCst);
+    }
     STOP.store(true, Ordering::SeqCst);
 }
 extern "C" fn on_cont(_: libc::c_int) {

@@ -66,17 +66,17 @@ fn ask_daemon() -> Daemon {
     }
     match call(json!({"id": 1, "op": "list"})) {
         Ok(l) if l["ok"] == true => {
-            let panes = l["panes"].as_array().or_else(|| l["result"]["panes"].as_array()).cloned().unwrap_or_default();
-            Daemon::Panes(
-                panes
-                    .iter()
-                    .filter_map(|p| Some((p["pid"].as_u64()? as u32, p["proc"] == "dead" && p["exit_status"].is_i64())))
-                    .collect(),
-            )
+            Daemon::Panes(panes_of(&l))
         }
         Ok(h) => refused(&h),
         Err(t) => slow(t),
     }
+}
+
+/// (pid, status taken) of each pane in a `list` reply.
+fn panes_of(list: &Value) -> Vec<(u32, bool)> {
+    let panes = list["panes"].as_array().or_else(|| list["result"]["panes"].as_array()).cloned().unwrap_or_default();
+    panes.iter().filter_map(|p| Some((p["pid"].as_u64()? as u32, p["proc"] == "dead" && p["exit_status"].is_i64()))).collect()
 }
 
 /// A daemon that answered "not now": it is handing its panes over (the same answer a hook gets: send it again), so it is not gone.
@@ -155,6 +155,19 @@ mod tests {
         assert!(!remove_now(S(100), &Daemon::Slow, 7), "a daemon that does not answer (stopped) may still read it");
         assert!(remove_now(S(0), &waiting, 8), "taken: removed at once");
         assert!(remove_now(S(0), &waiting, 9), "no such pane in the daemon: nobody waits");
+    }
+
+    #[test]
+    fn a_status_is_taken_only_when_the_pane_is_dead_and_has_one_and_a_handoff_answer_is_a_slow_daemon() {
+        let l = json!({"ok": true, "panes": [
+            {"pid": 1, "proc": "alive", "exit_status": null},
+            {"pid": 2, "proc": "dead", "exit_status": null},
+            {"pid": 3, "proc": "dead", "exit_status": -1},
+            {"pid": 4, "proc": "dead", "exit_status": 0},
+            {"name": "no pid"}]});
+        assert_eq!(panes_of(&l), vec![(1, false), (2, false), (3, true), (4, true)]);
+        assert_eq!(refused(&json!({"ok": false, "code": ma_proto::code::HANDOFF})), Daemon::Slow);
+        assert_eq!(refused(&json!({"ok": false, "code": "unauthorized"})), Daemon::Nobody);
     }
 
     #[test]
