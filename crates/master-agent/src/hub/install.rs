@@ -69,7 +69,7 @@ pub fn install(paths: &Paths) -> Result<()> {
     std::fs::create_dir_all(&paths.dir)?;
     // the hub finds `tailscale` on PATH, and launchd's is short
     let mut env = vec![("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string())];
-    env.extend(["MASTER_AGENT_HUB_DIR", "MASTER_AGENT_DIR", "XDG_CONFIG_HOME", "MASTER_AGENT_CONFIG"].iter().filter_map(|k| Some((*k, std::env::var(k).ok().filter(|v| !v.is_empty())?))));
+    env.extend(["MASTER_AGENT_HUB_DIR", "MASTER_AGENT_DIR", "XDG_CONFIG_HOME", "MASTER_AGENT_CONFIG", "MASTER_AGENT_RELAY"].iter().filter_map(|k| Some((*k, std::env::var(k).ok().filter(|v| !v.is_empty() || *k == "MASTER_AGENT_RELAY")?))));
     std::fs::write(&at, plist(&exe, &env, &paths.dir.join("hub.log")))?;
     quit(paths);
     let _ = Command::new(&ctl).args(["bootout", &format!("{}/{LABEL}", domain())]).output();

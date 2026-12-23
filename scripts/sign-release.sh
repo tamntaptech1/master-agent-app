@@ -11,6 +11,7 @@
 #
 # Env: MA_SIGNING_KEY (the minisign secret key, default in the maintainer's iCloud DevelopmentCertificates folder; never in the repository),
 #      MA_SIGNING_PASSWORD (the key's password, fed to minisign on stdin; without it minisign asks, if the key has one),
+#      MA_RELAY_URL (the push relay's address built into the binaries, default the line in ~/.config/master-agent/hub/relay.url; never in the repository),
 #      CARGO_TARGET_DIR (default <repo>/target/sign). Needs minisign, gh, and both apple-darwin rustup targets. Docs: docs/release/README.md
 set -eu
 
@@ -42,6 +43,10 @@ fi
 for t in cargo minisign; do command -v $t >/dev/null || die "no $t on PATH"; done
 [ -f "$KEY" ] || die "no signing key at $KEY (set MA_SIGNING_KEY)"
 COMMIT=$(git rev-parse -q --verify "$REF^{commit}") || die "no such tag or ref here: $REF"
+# Only the build is given the address (hub/push.rs takes it at compile time); git and gh never see it, and nothing prints it.
+RELAY=${MA_RELAY_URL:-$(cat "$HOME/.config/master-agent/hub/relay.url" 2>/dev/null | tr -d '[:space:]')}
+unset MA_RELAY_URL
+[ -n "$RELAY" ] || die "no relay address in ~/.config/master-agent/hub/relay.url (or MA_RELAY_URL): the release would send no notifications"
 
 if [ -z "$ONLY" ]; then
   command -v gh >/dev/null || die "no gh on PATH"
@@ -64,7 +69,7 @@ PUB=$(sed -n 's/^pub const RELEASE_PUBLIC_KEY: &str = "\(.*\)";$/\1/p' "$WORK/sr
 [ -n "$PUB" ] || die "no RELEASE_PUBLIC_KEY in $REF: its updater does not check signatures"
 
 say "building $TAG ($COMMIT) for both targets"
-CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT/target/sign"} "$WORK/src/scripts/package-release.sh" "$TAG"
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT/target/sign"} MA_RELAY_URL="$RELAY" "$WORK/src/scripts/package-release.sh" "$TAG"
 
 # printf is a shell builtin: the password is never in a process's arguments
 sign() {

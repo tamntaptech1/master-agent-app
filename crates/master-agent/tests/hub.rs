@@ -754,7 +754,7 @@ fn the_sample_hub_serves_three_windows_and_its_recording_is_current() {
     assert_eq!(r["ok"], true, "{r}");
     walk(&mut phone, json!({"op": "devices"}));
     walk(&mut phone, json!({"op": "rename", "label": "iPhone"}));
-    walk(&mut phone, json!({"op": "push_register", "token": "x"}));
+    walk(&mut phone, json!({"op": "push_register", "ticket": "x"}));
 
     let tape: Vec<Value> = start.into_iter().chain(tape).collect();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/hub/sample-session.jsonl");
@@ -784,6 +784,112 @@ fn shape(tape: &[Value]) -> std::collections::BTreeSet<String> {
         walk(&format!("{} {kind}", m["from"].as_str().unwrap_or("?")), msg, &mut out);
     }
     out
+}
+
+/// relay/test/local.mjs: the real worker with a fake Apple behind it. What would have left for Apple is kept.
+struct LocalRelay {
+    child: Child,
+    url: String,
+    sent: Arc<Mutex<Vec<Value>>>,
+}
+
+impl LocalRelay {
+    fn start() -> LocalRelay {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../relay/test/local.mjs");
+        let mut child = Command::new("node").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("node runs the relay");
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let url = format!("http://127.0.0.1:{}", lines.next().expect("the relay's port").unwrap());
+        let sent = Arc::new(Mutex::new(vec![]));
+        let keep = sent.clone();
+        std::thread::spawn(move || lines.map_while(Result::ok).for_each(|l| keep.lock().unwrap().push(serde_json::from_str(&l).unwrap())));
+        LocalRelay { child, url, sent }
+    }
+
+    /// The `n`th message to Apple: (the device token it went to, the payload).
+    fn message(&self, n: usize) -> (String, Value) {
+        let m = until("a message to Apple", || self.sent.lock().unwrap().get(n).cloned());
+        let token = m["url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        (token, serde_json::from_str(m["body"].as_str().unwrap()).unwrap())
+    }
+
+    /// The app's registration: the ticket comes to the device, not in the answer.
+    fn register(&self, token: &str) -> String {
+        let n = self.sent.lock().unwrap().len();
+        let body = json!({"service": "apns-sandbox", "token": token}).to_string();
+        let out = Command::new("curl").args(["-sS", "--data-binary", &body, &format!("{}/v1/register", self.url)]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}");
+        let (to, payload) = self.message(n);
+        assert_eq!(to, token);
+        payload["ma_ticket"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for LocalRelay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The pass condition of the relay: a phone that is away gets the question of a worker, sealed, through the real hub and the real relay.
+#[test]
+fn a_question_reaches_a_paired_phone_that_is_away_sealed_end_to_end() {
+    let w = World::new("push");
+    let relay = LocalRelay::start();
+    // the address comes from the file in the hub's folder, as on a person's Mac
+    std::fs::create_dir_all(w.dir.join("hub")).unwrap();
+    std::fs::write(w.dir.join("hub/relay.url"), format!("{}\n", relay.url)).unwrap();
+    let mut hub = Proc(w.command("push", &["hub", "run"]).stdout(Stdio::null()).spawn().unwrap());
+    until("the hub's socket", || UnixStream::connect(w.sock()).ok());
+    let mut alpha = w.window("alpha", None, &[("FAKE_MODE", "permission"), ("FAKE_WORK_S", "1.5")]);
+    w.wait_masters(1);
+
+    let token = "5a".repeat(32);
+    let ticket = relay.register(&token);
+    let mut phone = pair(&w.pairing_url("control"));
+    // the app holds no address of its own: the Mac names the relay
+    assert_eq!(phone.welcome["relay"], relay.url);
+    assert_eq!(phone.request(json!({"op": "push_register", "ticket": 7}))["code"], "bad_request");
+    assert_eq!(phone.request(json!({"op": "push_register", "ticket": ticket}))["ok"], true);
+    let (id, pane) = phone.wait_pane("alpha", "an idle master", |p| p["ui"] == "idle");
+    let send = |text: &str| json!({"op": "send", "master": id, "pane": pane["pane"], "text": text});
+    assert_eq!(phone.request(send("delete the old orders"))["ok"], true);
+    let kept = phone.kept.clone();
+    drop(phone);
+
+    let (to, payload) = relay.message(1);
+    assert_eq!(to, token);
+    assert_eq!(payload["aps"]["alert"]["body"], "A master needs you");
+    let seen = payload.to_string();
+    for secret in ["alpha", "delete", &kept.device] {
+        assert!(!seen.contains(secret), "Apple reads {secret:?}: {seen}");
+    }
+    let note: Value = serde_json::from_str(&wire::open_push(&kept.key, payload["ma"].as_str().unwrap()).expect("the phone opens it")).unwrap();
+    assert_eq!((note["master"]["name"].as_str(), note["pane"] == pane["pane"], note["role"].as_str()), (Some("alpha"), true, Some("master")), "{note}");
+    assert!(note["ask"].is_string() && note["mac"]["id"].is_string() && !note.to_string().contains("delete"), "{note}");
+    evidence("push-as-apple-sees-it.json", &seen);
+    evidence("push-as-the-phone-opens-it.json", &note.to_string());
+
+    // the same question is told once; a phone that turns notifications off hears no more, and a restart forgets neither
+    let mut phone = resume(&kept).unwrap();
+    phone.wait("the question", |p| p.master_pane("alpha").filter(|(_, p)| p["ask"].is_object()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(relay.sent.lock().unwrap().len(), 2, "one question, one notification");
+    assert!(w.log("hub/devices.json").contains(&ticket));
+    assert_eq!(phone.request(json!({"op": "push_register", "ticket": null}))["ok"], true);
+    assert!(!w.log("hub/devices.json").contains(&ticket));
+    alpha.send(b"\r");
+    phone.wait_pane("alpha", "idle again", |p| p["ask"].is_null() && p["ui"] == "idle");
+    assert_eq!(phone.request(send("second command"))["ok"], true);
+    phone.wait_pane("alpha", "the second question", |p| p["ask"].is_object());
+    // a ticket the relay refuses is forgotten
+    assert_eq!(phone.request(json!({"op": "push_register", "ticket": "not-one-of-the-relays"}))["ok"], true);
+    alpha.send(b"\r");
+    phone.wait_pane("alpha", "idle once more", |p| p["ask"].is_null() && p["ui"] == "idle");
+    assert_eq!(relay.sent.lock().unwrap().len(), 2, "off means off");
+    assert_eq!(phone.request(send("third command"))["ok"], true);
+    until("the dead ticket to be dropped", || (!w.log("hub/devices.json").contains("not-one-of-the-relays")).then_some(()));
+    hub.end();
 }
 
 /// MA_EVIDENCE=<folder>: keep what was on the screen.

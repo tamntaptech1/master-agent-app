@@ -212,7 +212,7 @@ By default yes: it is a normal Claude Code session. `master-agent --guard-master
 <details>
 <summary><b>Does it send data anywhere?</b></summary>
 
-One thing: the update check asks `api.github.com` for the latest release (GitHub sees your IP and `User-Agent: master-agent/<version>`; nothing else is sent) and downloads it from `github.com` when there is one. [Turn it off](#updating) if you do not want that. A build you compiled yourself never does it. The `claude` sessions it hosts talk to Anthropic as they always do.
+Two things. If you pair the phone app and turn its notifications on, the [hub](docs/hub/README.md) sends a note sealed with your phone's key through a [relay](relay/README.md) when something waits for you. And the update check asks `api.github.com` for the latest release (GitHub sees your IP and `User-Agent: master-agent/<version>`; nothing else is sent) and downloads it from `github.com` when there is one. [Turn it off](#updating) if you do not want that. A build you compiled yourself never does it. The `claude` sessions it hosts talk to Anthropic as they always do.
 
 </details>
 

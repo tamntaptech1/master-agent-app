@@ -27,6 +27,20 @@ Without `install`, the hub starts when the app page or `hub pair` is opened, and
 - A paired phone is forgotten after 7 days without a connection, or when revoked.
 - A process inside a pane is refused when it tries to pair or change devices. This stops an agent doing it by accident; it is **not** a sandbox: any program running as you can read the hub's files.
 
+## Notifications
+
+When a pane begins to wait, the hub tells each phone that asked for notifications, through the [relay](../../relay/README.md). The content is sealed with that phone's key.
+
+The relay's address is not in the source. The hub takes the first of these that is there; an empty one turns notifications off, and with none they are off (`hub status` says so):
+
+| | |
+|---|---|
+| `MASTER_AGENT_RELAY` | `hub install` keeps the value it was run with |
+| `~/.config/master-agent/hub/relay.url` | one line, `https://…` |
+| built into a release | from the publisher's own value ([release](../release/README.md#the-relay-address)); a build of your own has none |
+
+Restart the hub after changing it.
+
 ## Files
 
 | | |

@@ -3,7 +3,7 @@
 //! - `schema-migrate`: the first answer is refused as "the question changed" (another command takes its place), the next one is accepted;
 //! - an accepted answer sets the worker to work, and it asks again 10 seconds later;
 //! - `send` adds the message and a reply to the chat.
-use super::{ops, server, Paths};
+use super::{ops, push, server, Paths};
 use crate::remote;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -278,7 +278,8 @@ pub fn run(listen: SocketAddr) -> Result<()> {
     let paths = Paths { dir: dir.join("hub"), sock: dir.join("hub.sock") };
     ma_core::server::bind(&paths.sock).and_then(|_| std::fs::remove_file(&paths.sock)).context("cannot use the demo folder")?;
     let opts = server::Options { dir: paths.dir.clone(), sock: paths.sock.clone(), listen: Some(listen), pair_ttl: Duration::from_secs(365 * 24 * 3600), reusable_code: true, name: Some("Demo Mac".into()) };
-    let hub = std::thread::spawn(move || server::run(opts, Box::new(server::NoPush), &|| crate::STOP.load(Ordering::SeqCst)));
+    let push = push::configured(&Paths::from_env().dir);
+    let hub = std::thread::spawn(move || server::run(opts, push, &|| crate::STOP.load(Ordering::SeqCst)));
     let t = Instant::now();
     while UnixStream::connect(&paths.sock).is_err() {
         if hub.is_finished() || t.elapsed() > Duration::from_secs(5) {

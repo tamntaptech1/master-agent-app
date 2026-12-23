@@ -32,6 +32,8 @@ pub struct Device {
     pub last_seen_ms: u64,
     /// its last connection came over the tailnet
     pub tailnet: bool,
+    /// the relay's ticket for its notifications; None: it wants none
+    pub push: Option<String>,
 }
 
 impl Device {
@@ -95,7 +97,7 @@ impl Store {
     pub fn save_devices(&self, devices: &[Device]) -> std::io::Result<()> {
         let list: Vec<Value> = devices
             .iter()
-            .map(|d| json!({"id": d.id, "key": B64.encode(d.key), "label": d.label, "mode": d.mode.name(), "created_ms": d.created_ms, "last_seen_ms": d.last_seen_ms, "tailnet": d.tailnet}))
+            .map(|d| json!({"id": d.id, "key": B64.encode(d.key), "label": d.label, "mode": d.mode.name(), "created_ms": d.created_ms, "last_seen_ms": d.last_seen_ms, "tailnet": d.tailnet, "push": d.push}))
             .collect();
         write_private(&self.dir.join("devices.json"), &json!({"devices": list}))
     }
@@ -117,6 +119,7 @@ pub fn devices_in(dir: &Path) -> Vec<Device> {
                 created_ms: d["created_ms"].as_u64().unwrap_or(0),
                 last_seen_ms: d["last_seen_ms"].as_u64()?,
                 tailnet: d["tailnet"].as_bool().unwrap_or(false),
+                push: d["push"].as_str().map(String::from),
             })
         })
         .collect()
@@ -127,7 +130,7 @@ mod tests {
     use super::*;
 
     fn device(last_seen_ms: u64) -> Device {
-        Device { id: "a1".into(), key: [9; 32], label: "iPhone".into(), mode: Mode::View, created_ms: 1, last_seen_ms, tailnet: true }
+        Device { id: "a1".into(), key: [9; 32], label: "iPhone".into(), mode: Mode::View, created_ms: 1, last_seen_ms, tailnet: true, push: Some("ticket".into()) }
     }
 
     #[test]
