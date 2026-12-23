@@ -1,5 +1,6 @@
 //! The sample data: three made-up Macs inside the app that answer like a hub, so every screen and action can be seen without one. The
 //! same shape of data as `master-agent hub demo` and the app's mockups. Nothing leaves the phone.
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 const MIN: u64 = 60_000;
@@ -81,6 +82,11 @@ fn result(id: &str, text: &str) -> Value {
     json!({"k": "result", "id": id, "text": text, "err": false})
 }
 
+/// The picture of the sample: a drawn checkout page.
+fn shot() -> Value {
+    json!({"t": "image/jpeg", "d": base64::engine::general_purpose::STANDARD.encode(include_bytes!("sample-shot.jpg"))})
+}
+
 fn chat(window: &str, pane: u64, name: &str) -> Vec<Value> {
     match (window, pane) {
         ("shop", 2) => vec![
@@ -88,6 +94,8 @@ fn chat(window: &str, pane: u64, name: &str) -> Vec<Value> {
             said("The build is clean, 0 warnings. The last step is the deploy to hosting."),
             tool("t1", "Bash", "run", "npm run build", "npm run build"),
             result("t1", "built in 12s, 0 warnings"),
+            tool("t2", "mcp__browser__screenshot", "other", "checkout page", "checkout page"),
+            json!({"k": "result", "id": "t2", "text": "Screenshot taken", "err": false, "pics": [shot()]}),
         ],
         ("shop", 4) => vec![
             user("The cart test fails at the tax step. Can you fix it?"),
@@ -254,6 +262,10 @@ impl Sample {
                 }
                 let text = text.as_str();
                 w.append(n, user(text));
+                // what was sent shows in the chat, as the Mac would send it back
+                for d in req["images"].as_array().into_iter().flatten() {
+                    w.append(n, json!({"k": "note", "text": "[image]", "pic": {"t": "image/jpeg", "d": d}}));
+                }
                 w.append(n, said("Demo reply: on a real Mac, Claude answers you here."));
                 w.set(n, "busy", text, Value::Null);
                 let changed = w.state(now);

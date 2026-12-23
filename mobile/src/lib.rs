@@ -5,6 +5,7 @@ mod link;
 pub mod model;
 pub mod native;
 pub mod photos;
+pub mod pictures;
 pub mod push;
 pub mod sample;
 pub mod store;
@@ -14,7 +15,7 @@ pub mod wire;
 use link::{Cmd, Link, Spec, Start};
 use model::{Entry, Master, Pane};
 use rustcanvas::draw::Edit;
-use rustcanvas::{App, BackDrag, Cx, Env, FontSource, Haptic, Input, Mailbox, Nav, PluginEvent, Plugins, ReturnKey, Ui};
+use rustcanvas::{App, BackDrag, Cx, Env, FontSource, GestureEvent, Haptic, Input, Mailbox, Nav, PinchPhase, PluginEvent, Plugins, ReturnKey, Ui};
 use rustcanvas_plugin_biometric::{BiometricEvent, Refusal as FaceRefusal};
 use rustcanvas_plugin_push::PushEvent;
 use rustcanvas_plugin_qr::{QrEvent, Refusal as ScanRefusal};
@@ -114,6 +115,10 @@ pub enum Action {
     OpenChat(Key),
     /// (mac, master, item id)
     OpenItem(String, String, String),
+    /// A picture of the chat, full screen; a tap on it zooms in and out; and closing it.
+    ViewPic(String),
+    ZoomPic,
+    ClosePic,
     /// The master's conversation with the item's id in its message box, not sent.
     AskMaster(String, String, String),
     /// A choice of the question the card showed when it was drawn, named by its id: never the one that stands there at the tap.
@@ -301,6 +306,10 @@ pub struct Phone {
     pub chats: HashMap<Key, Chat>,
     pub drafts: HashMap<Key, String>,
     pub photos: Vec<String>,
+    /// the pictures of the chats the canvas holds, by name, with their size in pixels ((0, 0): one that cannot be drawn)
+    pub pictures: std::collections::HashMap<String, (u32, u32)>,
+    pub viewer: Option<pictures::Viewer>,
+    screen_size: std::cell::Cell<(f32, f32)>,
     pub expanded: HashSet<String>,
     pub sheet: Option<Sheet>,
     pub slash: Option<Slash>,
@@ -375,6 +384,9 @@ impl App for Phone {
             chats: HashMap::new(),
             drafts: HashMap::new(),
             photos: Vec::new(),
+            pictures: Default::default(),
+            viewer: None,
+            screen_size: Default::default(),
             expanded: HashSet::new(),
             sheet: None,
             slash: None,
@@ -411,6 +423,23 @@ impl App for Phone {
         ui::view(self, ui);
     }
 
+    /// The full-screen picture is pinched and dragged.
+    fn on_gesture(&mut self, id: &str, event: GestureEvent, _cx: &mut Cx) -> bool {
+        if id != "viewer" {
+            return false;
+        }
+        let screen = self.screen_size.get();
+        let Some(v) = self.viewer.as_mut() else { return false };
+        match event {
+            GestureEvent::DragStart { .. } | GestureEvent::Pinch { phase: PinchPhase::Begin, .. } => v.from = (v.zoom, v.pan),
+            GestureEvent::DragMove { dx, dy, .. } => v.pan = (v.from.1 .0 + dx, v.from.1 .1 + dy),
+            GestureEvent::Pinch { phase: PinchPhase::Change, scale, .. } => v.zoom = v.from.0 * scale,
+            _ => return false,
+        }
+        v.hold(self.pictures.get(&v.name).copied().unwrap_or((1, 1)), screen);
+        true
+    }
+
     fn update(&mut self, action: Action, cx: &mut Cx) {
         self.act(action, cx);
         self.settle_screen(cx);
@@ -440,6 +469,9 @@ impl App for Phone {
     }
 
     fn back(&self) -> Option<Action> {
+        if self.viewer.is_some() {
+            return Some(Action::ClosePic);
+        }
         if self.sheet.is_some() {
             return Some(Action::CloseSheet);
         }
@@ -540,6 +572,9 @@ impl App for Phone {
             A::OpenMaster(m, w) => format!("master:{m}/{w}"),
             A::OpenChat(k) => format!("chat:{}", k.id()),
             A::OpenItem(m, w, i) => format!("item:{m}/{w}/{i}"),
+            A::ViewPic(name) => format!("view:{name}"),
+            A::ZoomPic => "zoom-pic".into(),
+            A::ClosePic => "close-pic".into(),
             A::AskMaster(m, w, i) => format!("ask-master:{m}/{w}/{i}"),
             A::Answer(n, ask) => format!("answer:{n}:{ask}"),
             A::Key(k, Some(ask)) => format!("key:{k}:{ask}"),
@@ -591,6 +626,9 @@ impl App for Phone {
             "leave-sample" => A::LeaveSample,
             "master" => arg.split_once('/').map(|(m, w)| A::OpenMaster(m.into(), w.into()))?,
             "chat" => A::OpenChat(Key::parse(arg)?),
+            "view" => A::ViewPic(arg.into()),
+            "zoom-pic" => A::ZoomPic,
+            "close-pic" => A::ClosePic,
             "item" | "ask-master" => {
                 let (m, rest) = arg.split_once('/')?;
                 let (w, i) = rest.split_once('/')?;
@@ -825,9 +863,24 @@ impl Phone {
                     self.nav.pop(cx);
                 }
             }
+            Action::ViewPic(name) => {
+                if self.pictures.get(&name).is_some_and(|s| s.0 > 0) {
+                    cx.dismiss_keyboard();
+                    self.viewer = Some(pictures::Viewer::new(name));
+                }
+            }
+            Action::ZoomPic => {
+                let screen = self.screen_size.get();
+                if let Some(v) = self.viewer.as_mut() {
+                    (v.zoom, v.pan) = (if v.zoom > 1.0 { 1.0 } else { 2.5 }, (0.0, 0.0));
+                    v.hold(self.pictures.get(&v.name).copied().unwrap_or((1, 1)), screen);
+                }
+            }
+            Action::ClosePic => self.viewer = None,
             Action::Back => {
                 cx.dismiss_keyboard();
                 self.sheet = None;
+                self.viewer = None;
                 self.nav.pop(cx);
             }
             Action::Pair => {
@@ -1032,6 +1085,7 @@ impl Phone {
             return;
         }
         self.sheet = None;
+        self.viewer = None;
         self.photos.clear();
         cx.dismiss_keyboard();
         if let Some(c) = self.chats.get_mut(&key) {
@@ -1097,6 +1151,25 @@ impl Phone {
             }
         }
         self.sync_slash(cx);
+        self.sync_pictures(cx);
+    }
+
+    /// Gives the canvas the pictures the chats hold, and takes back those they no longer do.
+    fn sync_pictures(&mut self, cx: &mut Cx) {
+        let wanted: std::collections::HashMap<String, &str> = self.chats.values().flat_map(|c| &c.items).flat_map(pictures::of).collect();
+        let new: Vec<(String, Option<Vec<u8>>)> = wanted.iter().filter(|(n, _)| !self.pictures.contains_key(*n)).map(|(n, d)| (n.clone(), pictures::png_of(d))).collect();
+        let gone: Vec<String> = self.pictures.keys().filter(|n| !wanted.contains_key(*n)).cloned().collect();
+        for (name, png) in new {
+            let size = png.and_then(|png| cx.put_image(name.clone(), png)).unwrap_or((0, 0));
+            self.pictures.insert(name, size);
+        }
+        for name in gone {
+            cx.remove_image(name.clone());
+            self.pictures.remove(&name);
+        }
+        if self.viewer.as_ref().is_some_and(|v| !self.pictures.contains_key(&v.name)) {
+            self.viewer = None;
+        }
     }
 
     /// Opens, closes or keeps the "/" list as the draft says.
@@ -1314,6 +1387,7 @@ impl Phone {
                 "Background" => {
                     // every session is locked again; a prompt the system took down with the app is asked afresh
                     self.away = true;
+                    self.viewer = None;
                     self.unlocked.clear();
                     self.resumed = None;
                     self.guarded.take_if(|(_, g)| !matches!(g, Guarded::FaceIdOff));

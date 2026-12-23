@@ -1,0 +1,113 @@
+//! The pictures of a chat. The Mac sends them as small JPEGs inside the feed (to a phone that may control; see
+//! crates/master-agent/src/remote/pics.rs); the canvas draws PNGs, so each is converted once and kept while its chat is.
+use crate::model::Entry;
+use base64::Engine as _;
+use serde_json::Value;
+use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+
+/// More base64 than this is not one picture of the Mac's (it sends at most 150 kB of JPEG; a photo of the sample is smaller).
+const MAX_BASE64: usize = 2_000_000;
+const MAX_SIDE: usize = 4096;
+
+/// The pictures of one entry: the name each is drawn by, and its base64.
+pub fn of(e: &Entry) -> Vec<(String, &str)> {
+    let one = std::iter::once(&e.pic).filter(|p| p.is_object());
+    let many = e.pics.as_array().into_iter().flatten();
+    one.chain(many)
+        .enumerate()
+        .filter_map(|(n, p): (usize, &Value)| {
+            let d = p["d"].as_str().filter(|d| !d.is_empty() && d.len() <= MAX_BASE64 && d.is_ascii())?;
+            Some((format!("pic:{}.{}.{n}.{}.{}", e.o, e.i, d.len(), &d[d.len().saturating_sub(24)..]), d))
+        })
+        .collect()
+}
+
+/// The entry stands for a picture: one the phone has, or one the Mac did not send.
+pub fn stands_for_one(e: &Entry) -> bool {
+    e.pic.is_object() || e.pics.as_array().is_some_and(|a| !a.is_empty()) || ((e.k == "note" || e.k == "result") && e.text == "[image]")
+}
+
+/// The PNG of a picture, from its base64: a JPEG (or already a PNG), nothing else.
+pub fn png_of(d: &str) -> Option<Vec<u8>> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(d).ok()?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(bytes);
+    }
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB).set_max_width(MAX_SIDE).set_max_height(MAX_SIDE);
+    let mut jpeg = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&bytes), options);
+    let pixels = jpeg.decode().ok()?;
+    let (w, h) = jpeg.dimensions()?;
+    let mut out = Vec::new();
+    let mut png = png::Encoder::new(&mut out, w as u32, h as u32);
+    png.set_color(png::ColorType::Rgb);
+    png.set_depth(png::BitDepth::Eight);
+    png.set_compression(png::Compression::Fast);
+    let mut writer = png.write_header().ok()?;
+    writer.write_image_data(&pixels).ok()?;
+    writer.finish().ok()?;
+    Some(out)
+}
+
+/// The picture shown full screen: how far it is zoomed and moved, and where that stood when the fingers went down.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viewer {
+    pub name: String,
+    pub zoom: f32,
+    pub pan: (f32, f32),
+    pub from: (f32, (f32, f32)),
+}
+
+pub const MAX_ZOOM: f32 = 5.0;
+
+impl Viewer {
+    pub fn new(name: String) -> Viewer {
+        Viewer { name, zoom: 1.0, pan: (0.0, 0.0), from: (1.0, (0.0, 0.0)) }
+    }
+
+    /// Where a picture of `size` pixels sits on a screen of `screen` points.
+    pub fn rect(&self, size: (u32, u32), screen: (f32, f32)) -> (f32, f32, f32, f32) {
+        let fit = (screen.0 / size.0.max(1) as f32).min(screen.1 / size.1.max(1) as f32);
+        let (w, h) = (size.0 as f32 * fit * self.zoom, size.1 as f32 * fit * self.zoom);
+        ((screen.0 - w) / 2.0 + self.pan.0, (screen.1 - h) / 2.0 + self.pan.1, w, h)
+    }
+
+    /// No further than the edges of the zoomed picture.
+    pub fn hold(&mut self, size: (u32, u32), screen: (f32, f32)) {
+        self.zoom = self.zoom.clamp(1.0, MAX_ZOOM);
+        let pan = self.pan;
+        self.pan = (0.0, 0.0);
+        let (_, _, w, h) = self.rect(size, screen);
+        let room = (((w - screen.0) / 2.0).max(0.0), ((h - screen.1) / 2.0).max(0.0));
+        self.pan = (pan.0.clamp(-room.0, room.0), pan.1.clamp(-room.1, room.1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TINY: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAAGAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDNooopHmn/2Q==";
+
+    #[test]
+    fn a_jpeg_becomes_a_png_of_the_same_size_and_nothing_else_does() {
+        let png = png_of(TINY).expect("a small JPEG");
+        assert_eq!((&png[..4], &png[16..24]), (&b"\x89PNG"[..], &[0, 0, 0, 8, 0, 0, 0, 6][..]));
+        assert!(png_of("/9j/4AAQSkZJRg==").is_none(), "cut off");
+        assert!(png_of("aGVsbG8=").is_none() && png_of("not base64 !").is_none());
+    }
+
+    #[test]
+    fn a_zoomed_picture_is_not_moved_past_its_edges() {
+        let mut v = Viewer::new("pic:x".into());
+        v.pan = (50.0, 50.0);
+        v.hold((200, 100), (400.0, 800.0));
+        assert_eq!(v.pan, (0.0, 0.0), "fitted, it stays put");
+        (v.zoom, v.pan) = (3.0, (9000.0, 9000.0));
+        v.hold((200, 100), (400.0, 800.0));
+        assert_eq!(v.pan, (400.0, 0.0), "three screens wide, still shorter than the screen");
+        assert_eq!(v.rect((200, 100), (400.0, 800.0)), (0.0, 100.0, 1200.0, 600.0));
+    }
+}

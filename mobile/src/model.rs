@@ -121,5 +121,8 @@ pub struct Entry {
     pub diff: Value,
     pub todos: Value,
     pub ask: Value,
+    /// a picture of a note, and those of a result: `{t, w, h, d}`
+    pub pic: Value,
+    pub pics: Value,
     pub err: bool,
 }

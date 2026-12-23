@@ -216,6 +216,58 @@ fn a_swipe_on_the_slash_list_never_moves_the_chat() {
 }
 
 #[test]
+fn a_picture_shows_in_the_chat_and_opens_full_screen() {
+    let mut app = sample("picture");
+    app.chat(&shop(2));
+    let name = app.rt.app.pictures.iter().find(|(_, s)| s.0 == 780).map(|(n, _)| n.clone()).expect("the sample's picture");
+    let seen = app.see();
+    assert!(seen.contains("Open the picture") && !seen.contains("[image]"), "{seen}");
+    app.act(Action::ViewPic(name.clone()));
+    let seen = app.see();
+    assert!(seen.contains("close-pic") && !seen.contains("answer:") && !seen.contains("\"send\""), "nothing under it is touched: {seen}");
+    let zoom = |app: &App| app.rt.app.viewer.as_ref().map(|v| v.zoom);
+    app.cmd("tap 100 400");
+    assert_eq!(zoom(&app), Some(2.5));
+    app.cmd("drag 300 400 100 400");
+    assert!(app.rt.app.viewer.as_ref().is_some_and(|v| v.pan.0 < 0.0), "a drag looks around: {:?}", app.rt.app.viewer);
+    app.cmd("tap 100 400");
+    assert_eq!(zoom(&app), Some(1.0));
+    app.cmd("pinch 196 420 2");
+    assert!(zoom(&app).is_some_and(|z| z > 1.5), "{:?}", app.rt.app.viewer);
+    app.tap("close-pic");
+    assert!(app.rt.app.viewer.is_none() && app.see().contains("answer:"), "{}", app.see());
+
+    // it does not stay up over a locked app
+    app.act(Action::ViewPic(name));
+    app.cmd("plugin lifecycle Background");
+    assert!(app.rt.app.viewer.is_none());
+}
+
+#[test]
+fn a_photo_sent_from_the_phone_shows_and_a_missing_one_says_so() {
+    let mut app = sample("sent-photo");
+    app.chat(&shop(3));
+    app.answer(&shop(3), 1);
+    app.chat(&shop(6));
+    let before = app.rt.app.pictures.len();
+    app.tap("add");
+    app.tap("photo");
+    app.tap("send");
+    app.until("the photo is in the chat", |a| a.rt.app.pictures.len() == before + 1 && a.rt.app.pictures.values().any(|s| *s == (8, 6)));
+    assert!(app.see().contains("Open the picture"), "{}", app.see());
+
+    // a view-only phone, or one over the limit of a feed, gets the words only
+    let chat = app.rt.app.chats.get_mut(&shop(6)).unwrap();
+    for e in &mut chat.items {
+        e.pic = serde_json::Value::Null;
+    }
+    app.cmd("plugin lifecycle Foreground");
+    let seen = app.see();
+    assert!(seen.contains("Picture not sent to this phone") && !seen.contains("Open the picture"), "{seen}");
+    assert!(!app.rt.app.pictures.values().any(|s| *s == (8, 6)), "and the canvas lets the picture go");
+}
+
+#[test]
 fn return_makes_a_new_line() {
     let mut app = sample("newline");
     app.chat(&shop(4));

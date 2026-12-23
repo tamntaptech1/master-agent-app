@@ -38,6 +38,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 uniffi = { version = "0.29", features = ["cli"] }
+zune-jpeg = "0.5.19"
+png = "0.18"
 
 # Off the phone (tests, the reflex CLI). The iPhone build uses CryptoKit instead (src/native.rs), so the app ships no cipher of its own.
 [target.'cfg(not(target_os = "ios"))'.dependencies]

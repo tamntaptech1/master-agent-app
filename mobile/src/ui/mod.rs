@@ -23,6 +23,7 @@ const TABLET_W: f32 = 900.0;
 
 pub fn view(app: &Phone, ui: &mut Ui<Action>) {
     let v = ui.viewport;
+    app.screen_size.set((v.w, v.h));
     let dark = app.dark();
     let c = if dark { DARK } else { LIGHT };
     let mut p = P { ui, c, draw: true };
@@ -52,10 +53,27 @@ pub fn view(app: &Phone, ui: &mut Ui<Action>) {
         });
     }
     // under a sheet nothing is touched: no tap, and no swipe that would scroll what it covers
-    if app.sheet.is_some() {
+    if app.sheet.is_some() || app.viewer.is_some() {
         p.ui.inert_since(screens);
     }
+    viewer(app, &mut p);
     overlays(app, &mut p);
+}
+
+/// A picture of the chat, full screen: pinch or tap to zoom, drag to look around.
+fn viewer(app: &Phone, p: &mut P) {
+    let Some(v) = &app.viewer else { return };
+    let screen = p.ui.viewport;
+    let all = Rect::new(0.0, 0.0, screen.w, screen.h);
+    p.fill(0.0, 0.0, screen.w, screen.h, 0.0, 0xFF000000);
+    let (x, y, w, h) = v.rect(app.pictures.get(&v.name).copied().unwrap_or((1, 1)), (screen.w, screen.h));
+    p.ui.sprite(&v.name, Rect::new(x, y, w, h));
+    p.hit(0.0, 0.0, screen.w, screen.h, "Zoom the picture", Action::ZoomPic);
+    p.ui.gesture("viewer", all, Kinds::DRAG | Kinds::PINCH);
+    let (bx, by) = (screen.w - 52.0, p.ui.insets.top + 6.0);
+    p.fill(bx, by, 40.0, 40.0, 20.0, 0xB0303030);
+    p.ic("x", bx + 9.0, by + 9.0, 22.0, 0xFFFFFFFF);
+    p.hit(bx - 4.0, by - 4.0, 48.0, 48.0, "Close the picture", Action::ClosePic);
 }
 
 /// A swipe that starts on something floating over a list stays there: it does not scroll the list underneath.

@@ -145,6 +145,8 @@ enum Block<'a> {
     Diff(&'a Entry, serde_json::Value),
     Plan(&'a Entry),
     Note(String, bool),
+    /// the pictures of an entry; true: the person sent them
+    Pics(&'a Entry, bool),
 }
 
 fn blocks(chat: &Chat) -> Vec<Block<'_>> {
@@ -176,6 +178,11 @@ fn blocks(chat: &Chat) -> Vec<Block<'_>> {
                 } else {
                     run.push((e, result));
                 }
+                // what a tool saw shows under it, like the phone page
+                if let Some(r) = result.filter(|r| crate::pictures::stands_for_one(r)) {
+                    flush(&mut out, &mut run);
+                    out.push(Block::Pics(r, false));
+                }
             }
             "user" => {
                 flush(&mut out, &mut run);
@@ -187,7 +194,12 @@ fn blocks(chat: &Chat) -> Vec<Block<'_>> {
             }
             "note" => {
                 flush(&mut out, &mut run);
-                out.push(Block::Note(e.text.clone(), e.err));
+                if crate::pictures::stands_for_one(e) {
+                    let mine = matches!(out.last(), Some(Block::User(_) | Block::Pics(_, true))) || chat.items.iter().any(|u| u.k == "user" && u.o == e.o);
+                    out.push(Block::Pics(e, mine));
+                } else {
+                    out.push(Block::Note(e.text.clone(), e.err));
+                }
             }
             _ => {}
         }
@@ -242,7 +254,7 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
             let has = |b: &Block| match b {
                 Block::User(e) => (e.o, e.i) == *entry,
                 Block::Tools(run) => run.iter().any(|(e, _)| (e.o, e.i) == *entry),
-                Block::Diff(e, _) | Block::Plan(e) => (e.o, e.i) == *entry,
+                Block::Diff(e, _) | Block::Plan(e) | Block::Pics(e, _) => (e.o, e.i) == *entry,
                 Block::Text(t) => chat.items.iter().any(|e| (e.o, e.i) == *entry && std::ptr::eq(e.text.as_str(), *t)),
                 _ => false,
             };
@@ -298,11 +310,49 @@ fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
         Block::Tools(run) => tools(app, p, run, x, y, w),
         Block::Diff(e, d) => diff(app, p, e, d, x, y, w),
         Block::Plan(e) => plan(p, e, x, y, w),
+        Block::Pics(e, mine) => pictures(app, p, e, *mine, x, y, w),
         Block::Note(text, err) => {
             let col = if *err { c.bad_t } else { c.faint };
             p.para(text, x, y, w, 13.0, false, col, 6, C)
         }
     }
+}
+
+/// The pictures of an entry, small: a tap opens one full screen. Returns the height.
+fn pictures(app: &Phone, p: &mut P, e: &Entry, mine: bool, x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    let (most_w, most_h) = ((w * 0.78).min(320.0), 260.0);
+    let mut shown: Vec<Option<(String, (u32, u32))>> = crate::pictures::of(e).into_iter().map(|(name, _)| app.pictures.get(&name).filter(|s| s.0 > 0 && s.1 > 0).map(|s| (name, *s))).collect();
+    if shown.is_empty() {
+        shown.push(None);
+    }
+    let mut at = y;
+    for pic in shown {
+        let (pw, ph) = match &pic {
+            Some((_, (pw, ph))) => {
+                let scale = (most_w / *pw as f32).min(most_h / *ph as f32).min(1.0);
+                ((*pw as f32 * scale).max(44.0), (*ph as f32 * scale).max(44.0))
+            }
+            None => (most_w.min(260.0), 56.0),
+        };
+        let px = if mine { x + w - pw - 2.0 } else { x };
+        match pic {
+            Some((name, _)) => {
+                p.boxed(px, at, pw + 2.0, ph + 2.0, 4.0, c.surface, c.line2);
+                if p.draw {
+                    p.ui.sprite(&name, Rect::new(px + 1.0, at + 1.0, pw, ph));
+                }
+                p.hit(px, at, pw + 2.0, ph + 2.0, "Open the picture", Action::ViewPic(name));
+            }
+            None => {
+                p.boxed(px, at, pw + 2.0, ph, 12.0, c.surface, c.line);
+                p.ic("image", px + 14.0, at + 16.0, 24.0, c.faint);
+                p.t("Picture not sent to this phone", px + 48.0, at + 19.0, pw - 56.0, 13.0, false, c.faint, L);
+            }
+        }
+        at += ph + 10.0;
+    }
+    at - y - 8.0
 }
 
 fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
