@@ -1,0 +1,15 @@
+  Which database should I drop?
+  ❯ 1. staging
+       The staging database is the pre-release environment used to
+       test new code, migrations, and integrations before they reach
+       real users. Dropping it removes all test data, seeded
+       fixtures, and any manual experiments stored there. The impact
+       is usually limited to the engineering team, and the data can
+       often be rebuilt from seed scripts or a recent snapshot.
+       Choose this if you want to reset the testing environment
+       without touching anything that customers rely on.
+    ↓ 2 more
+
+
+ ↑ 3 more lines
+  ↑/↓ to navigate · enter to select · esc to cancel

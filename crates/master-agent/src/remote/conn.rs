@@ -31,9 +31,18 @@ const MAX_PER_SEC: u32 = 300;
 const BATCH: usize = 512;
 
 /// A stream whose reads come from what the reader thread has handed over (WouldBlock when there is none) and whose writes go straight to the socket.
-struct Pipe {
+pub struct Pipe {
     inbuf: VecDeque<u8>,
     out: TcpStream,
+}
+impl Pipe {
+    /// `head`: the bytes already read past the request head.
+    pub fn new(head: Vec<u8>, out: TcpStream) -> Pipe {
+        Pipe { inbuf: head.into(), out }
+    }
+    pub fn feed(&mut self, chunk: Vec<u8>) {
+        self.inbuf.extend(chunk);
+    }
 }
 impl Read for Pipe {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -84,7 +93,7 @@ impl Link {
         });
     }
     fn feed(&mut self, chunk: Vec<u8>) {
-        self.ws.get_mut().inbuf.extend(chunk);
+        self.ws.get_mut().feed(chunk);
     }
     /// The next whole message of what was fed (decrypted). A message that does not decrypt ends the connection without an answer.
     fn next(&mut self) -> Next {
@@ -170,7 +179,7 @@ fn serve(sh: Arc<Shared>, tcp: TcpStream, head: Vec<u8>) {
     });
     // 256 KB until the phone is paired with control (then `frame_limit` raises it for images)
     let cfg = WebSocketConfig::default().max_message_size(Some(images::SMALL_FRAME)).max_frame_size(Some(images::SMALL_FRAME));
-    let Ok(ws) = tungstenite::accept_with_config(Pipe { inbuf: head.into(), out }, Some(cfg)) else {
+    let Ok(ws) = tungstenite::accept_with_config(Pipe::new(head, out), Some(cfg)) else {
         let _ = tcp.shutdown(Shutdown::Both);
         return;
     };
@@ -456,7 +465,7 @@ impl Conn {
                     return true;
                 }
                 std::thread::spawn(move || {
-                    let r = send_with_images(&m, &sh.images, id, text, &images);
+                    let r = send_with_images(&m, &sh.images, id, text, &images, How::AroundDraft);
                     tap.send(Frame::Json(r));
                 });
             }
@@ -471,8 +480,17 @@ fn refused(tap: &Tap, pane: &Pane, e: ApiErr) {
     tap.send(Frame::Json(json!({"ev": "answered", "pane": pane.id, "ok": false, "code": e.code, "error": e.msg})));
 }
 
+/// How a message goes to a pane that may not be ready for it. Never forced: a message typed past a dialog ends in an Enter that answers it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// the draft in the box is set aside and comes back
+    AroundDraft,
+    /// into claude's own queue of a working pane: still refused by a dialog or a draft
+    Queue,
+}
+
 /// One message of the page: its words and its images (checked, saved, named by path), through the guarded send. The reply is the page's "sent" event.
-fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, images: &[Value]) -> Value {
+pub fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, images: &[Value], how: How) -> Value {
     let refused = |code: &str, error: String| json!({"ev": "sent", "pane": id, "ok": false, "code": code, "error": error});
     if images.is_empty() && text.trim().is_empty() {
         return refused("empty", "nothing to send".into());
@@ -486,8 +504,10 @@ fn send_with_images(m: &Manager, store: &images::Store, id: u32, text: String, i
         }
     };
     let message = images::message(&text, &saved);
-    // never forced: a message typed past a dialog ends in an Enter that answers it
-    let sent = m.send_around_draft(id, &message);
+    let sent = match how {
+        How::AroundDraft => m.send_around_draft(id, &message),
+        How::Queue => m.send(id, None, message, true, false, false),
+    };
     match sent {
         Ok(v) => json!({"ev": "sent", "pane": id, "ok": true, "result": v, "images": saved.len()}),
         Err(e) => {

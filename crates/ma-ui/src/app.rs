@@ -7,7 +7,7 @@ use crate::outertty;
 use crate::dashboard::{self, Cursor, Move, Moved};
 use crate::layout::{self, Arrange, Layout, Opts};
 use crate::overlay::{self, Overlay};
-use crate::remote::{self, RemoteCtl};
+use crate::remote::{self, HubCtl, RemoteCtl};
 use crate::{board, cards, clipboard, dots, infobox, openurl, prefs, render};
 use base64::Engine;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
@@ -42,6 +42,8 @@ pub struct UiOpts {
     pub notice: Option<String>,
     /// The phone server of this window (None in attach mode: the daemon owns the panes, the server would have to live there)
     pub remote: Option<Arc<dyn RemoteCtl>>,
+    /// the phone app's hub (every window has one, attached or not)
+    pub hub: Option<Arc<dyn HubCtl>>,
     /// notifications outside the window: `prefix b` shows, tests and switches them (the switch is kept in `arrange_file`, ui.toml)
     pub notifier: Option<Arc<Notifier>>,
 }
@@ -146,7 +148,7 @@ enum Mode {
     Item(String),
     /// a Done card of a worker that was stopped with a summary: its summary, when and how it ended; the worker's name
     Ended(String),
-    /// `prefix m`, or a click on the phone chip: remote control from a phone (start / stop, the QR, the paired phones)
+    /// `prefix m`, or a click on the phone chip: the phone (the browser page's start / stop, QR and phones; the app's code and devices)
     Remote(remote::View),
     /// `prefix b`: notifications on this Mac: on / off, send a test
     Notify,
@@ -258,6 +260,7 @@ struct App {
     /// (state, version) of the last `update` event: a change to "installed" is announced once
     update_seen: Option<(String, Option<String>)>,
     remote: Option<Arc<dyn RemoteCtl>>,
+    hub: Option<Arc<dyn HubCtl>>,
     notifier: Option<Arc<Notifier>>,
     /// the banner stays until a key (the restart report: a failure must not scroll away in 4 s)
     sticky: bool,
@@ -767,20 +770,23 @@ impl App {
         (s.width >= 40 + w + right).then(|| (Rect { x: s.x + s.width - right - w, width: w, ..s }, label))
     }
 
+    /// Ctrl-] m: the browser page of this window; a window without one (attached to a daemon) has the app's page only.
     fn open_remote(&mut self) {
-        if self.remote.is_none() {
-            self.banner_long("phone control runs in the standalone window: start master-agent without attach to use it");
-            return;
+        let mut v = remote::View::new();
+        match &self.remote {
+            Some(r) => r.refresh(),
+            None => match &self.hub {
+                Some(h) => {
+                    h.open();
+                    v.page = remote::Page::App;
+                }
+                None => return self.banner_long("phone control runs in the standalone window: start master-agent without attach to use it"),
+            },
         }
-        if let Some(r) = &self.remote {
-            r.refresh();
-        }
-        self.mode = Mode::Remote(remote::View::new());
+        self.mode = Mode::Remote(v);
     }
 
     fn on_remote_key(&mut self, k: KeyEvent) {
-        let Some(r) = self.remote.clone() else { return self.mode = Mode::Normal };
-        let Mode::Remote(v) = &mut self.mode else { return };
         let (c, arrow) = match k.code {
             KeyCode::Esc => ('\x1b', 0),
             KeyCode::Char(c) => (c, 0),
@@ -788,6 +794,11 @@ impl App {
             KeyCode::Down => ('\0', 1),
             _ => return,
         };
+        if matches!(&self.mode, Mode::Remote(v) if matches!(v.page, remote::Page::App | remote::Page::AppDevices)) {
+            return self.on_app_key(c, arrow);
+        }
+        let Some(r) = self.remote.clone() else { return self.mode = Mode::Normal };
+        let Mode::Remote(v) = &mut self.mode else { return };
         let st = r.status();
         match remote::key(v, &st, c, arrow) {
             remote::Act::None => {}
@@ -814,12 +825,51 @@ impl App {
                 self.banner("every phone is signed out");
             }
             remote::Act::SetControl(id, control) => r.set_control(id, control),
+            remote::Act::App => {
+                if let Some(h) = &self.hub {
+                    h.open();
+                    v.page = remote::Page::App;
+                }
+            }
+        }
+    }
+
+    fn on_app_key(&mut self, c: char, arrow: i8) {
+        let Some(h) = self.hub.clone() else { return self.mode = Mode::Normal };
+        let Mode::Remote(v) = &mut self.mode else { return };
+        match remote::app_key(v, &h.status(), c, arrow) {
+            remote::AppAct::None => {}
+            remote::AppAct::Back => {
+                // a code nobody is looking at is not left on offer
+                h.cancel();
+                if self.remote.is_some() {
+                    v.page = remote::Page::Main;
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            remote::AppAct::Choose(net) => h.choose(net),
+            remote::AppAct::Pair(control) => h.pair(control),
+            remote::AppAct::Revoke(id) => h.revoke(&id),
+            remote::AppAct::RevokeAll => h.revoke_all(),
+            remote::AppAct::SetControl(id, control) => h.set_control(&id, control),
         }
     }
 
     /// The overlay: the page of the main view (status, QR, keys) or the list of paired phones. The QR is painted cell by cell, black on white, whatever the
     /// theme; a window too small for it shows the address instead.
     fn draw_remote(&self, buf: &mut ratatui::buffer::Buffer, body: Rect, v: &remote::View) -> Rect {
+        // room for the QR: its rows and columns plus the text around it and the box's border
+        let fits = |m: &Vec<Vec<bool>>| Some(remote::qr_size(m)).filter(|(rows, cols)| body.height >= rows + 13 && body.width >= cols + 6);
+        if matches!(v.page, remote::Page::App | remote::Page::AppDevices) {
+            let Some(h) = &self.hub else { return Rect::default() };
+            let st = h.status();
+            if v.page == remote::Page::AppDevices {
+                return popup_wrapped(buf, body, "app: paired devices", &remote::app_device_lines(&st, v), None);
+            }
+            let qr = st.pairing.as_ref().and_then(|p| Some((&p.modules, fits(&p.modules)?)));
+            return popup_wrapped(buf, body, "phone app", &remote::app_lines(&st, qr.map(|q| q.1)), qr);
+        }
         let Some(r) = &self.remote else { return Rect::default() };
         let st = r.status();
         if v.page == remote::Page::Devices {
@@ -827,30 +877,9 @@ impl App {
             return render::popup(buf, body, "phone: paired devices", &l.iter().map(String::as_str).collect::<Vec<_>>());
         }
         let pairing = if st.on { r.pairing() } else { None };
-        let size = pairing.as_ref().map(|p| remote::qr_size(&p.modules));
-        // room for the QR: its rows and columns plus the text around it and the box's border
-        let fits = size.filter(|(rows, cols)| body.height >= rows + 13 && body.width >= cols + 6);
-        let lines = remote::main_lines(&st, pairing.as_ref(), v, fits);
-        let maxw = (body.width as usize).saturating_sub(6).max(20);
-        let lines: Vec<String> = lines.iter().flat_map(|l| fit_line(l, maxw)).collect();
-        let b = render::popup(buf, body, "phone", &lines.iter().map(String::as_str).collect::<Vec<_>>());
-        if let (Some(p), Some((rows, cols))) = (&pairing, fits) {
-            let Some(top) = lines.iter().position(|l| !l.is_empty() && l.trim().is_empty()) else { return b };
-            let x0 = b.x + b.width.saturating_sub(cols) / 2;
-            for r in 0..rows {
-                let y = b.y + 1 + (top as u16) + r;
-                for c in 0..cols {
-                    let (upper, lower) = (p.modules[2 * r as usize][c as usize], p.modules.get(2 * r as usize + 1).is_some_and(|row| row[c as usize]));
-                    let color = |dark: bool| if dark { ratatui::style::Color::Black } else { ratatui::style::Color::White };
-                    if x0 + c < b.right() && y < b.bottom() {
-                        let cell = &mut buf[(x0 + c, y)];
-                        cell.reset();
-                        cell.set_symbol("▀").set_fg(color(upper)).set_bg(color(lower));
-                    }
-                }
-            }
-        }
-        b
+        let fitting = pairing.as_ref().and_then(|p| fits(&p.modules));
+        let lines = remote::main_lines(&st, pairing.as_ref(), v, fitting);
+        popup_wrapped(buf, body, "phone", &lines, pairing.as_ref().and_then(|p| Some((&p.modules, fitting?))))
     }
 
     fn update_do(&mut self, action: &str) {
@@ -2849,6 +2878,29 @@ fn notify_lines(off: Option<Option<String>>, terminal: Option<Terminal>) -> Vec<
     l
 }
 
+/// A box of the phone overlays: its lines cut to the window, and the QR painted over the first run of blank-filled lines.
+fn popup_wrapped(buf: &mut ratatui::buffer::Buffer, body: Rect, title: &str, lines: &[String], qr: Option<(&Vec<Vec<bool>>, (u16, u16))>) -> Rect {
+    let maxw = (body.width as usize).saturating_sub(6).max(20);
+    let lines: Vec<String> = lines.iter().flat_map(|l| fit_line(l, maxw)).collect();
+    let b = render::popup(buf, body, title, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    let Some((modules, (rows, cols))) = qr else { return b };
+    let Some(top) = lines.iter().position(|l| !l.is_empty() && l.trim().is_empty()) else { return b };
+    let x0 = b.x + b.width.saturating_sub(cols) / 2;
+    for r in 0..rows {
+        let y = b.y + 1 + (top as u16) + r;
+        for c in 0..cols {
+            let (upper, lower) = (modules[2 * r as usize][c as usize], modules.get(2 * r as usize + 1).is_some_and(|row| row[c as usize]));
+            let color = |dark: bool| if dark { ratatui::style::Color::Black } else { ratatui::style::Color::White };
+            if x0 + c < b.right() && y < b.bottom() {
+                let cell = &mut buf[(x0 + c, y)];
+                cell.reset();
+                cell.set_symbol("▀").set_fg(color(upper)).set_bg(color(lower));
+            }
+        }
+    }
+    b
+}
+
 /// A line of the phone overlay cut to `w` cells: at the spaces when it has some, else (the address) at any character.
 fn fit_line(l: &str, w: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
@@ -2875,7 +2927,7 @@ const HELP: &[&str] = &[
     "  q           quit: ends the master and every worker (asks first)",
     "  R           restart the app, asks first. y: new binary here, panes keep running; e: all resume",
     "  u           update: what is installed, check now, restart to apply, auto-update on / off",
-    "  m           phone: remote control from a phone's browser (QR, paired phones, stop)",
+    "  m           phone: the app's pairing code, or a browser page (QR, paired phones)",
     "  d           detach (attach mode): panes keep running     ?  this help",
     "",
     "mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies",
@@ -3064,6 +3116,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         banner_ttl: Duration::from_secs(4),
         update_seen: None,
         remote: opts.remote.clone(),
+        hub: opts.hub.clone(),
         notifier: opts.notifier.clone(),
         sticky: false,
         restore: None,

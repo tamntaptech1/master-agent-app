@@ -1,0 +1,39 @@
+ 47. Add unit tests for empty, boundary and invalid inputs.
+ 48. Add tests for failure paths.
+ 49. Add an integration test across the affected parts.
+ 50. Test the migration on a copy of realistic data.
+ 51. Test the rollback procedure.
+ 52. Run the full test suite.
+ 53. Run the linter, formatter and type checker.
+ 54. Build from a clean state again.
+ 55. Exercise the feature end to end by hand.
+ 56. Compare performance against the baseline.
+ 57. Check that logs expose no secrets or personal data.
+ 58. Review new dependencies for license and maintenance status.
+ 59. Read through the full diff.
+ 60. Remove debug output and temporary files.
+ 61. Simplify any code that is harder to follow than it needs to be.
+ 62. Update user-facing documentation.
+ 63. Update developer documentation.
+ 64. Add a changelog entry.
+ 65. Write a description of the change and how it was tested.
+ 66. Request a review.
+ 67. Address review feedback and rerun the tests.
+ 68. Release to a test environment and verify it there.
+ 69. Release to users, in stages if possible.
+ 70. Monitor errors and feedback, and roll back if needed.
+
+ Verification
+
+ Steps 52 to 55 cover end-to-end checks: full tests, static checks, a clean build and a manual run.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+ ↑ 60 more lines
+ ctrl+g to edit in VS Code · …nything-immed-hidden-snowflake-of-4cd4341d-ce2f-401b-a343-817b5757c30a.md · esc to cancel

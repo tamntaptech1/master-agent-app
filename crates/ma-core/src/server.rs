@@ -42,7 +42,8 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     Ok(l)
 }
 
-fn peer_is_me(s: &UnixStream) -> bool {
+/// The other end of the socket runs as this user.
+pub fn peer_is_me(s: &UnixStream) -> bool {
     #[cfg(target_os = "macos")]
     unsafe {
         let (mut uid, mut gid) = (0u32, 0u32);

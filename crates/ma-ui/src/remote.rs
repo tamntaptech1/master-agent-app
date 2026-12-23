@@ -97,10 +97,69 @@ pub struct RemotePairing {
     pub expires_in_s: u64,
 }
 
+/// The phone app's hub as the window asks it: one per Mac, for every window (`master-agent hub`).
+pub trait HubCtl: Send + Sync {
+    /// The page is opening: start the hub if none runs, and follow it.
+    fn open(&self);
+    fn status(&self) -> HubStatus;
+    /// A new pairing code (control: the phone may type; else view only).
+    fn pair(&self, control: bool);
+    /// Take the code off the offer.
+    fn cancel(&self);
+    fn choose(&self, net: Net);
+    fn revoke(&self, device: &str);
+    fn revoke_all(&self);
+    fn set_control(&self, device: &str, control: bool);
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HubStatus {
+    /// the hub answered
+    pub connected: bool,
+    pub net: Net,
+    pub pairing: Option<HubPairing>,
+    pub devices: Vec<HubDevice>,
+    /// windows and daemons behind it
+    pub masters: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HubPairing {
+    /// dark modules, quiet zone included (the URL is the secret and is not drawn)
+    pub modules: Vec<Vec<bool>>,
+    pub control: bool,
+    pub left_s: u64,
+}
+
+/// What a device has to do about Tailscale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tail {
+    #[default]
+    No,
+    /// only Tailscale addresses are served
+    Needs,
+    /// it came over Tailscale last time
+    Away,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubDevice {
+    pub id: String,
+    pub label: String,
+    pub control: bool,
+    pub connected: usize,
+    pub seen_ago_ms: u64,
+    pub tail: Tail,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Main,
     Devices,
+    /// the phone app: the hub's code
+    App,
+    AppDevices,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +228,7 @@ pub fn main_lines(st: &RemoteStatus, pairing: Option<&RemotePairing>, v: &View, 
         l.push(WARNING.into());
         l.push(String::new());
         l.push("[s] start (control)   [v] start (view only)   Esc close".into());
+        l.push(APP_KEY.into());
         return l;
     }
     l.push(format!("Remote control is ON ({}): listening on {} only", st.net.name(), st.addr.as_deref().unwrap_or("?")));
@@ -221,6 +281,124 @@ pub fn device_lines(st: &RemoteStatus, v: &View) -> Vec<String> {
     l
 }
 
+/// The browser page's way to the app's page.
+const APP_KEY: &str = "[a] the Master Agent app: one pairing for every window";
+/// What every screen that can show the app's code says.
+pub const APP_WARNING: &str = "A paired phone reads every window's chats and questions, and (control) answers and sends for you.";
+
+/// The app's page. `qr_fits`: as in [main_lines]; None with a code on offer: the window is too small for it.
+pub fn app_lines(st: &HubStatus, qr_fits: Option<(u16, u16)>) -> Vec<String> {
+    let mut l = vec!["Master Agent app: pair once, every master-agent window on this Mac shows up.".to_string(), String::new()];
+    if !st.connected {
+        l.push(match &st.error {
+            Some(e) => format!("No hub: {e}"),
+            None => "Starting the hub…".into(),
+        });
+        l.push(String::new());
+        l.push("Esc back".into());
+        return l;
+    }
+    let pick = |k: char, n: Net| format!("{}[{k}] {}", if st.net == n { "▸" } else { " " }, n.name());
+    l.push(format!("Network: {}  {}  {}", pick('1', Net::Lan), pick('2', Net::Tailscale), pick('3', Net::Both)));
+    l.push(match st.net {
+        Net::Lan => "The phone must be on the same Wi-Fi.".into(),
+        Net::Tailscale => "The phone needs Tailscale on, in the same tailnet; it can be anywhere.".into(),
+        Net::Both => "Same Wi-Fi, or anywhere with Tailscale on in the same tailnet.".into(),
+    });
+    if let Some(e) = &st.error {
+        l.push(format!("Problem: {e}"));
+    }
+    l.push(APP_WARNING.into());
+    l.push(String::new());
+    match &st.pairing {
+        Some(p) => {
+            match qr_fits {
+                Some((rows, cols)) => {
+                    l.extend((0..rows).map(|_| " ".repeat(cols as usize)));
+                    l.push(String::new());
+                }
+                None => {
+                    let (rows, cols) = qr_size(&p.modules);
+                    l.push(format!("The window is too small for the code (it needs about {}x{}): enlarge it.", cols + 6, rows + 13));
+                    l.push(String::new());
+                }
+            }
+            l.push(format!("Scan in the Master Agent app · one use · {} left · {}", clock(p.left_s), if p.control { "control" } else { "view only" }));
+        }
+        None => l.push("No code on offer.".into()),
+    }
+    l.push(String::new());
+    l.push(format!("[s] code (control)   [v] code (view only)   [d] paired devices ({})   Esc back", st.devices.len()));
+    l
+}
+
+pub fn app_device_lines(st: &HubStatus, v: &View) -> Vec<String> {
+    let mut l = vec![format!("Devices paired with the app ({})", st.devices.len()), String::new()];
+    if st.devices.is_empty() {
+        l.push("none yet: [Esc] back, then [s] for a code".into());
+    }
+    for (i, d) in st.devices.iter().enumerate() {
+        let seen = if d.connected > 0 { "connected".to_string() } else { format!("seen {} ago", board::age(d.seen_ago_ms)) };
+        let tail = match d.tail {
+            Tail::No => "",
+            Tail::Needs => "  needs Tailscale on the phone",
+            Tail::Away => "  last over Tailscale",
+        };
+        l.push(format!("{} {:<22} {:<9} {}{tail}", if i == v.sel { ">" } else { " " }, d.label, if d.control { "control" } else { "view only" }, seen));
+    }
+    l.push(String::new());
+    l.push("A device not seen for 7 days pairs again.".into());
+    l.push("[↑↓] select   [m] view only ⇄ control   [r] revoke   [R] revoke all   Esc back".into());
+    l
+}
+
+/// What a key does on the app's pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppAct {
+    None,
+    /// back to the browser page's panel, or out when this window has none
+    Back,
+    Choose(Net),
+    Pair(bool),
+    Revoke(String),
+    RevokeAll,
+    SetControl(String, bool),
+}
+
+pub fn app_key(v: &mut View, st: &HubStatus, k: char, arrow: i8) -> AppAct {
+    if v.page == Page::App {
+        return match k {
+            '1' => AppAct::Choose(Net::Lan),
+            '2' => AppAct::Choose(Net::Tailscale),
+            '3' => AppAct::Choose(Net::Both),
+            's' => AppAct::Pair(true),
+            'v' => AppAct::Pair(false),
+            'd' => {
+                (v.page, v.sel) = (Page::AppDevices, 0);
+                AppAct::None
+            }
+            '\x1b' | 'q' => AppAct::Back,
+            _ => AppAct::None,
+        };
+    }
+    let n = st.devices.len();
+    v.sel = v.sel.min(n.saturating_sub(1));
+    if arrow != 0 && n > 0 {
+        v.sel = (v.sel as i64 + arrow as i64).rem_euclid(n as i64) as usize;
+        return AppAct::None;
+    }
+    match (k, st.devices.get(v.sel)) {
+        ('\x1b' | 'q', _) => {
+            v.page = Page::App;
+            AppAct::None
+        }
+        ('r', Some(d)) => AppAct::Revoke(d.id.clone()),
+        ('R', _) => AppAct::RevokeAll,
+        ('m', Some(d)) => AppAct::SetControl(d.id.clone(), !d.control),
+        _ => AppAct::None,
+    }
+}
+
 /// What a key does in the overlay. The window carries the action out against the server and redraws.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -234,6 +412,8 @@ pub enum Act {
     Revoke(u32),
     RevokeAll,
     SetControl(u32, bool),
+    /// open the app's page
+    App,
 }
 
 pub fn key(v: &mut View, st: &RemoteStatus, k: char, arrow: i8) -> Act {
@@ -244,10 +424,12 @@ pub fn key(v: &mut View, st: &RemoteStatus, k: char, arrow: i8) -> Act {
             '1' => Act::Choose(Net::Lan),
             '2' => Act::Choose(Net::Tailscale),
             '3' => Act::Choose(Net::Both),
+            'a' => Act::App,
             '\x1b' | 'q' => Act::Close,
             _ => Act::None,
         },
         Page::Main => match k {
+            'a' => Act::App,
             'r' => Act::Repair(v.control),
             'm' => {
                 v.control = !v.control;
@@ -263,6 +445,8 @@ pub fn key(v: &mut View, st: &RemoteStatus, k: char, arrow: i8) -> Act {
             '\x1b' | 'q' => Act::Close,
             _ => Act::None,
         },
+        // the app's pages have their own keys (app_key)
+        Page::App | Page::AppDevices => Act::None,
         Page::Devices => {
             let n = st.devices.len();
             if arrow != 0 && n > 0 {
@@ -343,6 +527,35 @@ mod tests {
         assert!(small.contains("too small for the QR") && small.contains("#t=ab"), "the URL is still there: {small}");
         let spent = main_lines(&on(vec![]), None, &View::new(), None).join("\n");
         assert!(spent.contains("No QR on offer") && spent.contains("[r] new QR"));
+    }
+
+    #[test]
+    fn the_app_page_offers_one_code_and_the_device_list_says_who_needs_tailscale() {
+        let mut v = View::new();
+        assert_eq!(key(&mut v, &off(), 'a', 0), Act::App);
+        assert_eq!(key(&mut v, &on(vec![]), 'a', 0), Act::App);
+        assert!(main_lines(&off(), None, &v, None).join("\n").contains("[a] the Master Agent app"));
+        v.page = Page::App;
+        let dev = |id: &str, control, tail| HubDevice { id: id.into(), label: id.into(), control, connected: 0, seen_ago_ms: 3 * 3600 * 1000, tail };
+        let mut st = HubStatus { connected: true, net: Net::Both, devices: vec![dev("iPhone", true, Tail::Needs), dev("Pixel", false, Tail::No)], ..HubStatus::default() };
+        let t = app_lines(&st, None).join("\n");
+        assert!(t.contains("▸[3] Wi-Fi + Tailscale") && t.contains("No code on offer") && t.contains("paired devices (2)"), "{t}");
+        st.pairing = Some(HubPairing { modules: vec![vec![true; 45]; 45], control: false, left_s: 61 });
+        assert!(app_lines(&st, None).join("\n").contains("too small for the code"));
+        let t = app_lines(&st, Some((23, 45))).join("\n");
+        assert!(t.contains("one use · 1:01 left · view only"), "{t}");
+        assert_eq!(app_key(&mut v, &st, 's', 0), AppAct::Pair(true));
+        assert_eq!(app_key(&mut v, &st, '2', 0), AppAct::Choose(Net::Tailscale));
+        assert_eq!(app_key(&mut v, &st, 'd', 0), AppAct::None);
+        let t = app_device_lines(&st, &v).join("\n");
+        assert!(t.contains("> iPhone") && t.contains("needs Tailscale on the phone"), "{t}");
+        assert!(!t.lines().any(|l| l.contains("Pixel") && l.contains("Tailscale")), "{t}");
+        assert_eq!(app_key(&mut v, &st, '\0', 1), AppAct::None);
+        assert_eq!(app_key(&mut v, &st, 'm', 0), AppAct::SetControl("Pixel".into(), true));
+        assert_eq!(app_key(&mut v, &st, 'r', 0), AppAct::Revoke("Pixel".into()));
+        assert_eq!(app_key(&mut v, &st, '\x1b', 0), AppAct::None);
+        assert_eq!(v.page, Page::App);
+        assert_eq!(app_key(&mut v, &st, '\x1b', 0), AppAct::Back);
     }
 
     #[test]

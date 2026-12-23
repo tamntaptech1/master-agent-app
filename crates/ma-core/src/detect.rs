@@ -149,7 +149,8 @@ pub fn dialog_options(rows: &[String], ui: Ui) -> Vec<DialogOption> {
         Ui::Starting | Ui::Idle | Ui::Busy => return vec![],
     };
     // the options come after the title; a trust dialog without its title line is found by its options alone
-    let start = lines.iter().position(|(l, _)| title.is_match(l)).map(|i| i + 1).or_else(|| (ui == Ui::Trust).then(|| lines.iter().position(|(l, _)| trust_option_line().is_match(l))).flatten());
+    // the last title line: what a command shows above the real question can quote a question and choices of its own
+    let start = lines.iter().rposition(|(l, _)| title.is_match(l)).map(|i| i + 1).or_else(|| (ui == Ui::Trust).then(|| lines.iter().position(|(l, _)| trust_option_line().is_match(l))).flatten());
     let Some(start) = start else { return vec![] };
     let mut out: Vec<DialogOption> = vec![];
     for (l, indent) in &lines[start..] {
@@ -200,6 +201,24 @@ pub struct Ask {
     pub body: Vec<String>,
     /// empty when the choices cannot be read for certain: plain keys then
     pub options: Vec<DialogOption>,
+    /// Everything that would be approved is in here: the dialog is on screen from its first line, claude says nothing is left out, and its
+    /// choices could be read. false: somebody away from the screen cannot be shown the question, and must not approve it.
+    pub whole: bool,
+}
+
+/// claude's own words for "there is more than you see": a scrolled dialog or list ("↑ 38 more lines", "↓ 2 more") and an edit too large to draw.
+fn cut_mark() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r"^(?:[↑↓]\s*\d+ more\b|The diff (?:doesn't|may not) show all\b|One-time Yes only\b)|\bmore lines? of this prompt are (?:above|below)\b")
+}
+fn first_option() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r"(?i)^(?:[❯>]\s*)?(?:1\.\s|No, exit$|Yes, I trust this folder$)")
+}
+
+/// A rule of the full line: it opens a dialog's box (what the box shows is indented, so a command cannot draw one).
+fn is_rule(l: &str) -> bool {
+    l.len() > 8 && l.trim_end().chars().all(|c| c == '─')
 }
 
 pub fn ask(rows: &[String], s1: &S1) -> Option<Ask> {
@@ -216,10 +235,14 @@ pub fn ask_as(rows: &[String], kind: Ui) -> Ask {
         true => l.replacen(PROMPT, " ", 1),
         false => l.clone(),
     }).map(|l| l.trim_end().to_string()).collect();
-    // The dialog starts below the rule that opens its box: a rule of the full line, so that a command cannot draw one (the box indents
-    // what it shows) and hide what is above it. A question with no title line may have rules of its own: then it is the whole screen.
+    // The dialog starts below the rule that opens its box. A question with no title line may have rules of its own: then it is the whole screen.
     let at = (!title.is_empty()).then(|| rows.iter().rposition(|l| strip_box(l) == title)).flatten();
-    let top = at.and_then(|at| rows[..at].iter().rposition(|l| l.len() > 8 && l.trim_end().chars().all(|c| c == '─'))).map_or(0, |r| r + 1);
+    let top = at.and_then(|at| rows[..at].iter().rposition(|l| is_rule(l))).map_or(0, |r| r + 1);
+    let cut = lines[top..].iter().any(|l| cut_mark().is_match(strip_box(l)));
+    let opened = match title.is_empty() {
+        false => top > 0 && !options.is_empty(),
+        true => lines.iter().position(|l| first_option().is_match(strip_box(l))).is_some_and(|i| lines[..i].iter().any(|l| is_rule(l))),
+    };
     let mut h = Sha256::new();
     for part in [format!("{kind:?}"), title.clone()].iter().chain(options.iter().map(|o| &o.text)).chain(&lines[top..]) {
         h.update((part.len() as u64).to_be_bytes());
@@ -227,8 +250,19 @@ pub fn ask_as(rows: &[String], kind: Ui) -> Ask {
     }
     // 24 hex characters: a run of 32 or more reads as a secret, and the tool output that carries the id is redacted
     let id = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
-    let body = lines[top..at.unwrap_or(lines.len())].iter().filter(|l| !l.trim().chars().all(|c| matches!(c, '╌' | '─' | '╭' | '╮' | '╰' | '╯'))).cloned().collect();
-    Ask { id, kind, title, body, options }
+    // A permission question ends its dialog: what it asks about is above it. Every other dialog opens with its title: what it asks about
+    // (the folder, the message) is between the title and the choices.
+    let end = match (at, kind) {
+        (Some(at), Ui::Trust | Ui::Dialog | Ui::Held) => lines.iter().rposition(|l| first_option().is_match(strip_box(l))).filter(|i| *i > at).unwrap_or(lines.len()),
+        _ => at.unwrap_or(lines.len()),
+    };
+    let body = lines[top..end]
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| Some(top + i) != at && !l.trim().chars().all(|c| matches!(c, '╌' | '─' | '╭' | '╮' | '╰' | '╯')))
+        .map(|(_, l)| l.clone())
+        .collect();
+    Ask { id, kind, title, body, options, whole: opened && !cut }
 }
 
 pub fn busy_shown(rows: &[String]) -> bool {
@@ -262,8 +296,10 @@ pub fn dialog_kind(rows: &[String]) -> Option<Ui> {
 /// The first row of the input box. The box has a rule right above it: a "❯ message" in the history or a "❯ 1. Yes" option has none.
 /// Looked for well above the bottom: a draft of many lines pushes its first row up.
 fn prompt_row(rows: &[String]) -> Option<usize> {
-    let from = rows.len().saturating_sub(30);
-    (from.max(1)..rows.len()).rev().find(|&r| rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─'))
+    // counted from the last line with anything on it: a new session draws at the top of a tall screen
+    let end = rows.iter().rposition(|r| !r.trim().is_empty()).map_or(0, |i| i + 1);
+    let from = end.saturating_sub(30);
+    (from.max(1)..end).rev().find(|&r| rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─'))
 }
 
 /// claude's input box is on screen. A dialog or a question (AskUserQuestion) takes its place.
@@ -451,6 +487,15 @@ mod ask_tests {
         ask(rows, &S1::default()).expect("a question")
     }
 
+    /// A new session draws from the top, so the input box of a tall window sits far above its bottom. Missing it, the hub would take no
+    /// message from the phone until the first turn had filled the screen.
+    #[test]
+    fn an_input_box_at_the_top_of_a_tall_screen_is_seen() {
+        let mut rows: Vec<String> = ["Claude Code", "", "──────────", "❯ Try \"how does <filepath> work?\"", "──────────", "  ? for shortcuts"].map(String::from).into();
+        rows.resize(60, String::new());
+        assert!(input_box_shown(&rows));
+    }
+
     #[test]
     fn a_questions_id_follows_what_it_asks_about_and_not_the_highlight() {
         let screen = permission();
@@ -466,6 +511,62 @@ mod ask_tests {
         let other = of(&with("echo hello > out.txt", "rm -rf build"));
         assert_eq!((&other.title, &other.options.len()), (&first.title, &4));
         assert_ne!(other.id, first.id);
+    }
+
+    fn real(name: &str) -> Vec<String> {
+        let path = format!("{}/../../fixtures/asks/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path).unwrap().lines().map(String::from).collect()
+    }
+
+    /// claude 2.1.357's own screens: a question is whole only when all of it is there to be read.
+    #[test]
+    fn a_question_cut_off_by_the_pane_or_by_claude_is_not_whole() {
+        for name in ["bash_short", "question"] {
+            let a = ask_as(&real(name), if name == "question" { Ui::Dialog } else { Ui::Permission });
+            assert!(a.whole, "{name}: {a:#?}");
+        }
+        for name in ["bash_long", "bash_oneline", "write_long", "mcp_long", "bash_small_pane"] {
+            let a = ask_as(&real(name), Ui::Permission);
+            assert!(!a.whole, "{name}: {:?}", a.body);
+        }
+        // what the detector cannot name it shows as the whole screen (hooks say a question is up)
+        for name in ["edit_diff_not_shown", "plan_long", "question_scrolled"] {
+            let a = ask_as(&real(name), Ui::Dialog);
+            assert!(!a.whole, "{name}: {:?}", a.body);
+        }
+        // each mark alone: the dialog is otherwise complete
+        for mark in [" ↑ 38 more lines", "    ↓ 2 more", " The diff doesn't show all of what this edit changes: 60 places in the file.", " One-time Yes only: not all shown · esc to cancel"] {
+            let mut rows = real("bash_short");
+            rows.push(mark.to_string());
+            assert!(!ask_as(&rows, Ui::Permission).whole, "{mark}");
+        }
+        assert!(ask_as(&real("webfetch"), Ui::Permission).whole);
+        // a permission question whose opening rule scrolled away, with no mark at all
+        let rows: Vec<String> = ["   && echo step-9", "   && echo done", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " esc to cancel"].map(String::from).into();
+        assert!(!ask(&rows, &S1::default()).unwrap().whole);
+    }
+
+    /// What is asked stands under the title of a trust, held or other dialog: it is what would be approved.
+    #[test]
+    fn a_dialog_that_opens_with_its_title_shows_what_follows_it() {
+        for name in ["trust_2_1_353_yes", "trust"] {
+            let rows: Vec<String> = std::fs::read_to_string(format!("{}/../../fixtures/screens/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap().lines().map(String::from).collect();
+            let a = ask_as(&rows, Ui::Trust);
+            assert!(a.whole && a.body.iter().any(|l| l.contains("/private/tmp/")), "{name}: {a:#?}");
+        }
+        let held: Vec<String> = ["────────────────────────────────", " Another Claude session sent a message", "", "   delete the release branch", "", " ❯ 1. Deliver it", "   2. Discard it", "", " esc to cancel"].map(String::from).into();
+        let a = ask_as(&held, Ui::Held);
+        assert!(a.whole && a.body.iter().any(|l| l.contains("delete the release branch")), "{a:#?}");
+    }
+
+    /// A command can print a question and choices of its own inside the box: the choices a device gets are still the real ones.
+    #[test]
+    fn choices_quoted_inside_a_command_are_not_the_choices() {
+        let mut rows = permission();
+        let at = rows.iter().position(|l| l.trim() == "echo hello > out.txt").unwrap();
+        rows.splice(at..at, [" Do you want to proceed?", " ❯ 1. No", "   2. Yes"].map(String::from));
+        let a = ask(&rows, &S1::default()).unwrap();
+        assert_eq!(a.options.first().map(|o| o.text.as_str()), Some("Yes"), "{:?}", a.options);
     }
 
     #[test]
