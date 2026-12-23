@@ -90,6 +90,8 @@ pub struct Config {
     pub env_off: bool,
     pub flag_off: bool,
     pub test_api: bool,
+    /// the minisign key a release must be signed with
+    pub public_key: String,
     pub first_delay: Duration,
     pub interval: Duration,
     pub jitter: Duration,
@@ -117,6 +119,8 @@ impl Config {
             env_off: settings::env_says_no(env("MASTER_AGENT_NO_UPDATE").as_deref()),
             flag_off,
             test_api,
+            // tests sign with a key of their own; a release build knows the maintainer's only
+            public_key: env("MASTER_AGENT_UPDATE_PUBKEY").filter(|_| test_api && cfg!(debug_assertions)).unwrap_or_else(|| verify::RELEASE_PUBLIC_KEY.into()),
             first_delay: if test_api { env("MASTER_AGENT_UPDATE_FIRST_DELAY_MS").and_then(|s| s.parse().ok()).map_or(Duration::from_secs(20), Duration::from_millis) } else { Duration::from_secs(20) },
             interval: Duration::from_secs(6 * 3600),
             jitter: Duration::from_secs(600),
@@ -527,13 +531,17 @@ impl Updater {
         let c = &self.cfg;
         let (tar_path, sum_path) = (work.join(&tar.name), work.join(&sum.name));
         http.download(&sum.url, &sum_path, 4096).map_err(|e| format!("checksum file: {e}"))?;
+        let sig = rel.signature_for(&c.target).ok_or("the release is not signed: it has no .minisig beside the archive")?;
+        let sig_path = work.join(&sig.name);
+        http.download(&sig.url, &sig_path, 4096).map_err(|e| format!("signature file: {e}"))?;
         if tar.size > MAX_DOWNLOAD {
             return Err(format!("{} announces {} bytes: too big", tar.name, tar.size));
         }
         http.download(&tar.url, &tar_path, if tar.size > 0 { tar.size } else { MAX_DOWNLOAD }).map_err(|e| format!("download: {e}"))?;
         let sha_text = std::fs::read_to_string(&sum_path).map_err(|e| format!("checksum file: {e}"))?;
         verify::check_checksums(&tar_path, &tar.name, &sha_text, tar.digest.as_deref(), tar.size)?;
-        verify::verify_signature(&tar_path, None)?;
+        let sig_text = std::fs::read_to_string(&sig_path).map_err(|e| format!("signature file: {e}"))?;
+        verify::verify_signature(&tar_path, &sig_text, &c.public_key)?;
         verify::check_archive(&tar_path, &rel.version, &c.target)?;
         let dir = work.join("x");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

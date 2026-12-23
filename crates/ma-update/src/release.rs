@@ -57,6 +57,12 @@ impl Release {
         let sum = self.assets.iter().find(|a| a.name == format!("{stem}.tar.gz.sha256"))?;
         Some((tar, sum))
     }
+
+    /// The maintainer's signature of the tarball for `target`, `<tarball>.minisig`.
+    pub fn signature_for(&self, target: &str) -> Option<&Asset> {
+        let name = format!("{}.tar.gz.minisig", asset_stem(&self.version, target));
+        self.assets.iter().find(|a| a.name == name)
+    }
 }
 
 /// May this URL be fetched? https on github.com, api.github.com or *.githubusercontent.com. `loopback`: also http://127.0.0.1 / localhost (tests only).

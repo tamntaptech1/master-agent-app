@@ -135,6 +135,7 @@ VERIFIED=$(sed -n 's/^Ship-check last passed with claude: *\([0-9][0-9.]*\).*/\1
 say "last claude the ship check passed with: ${VERIFIED:-not recorded}"
 
 MAIN_NOTE=""
+PUB=$(sed -n 's/^pub const RELEASE_PUBLIC_KEY: &str = "\(.*\)";$/\1/p' crates/ma-update/src/verify.rs)
 git rev-parse -q --verify origin/main >/dev/null && ! git merge-base --is-ancestor origin/main HEAD && MAIN_NOTE="; NOTE: origin/main is not an ancestor of the release commit: this is not a fast-forward, stop and look"
 cat <<EOF
 
@@ -143,9 +144,12 @@ release: nothing was pushed or tagged. When you are ready:
     git tag -a v$NEW -m "Version $NEW"
     git push origin v$NEW        # the Release workflow runs the suite, then publishes
 
-AFTER the Release workflow succeeded and the assets are verified (main does not move before):
+AFTER the Release workflow succeeded (it leaves a draft release), sign and publish from this Mac:
+    scripts/sign-release.sh v$NEW
+
+AFTER it is published (main does not move before):
     git push origin v$NEW^{commit}:refs/heads/main        # fast-forward main to the released commit$MAIN_NOTE
     V=v$NEW; A=\$(uname -m | sed s/arm64/aarch64/); N=master-agent-\$V-\$A-apple-darwin
-    gh release download \$V -p "\$N.tar.gz*" -D /tmp/ma-\$V && (cd /tmp/ma-\$V && shasum -a 256 -c \$N.tar.gz.sha256 && tar xz -f \$N.tar.gz)
+    gh release download \$V -p "\$N.tar.gz*" -D /tmp/ma-\$V && (cd /tmp/ma-\$V && shasum -a 256 -c \$N.tar.gz.sha256 && minisign -Vm \$N.tar.gz -P $PUB && tar xz -f \$N.tar.gz)
     install -m 755 /tmp/ma-\$V/\$N/master-agent ~/.local/bin/        # install, never cp
 EOF

@@ -81,7 +81,7 @@ impl Server {
     }
 
     pub fn publish(&self, version: &str) -> Publish<'_> {
-        Publish { s: self, tag: format!("v{version}"), version: version.into(), target: "test".into(), draft: false, prerelease: false, says: version.into(), tar: None, sha_hash: None, sha_name: None, digest: None, announced_size: None, no_sha: false, stub: None }
+        Publish { s: self, tag: format!("v{version}"), version: version.into(), target: "test".into(), draft: false, prerelease: false, says: version.into(), tar: None, sha_hash: None, sha_name: None, digest: None, announced_size: None, no_sha: false, stub: None, signature: Signed::ByTestKey }
     }
 }
 
@@ -187,6 +187,25 @@ pub fn stub(says: &str) -> Vec<u8> {
     format!("#!/bin/sh\nif [ \"$1\" = hold ]; then sleep 30; exit 0; fi\necho master-agent {says}\n").into_bytes()
 }
 
+/// The key this test run signs releases with (the updater under test is told its public half).
+pub fn test_key() -> &'static minisign::KeyPair {
+    static KEY: std::sync::OnceLock<minisign::KeyPair> = std::sync::OnceLock::new();
+    KEY.get_or_init(new_key)
+}
+
+pub fn new_key() -> minisign::KeyPair {
+    minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap()
+}
+
+pub fn test_public_key() -> String {
+    test_key().pk.to_base64()
+}
+
+/// What `minisign -S` writes for `data`.
+pub fn sign(data: &[u8], key: &minisign::KeyPair) -> String {
+    minisign::sign(None, &key.sk, std::io::Cursor::new(data), None, None).unwrap().into_string()
+}
+
 pub struct Publish<'a> {
     s: &'a Server,
     tag: String,
@@ -202,6 +221,14 @@ pub struct Publish<'a> {
     announced_size: Option<u64>,
     no_sha: bool,
     stub: Option<Vec<u8>>,
+    signature: Signed,
+}
+
+enum Signed {
+    ByTestKey,
+    /// this text as the .minisig
+    With(String),
+    No,
 }
 
 impl<'a> Publish<'a> {
@@ -255,6 +282,15 @@ impl<'a> Publish<'a> {
         self
     }
 
+    pub fn signature(mut self, text: String) -> Self {
+        self.signature = Signed::With(text);
+        self
+    }
+    pub fn unsigned(mut self) -> Self {
+        self.signature = Signed::No;
+        self
+    }
+
     pub fn send(self) -> String {
         let stem = format!("master-agent-v{}-{}", self.version, self.target);
         let tar = self.tar.unwrap_or_else(|| {
@@ -274,7 +310,17 @@ impl<'a> Publish<'a> {
         let sha_text = format!("{}  {}\n", self.sha_hash.clone().unwrap_or(real.clone()), self.sha_name.clone().unwrap_or(tar_name.clone()));
         let mut assets = vec![serde_json::json!({"name": tar_name, "size": self.announced_size.unwrap_or(tar.len() as u64), "digest": format!("sha256:{}", self.digest.clone().unwrap_or(real.clone())),
             "browser_download_url": format!("{}/dl/{}", self.s.base, tar_name)})];
+        let minisig = match self.signature {
+            Signed::ByTestKey => Some(sign(&tar, test_key())),
+            Signed::With(s) => Some(s),
+            Signed::No => None,
+        };
         let mut g = self.s.inner.lock().unwrap();
+        if let Some(s) = minisig {
+            let n = format!("{tar_name}.minisig");
+            assets.push(serde_json::json!({"name": n, "size": s.len(), "browser_download_url": format!("{}/dl/{}", self.s.base, n)}));
+            g.assets.insert(n, s.into_bytes());
+        }
         g.assets.insert(tar_name.clone(), tar);
         if !self.no_sha {
             let n = format!("{tar_name}.sha256");
@@ -322,6 +368,7 @@ impl Env {
             _ => None,
         };
         let mut c = Config::detect("0.1.0", None, false, self.settings.clone(), &env);
+        c.public_key = test_public_key();
         c.exe = self.exe.clone();
         c.home = None;
         c
