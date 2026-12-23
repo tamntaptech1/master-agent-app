@@ -630,11 +630,16 @@ pub fn run(store: Store, offer: Option<Offer>, resume: &mut dyn FnMut() -> Resul
     use ratatui::backend::CrosstermBackend;
     let mut home = Home::with_offer(store, offer);
     let guard = Guard::new()?;
+    ma_ui::outertty::watch_gone(|| {});
     let mut term = ratatui::Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     // (a draw writes the cursor's position and visibility again even when no cell changed: a screen that draws on a clock is never quiet, and the window,
     // which reads a pane that keeps writing as one that repaints, would keep calling the pane idle after its claude has gone. Draw when something happened.)
     let mut dirty = true;
     let out = loop {
+        if ma_ui::outertty::gone() {
+            // not Choice::Quit: that ends the whole window, and only this pane's terminal is gone
+            std::process::exit(0);
+        }
         if std::mem::take(&mut dirty) {
             term.draw(|f| {
                 let area = f.area();

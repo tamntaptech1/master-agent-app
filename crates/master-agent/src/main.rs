@@ -677,7 +677,8 @@ fn ui(cli: Cli) -> Result<()> {
         let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
         let layout = if window { m.ui_state.lock().unwrap().clone() } else { None };
         let ui_file = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
-        if !window {
+        // a terminal that is gone has no window to hand the panes to
+        if !window || ma_ui::outertty::gone() {
             break (r, ui_file);
         }
         // prefix R, y: the panes are not ended. They go to a daemon (own process), this process becomes its window
@@ -694,6 +695,9 @@ fn ui(cli: Cli) -> Result<()> {
                 ma_ui::app::forget_input_and_signals();
                 restore_ui = layout;
                 notice = Some(format!("restart not done: {why}; every pane keeps running here, R tries again"));
+                if ma_ui::outertty::gone() {
+                    break (r, None);
+                }
                 continue;
             }
             Ok((daemon_pid, children)) => {
@@ -704,6 +708,9 @@ fn ui(cli: Cli) -> Result<()> {
                 if !cli.claude.is_empty() {
                     args.push("--".into());
                     args.extend(cli.claude.iter().map(Into::into));
+                }
+                if ma_ui::outertty::gone() {
+                    return Ok(()); // the daemon has the panes; there is no terminal left to start its window in
                 }
                 let note = format!("restarted: panes handed to a daemon (pid {daemon_pid}), still running; closing this terminal keeps them");
                 let reap = children.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
@@ -718,8 +725,14 @@ fn ui(cli: Cli) -> Result<()> {
         break (r, ui_file);
     };
     let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
-    // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
-    let manifest = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
+    // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again. A terminal that is gone
+    // meanwhile has nothing to start again in: the panes are only ended
+    let asked = window || matches!(r, Ok(ma_ui::Exit::Restart));
+    let restart = asked && !ma_ui::outertty::gone();
+    let manifest = if restart { Some(wind_down(&m, true, shim.as_deref())) } else { None };
+    if asked && !restart {
+        wind_down(&m, false, shim.as_deref());
+    }
     let _ = std::fs::remove_file(&sock);
     if let Some(s) = shim {
         let _ = std::fs::remove_dir_all(s);
@@ -911,6 +924,9 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: b
     let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: None, notifier: Some(notifier(a.manager.clone())) };
     let mgr = a.manager.clone();
     let exit = ma_ui::run(a.manager, opts)?;
+    if ma_ui::outertty::gone() {
+        return Ok(()); // the window only detaches: the daemon and its panes run on
+    }
     if exit == ma_ui::Exit::RestartWindow {
         // prefix R: the daemon keeps every pane; this process becomes the new binary (same pid, same terminal) and attaches to it again
         let ui_file = save_ui_state(&mgr);

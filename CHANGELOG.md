@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- A window whose terminal was gone (its tmux server killed, the pane or tab closed, an ssh dropped, the shell that ran it killed) could stay behind with its panes, one core busy, and `kill` did not end it: the terminal library reads a gone terminal forever. It now ends, and ends its panes (a window attached to a daemon only detaches; the daemon and its panes run on).
+
 ## [0.9.2] - 2026-12-23
 
 ### Changed

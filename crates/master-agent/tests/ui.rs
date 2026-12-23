@@ -244,6 +244,7 @@ impl Outer {
 impl Drop for Outer {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -1088,6 +1089,169 @@ fn ui_narrow_60x24_is_usable() {
     insta::assert_snapshot!("narrow_60x24", snap(&o));
 }
 
+// ---- the terminal goes away ---------------------------------------------------------------------------------------------------------
+
+/// True once no process has this pid (a zombie of this test's own child still counts as there: reap it first).
+fn gone_within(pid: i32, wait: Duration) -> bool {
+    let end = Instant::now() + wait;
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// A shell with job control, as far as this needs one: the window runs in a job in the foreground; when the job dies the shell takes the
+/// terminal back and stays.
+const JOB_SHELL: &str = r#"
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+job = os.fork()
+if job == 0:
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    w = subprocess.Popen(sys.argv[1:])
+    open("window.pid", "w").write(str(w.pid))
+    open("job.pid", "w").write(str(os.getpid()))
+    w.wait()
+    os._exit(0)
+os.waitpid(job, 0)
+os.tcsetpgrp(0, os.getpid())
+time.sleep(120)
+"#;
+
+/// A window on a terminal of its own that the test can take away. Made by hand: every handle on the master end has to close for the terminal to
+/// hang up, and nothing reads it but the waits here. The terminal answers nothing. The master pane ignores SIGHUP, so only the window ends it.
+struct Lost {
+    child: std::process::Child,
+    master: Option<std::fs::File>,
+    out: Vec<u8>,
+    dir: PathBuf,
+}
+
+impl Lost {
+    /// ctty: the terminal is the window's controlling terminal (a hangup then also sends SIGHUP). shell: run it under JOB_SHELL.
+    fn launch(name: &str, ctty: bool, shell: bool) -> Lost {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::CommandExt;
+        let dir = PathBuf::from(format!("/tmp/ma-ui-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let (mut m, mut s) = (0, 0);
+        let mut size = libc::winsize { ws_row: 40, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0 };
+        assert_eq!(unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) }, 0);
+        let (master, slave) = unsafe { (std::fs::File::from_raw_fd(m), std::fs::File::from_raw_fd(s)) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let mut cmd = std::process::Command::new(if shell { "python3" } else { BIN });
+        if shell {
+            cmd.args(["-I", "-c", JOB_SHELL, BIN]);
+        }
+        cmd.args(["--state-file", "state.json", "--", "/bin/sh", "-c", "trap '' HUP; echo $$ > pane.pid; echo PANE-UP; while :; do sleep 1; done"]);
+        cmd.current_dir(&dir).env_clear().env("PATH", std::env::var("PATH").unwrap()).env("HOME", dir.join("home"));
+        cmd.env("MASTER_AGENT_DIR", dir.join("rt")).env("MASTER_AGENT_CONFIG", dir.join("commands.toml"));
+        cmd.env("MASTER_AGENT_NO_NOTIFY", "1").env("MASTER_AGENT_NO_UPDATE", "1").env("TERM", "xterm-256color").env("LANG", "en_US.UTF-8").env("SSH_CONNECTION", "1 2 3 4");
+        cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap());
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setsid();
+                if ctty && libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().unwrap();
+        Lost { child, master: Some(master), out: Vec::new(), dir }
+    }
+
+    /// Read what the window writes (it must not fill the terminal) until `done`.
+    fn pump(&mut self, what: &str, done: impl Fn(&Lost) -> bool) {
+        use std::os::fd::AsRawFd;
+        let end = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(Instant::now() < end, "timeout waiting for {what}:\n{}", String::from_utf8_lossy(&self.out));
+            let m = self.master.as_mut().unwrap();
+            let mut p = libc::pollfd { fd: m.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 20) } > 0 {
+                let mut buf = [0u8; 8192];
+                let n = m.read(&mut buf).unwrap_or(0);
+                self.out.extend_from_slice(&buf[..n]);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    fn pid_in(&self, file: &str) -> Option<i32> {
+        std::fs::read_to_string(self.dir.join(file)).ok()?.trim().parse().ok()
+    }
+
+    /// The window is gone, so is its master pane, and it left no socket and no shim folder behind.
+    fn assert_all_ended(&mut self, window: Option<i32>) {
+        let pane = self.pid_in("pane.pid").expect("the pane ran");
+        match window {
+            Some(pid) => assert!(gone_within(pid, Duration::from_secs(20)), "the window (pid {pid}) is still running"),
+            None => {
+                let end = Instant::now() + Duration::from_secs(20);
+                while self.child.try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < end, "the window (pid {}) is still running", self.child.id());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        assert!(gone_within(pane, Duration::from_secs(10)), "the master pane (pid {pane}) outlived the window");
+        let left: Vec<String> = std::fs::read_dir(self.dir.join("rt")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".sock") || n.starts_with("shim")).collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    }
+}
+
+impl Drop for Lost {
+    fn drop(&mut self) {
+        for pid in [self.pid_in("window.pid"), self.pid_in("pane.pid")].into_iter().flatten() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The terminal hangs up while the window is still asking it what it can do: SIGHUP arrives, and the answer is waited for inside crossterm,
+/// which used to read the gone terminal forever.
+#[test]
+fn ui_a_window_whose_terminal_closes_while_it_starts_ends_with_its_panes() {
+    let mut w = Lost::launch("lost-start", true, false);
+    w.pump("the keyboard query", |w| contains(&w.out, b"\x1b[?u") && w.pid_in("pane.pid").is_some());
+    w.master = None;
+    w.assert_all_ended(None);
+}
+
+/// No SIGHUP at all (the terminal is not the window's controlling terminal): only end of file on it says it is gone.
+#[test]
+fn ui_a_window_whose_terminal_hangs_up_without_a_signal_ends_with_its_panes() {
+    let mut w = Lost::launch("lost-nosignal", false, false);
+    w.pump("the window drawn", |w| contains(&w.out, b"PANE-UP"));
+    w.master = None;
+    w.assert_all_ended(None);
+}
+
+/// The shell's job that ran the window is killed: the terminal stays, but it is the shell's again and a read of it fails with EIO.
+#[test]
+fn ui_a_window_whose_parent_is_killed_gives_the_terminal_back_and_ends_with_its_panes() {
+    let mut w = Lost::launch("lost-parent", true, true);
+    w.pump("the window drawn", |w| contains(&w.out, b"PANE-UP") && w.pid_in("job.pid").is_some());
+    let (window, job) = (w.pid_in("window.pid").unwrap(), w.pid_in("job.pid").unwrap());
+    let drawn = w.out.len();
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    w.pump("the alternate screen left", |w| contains(&w.out[drawn..], b"\x1b[?1049l"));
+    w.assert_all_ended(Some(window));
+}
+
 fn tmux_bin() -> Option<String> {
     ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"].iter().find(|p| Path::new(p).exists()).map(|s| s.to_string())
 }
@@ -1120,9 +1284,25 @@ impl Tmux {
     }
 }
 
+impl Tmux {
+    /// A test run that is killed never drops this: a second session takes the server down once the test process is gone.
+    fn end_with_the_test(&self) {
+        let cmd = format!("while kill -0 {} 2>/dev/null; do sleep 1; done; {} -L {} kill-server", std::process::id(), self.bin, self.sock);
+        self.run(&["new-session", "-d", "-s", "guard", &cmd]);
+    }
+}
+
 impl Drop for Tmux {
     fn drop(&mut self) {
+        let window: Option<i32> = self.run(&["display-message", "-p", "-t", "ma", "#{pane_pid}"]).trim().parse().ok().filter(|p| *p > 1);
         let _ = self.run(&["kill-server"]);
+        if let Some(pid) = window {
+            let ended = gone_within(pid, Duration::from_secs(10));
+            if !ended {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            assert!(ended || std::thread::panicking(), "the window (pid {pid}) outlived its tmux server");
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -1156,6 +1336,7 @@ fn ui_inside_tmux() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    t.end_with_the_test();
     t.wait("master drawn", |s| s.contains("○ master") && s.contains("Claude Code"));
     assert_eq!(t.run(&["display-message", "-p", "-t", "ma", "#{pane_current_command}"]).trim().is_empty(), false);
     // a worker, then both columns
@@ -1211,10 +1392,11 @@ fn ui_inside_tmux_shift_enter_needs_the_documented_tmux_settings() {
         std::fs::write(&wrapper, format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display())).unwrap();
         std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let t = Tmux { bin: bin.clone(), sock: format!("ma-test-se-{}-{tag}", std::process::id()), dir: dir.clone() };
+        std::fs::create_dir_all(dir.join("home")).unwrap(); // never the user's own
         let conf_path = dir.join("tmux.conf");
         std::fs::write(&conf_path, format!("set -g default-terminal tmux-256color\n{conf}")).unwrap();
         let cmd = format!(
-            "cd {d}; exec env -i PATH=\"$PATH\" HOME=\"$HOME\" TERM=\"$TERM\" LANG=en_US.UTF-8 MASTER_AGENT_NO_NOTIFY=1 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
+            "cd {d}; exec env -i PATH=\"$PATH\" HOME={d}/home TERM=\"$TERM\" LANG=en_US.UTF-8 MASTER_AGENT_NO_NOTIFY=1 SSH_CONNECTION='1 2 3 4' FAKE_HOOKS=1 FAKE_SOURCE=resume FAKE_LOG={d}/master.log FAKE_RAW={d}/master.raw {bin} --state-file {d}/state.json -- {w}",
             d = dir.display(), bin = BIN, w = wrapper.display()
         );
         let o = std::process::Command::new(&t.bin)
@@ -1222,6 +1404,7 @@ fn ui_inside_tmux_shift_enter_needs_the_documented_tmux_settings() {
             .output()
             .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        t.end_with_the_test();
         t.wait("master drawn", |s| s.contains("○ master") && s.contains("Claude Code"));
         t.run(&["send-keys", "-t", "ma", "-l", "a"]);
         t.wait("typed a", |s| s.contains("❯ a"));
