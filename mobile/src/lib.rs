@@ -1,0 +1,1618 @@
+//! Master Agent: the phone app. Every screen, rule and byte of the hub's protocol lives here in Rust; the hosts (ios/) draw the frames and
+//! give the platform: camera, Keychain, Face ID, push, CryptoKit.
+pub mod link;
+pub mod model;
+pub mod native;
+pub mod photos;
+pub mod push;
+pub mod sample;
+pub mod store;
+mod ui;
+pub mod wire;
+
+use link::{Cmd, Link, Spec, Start};
+use model::{Entry, Master, Pane};
+use rustcanvas::draw::Edit;
+use rustcanvas::{App, BackDrag, Cx, Env, FontSource, Haptic, Input, Mailbox, Nav, PluginEvent, Plugins, ReturnKey, Ui};
+use rustcanvas_plugin_biometric::{BiometricEvent, Refusal as FaceRefusal};
+use rustcanvas_plugin_push::PushEvent;
+use rustcanvas_plugin_qr::{QrEvent, Refusal as ScanRefusal};
+use rustcanvas_plugin_secure::{Scope, SecureEvent};
+use serde_json::{json, Value};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+use store::{Look, SavedMac, Store, Ticket};
+use wire::B64;
+use base64::Engine as _;
+
+/// The "local network only" switch (PLAN section 4, App Review 4.2.7): off. On, the app refuses addresses outside the local network,
+/// VPN ones included.
+pub const LOCAL_ONLY: bool = false;
+pub const PRIVACY_URL: &str = "https://github.com/trmquang93/master-agent-app/blob/main/mobile/PRIVACY.md";
+pub const HELP_URL: &str = "https://github.com/trmquang93/master-agent-app/blob/main/mobile/README.md";
+/// A Mac unheard for this long has forgotten the phone.
+const FORGOTTEN_MS: u64 = 7 * 24 * 3600 * 1000;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A pane of a Mac.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub mac: String,
+    pub master: String,
+    pub pane: u64,
+}
+
+impl Key {
+    pub fn new(mac: &str, master: &str, pane: u64) -> Key {
+        Key { mac: mac.into(), master: master.into(), pane }
+    }
+    fn id(&self) -> String {
+        format!("{}/{}/{}", self.mac, self.master, self.pane)
+    }
+    fn parse(s: &str) -> Option<Key> {
+        let mut p = s.splitn(3, '/');
+        Some(Key { mac: p.next()?.into(), master: p.next()?.into(), pane: p.next()?.parse().ok()? })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Masters,
+    Items,
+    Settings,
+}
+
+/// Why a pairing did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fail {
+    /// The hub refused the code: used or expired.
+    Code,
+    NotOurs,
+    Newer,
+    Unreachable,
+    /// "local network only" and the code has no local address
+    NotLocal,
+    Camera,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Master(String, String),
+    Chat(Key),
+    Pairing,
+    Paired(String),
+    PairFail(Fail),
+    Consent,
+    Update(String),
+    Mac(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    FaceId,
+    Notify,
+    NotifyWorkers,
+    NotifyMaster,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Tab(Tab),
+    Back,
+    Pair,
+    Sample,
+    LeaveSample,
+    OpenMaster(String, String),
+    OpenChat(Key),
+    Answer(usize),
+    /// A plain key at a question whose choices could not be read, or in the key row.
+    Key(String),
+    Send,
+    Commands,
+    Pick(usize),
+    CloseSheet,
+    AddPhoto,
+    DropPhoto(usize),
+    NewLine,
+    Expand(String),
+    LoadOlder,
+    Retry(String),
+    Filter(u8),
+    OpenMac(String),
+    Forget(String),
+    ViewOnly(String),
+    Confirm,
+    Toggle(Switch),
+    Look,
+    /// "Open" on the screen that says a Mac is paired.
+    OpenPaired(String),
+    Consent(bool),
+    /// From the update screen: open the Mac's masters to read.
+    ReadOnly(String),
+    Privacy,
+    Help,
+    Diagnostics,
+    Banner,
+    /// Nothing: what a tap on a sheet's own background does.
+    Noop,
+}
+
+/// The link's state, as the screens say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Net {
+    #[default]
+    Connecting,
+    Online,
+    Offline,
+    /// The Mac does not know this phone any more: pair again.
+    Unpaired,
+}
+
+#[derive(Default)]
+pub struct Mac {
+    pub saved: SavedMac,
+    pub sample: bool,
+    pub net: Net,
+    link: Option<Link>,
+    key: Option<Vec<u8>>,
+    pub rtt: Option<u64>,
+    /// seconds until the next attempt
+    pub retry_in: u64,
+    /// `mac` or `app`: the side that is too old
+    pub upgrade: Option<String>,
+    pub version: String,
+    ready: bool,
+}
+
+impl Mac {
+    pub fn can_control(&self) -> bool {
+        self.saved.mode == "control" && self.upgrade.is_none()
+    }
+    pub fn master(&self, id: &str) -> Option<&Master> {
+        self.saved.masters.iter().find(|m| m.id == id)
+    }
+}
+
+/// What a reply answers.
+#[derive(Clone, Debug)]
+enum Pending {
+    Feed { key: Key, older: bool },
+    Screen(Key),
+    Commands(Key),
+    Send(Key),
+    Answer(Key),
+    Keys,
+    Ticket,
+    Other,
+}
+
+/// What waits for Face ID. The question it was about is kept: a changed one is refused by the hub.
+#[derive(Clone, Debug)]
+enum Guarded {
+    Answer { key: Key, ask: String, choice: usize },
+    Keys { key: Key, ask: Option<String>, keys: Vec<String> },
+    Send { key: Key, text: String, images: Vec<String>, queue: bool },
+}
+
+#[derive(Default)]
+pub struct Chat {
+    pub items: Vec<Entry>,
+    offset: Option<u64>,
+    start: u64,
+    pub more: bool,
+    /// the pane has no transcript: its screen lines
+    pub rows: Vec<String>,
+    loading: bool,
+    /// the question changed under the finger: say so until the next answer
+    pub stale: bool,
+    pub error: Option<String>,
+}
+
+pub struct Command {
+    pub name: String,
+    pub desc: String,
+}
+
+pub enum Sheet {
+    Commands(Vec<Command>),
+    Confirm { title: String, body: String, button: String, action: Action },
+}
+
+struct Pairing {
+    conn: u64,
+    link: Link,
+    addrs: Vec<String>,
+}
+
+#[derive(Default)]
+struct PushState {
+    token: String,
+    service: String,
+    /// relays still waiting to be asked
+    queue: Vec<String>,
+    /// the one whose ticket is on its way
+    waiting: Option<String>,
+}
+
+pub struct Phone {
+    mailbox: Mailbox,
+    store: Store,
+    pub macs: Vec<Mac>,
+    /// the real Macs, while the sample data is shown
+    parked: Vec<Mac>,
+    sample: Option<sample::Sample>,
+    pub settings: store::Settings,
+    consent_asked: bool,
+    tickets: BTreeMap<String, Ticket>,
+    pub nav: Nav<Screen>,
+    pub tab: Tab,
+    pub filter: u8,
+    pub chats: HashMap<Key, Chat>,
+    pub drafts: HashMap<Key, String>,
+    pub photos: Vec<String>,
+    pub expanded: HashSet<String>,
+    pub sheet: Option<Sheet>,
+    pub banner: Option<(Key, String, String)>,
+    pub toast: Option<(String, u64)>,
+    /// whether the phone itself is dark
+    system_dark: bool,
+    pending: HashMap<u64, (String, Pending)>,
+    next_rid: u64,
+    next_conn: u64,
+    pairing: Option<Pairing>,
+    guarded: Option<(u64, Guarded)>,
+    secure: HashMap<u64, String>,
+    scan: Option<u64>,
+    push: PushState,
+    /// a tapped notification whose pane is not here yet
+    open_later: Option<(String, String, u64)>,
+    /// a tapped notification still sealed
+    sealed_later: Option<String>,
+    pub local_only: bool,
+    /// the app clock of the last frame, for the toast
+    now: u64,
+    /// earlier messages arrived above this entry: the view says how far down it now is, the next tick scrolls by it
+    anchor: Option<(Key, (u64, u64))>,
+    anchor_dy: Cell<Option<f32>>,
+}
+
+const PUSH_KEYS: &str = "push.keys";
+const PUSH_PREFS: &str = "push.prefs";
+const PUSH_TICKET: &str = "push.ticket";
+
+impl App for Phone {
+    type Action = Action;
+
+    fn new(env: &Env) -> Self {
+        let store = Store::new(&env.data_dir);
+        let state = store.load();
+        let macs = state.macs.into_iter().map(|saved| Mac { saved, ..Mac::default() }).collect();
+        Phone {
+            mailbox: env.mailbox.clone(),
+            store,
+            macs,
+            parked: Vec::new(),
+            sample: None,
+            settings: state.settings,
+            consent_asked: state.consent_asked,
+            tickets: state.tickets,
+            nav: Nav::new(Screen::Home),
+            tab: Tab::Masters,
+            filter: 0,
+            chats: HashMap::new(),
+            drafts: HashMap::new(),
+            photos: Vec::new(),
+            expanded: HashSet::new(),
+            sheet: None,
+            banner: None,
+            toast: None,
+            system_dark: native::native().system_dark(),
+            pending: HashMap::new(),
+            next_rid: 1,
+            next_conn: 1,
+            pairing: None,
+            guarded: None,
+            secure: HashMap::new(),
+            scan: None,
+            push: PushState::default(),
+            open_later: None,
+            sealed_later: None,
+            local_only: LOCAL_ONLY,
+            now: 0,
+            anchor: None,
+            anchor_dy: Cell::new(None),
+        }
+    }
+
+    fn view(&self, ui: &mut Ui<Action>) {
+        ui::view(self, ui);
+    }
+
+    fn update(&mut self, action: Action, cx: &mut Cx) {
+        self.act(action, cx);
+        self.watch();
+    }
+
+    fn tick(&mut self, now: u64, cx: &mut Cx) {
+        if self.now == 0 {
+            self.start(cx);
+        }
+        self.now = now.max(1);
+        if self.toast.as_ref().is_some_and(|(_, until)| *until <= now) {
+            self.toast = None;
+        }
+        if let Some(dy) = self.anchor_dy.take() {
+            if let Some((key, _)) = self.anchor.take() {
+                cx.scroll_by(&ui::scroll_id(&key), dy);
+            }
+        }
+    }
+
+    fn on_host(&mut self, event: PluginEvent, cx: &mut Cx) -> bool {
+        self.host_event(event, cx);
+        self.watch();
+        true
+    }
+
+    fn back(&self) -> Option<Action> {
+        if self.sheet.is_some() {
+            return Some(Action::CloseSheet);
+        }
+        self.nav.can_pop().then_some(Action::Back)
+    }
+
+    fn back_drag(&mut self, event: BackDrag, cx: &mut Cx) -> bool {
+        let moved = self.nav.back_drag(event, cx);
+        self.watch();
+        moved
+    }
+
+    fn caret_editing() -> bool {
+        true
+    }
+
+    fn on_edit(&mut self, field: &str, edit: Edit, _cx: &mut Cx) -> bool {
+        let Some(key) = field.strip_prefix("composer:").and_then(Key::parse) else { return false };
+        edit.apply(self.drafts.entry(key).or_default())
+    }
+
+    fn on_input(&mut self, field: &str, input: Input, cx: &mut Cx) -> bool {
+        // Return on the software keyboard makes a new line: a message is sent with its button
+        if input == Input::Submit && field.starts_with("composer:") {
+            cx.insert_newline();
+            return true;
+        }
+        false
+    }
+
+    fn return_key(&self, _field: &str) -> ReturnKey {
+        ReturnKey::Return
+    }
+
+    fn dark(&self) -> bool {
+        match self.settings.look {
+            Look::System => self.system_dark,
+            Look::Dark => true,
+            Look::Light => false,
+        }
+    }
+
+    fn fonts() -> Option<FontSource> {
+        Some(
+            FontSource::new(include_bytes!("../assets/fonts/Inter-Regular.otf"), Some(include_bytes!("../assets/fonts/Inter-SemiBold.otf")))
+                .with_mono(include_bytes!("../assets/fonts/JetBrainsMonoNL-Regular.ttf"), Some(include_bytes!("../assets/fonts/JetBrainsMonoNL-Bold.ttf"))),
+        )
+    }
+
+    fn plugins() -> Plugins {
+        Plugins::builtin()
+            .with(rustcanvas_plugin_qr::Qr::new())
+            .with(rustcanvas_plugin_secure::Secure::new())
+            .with(rustcanvas_plugin_biometric::Biometric::new())
+            .with(rustcanvas_plugin_push::Push::new())
+            .with(photos::Photos)
+    }
+
+    fn screen(&self) -> String {
+        match self.nav.top() {
+            Screen::Home => format!("{:?}", self.tab),
+            Screen::Master(..) => "Master".into(),
+            Screen::Chat(_) => "Chat".into(),
+            Screen::Pairing => "Pairing".into(),
+            Screen::Paired(_) => "Paired".into(),
+            Screen::PairFail(_) => "PairFail".into(),
+            Screen::Consent => "Consent".into(),
+            Screen::Update(_) => "Update".into(),
+            Screen::Mac(_) => "Mac".into(),
+        }
+    }
+
+    fn state(&self) -> Value {
+        json!({
+            "screen": self.screen(),
+            "sample": self.sample.is_some(),
+            "macs": self.macs.iter().map(|m| json!({"name": m.saved.name, "net": format!("{:?}", m.net), "mode": m.saved.mode, "masters": m.saved.masters.len(),
+                "asks": m.saved.masters.iter().flat_map(|w| &w.panes).filter(|p| p.ask.is_some()).count()})).collect::<Vec<_>>(),
+        })
+    }
+
+    /// `-autoplay N`, for screenshots of screens that need several taps: 1 opens the sample data.
+    fn autoplay(&mut self, n: u32, cx: &mut Cx) {
+        ui::autoplay(self, n, cx);
+    }
+
+    fn action_id(a: &Action) -> String {
+        use Action as A;
+        match a {
+            A::Tab(t) => format!("tab:{t:?}").to_lowercase(),
+            A::Back => "back".into(),
+            A::Pair => "pair".into(),
+            A::Sample => "sample".into(),
+            A::LeaveSample => "leave-sample".into(),
+            A::OpenMaster(m, w) => format!("master:{m}/{w}"),
+            A::OpenChat(k) => format!("chat:{}", k.id()),
+            A::Answer(n) => format!("answer:{n}"),
+            A::Key(k) => format!("key:{k}"),
+            A::Send => "send".into(),
+            A::Commands => "commands".into(),
+            A::Pick(n) => format!("pick:{n}"),
+            A::CloseSheet => "close".into(),
+            A::AddPhoto => "photo".into(),
+            A::DropPhoto(n) => format!("drop-photo:{n}"),
+            A::NewLine => "newline".into(),
+            A::Expand(id) => format!("expand:{id}"),
+            A::LoadOlder => "older".into(),
+            A::Retry(m) => format!("retry:{m}"),
+            A::Filter(n) => format!("filter:{n}"),
+            A::OpenMac(m) => format!("mac:{m}"),
+            A::Forget(m) => format!("forget:{m}"),
+            A::ViewOnly(m) => format!("view-only:{m}"),
+            A::Confirm => "confirm".into(),
+            A::Toggle(s) => format!("toggle:{s:?}").to_lowercase(),
+            A::Look => "look".into(),
+            A::OpenPaired(m) => format!("open-paired:{m}"),
+            A::Consent(y) => format!("consent:{y}"),
+            A::ReadOnly(m) => format!("read-only:{m}"),
+            A::Privacy => "privacy".into(),
+            A::Help => "help".into(),
+            A::Diagnostics => "diagnostics".into(),
+            A::Banner => "banner".into(),
+            A::Noop => "noop".into(),
+        }
+    }
+
+    fn parse_action(id: &str) -> Option<Action> {
+        use Action as A;
+        let (name, arg) = id.trim().split_once(':').unwrap_or((id.trim(), ""));
+        let arg_s = || arg.to_string();
+        Some(match name {
+            "tab" => A::Tab(match arg {
+                "masters" => Tab::Masters,
+                "items" => Tab::Items,
+                "settings" => Tab::Settings,
+                _ => return None,
+            }),
+            "back" => A::Back,
+            "pair" => A::Pair,
+            "sample" => A::Sample,
+            "leave-sample" => A::LeaveSample,
+            "master" => arg.split_once('/').map(|(m, w)| A::OpenMaster(m.into(), w.into()))?,
+            "chat" => A::OpenChat(Key::parse(arg)?),
+            "answer" => A::Answer(arg.parse().ok()?),
+            "key" => A::Key(arg_s()),
+            "send" => A::Send,
+            "commands" => A::Commands,
+            "pick" => A::Pick(arg.parse().ok()?),
+            "close" => A::CloseSheet,
+            "photo" => A::AddPhoto,
+            "drop-photo" => A::DropPhoto(arg.parse().ok()?),
+            "newline" => A::NewLine,
+            "expand" => A::Expand(arg_s()),
+            "older" => A::LoadOlder,
+            "retry" => A::Retry(arg_s()),
+            "filter" => A::Filter(arg.parse().ok()?),
+            "mac" => A::OpenMac(arg_s()),
+            "forget" => A::Forget(arg_s()),
+            "view-only" => A::ViewOnly(arg_s()),
+            "confirm" => A::Confirm,
+            "toggle" => A::Toggle(match arg {
+                "faceid" => Switch::FaceId,
+                "notify" => Switch::Notify,
+                "notifyworkers" => Switch::NotifyWorkers,
+                "notifymaster" => Switch::NotifyMaster,
+                _ => return None,
+            }),
+            "look" => A::Look,
+            "open-paired" => A::OpenPaired(arg_s()),
+            "consent" => A::Consent(arg.parse().ok()?),
+            "read-only" => A::ReadOnly(arg_s()),
+            "privacy" => A::Privacy,
+            "help" => A::Help,
+            "diagnostics" => A::Diagnostics,
+            "banner" => A::Banner,
+            "noop" => A::Noop,
+            _ => return None,
+        })
+    }
+}
+
+impl Phone {
+    // ---- lookups --------------------------------------------------------------------------------------------------------------------
+
+    pub fn mac(&self, id: &str) -> Option<&Mac> {
+        self.macs.iter().find(|m| m.saved.id == id)
+    }
+    fn mac_mut(&mut self, id: &str) -> Option<&mut Mac> {
+        self.macs.iter_mut().find(|m| m.saved.id == id)
+    }
+    pub fn pane(&self, k: &Key) -> Option<(&Mac, &Master, &Pane)> {
+        let mac = self.mac(&k.mac)?;
+        let master = mac.master(&k.master)?;
+        Some((mac, master, master.pane(k.pane)?))
+    }
+    pub fn sample_on(&self) -> bool {
+        self.sample.is_some()
+    }
+
+    /// Every open question, the longest waiting first.
+    pub fn asks(&self) -> Vec<(Key, &Mac, &Master, &Pane)> {
+        let now = now_ms();
+        let mut all: Vec<(Key, &Mac, &Master, &Pane)> = self
+            .macs
+            .iter()
+            .filter(|m| m.net != Net::Unpaired)
+            .flat_map(|mac| mac.saved.masters.iter().flat_map(move |w| w.panes.iter().filter(|p| p.ask.is_some()).map(move |p| (Key::new(&mac.saved.id, &w.id, p.pane), mac, w, p))))
+            .collect();
+        all.sort_by_key(|(_, _, w, p)| w.age(p, now));
+        all
+    }
+
+    // ---- state ----------------------------------------------------------------------------------------------------------------------
+
+    fn save(&self) {
+        let real = if self.sample.is_some() { &self.parked } else { &self.macs };
+        let macs = real.iter().map(|m| m.saved.clone()).collect();
+        self.store.save(&store::State { macs, settings: self.settings.clone(), consent_asked: self.consent_asked, tickets: self.tickets.clone() });
+    }
+
+    /// At the first frame: the keys from the Keychain, then the links.
+    fn start(&mut self, cx: &mut Cx) {
+        for i in 0..self.macs.len() {
+            let id = self.macs[i].saved.id.clone();
+            let token = rustcanvas_plugin_secure::get(cx, &format!("device.{id}"), Scope::App);
+            self.secure.insert(token, id);
+        }
+        if self.settings.notify {
+            rustcanvas_plugin_push::register(cx, false);
+        }
+    }
+
+    fn connect(&mut self, id: &str) {
+        let conn = self.next_conn;
+        self.next_conn += 1;
+        let local_only = self.local_only;
+        let mailbox = self.mailbox.clone();
+        let Some(mac) = self.mac_mut(id) else { return };
+        let Some(key) = mac.key.clone() else { return };
+        let addrs = mac.saved.addrs.iter().filter(|a| !local_only || wire::is_local(a)).cloned().collect();
+        let spec = Spec { conn, addrs, start: Start::Paired { device: mac.saved.device.clone(), key }, name: "iPhone".into() };
+        mac.net = Net::Connecting;
+        mac.ready = false;
+        mac.link = Some(Link::open(spec, mailbox));
+    }
+
+    fn disconnect_all(&mut self) {
+        for m in &mut self.macs {
+            m.link = None;
+        }
+    }
+
+    /// The notification extension gets the push key of every Mac, never the device keys; and which kinds to keep quiet.
+    fn share_push_keys(&mut self, cx: &mut Cx) {
+        let keys: Vec<Value> = self.macs.iter().filter(|m| !m.sample).filter_map(|m| m.key.as_ref().map(|k| json!({"mac": m.saved.id, "key": B64.encode(wire::push_key(k))}))).collect();
+        rustcanvas_plugin_secure::set(cx, PUSH_KEYS, &Value::Array(keys).to_string(), Scope::Shared);
+        let prefs = json!({"workers": self.settings.notify_workers, "master": self.settings.notify_master}).to_string();
+        rustcanvas_plugin_secure::set(cx, PUSH_PREFS, &prefs, Scope::Shared);
+    }
+
+    // ---- requests -------------------------------------------------------------------------------------------------------------------
+
+    fn request(&mut self, mac: &str, mut req: Value, what: Pending, cx: &mut Cx) {
+        let rid = self.next_rid;
+        self.next_rid += 1;
+        req["rid"] = rid.into();
+        self.pending.insert(rid, (mac.to_string(), what));
+        let Some(m) = self.macs.iter().find(|m| m.saved.id == mac) else { return };
+        if m.sample {
+            let now = now_ms();
+            let Some(sample) = &mut self.sample else { return };
+            let done = sample.request(mac, &req, now);
+            if let Some(state) = done.changed {
+                self.on_message(mac, json!({"ev": "master", "master": state}), cx);
+            }
+            if let Some((ms, window, pane)) = done.later {
+                let mailbox = self.mailbox.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    mailbox.post(PluginEvent::new("sample", "later", &json!({"window": window, "pane": pane})));
+                });
+            }
+            self.on_message(mac, done.reply, cx);
+        } else if let (Some(link), Net::Online) = (&m.link, m.net) {
+            link.send(Cmd::Send(req));
+        } else {
+            self.pending.remove(&rid);
+            self.say("Your Mac is not answering. Nothing was sent.", cx);
+        }
+    }
+
+    pub fn say(&mut self, text: &str, cx: &mut Cx) {
+        self.toast = Some((text.to_string(), cx.now + 3500));
+        cx.animate(3600.0);
+        cx.announce(text);
+    }
+
+    fn fetch_chat(&mut self, key: Key, cx: &mut Cx) {
+        let Some((mac, _, pane)) = self.pane(&key) else { return };
+        if mac.net != Net::Online {
+            return;
+        }
+        let (has_feed, chat) = (pane.chat, self.chats.get(&key));
+        if chat.is_some_and(|c| c.loading) {
+            return;
+        }
+        let after = chat.and_then(|c| c.offset);
+        let id = key.mac.clone();
+        self.chats.entry(key.clone()).or_default().loading = true;
+        if has_feed {
+            let mut req = json!({"op": "feed", "master": key.master, "pane": key.pane});
+            if let Some(a) = after {
+                req["after"] = a.into();
+            }
+            self.request(&id, req, Pending::Feed { key, older: false }, cx);
+        } else {
+            self.request(&id, json!({"op": "screen", "master": key.master, "pane": key.pane, "lines": 100}), Pending::Screen(key), cx);
+        }
+    }
+
+    /// The chat on screen, if any (on a tablet too: it is the top of the stack).
+    pub fn open_chat(&self) -> Option<&Key> {
+        match self.nav.top() {
+            Screen::Chat(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Links of the Mac whose chat is open beat every 2 seconds, for its news.
+    fn watch(&self) {
+        let open = self.open_chat().map(|k| k.mac.clone());
+        for m in &self.macs {
+            if let Some(l) = &m.link {
+                l.send(Cmd::Watch(open.as_deref() == Some(m.saved.id.as_str())));
+            }
+        }
+    }
+
+    // ---- actions --------------------------------------------------------------------------------------------------------------------
+
+    fn act(&mut self, action: Action, cx: &mut Cx) {
+        match action {
+            Action::Tab(t) => {
+                self.tab = t;
+                while self.nav.can_pop() {
+                    self.nav.pop(cx);
+                }
+            }
+            Action::Back => {
+                cx.dismiss_keyboard();
+                self.sheet = None;
+                self.nav.pop(cx);
+            }
+            Action::Pair => {
+                self.sheet = None;
+                self.scan = Some(rustcanvas_plugin_qr::scan(cx, rustcanvas_plugin_qr::Scan { title: "Pair a Mac", hints: &["On the Mac: press Ctrl-] then m, a, s", "Point this phone at the code"] }));
+            }
+            Action::Sample => self.enter_sample(cx),
+            Action::LeaveSample => self.leave_sample(cx),
+            Action::OpenMaster(mac, master) => {
+                if self.mac(&mac).is_some_and(|m| m.upgrade.as_deref() == Some("mac")) && self.nav.top() == &Screen::Home {
+                    self.nav.push(Screen::Update(mac), cx);
+                } else if self.nav.top() != &Screen::Master(mac.clone(), master.clone()) {
+                    self.nav.push(Screen::Master(mac, master), cx);
+                }
+            }
+            Action::ReadOnly(mac) => {
+                self.nav.pop(cx);
+                if let Some(master) = self.mac(&mac).and_then(|m| m.saved.masters.first()).map(|w| w.id.clone()) {
+                    self.nav.push(Screen::Master(mac, master), cx);
+                }
+            }
+            Action::OpenChat(key) => self.show_chat(key, cx),
+            Action::Answer(choice) => {
+                let Some(key) = self.open_chat().cloned() else { return };
+                let Some(ask) = self.pane(&key).and_then(|(_, _, p)| p.ask.as_ref()).map(|a| a.id.clone()) else { return };
+                self.guard(Guarded::Answer { key, ask, choice }, cx);
+            }
+            Action::Key(k) => {
+                let Some(key) = self.open_chat().cloned() else { return };
+                let ask = self.pane(&key).and_then(|(_, _, p)| p.ask.as_ref()).map(|a| a.id.clone());
+                self.guard(Guarded::Keys { key, ask, keys: vec![k] }, cx);
+            }
+            Action::Send => self.send(cx),
+            Action::NewLine => cx.insert_newline(),
+            Action::Commands => {
+                let Some(key) = self.composer_key() else { return };
+                let id = key.mac.clone();
+                self.sheet = Some(Sheet::Commands(Vec::new()));
+                cx.dismiss_keyboard();
+                self.request(&id, json!({"op": "commands", "master": key.master, "pane": key.pane}), Pending::Commands(key), cx);
+            }
+            Action::Pick(n) => {
+                let name = match &self.sheet {
+                    Some(Sheet::Commands(c)) => c.get(n).map(|c| c.name.clone()),
+                    _ => None,
+                };
+                self.sheet = None;
+                if let (Some(name), Some(key)) = (name, self.composer_key()) {
+                    self.drafts.insert(key.clone(), format!("{name} "));
+                    cx.focus_field(&format!("composer:{}", key.id()));
+                }
+            }
+            Action::CloseSheet => self.sheet = None,
+            Action::AddPhoto => {
+                self.sheet = None;
+                photos::pick(cx, 4usize.saturating_sub(self.photos.len()));
+            }
+            Action::DropPhoto(n) => {
+                if n < self.photos.len() {
+                    self.photos.remove(n);
+                }
+            }
+            Action::Expand(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+            }
+            Action::LoadOlder => {
+                let Some(key) = self.open_chat().cloned() else { return };
+                let Some(c) = self.chats.get(&key).filter(|c| c.more && !c.loading) else { return };
+                let (before, id) = (c.start, key.mac.clone());
+                self.chats.entry(key.clone()).or_default().loading = true;
+                self.request(&id, json!({"op": "feed", "master": key.master, "pane": key.pane, "before": before}), Pending::Feed { key, older: true }, cx);
+            }
+            Action::Retry(mac) => {
+                if let Some(l) = self.mac(&mac).and_then(|m| m.link.as_ref()) {
+                    l.send(Cmd::Retry);
+                }
+            }
+            Action::Filter(n) => self.filter = n,
+            Action::OpenMac(mac) => self.nav.push(Screen::Mac(mac), cx),
+            Action::Forget(mac) => {
+                let name = self.mac(&mac).map(|m| m.saved.name.clone()).unwrap_or_default();
+                self.sheet = Some(Sheet::Confirm {
+                    title: format!("Forget {name}?"),
+                    body: "This phone stops being paired with it. To come back, scan a new code on the Mac.".into(),
+                    button: "Forget this Mac".into(),
+                    action: Action::Forget(mac),
+                });
+            }
+            Action::ViewOnly(mac) => {
+                self.sheet = Some(Sheet::Confirm {
+                    title: "Drop to view only?".into(),
+                    body: "This phone will only read. Only the Mac can give control back.".into(),
+                    button: "View only".into(),
+                    action: Action::ViewOnly(mac),
+                });
+            }
+            Action::Confirm => {
+                if let Some(Sheet::Confirm { action, .. }) = self.sheet.take() {
+                    match action {
+                        Action::Forget(mac) => self.forget(&mac, cx),
+                        Action::ViewOnly(mac) => {
+                            self.request(&mac, json!({"op": "view_only"}), Pending::Other, cx);
+                            if let Some(m) = self.mac_mut(&mac) {
+                                m.saved.mode = "view".into();
+                            }
+                            self.save();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Action::Toggle(s) => self.toggle(s, cx),
+            Action::Look => {
+                self.settings.look = match self.settings.look {
+                    Look::System => Look::Dark,
+                    Look::Dark => Look::Light,
+                    Look::Light => Look::System,
+                };
+                self.save();
+            }
+            // the first Mac that can send notifications asks about them, once
+            Action::OpenPaired(mac) => {
+                self.nav.pop(cx);
+                let reachable = self.macs.iter().any(|m| m.saved.id == mac && !m.sample && m.saved.relay.is_some());
+                if reachable && !self.consent_asked {
+                    self.nav.push(Screen::Consent, cx);
+                }
+            }
+            Action::Consent(yes) => {
+                self.consent_asked = true;
+                if yes {
+                    self.settings.notify = true;
+                    rustcanvas_plugin_push::register(cx, false);
+                }
+                self.save();
+                self.nav.pop(cx);
+            }
+            Action::Privacy => cx.open_url(PRIVACY_URL),
+            Action::Help => cx.open_url(HELP_URL),
+            Action::Diagnostics => {
+                cx.copy(&self.diagnostics());
+                self.say("Diagnostics copied. They hold no chat content.", cx);
+            }
+            Action::Noop => {}
+            Action::Banner => {
+                if let Some((key, _, _)) = self.banner.take() {
+                    self.show_chat(key, cx);
+                }
+            }
+        }
+    }
+
+    /// The pane the composer writes to: the open chat, or the master of the open window.
+    pub fn composer_key(&self) -> Option<Key> {
+        match self.nav.top() {
+            Screen::Chat(k) => Some(k.clone()),
+            Screen::Master(mac, master) => self.mac(mac)?.master(master).map(|w| Key::new(mac, master, w.master_pane)),
+            _ => None,
+        }
+    }
+
+    fn show_chat(&mut self, key: Key, cx: &mut Cx) {
+        if self.pane(&key).is_none() {
+            return;
+        }
+        self.sheet = None;
+        self.photos.clear();
+        cx.dismiss_keyboard();
+        if let Some(c) = self.chats.get_mut(&key) {
+            (c.stale, c.loading, c.error) = (false, false, None);
+        }
+        // one chat on the stack: "next question" replaces it
+        if matches!(self.nav.top(), Screen::Chat(_)) {
+            self.nav.pop(cx);
+        }
+        self.nav.push(Screen::Chat(key.clone()), cx);
+        self.fetch_chat(key, cx);
+    }
+
+    fn send(&mut self, cx: &mut Cx) {
+        let Some(key) = self.composer_key() else { return };
+        let text = self.drafts.get(&key).map(|d| d.trim().to_string()).unwrap_or_default();
+        if text.is_empty() && self.photos.is_empty() {
+            return;
+        }
+        let queue = self.pane(&key).is_some_and(|(_, _, p)| p.busy());
+        self.guard(Guarded::Send { key, text, images: self.photos.clone(), queue }, cx);
+    }
+
+    /// Answering and sending take Face ID, unless the person switched that off.
+    fn guard(&mut self, what: Guarded, cx: &mut Cx) {
+        let (Guarded::Answer { key, .. } | Guarded::Keys { key, .. } | Guarded::Send { key, .. }) = &what;
+        if !self.mac(&key.mac).is_some_and(Mac::can_control) {
+            return self.say("This phone can only view. Change it on the Mac.", cx);
+        }
+        if self.guarded.is_some() {
+            return;
+        }
+        if !self.settings.face_id {
+            return self.perform_guarded(what, cx);
+        }
+        let reason = match &what {
+            Guarded::Answer { .. } => "Answer the question",
+            Guarded::Keys { .. } => "Press a key on your Mac",
+            Guarded::Send { .. } => "Send to your Mac",
+        };
+        let token = rustcanvas_plugin_biometric::authenticate(cx, reason, true);
+        self.guarded = Some((token, what));
+    }
+
+    fn perform_guarded(&mut self, what: Guarded, cx: &mut Cx) {
+        cx.haptic(Haptic::Light);
+        match what {
+            Guarded::Answer { key, ask, choice } => {
+                if let Some(c) = self.chats.get_mut(&key) {
+                    c.stale = false;
+                }
+                let id = key.mac.clone();
+                self.request(&id, json!({"op": "answer", "master": key.master, "pane": key.pane, "ask": ask, "choice": choice}), Pending::Answer(key), cx);
+            }
+            Guarded::Keys { key, ask, keys } => {
+                let id = key.mac.clone();
+                let mut req = json!({"op": "keys", "master": key.master, "pane": key.pane, "keys": keys});
+                if let Some(a) = ask {
+                    req["ask"] = a.into();
+                }
+                self.request(&id, req, Pending::Keys, cx);
+            }
+            Guarded::Send { key, text, images, queue } => {
+                let id = key.mac.clone();
+                let req = json!({"op": "send", "master": key.master, "pane": key.pane, "text": text, "images": images, "queue": queue});
+                self.request(&id, req, Pending::Send(key), cx);
+            }
+        }
+    }
+
+    fn toggle(&mut self, s: Switch, cx: &mut Cx) {
+        match s {
+            Switch::FaceId => self.settings.face_id = !self.settings.face_id,
+            Switch::NotifyWorkers => self.settings.notify_workers = !self.settings.notify_workers,
+            Switch::NotifyMaster => self.settings.notify_master = !self.settings.notify_master,
+            Switch::Notify => {
+                self.settings.notify = !self.settings.notify;
+                if self.settings.notify {
+                    self.consent_asked = true;
+                    rustcanvas_plugin_push::register(cx, false);
+                } else {
+                    let ids: Vec<String> = self.macs.iter().filter(|m| m.net == Net::Online && !m.sample).map(|m| m.saved.id.clone()).collect();
+                    for id in ids {
+                        self.request(&id, json!({"op": "push_register", "ticket": null}), Pending::Other, cx);
+                    }
+                    self.tickets.clear();
+                }
+            }
+        }
+        self.share_push_keys(cx);
+        self.save();
+    }
+
+    // ---- sample data ----------------------------------------------------------------------------------------------------------------
+
+    fn enter_sample(&mut self, cx: &mut Cx) {
+        if self.sample.is_some() {
+            return;
+        }
+        // real links rest while the sample is shown
+        self.disconnect_all();
+        let sample = sample::Sample::new();
+        let now = now_ms();
+        let real = std::mem::take(&mut self.macs);
+        for (id, name, mode, offline) in sample::MACS {
+            let masters = sample.masters(id, now).into_iter().filter_map(|v| serde_json::from_value::<Master>(v).ok()).map(|mut w| {
+                w.received = now - if offline { 2 * 3600 * 1000 } else { 0 };
+                w
+            });
+            let saved = SavedMac { id: id.into(), name: name.into(), mode: mode.into(), seen: now - if offline { 2 * 3600 * 1000 } else { 0 }, masters: masters.collect(), ..SavedMac::default() };
+            self.macs.push(Mac { saved, sample: true, net: if offline { Net::Offline } else { Net::Online }, rtt: Some(if id == "sample-mbp" { 24 } else { 61 }), ready: true, ..Mac::default() });
+        }
+        self.parked = real;
+        self.sample = Some(sample);
+        self.tab = Tab::Masters;
+        while self.nav.can_pop() {
+            self.nav.pop(cx);
+        }
+    }
+
+    fn leave_sample(&mut self, cx: &mut Cx) {
+        if self.sample.take().is_none() {
+            return;
+        }
+        self.macs = std::mem::take(&mut self.parked);
+        self.chats.retain(|k, _| !k.mac.starts_with("sample-"));
+        self.drafts.retain(|k, _| !k.mac.starts_with("sample-"));
+        self.banner = None;
+        self.sheet = None;
+        self.tab = Tab::Masters;
+        while self.nav.can_pop() {
+            self.nav.pop(cx);
+        }
+        let ids: Vec<String> = self.macs.iter().map(|m| m.saved.id.clone()).collect();
+        for id in ids {
+            self.connect(&id);
+        }
+    }
+
+    // ---- what the hosts and the links say ----------------------------------------------------------------------------------------------
+
+    fn host_event(&mut self, ev: PluginEvent, cx: &mut Cx) {
+        if ev.ns == link::NS {
+            return self.link_event(&ev.name, ev.value(), cx);
+        }
+        if ev.ns == "sample" {
+            let v = ev.value();
+            let (window, pane) = (v["window"].as_str().unwrap_or("").to_string(), v["pane"].as_u64().unwrap_or(0));
+            if let Some((mac, state)) = self.sample.as_mut().and_then(|s| s.later(&window, pane, now_ms())) {
+                self.on_message(mac, json!({"ev": "master", "master": state}), cx);
+                let key = Key::new(mac, &window, pane);
+                // the sample notification: what a push would have said, while this pane is not on screen
+                if self.open_chat() != Some(&key) {
+                    if let Some((m, w, p)) = self.pane(&key).filter(|(_, _, p)| p.ask.is_some()) {
+                        self.banner = Some((key, format!("{} needs you", w.name), format!("{} is waiting for an answer · {}", p.name, m.saved.name)));
+                    }
+                } else {
+                    self.fetch_chat(key, cx);
+                }
+            }
+            return;
+        }
+        if ev.ns == "lifecycle" {
+            match ev.name.as_str() {
+                "Background" => {
+                    if self.pairing.is_none() && self.scan.is_none() && self.guarded.is_none() {
+                        self.disconnect_all();
+                    }
+                    self.save();
+                }
+                "Foreground" => {
+                    self.system_dark = native::native().system_dark();
+                    let ids: Vec<String> = self.macs.iter().filter(|m| !m.sample && m.link.is_none() && m.net != Net::Unpaired).map(|m| m.saved.id.clone()).collect();
+                    for id in ids {
+                        self.connect(&id);
+                    }
+                    if self.settings.notify && self.sample.is_none() {
+                        let token = rustcanvas_plugin_secure::get(cx, PUSH_TICKET, Scope::Shared);
+                        self.secure.insert(token, PUSH_TICKET.into());
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(images) = photos::parse(&ev) {
+            self.photos.extend(images);
+            self.photos.truncate(4);
+            return;
+        }
+        if let Some(q) = QrEvent::parse(&ev) {
+            self.scan = None;
+            match q {
+                QrEvent::Scanned { text, .. } => self.scanned(&text, cx),
+                QrEvent::Refused { why: ScanRefusal::Cancelled, .. } => {}
+                QrEvent::Refused { .. } => self.nav.push(Screen::PairFail(Fail::Camera), cx),
+            }
+        } else if let Some(s) = SecureEvent::parse(&ev) {
+            match s {
+                SecureEvent::Value { token, value, .. } => {
+                    let Some(what) = self.secure.remove(&token) else { return };
+                    if what == PUSH_TICKET {
+                        if let Some(t) = value.filter(|t| !t.is_empty()) {
+                            self.got_ticket(&t, cx);
+                        }
+                        return;
+                    }
+                    match value.and_then(|v| B64.decode(v).ok()) {
+                        Some(key) => {
+                            if let Some(m) = self.mac_mut(&what) {
+                                m.key = Some(key);
+                            }
+                            self.open_sealed(cx);
+                            if self.sample.is_none() {
+                                self.connect(&what);
+                            }
+                        }
+                        None => {
+                            if let Some(m) = self.mac_mut(&what) {
+                                m.net = Net::Unpaired;
+                            }
+                        }
+                    }
+                }
+                SecureEvent::Failed { token, why } => {
+                    if self.secure.remove(&token).is_some_and(|w| w != PUSH_TICKET) {
+                        self.say(&format!("The Keychain refused: {why}"), cx);
+                    }
+                }
+                SecureEvent::Done { .. } => {}
+            }
+        } else if let Some(b) = BiometricEvent::parse(&ev) {
+            match b {
+                BiometricEvent::Passed { token } => {
+                    if let Some((t, what)) = self.guarded.take() {
+                        if t == token {
+                            self.perform_guarded(what, cx);
+                        }
+                    }
+                }
+                BiometricEvent::Refused { why, .. } => {
+                    self.guarded = None;
+                    if why != FaceRefusal::Cancelled {
+                        let text = if why == FaceRefusal::Unavailable { "Set a passcode or Face ID on this phone, or switch the check off in Settings." } else { "Not recognised. Nothing was sent." };
+                        self.say(text, cx);
+                    }
+                }
+                BiometricEvent::Status { .. } => {}
+            }
+        } else if let Some(p) = PushEvent::parse(&ev) {
+            self.push_event(p, cx);
+        }
+    }
+
+    fn scanned(&mut self, text: &str, cx: &mut Cx) {
+        let url = match wire::parse_pairing(text) {
+            Ok(u) => u,
+            Err(e) => {
+                let why = if e == wire::UrlError::Newer { Fail::Newer } else { Fail::NotOurs };
+                return self.nav.push(Screen::PairFail(why), cx);
+            }
+        };
+        let mut addrs: Vec<String> = url.hosts.iter().map(|h| wire::address(h, url.port)).collect();
+        if self.local_only {
+            addrs.retain(|a| wire::is_local(a));
+            if addrs.is_empty() {
+                return self.nav.push(Screen::PairFail(Fail::NotLocal), cx);
+            }
+        }
+        if self.sample.is_some() {
+            self.leave_sample(cx);
+        }
+        let conn = self.next_conn;
+        self.next_conn += 1;
+        let spec = Spec { conn, addrs: addrs.clone(), start: Start::Pair { secret: url.secret }, name: "iPhone".into() };
+        self.pairing = Some(Pairing { conn, link: Link::open(spec, self.mailbox.clone()), addrs });
+        while self.nav.can_pop() {
+            self.nav.pop(cx);
+        }
+        self.nav.push(Screen::Pairing, cx);
+    }
+
+    fn link_event(&mut self, name: &str, v: Value, cx: &mut Cx) {
+        let conn = v["conn"].as_u64().unwrap_or(0);
+        if self.pairing.as_ref().is_some_and(|p| p.conn == conn) {
+            match name {
+                "welcome" => self.paired(v, cx),
+                "denied" | "unreachable" => {
+                    self.pairing = None;
+                    let why = if name == "denied" { Fail::Code } else { Fail::Unreachable };
+                    while self.nav.can_pop() {
+                        self.nav.pop(cx);
+                    }
+                    self.nav.push(Screen::PairFail(why), cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(mac) = self.macs.iter_mut().find(|m| m.link.as_ref().is_some_and(|l| l.conn == conn)) else { return };
+        let id = mac.saved.id.clone();
+        match name {
+            "connecting" => {
+                if mac.net != Net::Offline {
+                    mac.net = Net::Connecting;
+                }
+            }
+            "down" => {
+                mac.net = Net::Offline;
+                mac.ready = false;
+                mac.retry_in = v["in"].as_u64().unwrap_or(0);
+                // requests on the way are lost with the connection
+                self.pending.retain(|_, (m, _)| *m != id);
+                for (k, c) in &mut self.chats {
+                    if k.mac == id {
+                        c.loading = false;
+                    }
+                }
+            }
+            "denied" => {
+                mac.net = Net::Unpaired;
+                mac.link = None;
+                mac.key = None;
+                rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
+                self.share_push_keys(cx);
+            }
+            "rtt" => mac.rtt = v["ms"].as_u64(),
+            "unsent" => {
+                if let Some(rid) = v["rid"].as_u64() {
+                    if self.pending.remove(&rid).is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys)) {
+                        self.say("The connection dropped. Nothing was sent.", cx);
+                    }
+                }
+            }
+            "beat" => {
+                if let Some(k) = self.open_chat().filter(|k| k.mac == id).cloned() {
+                    self.fetch_chat(k, cx);
+                }
+            }
+            "welcome" => self.welcomed(&id, &v["msg"], cx),
+            "msg" => self.on_message(&id, v["msg"].clone(), cx),
+            _ => {}
+        }
+    }
+
+    fn welcomed(&mut self, id: &str, w: &Value, cx: &mut Cx) {
+        let Some(mac) = self.mac_mut(id) else { return };
+        mac.net = Net::Online;
+        mac.ready = false;
+        apply_welcome(mac, w);
+        // the windows of the last connection go; the new ones follow
+        mac.saved.masters.retain(|m| m.received > 0);
+        for m in &mut mac.saved.masters {
+            m.received = 0;
+        }
+        if let Some(l) = &mac.link {
+            l.send(Cmd::Addrs(mac.saved.addrs.clone()));
+        }
+        if let Some(k) = self.open_chat().filter(|k| k.mac == id).cloned() {
+            if let Some(c) = self.chats.get_mut(&k) {
+                c.loading = false;
+            }
+        }
+        self.save();
+        cx.animate(50.0);
+    }
+
+    fn paired(&mut self, v: Value, cx: &mut Cx) {
+        let Some(pairing) = self.pairing.take() else { return };
+        let w = &v["msg"];
+        let id = w["mac"]["id"].as_str().unwrap_or("").to_string();
+        let (Some(key), false) = (v["key"].as_str().and_then(|k| B64.decode(k).ok()), id.is_empty()) else { return };
+        // pairing again replaces the old entry of that Mac
+        self.macs.retain(|m| m.saved.id != id);
+        let mut mac = Mac { saved: SavedMac { id: id.clone(), addrs: pairing.addrs, device: w["device"].as_str().unwrap_or("").to_string(), ..SavedMac::default() }, net: Net::Online, ..Mac::default() };
+        apply_welcome(&mut mac, w);
+        rustcanvas_plugin_secure::set(cx, &format!("device.{id}"), &B64.encode(&key), Scope::App);
+        mac.key = Some(key);
+        pairing.link.send(Cmd::Addrs(mac.saved.addrs.clone()));
+        mac.link = Some(pairing.link);
+        self.macs.push(mac);
+        self.share_push_keys(cx);
+        self.save();
+        cx.haptic(Haptic::Success);
+        while self.nav.can_pop() {
+            self.nav.pop(cx);
+        }
+        self.tab = Tab::Masters;
+        self.nav.push(Screen::Paired(id), cx);
+    }
+
+    fn on_message(&mut self, mac_id: &str, msg: Value, cx: &mut Cx) {
+        let now = now_ms();
+        let Some(mac) = self.macs.iter_mut().find(|m| m.saved.id == mac_id) else { return };
+        mac.saved.seen = now;
+        match msg["ev"].as_str().unwrap_or("") {
+            "master" => {
+                let Ok(mut master) = serde_json::from_value::<Master>(msg["master"].clone()) else { return };
+                master.received = now;
+                match mac.saved.masters.iter_mut().find(|m| m.id == master.id) {
+                    Some(m) => *m = master,
+                    None => mac.saved.masters.push(master),
+                }
+                if mac.ready {
+                    self.save();
+                }
+                self.open_waiting(cx);
+                cx.animate(50.0);
+            }
+            "gone" => {
+                let gone = msg["master"].as_str().unwrap_or("");
+                mac.saved.masters.retain(|m| m.id != gone);
+                self.save();
+            }
+            "ready" => {
+                mac.ready = true;
+                // windows the Mac no longer has
+                mac.saved.masters.retain(|m| m.received > 0);
+                let relay = mac.saved.relay.clone();
+                self.save();
+                if self.settings.notify {
+                    if let Some(t) = relay.as_ref().and_then(|r| self.tickets.get(r)).map(|t| t.ticket.clone()) {
+                        self.request(mac_id, json!({"op": "push_register", "ticket": t}), Pending::Ticket, cx);
+                    }
+                    self.register_relays(cx);
+                }
+                self.open_waiting(cx);
+                if let Some(k) = self.open_chat().filter(|k| k.mac == mac_id).cloned() {
+                    self.fetch_chat(k, cx);
+                }
+            }
+            "addrs" => {
+                let addrs: Vec<String> = msg["addrs"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                if !addrs.is_empty() {
+                    mac.saved.addrs = addrs.clone();
+                    if let Some(l) = &mac.link {
+                        l.send(Cmd::Addrs(addrs));
+                    }
+                    self.save();
+                }
+            }
+            "mode" => {
+                mac.saved.mode = msg["mode"].as_str().unwrap_or("view").to_string();
+                self.save();
+            }
+            "reply" => self.reply(mac_id, msg, cx),
+            _ => {}
+        }
+    }
+
+    fn reply(&mut self, mac_id: &str, msg: Value, cx: &mut Cx) {
+        let Some((_, what)) = msg["rid"].as_u64().and_then(|r| self.pending.remove(&r)) else { return };
+        let ok = msg["ok"] == true;
+        let code = msg["code"].as_str().unwrap_or("");
+        match what {
+            Pending::Feed { key, older } => {
+                let chat = self.chats.entry(key.clone()).or_default();
+                chat.loading = false;
+                if !ok {
+                    chat.error = Some(refusal(code, &msg));
+                    return;
+                }
+                chat.error = None;
+                if msg["none"] == true {
+                    chat.offset = None;
+                    return;
+                }
+                let new: Vec<Entry> = msg["items"].as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+                if older {
+                    self.anchor = chat.items.first().map(|e| (key, (e.o, e.i)));
+                    let have: HashSet<(u64, u64)> = chat.items.iter().map(|e| (e.o, e.i)).collect();
+                    let mut all: Vec<Entry> = new.into_iter().filter(|e| !have.contains(&(e.o, e.i))).collect();
+                    all.append(&mut chat.items);
+                    chat.items = all;
+                } else {
+                    if msg["reset"] == true {
+                        chat.items.clear();
+                    }
+                    for e in new {
+                        match chat.items.iter_mut().find(|x| (x.o, x.i) == (e.o, e.i)) {
+                            Some(x) => *x = e,
+                            None => chat.items.push(e),
+                        }
+                    }
+                    chat.offset = msg["offset"].as_u64();
+                }
+                if older || msg["reset"] == true {
+                    chat.more = msg["more"] == true;
+                    chat.start = msg["start"].as_u64().unwrap_or(0);
+                }
+                cx.animate(50.0);
+            }
+            Pending::Screen(key) => {
+                let chat = self.chats.entry(key).or_default();
+                chat.loading = false;
+                if ok {
+                    chat.rows = msg["rows"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(String::from)).collect();
+                }
+            }
+            Pending::Commands(key) => {
+                if self.composer_key() != Some(key) {
+                    return;
+                }
+                if let Some(Sheet::Commands(list)) = &mut self.sheet {
+                    *list = msg["items"].as_array().into_iter().flatten().filter_map(|c| {
+                        let name = c["n"].as_str()?;
+                        let name = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+                        Some(Command { name, desc: c["d"].as_str().unwrap_or("").to_string() })
+                    }).collect();
+                }
+            }
+            Pending::Send(key) => {
+                if ok {
+                    self.drafts.remove(&key);
+                    self.photos.clear();
+                    cx.scroll_to_end(&ui::scroll_id(&key));
+                    if let Some(c) = self.chats.get_mut(&key) {
+                        c.loading = false;
+                    }
+                    if self.open_chat() == Some(&key) {
+                        self.fetch_chat(key, cx);
+                    } else {
+                        self.say("Sent.", cx);
+                    }
+                } else {
+                    let text = refusal(code, &msg);
+                    self.say(&text, cx);
+                }
+            }
+            Pending::Answer(key) => {
+                if ok {
+                    cx.haptic(Haptic::Success);
+                    if let Some(c) = self.chats.get_mut(&key) {
+                        (c.stale, c.loading) = (false, false);
+                    }
+                    self.fetch_chat(key, cx);
+                } else if code == "dialog" {
+                    cx.haptic(Haptic::Warning);
+                    self.chats.entry(key).or_default().stale = true;
+                    cx.announce_assertive("The question changed while you tapped. Nothing was sent.");
+                } else {
+                    let text = refusal(code, &msg);
+                    self.say(&text, cx);
+                }
+            }
+            Pending::Keys => {
+                if !ok {
+                    let text = refusal(code, &msg);
+                    self.say(&text, cx);
+                } else if let Some(k) = self.open_chat().filter(|k| k.mac == mac_id).cloned() {
+                    self.fetch_chat(k, cx);
+                }
+            }
+            Pending::Ticket | Pending::Other => {}
+        }
+    }
+
+    fn forget(&mut self, id: &str, cx: &mut Cx) {
+        if self.mac(id).is_some_and(|m| m.net == Net::Online) {
+            self.request(id, json!({"op": "logout"}), Pending::Other, cx);
+        }
+        self.macs.retain(|m| m.saved.id != id);
+        if !id.starts_with("sample-") {
+            rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
+            self.share_push_keys(cx);
+        }
+        self.chats.retain(|k, _| k.mac != id);
+        self.save();
+        while self.nav.can_pop() {
+            self.nav.pop(cx);
+        }
+    }
+
+    // ---- notifications --------------------------------------------------------------------------------------------------------------
+
+    fn push_event(&mut self, p: PushEvent, cx: &mut Cx) {
+        match p {
+            PushEvent::Registered { device, .. } | PushEvent::TokenChanged(device) => {
+                self.push.token = device.token;
+                self.push.service = push::service(&device.environment).to_string();
+                self.share_push_keys(cx);
+                self.register_relays(cx);
+            }
+            PushEvent::Failed { why, .. } => {
+                self.settings.notify = false;
+                self.save();
+                let text = if why == "denied" { "Notifications are off for this app in the iPhone's Settings." } else { "Apple did not answer: notifications are not on yet." };
+                self.say(text, cx);
+            }
+            PushEvent::Received(note) => {
+                if let Some(t) = push::ticket_of(&note.data) {
+                    let t = t.to_string();
+                    self.got_ticket(&t, cx);
+                }
+            }
+            PushEvent::Opened(note) => {
+                if let Some(t) = push::ticket_of(&note.data) {
+                    let t = t.to_string();
+                    self.got_ticket(&t, cx);
+                } else if let Some(target) = push::target_of(&note.data) {
+                    self.open_later = Some(target);
+                    self.open_waiting(cx);
+                } else if let Some(sealed) = note.data["ma"].as_str() {
+                    // the extension did not word this one: open it here, once the keys are read
+                    self.sealed_later = Some(sealed.to_string());
+                    self.open_sealed(cx);
+                }
+            }
+            PushEvent::Permission { .. } => {}
+        }
+    }
+
+    fn open_sealed(&mut self, cx: &mut Cx) {
+        let Some(sealed) = &self.sealed_later else { return };
+        let keys = self.macs.iter().filter_map(|m| m.key.as_deref());
+        if let Some(target) = keys.into_iter().find_map(|k| push::open_note(k, sealed)) {
+            self.sealed_later = None;
+            self.open_later = Some(target);
+            self.open_waiting(cx);
+        }
+    }
+
+    fn open_waiting(&mut self, cx: &mut Cx) {
+        let Some((mac, master, pane)) = self.open_later.clone() else { return };
+        let key = Key::new(&mac, &master, pane);
+        if self.sample.is_none() && self.pane(&key).is_some() {
+            self.open_later = None;
+            self.show_chat(key, cx);
+        }
+    }
+
+    /// Asks each relay without a fresh ticket for one, one at a time: the ticket push does not say whose it is.
+    fn register_relays(&mut self, cx: &mut Cx) {
+        if self.push.token.is_empty() || !self.settings.notify {
+            return;
+        }
+        let now = now_ms();
+        for relay in self.macs.iter().filter(|m| !m.sample).filter_map(|m| m.saved.relay.clone()) {
+            let fresh = self.tickets.get(&relay).is_some_and(|t| t.token == self.push.token && now.saturating_sub(t.at) < push::RENEW_MS);
+            if !fresh && self.push.waiting.as_ref() != Some(&relay) && !self.push.queue.contains(&relay) {
+                self.push.queue.push(relay);
+            }
+        }
+        self.next_relay(cx);
+    }
+
+    fn next_relay(&mut self, _cx: &mut Cx) {
+        if self.push.waiting.is_some() || self.push.queue.is_empty() {
+            return;
+        }
+        let relay = self.push.queue.remove(0);
+        self.push.waiting = Some(relay.clone());
+        let (service, token, mailbox) = (self.push.service.clone(), self.push.token.clone(), self.mailbox.clone());
+        std::thread::spawn(move || {
+            let status = push::register(&relay, &service, &token);
+            mailbox.post(PluginEvent::new("relay", "registered", &json!({"relay": relay, "status": status})));
+        });
+    }
+
+    fn got_ticket(&mut self, ticket: &str, cx: &mut Cx) {
+        let Some(relay) = self.push.waiting.take() else { return };
+        self.tickets.insert(relay.clone(), Ticket { ticket: ticket.to_string(), token: self.push.token.clone(), at: now_ms() });
+        self.save();
+        rustcanvas_plugin_secure::delete(cx, PUSH_TICKET, Scope::Shared);
+        let ids: Vec<String> = self.macs.iter().filter(|m| m.net == Net::Online && !m.sample && m.saved.relay.as_deref() == Some(relay.as_str())).map(|m| m.saved.id.clone()).collect();
+        for id in ids {
+            self.request(&id, json!({"op": "push_register", "ticket": ticket}), Pending::Ticket, cx);
+        }
+        self.next_relay(cx);
+    }
+
+    /// For a bug report: what the app knows about itself. No chat, no command, no path, no address.
+    pub fn diagnostics(&self) -> String {
+        let mut s = format!("Master Agent {} (protocol {})\n", env!("CARGO_PKG_VERSION"), wire::PROTO);
+        for (i, m) in self.macs.iter().enumerate() {
+            s += &format!(
+                "mac {}: {:?}, {}, hub {}, upgrade {}, {} windows, {} addresses, relay {}\n",
+                i + 1,
+                m.net,
+                m.saved.mode,
+                if m.version.is_empty() { "?" } else { &m.version },
+                m.upgrade.as_deref().unwrap_or("-"),
+                m.saved.masters.len(),
+                m.saved.addrs.len(),
+                if m.saved.relay.is_some() { "yes" } else { "no" },
+            );
+        }
+        s += &format!("settings: face id {}, notifications {}, token {}, tickets {}\n", self.settings.face_id, self.settings.notify, if self.push.token.is_empty() { "none" } else { &self.push.service }, self.tickets.len());
+        s
+    }
+
+    /// Whether a paired Mac has not been heard for so long that it has forgotten the phone.
+    pub fn forgotten(&self, m: &Mac) -> bool {
+        !m.sample && m.net != Net::Online && m.saved.seen > 0 && now_ms().saturating_sub(m.saved.seen) > FORGOTTEN_MS
+    }
+}
+
+fn apply_welcome(mac: &mut Mac, w: &Value) {
+    let text = |v: &Value| v.as_str().map(String::from);
+    mac.saved.name = text(&w["mac"]["name"]).unwrap_or_else(|| "Mac".into());
+    mac.saved.mode = text(&w["mode"]).unwrap_or_else(|| "view".into());
+    mac.saved.relay = text(&w["relay"]);
+    mac.upgrade = text(&w["upgrade"]);
+    mac.version = text(&w["version"]).unwrap_or_default();
+    let addrs: Vec<String> = w["addrs"].as_array().into_iter().flatten().filter_map(text).collect();
+    if !addrs.is_empty() {
+        // the address that just answered stays first
+        let mut all = addrs;
+        for a in &mac.saved.addrs {
+            if !all.contains(a) {
+                all.push(a.clone());
+            }
+        }
+        all.truncate(12);
+        mac.saved.addrs = all;
+    }
+}
+
+/// A refused request, in words.
+pub fn refusal(code: &str, msg: &Value) -> String {
+    match code {
+        "view_only" => "This phone can only view. Change it on the Mac.",
+        "version" => "This Mac's master-agent is too old to take that.",
+        "dialog" => "A question is open there. Answer it first.",
+        "busy" => "It is busy. Try again when the turn ends.",
+        "draft" => "Text is typed on the Mac and could not be set aside.",
+        "dead" => "That pane has ended.",
+        "no_pane" | "gone" => "That window is gone.",
+        "not_submitted" => "Typed on the Mac, but the turn did not start.",
+        "image" => "That picture could not be sent.",
+        "empty" => "Nothing to send.",
+        _ => return msg["error"].as_str().unwrap_or("The Mac refused.").to_string(),
+    }
+    .to_string()
+}
+
+rustcanvas::host!(Phone);

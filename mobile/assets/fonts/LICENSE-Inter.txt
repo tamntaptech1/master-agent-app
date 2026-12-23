@@ -1,0 +1,7 @@
+Inter-Regular.otf and Inter-SemiBold.otf (Inter 3.19)
+
+Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+
+These fonts are licensed under the SIL Open Font License, Version 1.1.
+Full text: https://openfontlicense.org (also https://scripts.sil.org/OFL).
+The fonts are embedded unmodified, only when the `render` feature is enabled.

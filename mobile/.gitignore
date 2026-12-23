@@ -1,0 +1,11 @@
+target/
+build/
+vendor/
+ios/*.xcodeproj/
+ios/App/Generated/
+ios/App/Info.plist
+ios/NotificationService/Info.plist
+ios/App/RustCanvasPlugins.swift
+.DS_Store
+ios/.derivedData/
+ios/.build_logs/

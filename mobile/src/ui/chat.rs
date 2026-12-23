@@ -1,0 +1,673 @@
+//! A pane's chat: what was said and done, then either the answer card or the composer.
+use super::*;
+use crate::model::{Entry, Master, Pane};
+use crate::{now_ms, Chat, Key, Mac, Net};
+
+pub fn scroll_id(key: &Key) -> String {
+    format!("chat:{}/{}/{}", key.mac, key.master, key.pane)
+}
+
+fn field_id(key: &Key) -> String {
+    format!("composer:{}/{}/{}", key.mac, key.master, key.pane)
+}
+
+pub fn draw(app: &Phone, p: &mut P, key: &Key) {
+    let v = p.ui.viewport;
+    let r = Rect::new(0.0, p.ui.insets.top, v.w, v.h - p.ui.insets.top);
+    panel(app, p, r, key, false);
+}
+
+pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
+    let c = p.c;
+    p.fill(r.x, r.y - p.ui.insets.top, r.w, r.h + p.ui.insets.top, 0.0, c.chat);
+    let Some((mac, master, pane)) = app.pane(key) else {
+        nav(p, r, "Gone", "This pane is closed", c.dim, !tablet, 0.0);
+        return;
+    };
+    let name = if pane.pane == master.master_pane { "Master" } else { &pane.name };
+    let (state, col) = if mac.net != Net::Online {
+        ("Offline", c.busy_t)
+    } else if pane.ask.is_some() {
+        ("Needs you", c.alert_t)
+    } else if !pane.alive() {
+        ("Ended", c.faint)
+    } else if pane.busy() {
+        ("Working", c.busy_t)
+    } else {
+        ("Idle", c.idle_t)
+    };
+    let top = nav(p, r, name, &format!("{state} · {} · {}", master.name, mac.saved.name), col, !tablet, 0.0);
+    let bottom_inset = p.ui.insets.bottom;
+    let sample = if app.sample_on() && tablet { 70.0 } else { 0.0 };
+    let chat = app.chats.get(key);
+
+    // the lower block first: it says how much room the chat has
+    let height = if pane.ask.is_some() {
+        answer_block(app, &mut P { ui: p.ui, c, draw: false }, r, 0.0, key, mac, master, pane, chat)
+    } else {
+        composer_height(app, p, key, r.w) + 62.0 + bottom_inset + sample
+    };
+    let area = Rect::new(r.x, r.y + top, r.w, r.h - top - height);
+    history(app, p, area, key, mac, pane, chat);
+    let y = area.bottom();
+    if pane.ask.is_some() {
+        answer_block(app, p, r, y, key, mac, master, pane, chat);
+    } else {
+        keys_row(p, r.x + 14.0, y + 6.0, mac.can_control() && mac.net == Net::Online && pane.alive());
+        composer(app, p, key, r.x + 12.0, y + 50.0, r.w - 24.0, if pane.busy() { "Message (waits for the turn)" } else { "Message" });
+    }
+}
+
+// ---- history ---------------------------------------------------------------------------------------------------------------------------
+
+enum Block<'a> {
+    Older,
+    User(&'a Entry),
+    Text(&'a str),
+    Tools(Vec<(&'a Entry, Option<&'a Entry>)>),
+    Diff(&'a Entry, serde_json::Value),
+    Plan(&'a Entry),
+    Note(String, bool),
+}
+
+fn blocks(chat: &Chat) -> Vec<Block<'_>> {
+    let results: std::collections::HashMap<&str, &Entry> = chat.items.iter().filter(|e| e.k == "result").map(|e| (e.id.as_str(), e)).collect();
+    let last_plan = chat.items.iter().rev().find(|e| e.k == "tool" && e.cat == "todo").map(|e| (e.o, e.i));
+    let mut out = Vec::new();
+    if chat.more {
+        out.push(Block::Older);
+    }
+    let mut run: Vec<(&Entry, Option<&Entry>)> = Vec::new();
+    fn flush<'a>(out: &mut Vec<Block<'a>>, run: &mut Vec<(&'a Entry, Option<&'a Entry>)>) {
+        if !run.is_empty() {
+            out.push(Block::Tools(std::mem::take(run)));
+        }
+    }
+    for e in &chat.items {
+        match e.k.as_str() {
+            "tool" => {
+                let result = results.get(e.id.as_str()).copied();
+                let diff = result.map(|r| &r.diff).filter(|d| d.is_object()).or(Some(&e.diff).filter(|d| d.is_object()));
+                if e.cat == "todo" {
+                    if Some((e.o, e.i)) == last_plan {
+                        flush(&mut out, &mut run);
+                        out.push(Block::Plan(e));
+                    }
+                } else if let Some(d) = diff.filter(|_| e.cat == "edit" && !result.is_some_and(|r| r.err)) {
+                    flush(&mut out, &mut run);
+                    out.push(Block::Diff(e, d.clone()));
+                } else {
+                    run.push((e, result));
+                }
+            }
+            "user" => {
+                flush(&mut out, &mut run);
+                out.push(Block::User(e));
+            }
+            "assistant" => {
+                flush(&mut out, &mut run);
+                out.push(Block::Text(&e.text));
+            }
+            "note" => {
+                flush(&mut out, &mut run);
+                out.push(Block::Note(e.text.clone(), e.err));
+            }
+            _ => {}
+        }
+    }
+    if !run.is_empty() {
+        out.push(Block::Tools(run));
+    }
+    out
+}
+
+fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane, chat: Option<&Chat>) {
+    let c = p.c;
+    let id = scroll_id(key);
+    let (x, w) = (area.x + 16.0, area.w - 32.0);
+    let empty: &str = match chat {
+        _ if !pane.chat => "",
+        Some(ch) if !ch.items.is_empty() => "",
+        Some(ch) if ch.error.is_some() => ch.error.as_deref().unwrap_or(""),
+        Some(ch) if ch.loading => "Loading…",
+        _ if mac.net != Net::Online => "Its messages are not on this phone. They load when the Mac answers.",
+        _ => "No messages yet.",
+    };
+    if !empty.is_empty() {
+        p.para(empty, x, area.y + 40.0, w, 15.0, false, c.faint, 4, C);
+        return;
+    }
+    let Some(chat) = chat else { return };
+    if !pane.chat {
+        // no transcript: the pane's screen
+        let lh = 17.0;
+        let content = chat.rows.len() as f32 * lh + 24.0;
+        p.ui.follow_end(&id);
+        p.ui.scroll_dismisses_keyboard(&id);
+        p.ui.scroll_area(&id, area, content, |ui, rect| {
+            let mut p = P { ui, c, draw: true };
+            for (i, row) in chat.rows.iter().enumerate() {
+                let y = rect.y + 12.0 + i as f32 * lh;
+                if y + lh >= area.y && y <= area.bottom() {
+                    p.mono_line(row, x, y, w, 11.5, c.dim);
+                }
+            }
+        });
+        return;
+    }
+    let blocks = blocks(chat);
+    let measure_p = &mut P { ui: p.ui, c, draw: false };
+    let heights: Vec<f32> = blocks.iter().map(|b| block(app, measure_p, b, x, 0.0, w)).collect();
+    let content = heights.iter().map(|h| h + 12.0).sum::<f32>() + 12.0;
+    // older messages arrived above: how far down the old first line now is
+    if let Some((k, entry)) = &app.anchor {
+        if k == key {
+            let has = |b: &Block| match b {
+                Block::User(e) => (e.o, e.i) == *entry,
+                Block::Tools(run) => run.iter().any(|(e, _)| (e.o, e.i) == *entry),
+                Block::Diff(e, _) | Block::Plan(e) => (e.o, e.i) == *entry,
+                Block::Text(t) => chat.items.iter().any(|e| (e.o, e.i) == *entry && std::ptr::eq(e.text.as_str(), *t)),
+                _ => false,
+            };
+            if let Some(n) = blocks.iter().position(has) {
+                let above: f32 = heights[..n].iter().map(|h| h + 12.0).sum();
+                // it sat right under the "Load earlier" button (36 + 12)
+                app.anchor_dy.set(Some(above - 48.0));
+            }
+        }
+    }
+    p.ui.follow_end(&id);
+    p.ui.scroll_dismisses_keyboard(&id);
+    p.ui.scroll_area(&id, area, content, |ui, rect| {
+        let mut p = P { ui, c, draw: true };
+        let mut y = rect.y + 12.0;
+        for (b, h) in blocks.iter().zip(&heights) {
+            if y + h >= area.y && y <= area.bottom() {
+                block(app, &mut p, b, x, y, w);
+            }
+            y += h + 12.0;
+        }
+    });
+}
+
+/// Draws one block; returns its height.
+fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    match b {
+        Block::Older => {
+            p.boxed(x + w / 2.0 - 110.0, y, 220.0, 36.0, 18.0, c.surface, c.line);
+            p.t("Load earlier messages", x + w / 2.0 - 110.0, y + 9.0, 220.0, 13.0, true, c.dim, C);
+            p.hit(x + w / 2.0 - 110.0, y, 220.0, 36.0, "Load earlier messages", Action::LoadOlder);
+            36.0
+        }
+        Block::User(e) => {
+            let bw = w * 0.86;
+            let lines: Vec<String> = wrap(&e.text, bw - 26.0, 16.0, false).into_iter().take(40).collect();
+            let tw = lines.iter().map(|l| measure(l, 16.0, false)).fold(0.0, f32::max) + 28.0;
+            // from another session: say whom
+            let from = e.from.as_str().filter(|f| !f.is_empty() && *f != "you");
+            let head = if from.is_some() { 18.0 } else { 0.0 };
+            let bh = lines.len() as f32 * 22.4 + 18.0;
+            if let Some(f) = from {
+                p.t(&format!("from {f}"), x, y, w, 12.0, false, c.faint, R);
+            }
+            p.boxed(x + w - tw, y + head, tw, bh, 16.0, c.bubble, mix(c.fg, c.bubble, 0.05));
+            for (i, l) in lines.iter().enumerate() {
+                p.text_raw(l.clone(), Rect::new(x + w - tw + 13.0, y + head + 9.0 + i as f32 * 22.4, bw - 26.0, 22.4), 16.0, false, c.fg, L);
+            }
+            head + bh
+        }
+        Block::Text(t) => markdown(p, t, x, y, w),
+        Block::Tools(run) => tools(app, p, run, x, y, w),
+        Block::Diff(e, d) => diff(app, p, e, d, x, y, w),
+        Block::Plan(e) => plan(p, e, x, y, w),
+        Block::Note(text, err) => {
+            let col = if *err { c.bad_t } else { c.faint };
+            p.para(text, x, y, w, 13.0, false, col, 6, C)
+        }
+    }
+}
+
+fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    let mut at = y;
+    let mut para: Vec<&str> = Vec::new();
+    let mut lines = s.lines().peekable();
+    let flush = |p: &mut P, para: &mut Vec<&str>, at: &mut f32| {
+        if !para.is_empty() {
+            *at += p.rich(&para.join(" "), x, *at, w, 16.0, c.fg, false) + 8.0;
+            para.clear();
+        }
+    };
+    let mono_box = |p: &mut P, rows: &[&str], at: &mut f32| {
+        let shown = rows.len().min(60);
+        let h = shown as f32 * 17.0 + 16.0 + if rows.len() > shown { 17.0 } else { 0.0 };
+        p.boxed(x, *at, w, h, 10.0, c.inset, c.line);
+        for (i, r) in rows.iter().take(shown).enumerate() {
+            p.mono_line(r, x + 10.0, *at + 10.0 + i as f32 * 17.0, w - 20.0, 12.0, c.fg);
+        }
+        if rows.len() > shown {
+            p.t(&format!("… {} more lines", rows.len() - shown), x + 10.0, *at + 8.0 + shown as f32 * 17.0, w - 20.0, 12.0, false, c.faint, L);
+        }
+        *at += h + 8.0;
+    };
+    while let Some(line) = lines.next() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            flush(p, &mut para, &mut at);
+            let code: Vec<&str> = lines.by_ref().take_while(|l| !l.trim_start().starts_with("```")).collect();
+            mono_box(p, &code, &mut at);
+        } else if t.starts_with('|') {
+            flush(p, &mut para, &mut at);
+            let mut table = vec![line];
+            while lines.peek().is_some_and(|l| l.trim_start().starts_with('|')) {
+                table.extend(lines.next());
+            }
+            table.retain(|l| !l.chars().all(|ch| "|-: ".contains(ch)));
+            mono_box(p, &table, &mut at);
+        } else if t.is_empty() {
+            flush(p, &mut para, &mut at);
+        } else if let Some(h) = t.strip_prefix("# ").or_else(|| t.strip_prefix("## ")).or_else(|| t.strip_prefix("### ")).or_else(|| t.strip_prefix("#### ")) {
+            flush(p, &mut para, &mut at);
+            at += p.rich(h, x, at + 2.0, w, 17.0, c.fg, true) + 8.0;
+        } else {
+            let indent = (line.len() - t.len()).min(8) as f32 * 4.0;
+            let number = t.split_once(". ").filter(|(n, _)| !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                flush(p, &mut para, &mut at);
+                p.dot(x + indent + 4.0, at + 9.0, 5.0, c.dim);
+                at += p.rich(item, x + indent + 16.0, at, w - indent - 16.0, 16.0, c.fg, false) + 4.0;
+            } else if let Some((n, item)) = number {
+                flush(p, &mut para, &mut at);
+                p.t(&format!("{n}."), x + indent, at + 1.0, 24.0, 15.0, false, c.dim, L);
+                at += p.rich(item, x + indent + 24.0, at, w - indent - 24.0, 16.0, c.fg, false) + 4.0;
+            } else {
+                para.push(t);
+            }
+        }
+    }
+    flush(p, &mut para, &mut at);
+    (at - y - 8.0).max(0.0)
+}
+
+/// "Read 2 files", "ran 3 commands"
+fn verb(cat: &str, n: usize, one: &str, running: bool, failed: bool) -> String {
+    let (past, now, inf, noun) = match cat {
+        "read" => ("Read", "Reading", "read", "file"),
+        "edit" => ("Edited", "Editing", "edit", "file"),
+        "search" => ("Searched", "Searching", "search", "time"),
+        "list" => ("Listed", "Listing", "list", "folder"),
+        "run" => ("Ran", "Running", "run", "command"),
+        "fetch" => ("Fetched", "Fetching", "fetch", "page"),
+        "web" => ("Searched the web", "Searching the web", "search the web", "time"),
+        "agent" => ("Ran", "Running", "run", "agent"),
+        "ask" => ("Asked you", "Asking you", "ask you", "time"),
+        _ => ("Used", "Using", "use", "tool"),
+    };
+    let v = if failed { format!("Tried to {inf}") } else if running { now.to_string() } else { past.to_string() };
+    if n == 1 && !one.is_empty() {
+        format!("{v} {one}")
+    } else {
+        format!("{v} {n} {noun}{}", if n == 1 { "" } else { "s" })
+    }
+}
+
+fn tools(app: &Phone, p: &mut P, run: &[(&Entry, Option<&Entry>)], x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    let id = format!("{}-{}", run[0].0.o, run[0].0.i);
+    let open = app.expanded.contains(&id);
+    let mut cats: Vec<&str> = Vec::new();
+    for (e, _) in run {
+        if !cats.contains(&e.cat.as_str()) {
+            cats.push(&e.cat);
+        }
+    }
+    let words: Vec<String> = cats
+        .iter()
+        .map(|cat| {
+            let of: Vec<_> = run.iter().filter(|(e, _)| e.cat == *cat).collect();
+            let one = if of.len() == 1 { if of[0].0.target.is_empty() { &of[0].0.name } else { &of[0].0.target } } else { "" };
+            verb(cat, of.len(), one, of.iter().any(|(_, r)| r.is_none()), of.iter().all(|(_, r)| r.is_some_and(|r| r.err)))
+        })
+        .collect();
+    let mut first = words.first().cloned().unwrap_or_default();
+    // one call alone: the verb stands out, what it acted on follows quietly
+    let single = match run {
+        [(e, _)] => Some(if e.target.is_empty() { &e.name } else { &e.target }).filter(|t| !t.is_empty() && first.ends_with(t.as_str())),
+        _ => None,
+    };
+    if let Some(t) = single {
+        first.truncate(first.len() - t.len());
+        first.truncate(first.trim_end().len());
+    }
+    let rest = words[1..].iter().map(|s| {
+        let mut ch = s.chars();
+        ch.next().map(|f| f.to_lowercase().chain(ch).collect::<String>()).unwrap_or_default()
+    });
+    let rest = rest.collect::<Vec<_>>();
+    let rest = match rest.len() {
+        0 => single.cloned().unwrap_or_default(),
+        1 => format!("and {}", rest[0]),
+        _ => format!(", {}", rest.join(", ")),
+    };
+    let running = run.iter().any(|(_, r)| r.is_none());
+    let failed = run.iter().any(|(_, r)| r.is_some_and(|r| r.err));
+
+    let mut h = 42.0;
+    // the lines inside, when open
+    let mut inner: Vec<(String, Vec<String>, bool)> = Vec::new();
+    if open {
+        for (e, r) in run {
+            let what = e.input.as_str().filter(|s| !s.is_empty()).unwrap_or(if e.target.is_empty() { &e.name } else { &e.target });
+            let out: Vec<String> = r.map(|r| r.text.lines().take(8).map(String::from).collect()).unwrap_or_default();
+            h += 22.0 + out.len() as f32 * 16.0 + 6.0;
+            inner.push((what.lines().next().unwrap_or("").to_string(), out, r.is_some_and(|r| r.err)));
+        }
+        h += 4.0;
+    }
+    p.boxed(x, y, w, h, 12.0, c.surface, c.line);
+    p.ic(if open { "down" } else { "right" }, x + 10.0, y + 14.0, 14.0, c.faint);
+    let aw = measure(&first, 13.0, true).min(w - 70.0);
+    p.t(&first, x + 32.0, y + 12.2, aw + 2.0, 13.0, true, c.fg, L);
+    if !rest.is_empty() {
+        p.t(&rest, x + 38.0 + aw, y + 12.2, w - aw - 72.0, 13.0, false, c.dim, L);
+    }
+    if running {
+        p.dot(x + w - 24.0, y + 17.0, 8.0, c.busy);
+    } else if failed {
+        p.ic("warn", x + w - 28.0, y + 13.0, 16.0, c.bad_t);
+    } else {
+        p.ic("check", x + w - 28.0, y + 13.0, 16.0, c.idle);
+    }
+    p.hit(x, y, w, 42.0, &format!("{first} {rest}"), Action::Expand(id));
+    let mut at = y + 42.0;
+    for (what, out, err) in inner {
+        p.fill(x, at, w, 1.0, 0.0, c.line);
+        p.mono_line(&what, x + 12.0, at + 5.0, w - 24.0, 12.0, c.fg);
+        at += 22.0;
+        for l in out {
+            p.mono_line(&l, x + 12.0, at + 1.0, w - 24.0, 11.5, if err { c.bad_t } else { c.dim });
+            at += 16.0;
+        }
+        at += 6.0;
+    }
+    h
+}
+
+fn diff(app: &Phone, p: &mut P, e: &Entry, d: &serde_json::Value, x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    let id = format!("{}-{}", e.o, e.i);
+    let rows = d["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let shown = if app.expanded.contains(&id) { rows.len().min(400) } else { rows.len().min(14) };
+    let hh = 36.0;
+    let more = rows.len() > 14;
+    let h = hh + shown as f32 * 20.0 + 8.0 + if more { 28.0 } else { 0.0 };
+    p.boxed(x, y, w, h, 12.0, c.surface, c.line);
+    let path = d["path"].as_str().unwrap_or(&e.target);
+    let short: Vec<&str> = path.rsplit('/').take(2).collect();
+    let short = short.into_iter().rev().collect::<Vec<_>>().join("/");
+    p.mono_line(&short, x + 12.0, y + 10.0, w - 100.0, 12.5, c.fg);
+    p.t(&format!("+{}", d["add"].as_u64().unwrap_or(0)), x + w - 84.0, y + 9.5, 36.0, 12.5, true, c.add, R);
+    p.t(&format!("−{}", d["del"].as_u64().unwrap_or(0)), x + w - 46.0, y + 9.5, 34.0, 12.5, true, c.del, R);
+    p.fill(x, y + hh - 1.0, w, 1.0, 0.0, c.line);
+    for (i, row) in rows.iter().take(shown).enumerate() {
+        let ry = y + hh + 4.0 + i as f32 * 20.0;
+        let op = row[0].as_str().unwrap_or(" ");
+        let col = match op {
+            "+" => c.add,
+            "-" => c.del,
+            _ => c.dim,
+        };
+        if op == "+" || op == "-" {
+            p.fill(x + 1.0, ry, w - 2.0, 20.0, 0.0, mix(col, c.surface, 0.13));
+        }
+        if let Some(n) = row[1].as_u64() {
+            p.mono(&n.to_string(), x + 10.0, ry + 2.3, 11.5, false, c.faint);
+        }
+        if op != " " {
+            p.mono(op, x + 40.0, ry + 2.0, 12.0, true, col);
+        }
+        p.mono_line(row[2].as_str().unwrap_or(""), x + 54.0, ry + 2.0, w - 62.0, 12.0, if op == " " { c.dim } else { c.fg });
+    }
+    if more {
+        let label = if app.expanded.contains(&id) { "Show less".to_string() } else { format!("Show all {} lines", rows.len()) };
+        let by = y + h - 30.0;
+        p.t(&label, x, by + 6.0, w, 13.0, true, c.cyan, C);
+        p.hit(x, by, w, 30.0, &label, Action::Expand(id));
+    }
+    h
+}
+
+fn plan(p: &mut P, e: &Entry, x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    let todos = e.todos.as_array().map(Vec::as_slice).unwrap_or_default();
+    let h = 38.0 + todos.len() as f32 * 28.0 + 6.0;
+    let done = todos.iter().filter(|t| t["status"] == "completed").count();
+    p.boxed(x, y, w, h, 12.0, c.surface, c.line);
+    p.t("Plan", x + 12.0, y + 10.0, 80.0, 13.0, true, c.fg, L);
+    p.t(&format!("{done} of {}", todos.len()), x + w - 92.0, y + 10.0, 80.0, 13.0, false, c.dim, R);
+    p.fill(x, y + 36.0, w, 1.0, 0.0, c.line);
+    for (i, t) in todos.iter().enumerate() {
+        let ry = y + 42.0 + i as f32 * 28.0;
+        let st = t["status"].as_str().unwrap_or("");
+        match st {
+            "completed" => p.ic("check", x + 11.0, ry + 4.0, 17.0, c.idle),
+            "in_progress" => p.dot(x + 14.5, ry + 7.5, 10.0, c.busy),
+            _ => {
+                p.dot(x + 14.0, ry + 7.0, 11.0, c.faint);
+                p.dot(x + 15.6, ry + 8.6, 7.8, c.surface);
+            }
+        }
+        p.t(t["text"].as_str().unwrap_or(""), x + 38.0, ry + 3.0, w - 50.0, 14.0, st == "in_progress", if st == "completed" { c.dim } else { c.fg }, L);
+    }
+    h
+}
+
+// ---- answering -------------------------------------------------------------------------------------------------------------------------
+
+/// The card with the question, and what is around it, at the bottom of the chat. Returns its height; `y` is its top.
+#[allow(clippy::too_many_arguments)]
+fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, master: &Master, pane: &Pane, chat: Option<&Chat>) -> f32 {
+    let c = p.c;
+    let Some(ask) = &pane.ask else { return 0.0 };
+    let can = mac.can_control() && mac.net == Net::Online;
+    let (x, w) = (r.x + 10.0, r.w - 20.0);
+    let stale = chat.is_some_and(|ch| ch.stale);
+
+    // the question's parts
+    let head = ask.body.first().map(String::as_str).filter(|_| ask.kind == "permission").unwrap_or(match ask.kind.as_str() {
+        "trust" => "Trust this folder?",
+        "held" => "A message waits",
+        _ => "Question",
+    });
+    // every line, wrapped, none cut: which one is the command and which one says what it does differs between claude's versions
+    let mut lines: Vec<&str> = ask.body.iter().skip(if ask.kind == "permission" { 1 } else { 0 }).map(String::as_str).collect();
+    while lines.first().is_some_and(|l| *l == ask.title) {
+        lines.remove(0);
+    }
+    let mono = ask.kind == "permission";
+    let inner_w = w - 52.0;
+    let body_lines: Vec<String> = lines.iter().flat_map(|l| if mono { wrap_code(l, inner_w, 13.0, false) } else { wrap(l, inner_w, 14.0, false) }).collect();
+    let body_full = body_lines.len() as f32 * 20.0 + if body_lines.is_empty() { 0.0 } else { 20.0 };
+
+    let option_h: Vec<f32> = ask.options.iter().map(|o| 29.0 + wrap(&o.text, w - 78.0, 15.0, false).len().clamp(1, 4) as f32 * 21.0).collect();
+    let options_h = if ask.options.is_empty() { 58.0 } else { option_h.iter().map(|h| h + 8.0).sum() };
+    let title_h = wrap(&ask.title, w - 32.0, 15.0, false).len().clamp(1, 4) as f32 * 21.0 + 10.0;
+    let view_h = if can { 0.0 } else { 34.0 };
+    let fixed = 46.0 + title_h + options_h + view_h + 10.0;
+    let bottom = p.ui.insets.bottom + if app.sample_on() && r.w < TABLET_W && p.ui.viewport.w >= TABLET_W { 70.0 } else { 0.0 };
+    let asks = app.asks();
+    let next_h = if asks.len() > 1 { 56.0 } else { 8.0 };
+    let stale_h = if stale { 72.0 } else { 0.0 };
+    // a long command scrolls inside the card: it is never cut off, the buttons stay on screen
+    let room = (r.h - 53.0 - fixed - stale_h - next_h - bottom - 60.0).max(80.0);
+    let body_h = body_full.min(room);
+    let card = fixed + body_h;
+    let total = stale_h + card + next_h + bottom;
+    if !p.draw {
+        return total;
+    }
+    p.fill(r.x, y, r.w, total, 0.0, c.chat);
+    if stale {
+        p.boxed(x, y + 2.0, w, 62.0, 14.0, mix(c.bad, c.chat, 0.10), mix(c.bad, c.line, 0.5));
+        p.ic("warn", x + 14.0, y + 21.0, 22.0, c.bad_t);
+        p.para("The question changed while you tapped. Nothing was sent: read it again.", x + 48.0, y + 13.0, w - 62.0, 14.0, true, c.fg, 2, L);
+    }
+    let y = y + stale_h;
+    p.boxed(x, y, w, card, 20.0, c.answer, c.answer_line);
+    p.dot(x + 16.0, y + 20.0, 9.0, c.alert);
+    p.t(head, x + 33.0, y + 14.0, w - 150.0, 15.0, true, c.fg, L);
+    let since = age(master.age(pane, now_ms()));
+    p.t(&if since == "now" { "asked just now".to_string() } else { format!("asked {since} ago") }, x + w - 136.0, y + 15.5, 120.0, 12.5, false, c.dim, R);
+    let mut at = y + 42.0;
+    if !body_lines.is_empty() {
+        p.fill(x + 14.0, at, w - 28.0, body_h - 4.0, 12.0, c.inset);
+        let area = Rect::new(x + 14.0, at + 6.0, w - 28.0, body_h - 16.0);
+        let content = body_full - 20.0;
+        p.ui.scroll_area(&format!("ask:{}", ask.id), area, content, |ui, rect| {
+            let mut p = P { ui, c, draw: true };
+            let mut ly = rect.y + 2.0;
+            for l in &body_lines {
+                if mono {
+                    p.mono(l, x + 26.0, ly + 2.0, 13.0, false, c.fg);
+                } else {
+                    p.text_raw(l.clone(), Rect::new(x + 26.0, ly, inner_w, 20.0), 14.0, false, c.fg, L);
+                }
+                ly += 20.0;
+            }
+        });
+        at += body_h;
+    }
+    let th = p.para(&ask.title, x + 16.0, at + 6.0, w - 32.0, 15.0, true, c.fg, 4, L);
+    at += th + 16.0;
+    if !can {
+        let why = if mac.net != Net::Online { "Offline: answer when the Mac is back." } else if mac.upgrade.is_some() { "Update needed to answer." } else { "View only: answer on the Mac." };
+        p.t(why, x + 16.0, at, w - 32.0, 13.0, false, c.busy_t, L);
+        at += view_h;
+    }
+    if ask.options.is_empty() {
+        // the choices cannot be read for certain: plain keys
+        let keys = [("↑", "Up"), ("↓", "Down"), ("Enter", "Enter"), ("Esc", "Esc")];
+        let kw = (w - 24.0 - 3.0 * 8.0) / 4.0;
+        for (i, (label, k)) in keys.into_iter().enumerate() {
+            let kx = x + 12.0 + i as f32 * (kw + 8.0);
+            p.fill(kx, at, kw, 50.0, 12.0, c.row);
+            p.t(label, kx, at + 15.0, kw, 15.0, true, if can { c.fg } else { c.faint }, C);
+            if can {
+                p.hit(kx, at, kw, 50.0, k, Action::Key(k.into()));
+            }
+        }
+    } else {
+        for (i, (o, h)) in ask.options.iter().zip(&option_h).enumerate() {
+            let first = i == 0 && can;
+            if first {
+                p.boxed(x + 12.0, at, w - 24.0, *h, 12.0, mix(c.idle, c.answer, 0.16), mix(c.idle, c.answer, 0.7));
+            } else {
+                p.fill(x + 12.0, at, w - 24.0, *h, 12.0, c.row);
+            }
+            p.t(&o.n.to_string(), x + 24.0, at + h / 2.0 - 10.0, 14.0, 15.0, true, c.dim, L);
+            let n = wrap(&o.text, w - 78.0, 15.0, false).len().clamp(1, 4) as f32;
+            p.para(&o.text, x + 48.0, at + (h - n * 21.0) / 2.0, w - 78.0, 15.0, first, if can { c.fg } else { c.faint }, 4, L);
+            if can {
+                p.hit(x + 12.0, at, w - 24.0, *h, &o.text, Action::Answer(i));
+            }
+            at += h + 8.0;
+        }
+    }
+    let ny = y + card + 8.0;
+    if asks.len() > 1 {
+        let n = asks.iter().position(|a| a.0 == *key).unwrap_or(0);
+        p.t(&format!("{} of {} waiting", n + 1, asks.len()), r.x + 20.0, ny + 13.0, 130.0, 13.0, false, c.dim, L);
+        let (next, _, m, np) = &asks[(n + 1) % asks.len()];
+        let who = if np.pane == m.master_pane { format!("{} master", m.name) } else { np.name.clone() };
+        let s = fit(&format!("Next: {who}"), r.w - 200.0, 14.0, true);
+        let sw = measure(&s, 14.0, true) + 44.0;
+        p.boxed(r.right() - 12.0 - sw, ny, sw, 44.0, 22.0, c.raised, c.line);
+        p.t(&s, r.right() - 12.0 - sw + 16.0, ny + 12.5, sw - 36.0, 14.0, true, c.fg, L);
+        p.ic("right", r.right() - 36.0, ny + 15.0, 14.0, c.dim);
+        p.hit(r.right() - 12.0 - sw, ny, sw, 44.0, &s, Action::OpenChat(next.clone()));
+    }
+    total
+}
+
+// ---- composing -------------------------------------------------------------------------------------------------------------------------
+
+const LINE_H: f32 = 21.0;
+
+fn keys_row(p: &mut P, x: f32, y: f32, on: bool) {
+    let c = p.c;
+    let mut x = x;
+    for (label, a) in [("Esc", Action::Key("Esc".into())), ("Tab", Action::Key("Tab".into())), ("New line", Action::NewLine), ("/", Action::Commands), ("^C", Action::Key("C-c".into()))] {
+        let kw = (measure(label, 13.0, true) + 26.0).max(44.0);
+        p.boxed(x, y, kw, 34.0, 17.0, c.surface, c.line);
+        p.t(label, x, y + 8.2, kw, 13.0, true, if on { c.dim } else { c.faint }, C);
+        if on {
+            p.hit(x, y, kw, 40.0, label, a);
+        }
+        x += kw + 8.0;
+    }
+}
+
+/// Why nothing can be sent to this pane, if nothing can.
+fn blocked(app: &Phone, key: &Key) -> Option<&'static str> {
+    let Some((mac, _, pane)) = app.pane(key) else { return Some("This pane is closed") };
+    if mac.net != Net::Online {
+        Some("Sending is off until the Mac is back")
+    } else if mac.upgrade.is_some() {
+        Some("Update needed to send")
+    } else if mac.saved.mode != "control" {
+        Some("View only: set on the Mac")
+    } else if !pane.alive() {
+        Some("This pane has ended")
+    } else if pane.ask.is_some() {
+        Some("Answer the question first")
+    } else {
+        None
+    }
+}
+
+fn draft_lines(app: &Phone, key: &Key, w: f32) -> usize {
+    app.drafts.get(key).map_or(1, |d| if d.is_empty() { 1 } else { wrap(d, w - 108.0, 16.0, false).len() + usize::from(d.ends_with('\n')) }).clamp(1, 5)
+}
+
+pub fn composer_height(app: &Phone, p: &P, key: &Key, w: f32) -> f32 {
+    let _ = p;
+    let photos = if app.photos.is_empty() || app.composer_key().as_ref() != Some(key) { 0.0 } else { 34.0 };
+    (draft_lines(app, key, w - 24.0) as f32 * LINE_H + 29.0).max(50.0) + photos
+}
+
+pub fn composer(app: &Phone, p: &mut P, key: &Key, x: f32, y: f32, w: f32, hint: &str) {
+    let c = p.c;
+    let off = blocked(app, key);
+    let mut y = y;
+    if !app.photos.is_empty() && app.composer_key().as_ref() == Some(key) {
+        let mut px = x + 4.0;
+        for i in 0..app.photos.len() {
+            let s = format!("Photo {}", i + 1);
+            let pw = chip_w(&s) + 18.0;
+            p.boxed(px, y, pw, 28.0, 14.0, c.surface, c.line2);
+            p.t(&s, px + 12.0, y + 5.5, pw, 13.0, false, c.fg, L);
+            p.ic("x", px + pw - 24.0, y + 7.0, 14.0, c.dim);
+            p.hit(px, y - 4.0, pw, 36.0, &format!("Remove {s}"), Action::DropPhoto(i));
+            px += pw + 8.0;
+        }
+        y += 34.0;
+    }
+    let lines = draft_lines(app, key, w);
+    let h = (lines as f32 * LINE_H + 29.0).max(50.0);
+    p.boxed(x, y, w, h, 25.0, c.composer, c.line2);
+    if let Some(why) = off {
+        p.t(why, x + 20.0, y + h / 2.0 - 10.5, w - 40.0, 15.5, false, c.faint, L);
+        return;
+    }
+    p.dot(x + 7.0, y + h - 43.0, 36.0, c.raised);
+    p.ic("plus", x + 15.0, y + h - 35.0, 20.0, c.fg);
+    p.hit(x + 3.0, y + h - 46.0, 44.0, 44.0, "Add", Action::Commands);
+    let draft = app.drafts.get(key).map(String::as_str).unwrap_or("");
+    let area = Rect::new(x + 50.0, y + (h - lines as f32 * LINE_H) / 2.0 - 4.0, w - 100.0, lines as f32 * LINE_H + 8.0);
+    p.ui.text_area(&field_id(key), area, draft, hint, AreaStyle { size: 16.0, line_h: LINE_H, pad_x: 4.0, pad_y: 4.0, max_lines: lines, color: c.fg, placeholder: c.faint });
+    let on = !draft.trim().is_empty() || !app.photos.is_empty();
+    p.dot(x + w - 43.0, y + h - 43.0, 36.0, if on { c.primary } else { c.raised });
+    p.ic("up", x + w - 34.5, y + h - 34.5, 19.0, if on { c.on_primary } else { c.faint });
+    p.hit(x + w - 47.0, y + h - 47.0, 44.0, 44.0, "Send", Action::Send);
+}

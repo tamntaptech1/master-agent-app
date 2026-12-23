@@ -1,0 +1,28 @@
+# The native halves linked into the app besides the built-ins (haptics, clipboard, a11y, open_url, share, lifecycle).
+# build-ios.sh turns this into ios/App/RustCanvasPlugins.swift.
+
+[[plugin]]
+ns = "qr"
+swift_import = "RustCanvasQr"
+swift_class = "QrPlugin"
+
+[[plugin]]
+ns = "secure"
+swift_import = "RustCanvasSecure"
+swift_class = "SecurePlugin"
+
+[[plugin]]
+ns = "biometric"
+swift_import = "RustCanvasBiometric"
+swift_class = "BiometricPlugin"
+
+[[plugin]]
+ns = "push"
+swift_import = "RustCanvasPush"
+swift_class = "PushPlugin"
+
+# the app's own: the system photo picker (ios/App/PhotosPlugin.swift), no module to import
+[[plugin]]
+ns = "photos"
+swift_import = "Foundation"
+swift_class = "PhotosPlugin"

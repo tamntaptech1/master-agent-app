@@ -1,0 +1,396 @@
+//! The three tabs: every master, every open item, the settings.
+use super::*;
+use crate::model::{Item, Master};
+use crate::store::Look;
+use crate::{now_ms, Mac, Net, Switch};
+
+pub fn draw(app: &Phone, p: &mut P) {
+    let v = p.ui.viewport;
+    let r = Rect::new(0.0, p.ui.insets.top, v.w, v.h - p.ui.insets.top);
+    let bottom = TABS_H + p.ui.insets.bottom + if app.sample_on() { 70.0 } else { 0.0 };
+    match app.tab {
+        Tab::Masters => masters(app, p, r, bottom, None),
+        Tab::Items => items(app, p, r, bottom),
+        Tab::Settings => settings(app, p, r, bottom),
+    }
+    tabs(p, app.tab, app.asks().len());
+}
+
+fn title(p: &mut P, r: Rect, s: &str, sub: &str, right: f32) {
+    let c = p.c;
+    p.t(s, r.x + 16.0, r.y + 4.0, r.w - right - 16.0, 25.0, true, c.fg, L);
+    p.t(sub, r.x + 16.0, r.y + 38.0, r.w - 32.0, 13.0, false, c.dim, L);
+}
+
+fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+// ---- masters ---------------------------------------------------------------------------------------------------------------------------
+
+/// The list of masters. `selected` marks one (tablet).
+pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&str, &str)>) {
+    let c = p.c;
+    let tablet = p.ui.viewport.w >= TABLET_W;
+    let masters: usize = app.macs.iter().map(|m| m.saved.masters.len()).sum();
+    let working: usize = app.macs.iter().filter(|m| m.net == Net::Online).flat_map(|m| &m.saved.masters).flat_map(|w| w.workers()).filter(|x| x.busy()).count();
+    let sub = if app.macs.is_empty() {
+        "No Mac paired yet".to_string()
+    } else {
+        format!("{} on {} · {} working", count(masters, "master"), count(app.macs.len(), "Mac"), count(working, "worker"))
+    };
+    title(p, r, "Masters", &sub, if tablet { 140.0 } else { 60.0 });
+    if app.macs.is_empty() {
+        return empty(p, r);
+    }
+    p.fill(r.right() - 56.0, r.y + 6.0, 40.0, 40.0, 12.0, c.raised);
+    p.ic("plus", r.right() - 47.0, r.y + 15.0, 22.0, c.fg);
+    p.hit(r.right() - 58.0, r.y + 4.0, 44.0, 44.0, "Pair a Mac", Action::Pair);
+    if tablet {
+        for (i, (icon, label, tab)) in [("gear", "Settings", Tab::Settings), ("items", "Open items", Tab::Items)].into_iter().enumerate() {
+            let x = r.right() - 98.0 - 40.0 * i as f32;
+            p.ic(icon, x, r.y + 15.0, 22.0, c.dim);
+            p.hit(x - 9.0, r.y + 4.0, 40.0, 44.0, label, Action::Tab(tab));
+        }
+    }
+    let area = Rect::new(r.x, r.y + 62.0, r.w, r.h - 62.0);
+    let (x, w) = (r.x + 16.0, r.w - 32.0);
+    let body = |p: &mut P, mut y: f32| -> f32 {
+        let start = y;
+        y += 8.0;
+        let asks = app.asks();
+        if !asks.is_empty() {
+            p.lane("Needs you", &asks.len().to_string(), x, y, w, true);
+            y += 23.0;
+            y += ask_list(app, p, x, y, w, &asks) + 20.0;
+        }
+        for mac in &app.macs {
+            mac_head(app, p, x, y, w, mac);
+            y += 25.0;
+            if mac.saved.masters.is_empty() {
+                let text = match mac.net {
+                    Net::Online => "No master-agent window is open on this Mac.",
+                    Net::Unpaired => "This Mac forgot this phone. Tap to pair again.",
+                    Net::Connecting => "Connecting…",
+                    Net::Offline => "Mac not answering, trying again.",
+                };
+                let surface = c.surface;
+                p.boxed(x, y, w, 48.0, 14.0, surface, c.line);
+                p.t(text, x + 14.0, y + 15.0, w - 28.0, 13.0, false, c.dim, L);
+                if mac.net == Net::Unpaired {
+                    p.hit(x, y, w, 48.0, "Pair again", Action::Pair);
+                }
+                y += 48.0;
+            } else {
+                y += master_rows(p, x, y, w, mac, selected);
+            }
+            y += 18.0;
+        }
+        y - start
+    };
+    let content = body(&mut P { ui: p.ui, c, draw: false }, 0.0);
+    p.ui.scroll_area_padded("masters", area, 0.0, bottom, content, |ui, rect| {
+        body(&mut P { ui, c, draw: true }, rect.y);
+    });
+}
+
+fn ask_list(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, asks: &[(Key, &Mac, &Master, &crate::model::Pane)]) -> f32 {
+    let c = p.c;
+    let (bg, line) = (mix(c.alert, c.surface, 0.09), mix(c.alert, c.line, 0.40));
+    let rh = 68.0;
+    p.boxed(x, y, w, rh * asks.len() as f32, 14.0, bg, line);
+    let now = now_ms();
+    for (i, (key, mac, master, pane)) in asks.iter().enumerate() {
+        let ry = y + rh * i as f32;
+        if i > 0 {
+            p.fill(x + 14.0, ry, w - 28.0, 1.0, 0.0, mix(c.alert, c.line, 0.18));
+        }
+        let q = pane.ask.as_ref().map(question).unwrap_or_default();
+        let who = if pane.pane == master.master_pane { "Master" } else { &pane.name };
+        p.dot(x + 14.0, ry + 17.0, 9.0, c.alert);
+        p.t(&q, x + 33.0, ry + 11.0, w - 100.0, 15.0, true, c.fg, L);
+        p.t(&age(master.age(pane, now)), x + w - 60.0, ry + 13.0, 46.0, 12.0, false, c.faint, R);
+        let ww = measure(who, 13.0, true).min(w * 0.5);
+        p.t(who, x + 33.0, ry + 36.0, ww + 2.0, 13.0, true, c.dim, L);
+        p.t(&format!("· {} · {}", master.name, mac.saved.name), x + 37.0 + ww, ry + 36.0, w - ww - 80.0, 13.0, false, c.dim, L);
+        p.ic("right", x + w - 30.0, ry + 36.0, 16.0, c.faint);
+        p.hit(x, ry, w, rh, &format!("Answer {who}: {q}"), Action::OpenChat(key.clone()));
+    }
+    let _ = app;
+    rh * asks.len() as f32
+}
+
+/// "online · 24 ms", "offline · seen 2h ago".
+pub(crate) fn net_text(app: &Phone, mac: &Mac) -> (String, u32) {
+    let c = if app.dark() { DARK } else { LIGHT };
+    let seen = || if mac.saved.seen == 0 { String::new() } else { match age(now_ms().saturating_sub(mac.saved.seen)) { a if a == "now" => " · seen just now".to_string(), a => format!(" · seen {a} ago") } };
+    match mac.net {
+        Net::Online => (mac.rtt.map_or("online".into(), |ms| format!("online · {ms} ms")), c.idle),
+        Net::Connecting => ("connecting".into(), c.busy),
+        Net::Offline if app.forgotten(mac) => ("pair again".into(), c.faint),
+        Net::Offline => (format!("offline{}", seen()), c.faint),
+        Net::Unpaired => ("pair again".into(), c.bad),
+    }
+}
+
+fn mac_head(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) {
+    let c = p.c;
+    let (net, dot) = net_text(app, mac);
+    p.ic("mac", x + 2.0, y - 1.0, 18.0, c.faint);
+    let nw = measure(&net, 12.0, false);
+    p.t(&mac.saved.name, x + 26.0, y, w - nw - 50.0, 13.0, true, c.dim, L);
+    p.dot(x + w - nw - 17.0, y + 5.0, 7.0, dot);
+    p.t(&net, x + w - nw - 4.0, y + 0.7, nw + 2.0, 12.0, false, c.faint, L);
+    p.hit(x, y - 6.0, w, 28.0, &format!("{} {net}", mac.saved.name), Action::OpenMac(mac.saved.id.clone()));
+}
+
+pub(crate) fn master_rows(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac, selected: Option<(&str, &str)>) -> f32 {
+    let c = p.c;
+    let rh = 62.0;
+    let rows = &mac.saved.masters;
+    p.boxed(x, y, w, rh * rows.len() as f32, 14.0, c.surface, c.line);
+    let off = mac.net != Net::Online;
+    let now = now_ms();
+    let mut marked = false;
+    for (i, m) in rows.iter().enumerate() {
+        let ry = y + rh * i as f32;
+        let sel = selected == Some((mac.saved.id.as_str(), m.id.as_str()));
+        let mut under = c.surface;
+        if sel {
+            under = mix(c.accent, c.surface, 0.18);
+            p.fill(x + 4.0, ry + 4.0, w - 8.0, rh - 8.0, 10.0, under);
+        } else if i > 0 && !marked {
+            p.fill(x + 64.0, ry, w - 78.0, 1.0, 0.0, c.line);
+        }
+        marked = sel;
+        let asks = m.panes.iter().filter(|x| x.ask.is_some()).count();
+        let state = if off {
+            "off"
+        } else if asks > 0 {
+            "ask"
+        } else if m.panes.iter().any(|x| x.busy()) {
+            "busy"
+        } else {
+            "idle"
+        };
+        let (fg, dim) = if off { (c.faint, c.faint) } else { (c.fg, c.dim) };
+        let meta = if off { format!("Last known: {}", summary(m)) } else { summary(m) };
+        // the newest news of the window: its youngest pane
+        let newest = m.panes.iter().map(|x| m.age(x, now)).min().unwrap_or(0);
+        p.avatar(&m.name, x + 13.0, ry + 11.0, 40.0, c.raised, under, state);
+        p.t(&m.name, x + 66.0, ry + 11.0, w - 150.0, 15.0, true, fg, L);
+        p.t(&meta, x + 66.0, ry + 33.0, w - 110.0, 13.0, false, dim, L);
+        p.t(&age(newest), x + w - 76.0, ry + 12.5, 62.0, 12.0, false, c.faint, R);
+        if asks > 0 {
+            p.dot(x + w - 34.0, ry + 32.0, 20.0, mix(c.alert, c.surface, 0.22));
+            p.t(&asks.to_string(), x + w - 34.0, ry + 34.0, 20.0, 12.0, true, c.alert_t, C);
+        }
+        p.hit(x, ry, w, rh, &format!("{} on {}", m.name, mac.saved.name), Action::OpenMaster(mac.saved.id.clone(), m.id.clone()));
+    }
+    rh * rows.len() as f32
+}
+
+fn empty(p: &mut P, r: Rect) {
+    let c = p.c;
+    let w = r.w;
+    let x = r.x;
+    let y = r.y + 100.0;
+    p.boxed(x + w / 2.0 - 40.0, y, 80.0, 80.0, 24.0, c.surface, c.line);
+    p.ic("layers", x + w / 2.0 - 19.0, y + 21.0, 38.0, c.dim);
+    p.t("All your masters, here", x + 24.0, y + 106.0, w - 48.0, 22.0, true, c.fg, C);
+    let h = p.para("Pair a Mac once. Every master-agent window on it shows up by itself, and the ones that need you come first.", x + 36.0, y + 144.0, w - 72.0, 15.0, false, c.dim, 4, C);
+    let by = y + 158.0 + h;
+    p.button("Pair a Mac", x + 16.0, by, w - 32.0, 52.0, true, Action::Pair);
+    p.button("Look around with sample data", x + 16.0, by + 62.0, w - 32.0, 52.0, false, Action::Sample);
+    p.ic("lock", x + 40.0, by + 144.0, 18.0, c.faint);
+    p.para("Your phone talks straight to your Mac. No account.", x + 66.0, by + 143.0, w - 106.0, 13.0, false, c.dim, 3, L);
+}
+
+// ---- open items ------------------------------------------------------------------------------------------------------------------------
+
+const KINDS: [(&str, &str); 3] = [("asks", "Asks you"), ("waiting", "Waiting"), ("later", "Later")];
+
+pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
+    let c = p.c;
+    let all: Vec<(&Mac, &Master, &Item)> = app.macs.iter().flat_map(|mac| mac.saved.masters.iter().flat_map(move |w| w.items.iter().map(move |i| (mac, w, i)))).collect();
+    let windows = app.macs.iter().flat_map(|m| &m.saved.masters).filter(|w| !w.items.is_empty()).count();
+    title(p, r, "Open items", &format!("{} across {}", all.len(), count(windows, "master")), 16.0);
+    let mut x = r.x + 16.0;
+    let n = |k: &str| all.iter().filter(|(_, _, i)| i.kind == k).count();
+    let chips = [("All".to_string(), all.len()), (KINDS[0].1.into(), n("asks")), (KINDS[1].1.into(), n("waiting")), (KINDS[2].1.into(), n("later"))];
+    for (i, (name, count)) in chips.iter().enumerate() {
+        let s = format!("{name} {count}");
+        let pw = chip_w(&s);
+        let on = app.filter as usize == i;
+        if on {
+            p.fill(x, r.y + 68.0, pw, 34.0, 17.0, c.primary);
+        } else {
+            p.boxed(x, r.y + 68.0, pw, 34.0, 17.0, c.surface, c.line);
+        }
+        p.t(&s, x, r.y + 76.2, pw, 13.0, true, if on { c.on_primary } else { c.dim }, C);
+        p.hit(x, r.y + 62.0, pw, 46.0, &s, Action::Filter(i as u8));
+        x += pw + 8.0;
+    }
+    let kind = (app.filter > 0).then(|| KINDS[(app.filter as usize - 1).min(2)].0);
+    let area = Rect::new(r.x, r.y + 112.0, r.w, r.h - 112.0);
+    let (x, w) = (r.x + 16.0, r.w - 32.0);
+    let body = |p: &mut P, mut y: f32| -> f32 {
+        let start = y;
+        y += 10.0;
+        let mut any = false;
+        for mac in &app.macs {
+            for m in &mac.saved.masters {
+                let rows: Vec<&Item> = m.items.iter().filter(|i| kind.is_none_or(|k| i.kind == k)).collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                any = true;
+                let mw = measure(&m.name, 13.0, true).min(w * 0.6);
+                p.t(&m.name, x + 4.0, y, mw + 2.0, 13.0, true, c.dim, L);
+                p.t(&mac.saved.name, x + 11.0 + mw, y + 0.5, w - mw - 14.0, 12.5, false, c.faint, L);
+                y += 25.0;
+                let heights: Vec<f32> = rows.iter().map(|i| 40.0 + wrap(&i.text, w - 28.0, 15.0, false).len().min(3) as f32 * 21.0).collect();
+                p.boxed(x, y, w, heights.iter().sum(), 14.0, c.surface, c.line);
+                for (n, (i, h)) in rows.iter().zip(&heights).enumerate() {
+                    if n > 0 {
+                        p.fill(x + 14.0, y, w - 28.0, 1.0, 0.0, c.line);
+                    }
+                    let used = p.para(&i.text, x + 14.0, y + 9.0, w - 28.0, 15.0, true, c.fg, 3, L);
+                    let (word, col) = match i.kind.as_str() {
+                        "asks" => ("asks you", c.alert_t),
+                        "waiting" => ("waiting", c.dim),
+                        other => (other, c.dim),
+                    };
+                    p.t(word, x + 14.0, y + used + 13.0, 140.0, 13.0, false, col, L);
+                    p.t(&i.due, x + w - 120.0, y + used + 13.0, 106.0, 13.0, false, if i.due == "today" { c.busy_t } else { c.faint }, R);
+                    p.hit(x, y, w, *h, &i.text, Action::OpenMaster(mac.saved.id.clone(), m.id.clone()));
+                    y += h;
+                }
+                y += 18.0;
+            }
+        }
+        if !any {
+            y += 40.0;
+            p.t("Nothing open here.", x, y, w, 15.0, false, c.dim, C);
+            y += 30.0;
+        }
+        y - start
+    };
+    let content = body(&mut P { ui: p.ui, c, draw: false }, 0.0);
+    p.ui.scroll_area_padded("items", area, 0.0, bottom, content, |ui, rect| {
+        body(&mut P { ui, c, draw: true }, rect.y);
+    });
+}
+
+// ---- settings --------------------------------------------------------------------------------------------------------------------------
+
+pub fn settings(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
+    let c = p.c;
+    title(p, r, "Settings", if app.sample_on() { "Sample data" } else { "This iPhone" }, 16.0);
+    let area = Rect::new(r.x, r.y + 62.0, r.w, r.h - 62.0);
+    let (x, w) = (r.x + 16.0, r.w - 32.0);
+    let s = &app.settings;
+    let body = |p: &mut P, mut y: f32| -> f32 {
+        let start = y;
+        y += 10.0;
+        p.lane("Macs", &app.macs.len().to_string(), x, y, w, false);
+        y += 23.0;
+        p.boxed(x, y, w, app.macs.len() as f32 * 60.0 + 50.0, 14.0, c.surface, c.line);
+        for (i, mac) in app.macs.iter().enumerate() {
+            if i > 0 {
+                p.fill(x + 64.0, y, w - 78.0, 1.0, 0.0, c.line);
+            }
+            let mode = if mac.saved.mode == "control" { "Control" } else { "View only" };
+            let sub = if mac.net == Net::Online { format!("{mode} · {}", count(mac.saved.masters.len(), "master")) } else { format!("{mode} · {}", net_text(app, mac).0) };
+            p.fill(x + 13.0, y + 10.0, 40.0, 40.0, 11.0, c.raised);
+            p.ic("mac", x + 21.0, y + 18.0, 24.0, c.fg);
+            p.dot(x + 41.0, y + 38.0, 15.0, c.surface);
+            p.dot(x + 43.0, y + 40.0, 11.0, net_text(app, mac).1);
+            p.t(&mac.saved.name, x + 66.0, y + 10.0, w - 100.0, 15.0, true, c.fg, L);
+            p.t(&sub, x + 66.0, y + 32.0, w - 100.0, 13.0, false, c.dim, L);
+            p.ic("right", x + w - 28.0, y + 22.0, 16.0, c.faint);
+            p.hit(x, y, w, 60.0, &format!("{} {sub}", mac.saved.name), Action::OpenMac(mac.saved.id.clone()));
+            y += 60.0;
+        }
+        p.fill(x + 1.0, y, w - 2.0, 1.0, 0.0, c.line);
+        p.ic("plus", x + 23.0, y + 15.0, 20.0, c.cyan);
+        p.t(if app.macs.is_empty() { "Pair a Mac" } else { "Pair another Mac" }, x + 66.0, y + 14.5, w - 80.0, 15.0, true, c.cyan, L);
+        p.hit(x, y, w, 50.0, "Pair another Mac", Action::Pair);
+        y += 70.0;
+
+        p.lane("Notifications", "", x, y, w, false);
+        y += 23.0;
+        // a Mac with no relay sends nothing: say so
+        let silent: Vec<&str> = app.macs.iter().filter(|m| !m.sample && m.saved.relay.is_none()).map(|m| m.saved.name.as_str()).collect();
+        let mut rows: Vec<(&str, String, bool, Switch)> = vec![("Notifications", if s.notify { "When a question waits and the app is closed".into() } else { "Off: you only hear while the app is open".into() }, s.notify, Switch::Notify)];
+        if s.notify {
+            rows.push(("A worker needs an answer", if s.notify_workers { "Sound and banner".into() } else { "Quietly, in the list".into() }, s.notify_workers, Switch::NotifyWorkers));
+            rows.push(("The master calls you", if s.notify_master { "Sound and banner".into() } else { "Quietly, in the list".into() }, s.notify_master, Switch::NotifyMaster));
+        }
+        p.boxed(x, y, w, rows.len() as f32 * 58.0, 14.0, c.surface, c.line);
+        for (i, (a, b, on, sw)) in rows.iter().enumerate() {
+            if i > 0 {
+                p.fill(x + 14.0, y, w - 28.0, 1.0, 0.0, c.line);
+            }
+            p.t(a, x + 14.0, y + 10.0, w - 90.0, 15.0, false, c.fg, L);
+            p.t(b, x + 14.0, y + 32.0, w - 90.0, 13.0, false, c.dim, L);
+            p.switch(x + w - 64.0, y + 14.0, *on);
+            p.hit(x, y, w, 58.0, &format!("{a}: {}", if *on { "on" } else { "off" }), Action::Toggle(*sw));
+            y += 58.0;
+        }
+        if !silent.is_empty() {
+            y += 8.0;
+            y += p.para(&format!("{} sends no notifications: no relay is set up there.", silent.join(", ")), x + 4.0, y, w - 8.0, 13.0, false, c.busy_t, 3, L);
+        }
+        y += 18.0;
+
+        p.lane("Security", "", x, y, w, false);
+        y += 23.0;
+        p.boxed(x, y, w, 58.0, 14.0, c.surface, c.line);
+        p.ic("face", x + 14.0, y + 17.0, 24.0, c.fg);
+        p.t("Face ID to answer or send", x + 50.0, y + 10.0, w - 126.0, 15.0, false, c.fg, L);
+        p.t("Reading needs no unlock", x + 50.0, y + 32.0, w - 126.0, 13.0, false, c.dim, L);
+        p.switch(x + w - 64.0, y + 14.0, s.face_id);
+        p.hit(x, y, w, 58.0, &format!("Face ID to answer or send: {}", if s.face_id { "on" } else { "off" }), Action::Toggle(Switch::FaceId));
+        y += 76.0;
+
+        p.lane("App", "", x, y, w, false);
+        y += 23.0;
+        let look = match s.look {
+            Look::System => "Like the iPhone",
+            Look::Dark => "Dark",
+            Look::Light => "Light",
+        };
+        let mut rows = vec![("Appearance", look, Action::Look), ("Copy diagnostics", "No chat content", Action::Diagnostics)];
+        if app.sample_on() {
+            rows.push(("Leave sample data", "", Action::LeaveSample));
+        } else if app.macs.is_empty() {
+            rows.push(("Look around with sample data", "", Action::Sample));
+        }
+        p.boxed(x, y, w, rows.len() as f32 * 48.0, 14.0, c.surface, c.line);
+        for (i, (a, b, act)) in rows.into_iter().enumerate() {
+            if i > 0 {
+                p.fill(x + 14.0, y, w - 28.0, 1.0, 0.0, c.line);
+            }
+            p.t(a, x + 14.0, y + 14.0, w * 0.6, 15.0, false, c.fg, L);
+            p.t(b, x + w * 0.5, y + 15.0, w * 0.5 - 14.0, 13.0, false, c.dim, R);
+            p.hit(x, y, w, 48.0, a, act);
+            y += 48.0;
+        }
+        y += 16.0;
+        for (i, (label, act)) in [("Privacy", Some(Action::Privacy)), ("Help", Some(Action::Help)), (concat!("Version ", env!("CARGO_PKG_VERSION")), None)].into_iter().enumerate() {
+            let cx = x + w / 3.0 * i as f32;
+            p.t(label, cx, y, w / 3.0, 13.0, false, if act.is_some() { c.cyan } else { c.faint }, C);
+            if let Some(a) = act {
+                p.hit(cx, y - 14.0, w / 3.0, 44.0, label, a);
+            }
+        }
+        y += 34.0;
+        y += p.para("An independent companion app for master-agent. Not made by or affiliated with Anthropic.", x + 8.0, y, w - 16.0, 12.0, false, c.faint, 3, C) + 12.0;
+        y - start
+    };
+    let content = body(&mut P { ui: p.ui, c, draw: false }, 0.0);
+    p.ui.scroll_area_padded("settings", area, 0.0, bottom, content, |ui, rect| {
+        body(&mut P { ui, c, draw: true }, rect.y);
+    });
+}
