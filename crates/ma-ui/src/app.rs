@@ -2946,6 +2946,13 @@ fn enable_modes(out: &mut impl Write, caps: &Caps) -> std::io::Result<()> {
     execute!(out, event::EnableFocusChange)
 }
 
+/// The terminal is gone, or is the shell's again: give it back what can still be given.
+fn last_words() {
+    let mut out = std::io::stdout();
+    restore_modes(&mut out);
+    let _ = execute!(out, cterm::LeaveAlternateScreen, ratatui::crossterm::cursor::Show);
+}
+
 /// Run the window until quit. The caller has spawned the master pane (id = opts.master) and the control server.
 pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     unsafe {
@@ -2960,6 +2967,7 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     let ui_thread = std::thread::current().id();
     let orig = std::panic::take_hook();
     let mut terminal = ratatui::init();
+    outertty::watch_gone(last_words);
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().id() == ui_thread {
             restore_modes(&mut std::io::stdout());
@@ -2982,6 +2990,8 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     *m.terminal.lock().unwrap() = Terminal::from_env();
     let r = run_loop(&mut terminal, m.clone(), opts);
     *m.terminal.lock().unwrap() = None;
+    // before anything is written to it: a print to a terminal that is gone fails, and a failed eprintln panics past the caller's cleanup
+    outertty::check_gone(last_words);
     restore_modes(&mut std::io::stdout());
     ratatui::restore();
     r
@@ -3129,7 +3139,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
     let mut dirty = true;
     let mut last_tick = Instant::now();
     let mut last_heal = Instant::now();
-    while !app.quit && !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
+    // a screen that cannot be drawn ends the window the same way as a quit: its panes must not be left behind
+    let mut failed: Option<std::io::Error> = None;
+    while !app.quit && !STOP.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) && !outertty::gone() {
         let wait = if dirty { frame_gap.saturating_sub(last_draw.elapsed()) } else if app.pending.is_empty() { Duration::from_millis(100) } else { Duration::from_millis(25) };
         select! {
             recv(in_rx) -> ev => { if let Ok(ev) = ev { app.on_event(ev); dirty = true; } else { break; } }
@@ -3188,17 +3200,27 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
         if dirty && last_draw.elapsed() >= frame_gap {
             app.refresh_info();
-            let size = terminal.size()?;
+            let size = match terminal.size() {
+                Ok(s) => s,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
             app.relayout(Rect { x: 0, y: 0, width: size.width, height: size.height });
             let _ = execute!(std::io::stdout(), cterm::BeginSynchronizedUpdate);
-            terminal.draw(|f| {
+            let drawn = terminal.draw(|f| {
                 // the window may have been resized between size() and draw(): lay out for the buffer being drawn
                 let area = f.area();
                 if area.width != size.width || area.height != size.height {
                     app.relayout(area);
                 }
                 app.render(f)
-            })?;
+            });
+            if let Err(e) = drawn {
+                failed = Some(e);
+                break;
+            }
             let _ = execute!(std::io::stdout(), cterm::EndSynchronizedUpdate);
             last_draw = Instant::now();
             dirty = false;
@@ -3229,9 +3251,10 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         if app.quit && app.quit_all && app.lost.is_none() {
             remote.shutdown();
         }
-        return match app.lost.take() {
-            Some(why) => Err(anyhow::anyhow!("{why}")),
-            None => Ok(Exit::Quit),
+        return match (app.lost.take(), failed) {
+            (Some(why), _) => Err(anyhow::anyhow!("{why}")),
+            (None, Some(e)) if !outertty::gone() => Err(e.into()),
+            _ => Ok(Exit::Quit),
         };
     }
     // quit: no pane-ended events for what we end now; every pane gets SIGTERM at once (claude exits cleanly), then the process ends
@@ -3241,7 +3264,10 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
     for h in handles {
         let _ = h.join();
     }
-    Ok(Exit::Quit)
+    match failed {
+        Some(e) if !outertty::gone() => Err(e.into()),
+        _ => Ok(Exit::Quit),
+    }
 }
 
 #[cfg(test)]
