@@ -7,7 +7,7 @@ Watch your masters and workers, answer their questions and send them messages fr
 1. On the Mac: `Ctrl-]` then `m`, `a`, `s` (control) or `v` (view only). A QR code appears.
 2. In the app: **Pair a Mac**, point the camera at the code.
 
-No Mac at hand: **Look around with sample data**.
+No Mac at hand: **Try the demo**, or point **Pair a Mac** at [the demo code](assets/demo-qr.png). The demo is made-up sample data inside the app: nothing is sent, no key is made or changed, and the code never expires.
 
 | Problem | Try |
 |---|---|

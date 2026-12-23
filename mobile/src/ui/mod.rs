@@ -50,7 +50,7 @@ pub fn view(app: &Phone, ui: &mut Ui<Action>) {
     overlays(app, &mut p);
 }
 
-/// The bar that says it is the sample, the banner, a short message, a sheet.
+/// The bar that says it is the demo, the banner, a short message, a sheet.
 fn overlays(app: &Phone, p: &mut P) {
     let v = p.ui.viewport;
     let insets = p.ui.insets;
@@ -61,13 +61,13 @@ fn overlays(app: &Phone, p: &mut P) {
     if app.sample_on() && (on_home || v.w >= TABLET_W) {
         let y = v.h - insets.bottom - if on_home { TABS_H + 62.0 } else { 62.0 };
         p.boxed(left + 12.0, y, width - 24.0, 52.0, 16.0, c.answer, c.answer_line);
-        p.t("Sample data", left + 28.0, y + 8.0, 160.0, 14.0, true, c.fg, L);
+        p.t("Demo", left + 28.0, y + 8.0, 160.0, 14.0, true, c.fg, L);
         p.t("Nothing here is real", left + 28.0, y + 27.0, 180.0, 12.5, false, c.dim, L);
         p.fill(left + width - 128.0, y + 9.0, 102.0, 34.0, 10.0, c.fg);
         p.t("Pair a Mac", left + width - 128.0, y + 17.0, 102.0, 13.0, true, c.bg, C);
         p.hit(left + width - 128.0, y + 4.0, 102.0, 44.0, "Pair a Mac", Action::Pair);
         p.t("Leave", left + width - 196.0, y + 17.0, 56.0, 13.0, true, c.cyan, C);
-        p.hit(left + width - 196.0, y + 4.0, 56.0, 44.0, "Leave sample data", Action::LeaveSample);
+        p.hit(left + width - 196.0, y + 4.0, 56.0, 44.0, "Leave the demo", Action::LeaveSample);
     }
     if let Some((_, title, body)) = &app.banner {
         let y = insets.top + 4.0;
@@ -76,7 +76,7 @@ fn overlays(app: &Phone, p: &mut P) {
         p.ic("bell", left + 29.0, y + 21.0, 24.0, c.alert_t);
         p.t(title, left + 72.0, y + 12.0, width - 150.0, 15.0, true, c.fg, L);
         p.t(body, left + 72.0, y + 36.0, width - 96.0, 13.0, false, c.dim, L);
-        p.t("sample", left + width - 74.0, y + 13.0, 52.0, 12.0, false, c.faint, R);
+        p.t("demo", left + width - 74.0, y + 13.0, 52.0, 12.0, false, c.faint, R);
         p.hit(left + 8.0, y, width - 16.0, 66.0, "Open the notification", Action::Banner);
     }
     if let Some((text, _)) = &app.toast {

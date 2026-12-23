@@ -180,6 +180,39 @@ fn a_stranger_at_the_address_does_not_cost_the_phone_its_key() {
 }
 
 #[test]
+fn the_demo_never_touches_a_real_pairing() {
+    use rustcanvas::Plugin;
+    use rustcanvas_plugin_secure::Secure;
+    let Some(bin) = hub_bin() else { return };
+    let hub = Hub::start(&bin);
+    let mut app = paired("demo-beside", &hub.url);
+    app.tap(&format!("open-paired:{}", app.rt.app.macs[0].saved.id));
+    app.tap("consent:false");
+    let id = app.rt.app.macs[0].saved.id.clone();
+    let keys = app.rt.app.push_keys();
+    assert_eq!(keys.len(), 1);
+    let kept = app.rt.plugin::<Secure>().unwrap().state();
+
+    app.cmd("plugin qr set {\"text\":\"masteragent://demo\"}");
+    app.tap("pair");
+    assert!(app.rt.app.sample_on(), "{}", app.see());
+    // what a reviewer can do in the demo: a switch, forgetting a demo Mac, answering
+    app.act(Action::Toggle(ma_mobile::Switch::NotifyMaster));
+    app.act(Action::Forget("sample-mini".into()));
+    app.act(Action::Confirm);
+    let publish = Key::new("sample-mbp", "shop", 2);
+    app.chat(&publish);
+    app.answer(&publish, 0);
+    assert_eq!(app.rt.app.push_keys(), keys, "the demo changed what the phone keeps");
+    assert_eq!(app.rt.plugin::<Secure>().unwrap().state(), kept);
+
+    app.act(Action::LeaveSample);
+    assert_eq!(app.rt.app.macs.len(), 1);
+    assert_eq!(app.rt.app.macs[0].saved.id, id);
+    app.until("the real Mac is back", |a| a.rt.app.macs[0].net == Net::Online);
+}
+
+#[test]
 fn a_second_tap_sends_nothing_while_the_first_answer_is_on_its_way() {
     let Some(bin) = hub_bin() else { return };
     let hub = Hub::start(&bin);

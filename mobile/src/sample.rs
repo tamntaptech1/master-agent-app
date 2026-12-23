@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 
 const MIN: u64 = 60_000;
 
+/// What the demo QR says. The app's own scanner opens the sample data for it: no Mac, no network, no key, and it never expires.
+pub const DEMO_URL: &str = "masteragent://demo";
+
 /// The Macs: (key, name, mode, offline).
 pub const MACS: [(&str, &str, &str, bool); 3] = [("sample-mbp", "MacBook Pro", "control", false), ("sample-mini", "Mac mini", "control", false), ("sample-studio", "Mac Studio", "view", true)];
 
@@ -247,7 +250,7 @@ impl Sample {
                 }
                 let text = text.as_str();
                 w.append(n, user(text));
-                w.append(n, said("Got it."));
+                w.append(n, said("Demo reply: on a real Mac, Claude answers you here."));
                 w.set(n, "busy", text, Value::Null);
                 let changed = w.state(now);
                 done(json!({"result": {"delivered": true}}), Some(changed), Some((3000, w.id.to_string(), n)))

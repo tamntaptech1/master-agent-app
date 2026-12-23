@@ -97,6 +97,28 @@ fn every_pane_and_tab_draws_on_a_phone_and_a_tablet() {
 }
 
 #[test]
+fn the_demo_code_opens_the_demo_on_a_new_install() {
+    let mut app = start("demoqr");
+    app.cmd("plugin qr set {\"text\":\"masteragent://demo\"}");
+    app.tap("pair");
+    assert!(app.rt.app.sample_on(), "{}", app.see());
+    assert!(app.see().contains("Demo"), "{}", app.see());
+    assert!(app.rt.app.push_keys().is_empty());
+    app.act(Action::LeaveSample);
+    assert!(app.rt.app.macs.is_empty(), "{}", app.see());
+}
+
+#[test]
+fn only_the_exact_demo_code_opens_the_demo() {
+    let mut app = start("nearly");
+    app.cmd("plugin qr set {\"text\":\"masteragent://demo/other\"}");
+    app.tap("pair");
+    let seen = app.see();
+    assert!(!app.rt.app.sample_on(), "{seen}");
+    assert_eq!(app.rt.app.nav.top(), &Screen::PairFail(Fail::NotOurs), "{seen}");
+}
+
+#[test]
 fn a_code_from_somewhere_else_pairs_nothing() {
     let mut app = start("foreign");
     app.cmd("plugin qr set {\"text\":\"https://example.com/\"}");

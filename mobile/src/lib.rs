@@ -263,6 +263,8 @@ pub struct Phone {
     pub expanded: HashSet<String>,
     pub sheet: Option<Sheet>,
     pub banner: Option<(Key, String, String)>,
+    /// counts the banners, so that an old one's timer does not take a newer one away
+    banners: u64,
     pub toast: Option<(String, u64)>,
     /// whether the phone itself is dark
     system_dark: bool,
@@ -322,6 +324,7 @@ impl App for Phone {
             expanded: HashSet::new(),
             sheet: None,
             banner: None,
+            banners: 0,
             toast: None,
             system_dark: native::native().system_dark(),
             pending: HashMap::new(),
@@ -637,9 +640,15 @@ impl Phone {
         }
     }
 
+    /// The push key of every paired Mac. While the sample is shown they are the parked ones: the sample never changes what is stored.
+    pub fn push_keys(&self) -> Vec<Value> {
+        let real = if self.sample.is_some() { &self.parked } else { &self.macs };
+        real.iter().filter_map(|m| m.key.as_ref().map(|k| json!({"mac": m.saved.id, "key": B64.encode(wire::push_key(k))}))).collect()
+    }
+
     /// The notification extension gets the push key of every Mac, never the device keys; and which kinds to keep quiet.
     fn share_push_keys(&mut self, cx: &mut Cx) {
-        let keys: Vec<Value> = self.macs.iter().filter(|m| !m.sample).filter_map(|m| m.key.as_ref().map(|k| json!({"mac": m.saved.id, "key": B64.encode(wire::push_key(k))}))).collect();
+        let keys = self.push_keys();
         rustcanvas_plugin_secure::set(cx, PUSH_KEYS, &Value::Array(keys).to_string(), Scope::Shared);
         let prefs = json!({"workers": self.settings.notify_workers, "master": self.settings.notify_master}).to_string();
         rustcanvas_plugin_secure::set(cx, PUSH_PREFS, &prefs, Scope::Shared);
@@ -669,11 +678,7 @@ impl Phone {
                 self.on_message(mac, json!({"ev": "master", "master": state}), cx);
             }
             if let Some((ms, window, pane)) = done.later {
-                let mailbox = self.mailbox.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                    mailbox.post(PluginEvent::new("sample", "later", &json!({"window": window, "pane": pane})));
-                });
+                self.sample_later(ms, json!({"window": window, "pane": pane}));
             }
             self.on_message(mac, done.reply, cx);
         } else if let (Some(link), Net::Online) = (&m.link, m.net) {
@@ -1028,6 +1033,10 @@ impl Phone {
 
     fn enter_sample(&mut self, cx: &mut Cx) {
         if self.sample.is_some() {
+            self.tab = Tab::Masters;
+            while self.nav.can_pop() {
+                self.nav.pop(cx);
+            }
             return;
         }
         // real links rest while the sample is shown
@@ -1049,6 +1058,16 @@ impl Phone {
         while self.nav.can_pop() {
             self.nav.pop(cx);
         }
+        // the sample notification, without having to do anything first
+        self.sample_later(4_000, json!({"window": "api", "pane": 1}));
+    }
+
+    fn sample_later(&self, ms: u64, what: Value) {
+        let mailbox = self.mailbox.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            mailbox.post(PluginEvent::new("sample", "later", &what));
+        });
     }
 
     fn leave_sample(&mut self, cx: &mut Cx) {
@@ -1078,6 +1097,13 @@ impl Phone {
         }
         if ev.ns == "sample" {
             let v = ev.value();
+            // the banner leaves by itself: it lies over the Back button
+            if let Some(n) = v["banner"].as_u64() {
+                if n == self.banners {
+                    self.banner = None;
+                }
+                return;
+            }
             let (window, pane) = (v["window"].as_str().unwrap_or("").to_string(), v["pane"].as_u64().unwrap_or(0));
             if let Some((mac, state)) = self.sample.as_mut().and_then(|s| s.later(&window, pane, now_ms())) {
                 self.on_message(mac, json!({"ev": "master", "master": state}), cx);
@@ -1086,6 +1112,8 @@ impl Phone {
                 if self.open_chat() != Some(&key) {
                     if let Some((m, w, p)) = self.pane(&key).filter(|(_, _, p)| p.ask.is_some()) {
                         self.banner = Some((key, format!("{} needs you", w.name), format!("{} is waiting for an answer · {}", p.name, m.saved.name)));
+                        self.banners += 1;
+                        self.sample_later(6_000, json!({"banner": self.banners}));
                     }
                 } else {
                     self.fetch_chat(key, cx);
@@ -1199,6 +1227,11 @@ impl Phone {
     }
 
     fn scanned(&mut self, text: &str, cx: &mut Cx) {
+        // the demo code is matched whole, before anything reads it as a pairing: it carries no address and no secret
+        if text.trim() == sample::DEMO_URL {
+            self.enter_sample(cx);
+            return self.say("Demo opened. Nothing here is real.", cx);
+        }
         let url = match wire::parse_pairing(text) {
             Ok(u) => u,
             Err(e) => {

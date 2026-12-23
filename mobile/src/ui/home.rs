@@ -202,7 +202,7 @@ fn empty(p: &mut P, r: Rect) {
     let h = p.para("Pair a Mac once. Every master-agent window on it shows up by itself, and the ones that need you come first.", x + 36.0, y + 144.0, w - 72.0, 15.0, false, c.dim, 4, C);
     let by = y + 158.0 + h;
     p.button("Pair a Mac", x + 16.0, by, w - 32.0, 52.0, true, Action::Pair);
-    p.button("Look around with sample data", x + 16.0, by + 62.0, w - 32.0, 52.0, false, Action::Sample);
+    p.button("Try the demo", x + 16.0, by + 62.0, w - 32.0, 52.0, false, Action::Sample);
     p.ic("lock", x + 40.0, by + 144.0, 18.0, c.faint);
     p.para("Your phone talks straight to your Mac. No account.", x + 66.0, by + 143.0, w - 106.0, 13.0, false, c.dim, 3, L);
 }
@@ -287,7 +287,7 @@ pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
 
 pub fn settings(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
     let c = p.c;
-    title(p, r, "Settings", if app.sample_on() { "Sample data" } else { "This iPhone" }, 16.0);
+    title(p, r, "Settings", if app.sample_on() { "Demo" } else { "This iPhone" }, 16.0);
     let area = Rect::new(r.x, r.y + 62.0, r.w, r.h - 62.0);
     let (x, w) = (r.x + 16.0, r.w - 32.0);
     let s = &app.settings;
@@ -364,9 +364,9 @@ pub fn settings(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
         };
         let mut rows = vec![("Appearance", look, Action::Look), ("Copy diagnostics", "No chat content", Action::Diagnostics)];
         if app.sample_on() {
-            rows.push(("Leave sample data", "", Action::LeaveSample));
+            rows.push(("Leave the demo", "", Action::LeaveSample));
         } else if app.macs.is_empty() {
-            rows.push(("Look around with sample data", "", Action::Sample));
+            rows.push(("Try the demo", "", Action::Sample));
         }
         p.boxed(x, y, w, rows.len() as f32 * 48.0, 14.0, c.surface, c.line);
         for (i, (a, b, act)) in rows.into_iter().enumerate() {
