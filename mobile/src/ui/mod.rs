@@ -3,9 +3,11 @@
 #![allow(clippy::too_many_arguments)]
 mod chat;
 mod home;
+mod item;
 mod kit;
 mod master;
 mod pair;
+mod table;
 mod tablet;
 
 pub use chat::scroll_id;
@@ -26,6 +28,7 @@ pub fn view(app: &Phone, ui: &mut Ui<Action>) {
     let mut p = P { ui, c, draw: true };
     p.fill(0.0, 0.0, v.w, v.h, 0.0, c.bg);
     let tablet = v.w >= TABLET_W && matches!(app.nav.top(), Screen::Home | Screen::Master(..) | Screen::Chat(_)) && !app.macs.is_empty();
+    let screens = p.ui.snapshot();
     if tablet {
         tablet::draw(app, &mut p);
     } else {
@@ -44,10 +47,20 @@ pub fn view(app: &Phone, ui: &mut Ui<Action>) {
                 Screen::Consent => pair::consent(&mut p),
                 Screen::Update(mac) => pair::update(app, &mut p, mac),
                 Screen::Mac(mac) => pair::mac(app, &mut p, mac),
+                Screen::Item(mac, w, id) => item::draw(app, &mut p, mac, w, id),
             }
         });
     }
+    // under a sheet nothing is touched: no tap, and no swipe that would scroll what it covers
+    if app.sheet.is_some() {
+        p.ui.inert_since(screens);
+    }
     overlays(app, &mut p);
+}
+
+/// A swipe that starts on something floating over a list stays there: it does not scroll the list underneath.
+fn hold_swipes(p: &mut P, id: &str, r: Rect) {
+    p.ui.gesture(id, r, Kinds::DRAG);
 }
 
 /// The bar that says it is the demo, the banner, a short message, a sheet.
@@ -68,6 +81,7 @@ fn overlays(app: &Phone, p: &mut P) {
         p.hit(left + width - 128.0, y + 4.0, 102.0, 44.0, "Pair a Mac", Action::Pair);
         p.t("Leave", left + width - 196.0, y + 17.0, 56.0, 13.0, true, c.cyan, C);
         p.hit(left + width - 196.0, y + 4.0, 56.0, 44.0, "Leave the demo", Action::LeaveSample);
+        hold_swipes(p, "demo-bar", Rect::new(left + 12.0, y, width - 24.0, 52.0));
     }
     if let Some((_, title, body)) = &app.banner {
         let y = insets.top + 4.0;
@@ -78,37 +92,25 @@ fn overlays(app: &Phone, p: &mut P) {
         p.t(body, left + 72.0, y + 36.0, width - 96.0, 13.0, false, c.dim, L);
         p.t("demo", left + width - 74.0, y + 13.0, 52.0, 12.0, false, c.faint, R);
         p.hit(left + 8.0, y, width - 16.0, 66.0, "Open the notification", Action::Banner);
+        hold_swipes(p, "banner", Rect::new(left + 8.0, y, width - 16.0, 66.0));
     }
     if let Some((text, _)) = &app.toast {
         let lines = rustcanvas::text::wrap(text, width - 72.0, 14.0, true);
         let h = lines.len() as f32 * 20.0 + 24.0;
         let y = insets.top + 58.0;
         p.boxed(left + 20.0, y, width - 40.0, h, 14.0, c.raised, c.line2);
+        hold_swipes(p, "toast", Rect::new(left + 20.0, y, width - 40.0, h));
         for (i, l) in lines.iter().enumerate() {
             p.text_raw(l.clone(), Rect::new(left + 28.0, y + 12.0 + i as f32 * 20.0, width - 56.0, 20.0), 14.0, true, c.fg, C);
         }
     }
     match &app.sheet {
-        Some(Sheet::Commands(list)) => {
-            let rows = list.len().min(6) as f32;
-            let h = 56.0 + 56.0 + rows.max(1.0) * 52.0 + insets.bottom;
+        Some(Sheet::Add) => {
+            let h = 56.0 + 2.0 * 56.0 + insets.bottom;
             let y = sheet(p, left, width, h);
-            p.t("Commands", left + 20.0, y + 18.0, 200.0, 17.0, true, c.fg, L);
-            let mut ry = y + 52.0;
-            row(p, left, ry, width, "image", "Attach photos", "From this phone, up to 4", Action::AddPhoto);
-            ry += 56.0;
-            if list.is_empty() {
-                p.t("Asking the Mac…", left + 20.0, ry + 14.0, width - 40.0, 14.0, false, c.dim, L);
-            } else {
-                let area = Rect::new(left, ry, width, rows * 52.0);
-                let n = list.len();
-                p.ui.list("commands", area, 52.0, n, |ui, i, r| {
-                    let mut p = P { ui, c, draw: true };
-                    p.t(&list[i].name, r.x + 20.0, r.y + 7.0, r.w - 40.0, 15.0, true, c.fg, L);
-                    p.t(&list[i].desc, r.x + 20.0, r.y + 29.0, r.w - 40.0, 13.0, false, c.dim, L);
-                    p.hit(r.x, r.y, r.w, r.h, &list[i].name, Action::Pick(i));
-                });
-            }
+            p.t("Add", left + 20.0, y + 18.0, 200.0, 17.0, true, c.fg, L);
+            row(p, left, y + 52.0, width, "image", "Attach photos", "From this phone, up to 4", Action::AddPhoto);
+            row(p, left, y + 108.0, width, "slash", "Commands and skills", "Search what this pane can run", Action::Commands);
         }
         Some(Sheet::Confirm { title, body, button, action: _ }) => {
             let lines = rustcanvas::text::wrap(body, width - 48.0, 15.0, false).len() as f32;

@@ -37,6 +37,9 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
         ("Idle", c.idle_t)
     };
     let top = nav(p, r, name, &format!("{state} · {} · {}", master.name, mac.saved.name), col, !tablet, 0.0);
+    if app.locked(key) {
+        return locked(p, r, key);
+    }
     let bottom_inset = p.ui.insets.bottom;
     let sample = if app.sample_on() && tablet { 70.0 } else { 0.0 };
     let chat = app.chats.get(key);
@@ -45,7 +48,9 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
     let height = if pane.ask.is_some() {
         answer_block(app, &mut P { ui: p.ui, c, draw: false }, r, 0.0, key, mac, master, pane, chat)
     } else {
-        composer_height(app, p, key, r.w) + 62.0 + bottom_inset + sample
+        // the "/" list takes the key row's place over the message box, and its room from the chat: a swipe on it moves only it
+        let above = slash_height(app, key, r.h - top).map_or(stop_height(pane), |h| h + 8.0);
+        composer_height(app, p, key, r.w) + above + 12.0 + bottom_inset + sample
     };
     let area = Rect::new(r.x, r.y + top, r.w, r.h - top - height);
     history(app, p, area, key, mac, pane, chat);
@@ -53,9 +58,81 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
     if pane.ask.is_some() {
         answer_block(app, p, r, y, key, mac, master, pane, chat);
     } else {
-        keys_row(p, r.x + 14.0, y + 6.0, mac.can_control() && mac.net == Net::Online && pane.alive(), pane.ask.as_ref().map(|a| a.id.as_str()));
-        composer(app, p, key, r.x + 12.0, y + 50.0, r.w - 24.0, if pane.busy() { "Message (waits for the turn)" } else { "Message" });
+        let above = match slash_height(app, key, r.h - top) {
+            Some(h) => {
+                slash_list(app, p, r.x + 12.0, y + 6.0, r.w - 24.0, h);
+                h + 8.0
+            }
+            None => {
+                stop_row(app, p, key, r.x + 12.0, y + 4.0, r.w - 24.0);
+                stop_height(pane)
+            }
+        };
+        composer(app, p, key, r.x + 12.0, y + above, r.w - 24.0, if pane.busy() { "Message (waits for the turn)" } else { "Message" });
     }
+}
+
+/// A session Face ID has not opened: nothing of it is drawn.
+pub fn locked(p: &mut P, r: Rect, key: &Key) {
+    let c = p.c;
+    let y = r.y + r.h * 0.34;
+    p.ic("face", r.x + r.w / 2.0 - 24.0, y, 48.0, c.dim);
+    p.t("Locked", r.x, y + 68.0, r.w, 17.0, true, c.fg, C);
+    p.t("Face ID opens this session.", r.x, y + 94.0, r.w, 14.0, false, c.dim, C);
+    p.fill(r.x + r.w / 2.0 - 90.0, y + 130.0, 180.0, 46.0, 14.0, c.primary);
+    p.t("Unlock", r.x + r.w / 2.0 - 90.0, y + 143.0, 180.0, 15.0, true, c.on_primary, C);
+    p.hit(r.x + r.w / 2.0 - 90.0, y + 130.0, 180.0, 46.0, "Unlock", Action::Unlock(key.clone()));
+}
+
+const SLASH_ROW: f32 = 48.0;
+
+/// The height of the "/" list of this pane, if it is open: a few rows, fewer when the keyboard leaves little room.
+pub fn slash_height(app: &Phone, key: &Key, room: f32) -> Option<f32> {
+    let slash = app.slash.as_ref().filter(|s| s.key == *key)?;
+    let query = crate::slash_query(app.drafts.get(key)?)?;
+    let found = crate::fuzzy::rank(slash.all.iter().map(|c| &c.name[1..]), query).len();
+    let fits = ((room - 190.0) / SLASH_ROW).floor().clamp(1.0, 5.0) as usize;
+    Some(found.clamp(1, fits) as f32 * SLASH_ROW + 8.0)
+}
+
+/// The commands that match what was typed after the "/", best first, the typed letters marked.
+pub fn slash_list(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, h: f32) {
+    let c = p.c;
+    let Some(slash) = app.slash.as_ref() else { return };
+    let Some(query) = app.drafts.get(&slash.key).and_then(|d| crate::slash_query(d)) else { return };
+    let found = crate::fuzzy::rank(slash.all.iter().map(|c| &c.name[1..]), query);
+    p.boxed(x, y, w, h, 16.0, c.surface, c.line2);
+    if found.is_empty() {
+        let why = if slash.loading { "Asking the Mac…" } else { "No command matches" };
+        p.t(why, x + 16.0, y + 18.0, w - 32.0, 14.0, false, c.dim, L);
+        return;
+    }
+    let area = Rect::new(x, y + 4.0, w, h - 8.0);
+    p.ui.list("slash", area, SLASH_ROW, found.len(), |ui, i, r| {
+        let mut p = P { ui, c, draw: true };
+        let (n, at) = &found[i];
+        let command = &slash.all[*n];
+        let mut tx = r.x + 16.0;
+        let mut run = String::new();
+        let mut marked = false;
+        // runs of typed and untyped letters; place 0 of the name is the "/"
+        let letters: Vec<(char, bool)> = command.name.chars().enumerate().map(|(k, ch)| (ch, k > 0 && at.contains(&(k - 1)))).collect();
+        for k in 0..=letters.len() {
+            let next = letters.get(k);
+            if next.is_none_or(|l| l.1 != marked) && !run.is_empty() {
+                let rw = measure(&run, 15.0, true);
+                p.t(&run, tx, r.y + 6.0, (r.right() - 12.0 - tx).max(0.0).min(rw + 1.0), 15.0, true, if marked { c.cyan } else { c.fg }, L);
+                tx += rw;
+                run.clear();
+            }
+            if let Some(&(ch, m)) = next {
+                marked = m;
+                run.push(ch);
+            }
+        }
+        p.t(&command.desc, r.x + 16.0, r.y + 27.0, r.w - 32.0, 12.5, false, c.dim, L);
+        p.hit(r.x, r.y, r.w, r.h, &command.name, Action::Pick(*n));
+    });
 }
 
 // ---- history ---------------------------------------------------------------------------------------------------------------------------
@@ -257,14 +334,22 @@ fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
             flush(p, &mut para, &mut at);
             let code: Vec<&str> = lines.by_ref().take_while(|l| !l.trim_start().starts_with("```")).collect();
             mono_box(p, &code, &mut at);
-        } else if t.starts_with('|') {
+        } else if let Some(align) = lines.peek().and_then(|next| super::table::starts(line, next)) {
             flush(p, &mut para, &mut at);
-            let mut table = vec![line];
-            while lines.peek().is_some_and(|l| l.trim_start().starts_with('|')) {
-                table.extend(lines.next());
+            lines.next();
+            let mut body = Vec::new();
+            while lines.peek().is_some_and(|l| l.contains('|') && !l.trim_start().starts_with("```")) {
+                body.extend(lines.next());
             }
-            table.retain(|l| !l.chars().all(|ch| "|-: ".contains(ch)));
-            mono_box(p, &table, &mut at);
+            at += super::table::draw(p, line, &align, &body, x, at, w) + 8.0;
+        } else if t.starts_with('|') {
+            // pipes that make no table: as they are written
+            flush(p, &mut para, &mut at);
+            let mut rows = vec![line];
+            while lines.peek().is_some_and(|l| l.trim_start().starts_with('|')) {
+                rows.extend(lines.next());
+            }
+            mono_box(p, &rows, &mut at);
         } else if t.is_empty() {
             flush(p, &mut para, &mut at);
         } else if let Some(h) = t.strip_prefix("# ").or_else(|| t.strip_prefix("## ")).or_else(|| t.strip_prefix("### ")).or_else(|| t.strip_prefix("#### ")) {
@@ -610,18 +695,31 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
 
 const LINE_H: f32 = 21.0;
 
-fn keys_row(p: &mut P, x: f32, y: f32, on: bool, ask: Option<&str>) {
+/// The room over the message box: Stop while the agent works, else only a gap.
+fn stop_height(pane: &Pane) -> f32 {
+    if pane.busy() {
+        46.0
+    } else {
+        8.0
+    }
+}
+
+/// Stop, right above the message box: there only while this agent is working.
+pub fn stop_row(app: &Phone, p: &mut P, key: &Key, x: f32, y: f32, w: f32) {
+    let Some((mac, _, pane)) = app.pane(key) else { return };
+    if !pane.busy() {
+        return;
+    }
     let c = p.c;
-    let mut x = x;
-    let key = |k: &str| Action::Key(k.into(), ask.map(String::from));
-    for (label, a) in [("Esc", key("Esc")), ("Tab", key("Tab")), ("New line", Action::NewLine), ("/", Action::Commands), ("^C", key("C-c"))] {
-        let kw = (measure(label, 13.0, true) + 26.0).max(44.0);
-        p.boxed(x, y, kw, 34.0, 17.0, c.surface, c.line);
-        p.t(label, x, y + 8.2, kw, 13.0, true, if on { c.dim } else { c.faint }, C);
-        if on {
-            p.hit(x, y, kw, 40.0, label, a);
-        }
-        x += kw + 8.0;
+    let on = mac.can_control() && mac.net == Net::Online;
+    let word = if app.stopping(key) { "Stopping…" } else { "Stop" };
+    let bw = measure(word, 14.0, true) + 48.0;
+    let bx = x + w - bw;
+    p.boxed(bx, y, bw, 36.0, 18.0, c.surface, c.line2);
+    p.fill(bx + 14.0, y + 12.5, 11.0, 11.0, 2.5, if on { c.bad } else { c.faint });
+    p.t(word, bx + 33.0, y + 9.0, bw - 36.0, 14.0, true, if on && !app.stopping(key) { c.fg } else { c.faint }, L);
+    if on && !app.stopping(key) {
+        p.hit(bx, y - 4.0, bw, 44.0, "Stop", Action::Stop(key.clone()));
     }
 }
 
@@ -679,7 +777,7 @@ pub fn composer(app: &Phone, p: &mut P, key: &Key, x: f32, y: f32, w: f32, hint:
     }
     p.dot(x + 7.0, y + h - 43.0, 36.0, c.raised);
     p.ic("plus", x + 15.0, y + h - 35.0, 20.0, c.fg);
-    p.hit(x + 3.0, y + h - 46.0, 44.0, 44.0, "Add", Action::Commands);
+    p.hit(x + 3.0, y + h - 46.0, 44.0, 44.0, "Add", Action::Attach);
     let draft = app.drafts.get(key).map(String::as_str).unwrap_or("");
     let area = Rect::new(x + 50.0, y + (h - lines as f32 * LINE_H) / 2.0 - 4.0, w - 100.0, lines as f32 * LINE_H + 8.0);
     p.ui.text_area(&field_id(key), area, draft, hint, AreaStyle { size: 16.0, line_h: LINE_H, pad_x: 4.0, pad_y: 4.0, max_lines: lines, color: c.fg, placeholder: c.faint });

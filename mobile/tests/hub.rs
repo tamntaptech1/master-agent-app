@@ -98,7 +98,7 @@ fn pair_read_answer_and_send_over_a_real_hub() {
     app.cmd(&format!("focus composer:{}/{}/{}", tests.mac, tests.master, tests.pane));
     app.cmd("type Chạy lại toàn bộ test");
     // with a picture from the picker, which goes along and leaves the composer
-    app.tap("commands");
+    app.tap("add");
     app.tap("photo");
     app.until("the picture is attached", |a| a.rt.app.photos.len() == 1);
     app.tap("send");
@@ -108,9 +108,9 @@ fn pair_read_answer_and_send_over_a_real_hub() {
     });
 
     // the commands come from the Mac
+    app.tap("add");
     app.tap("commands");
     app.until("the command list", |a| a.see().contains("pick:0"));
-    app.act(Action::CloseSheet);
 
     // a new launch of the app reconnects with what it kept (the key stays in the Keychain's stand-in: the same run)
     app.act(Action::Retry(publish.mac.clone()));

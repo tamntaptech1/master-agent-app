@@ -109,6 +109,10 @@ fn chat(window: &str, pane: u64, name: &str) -> Vec<Value> {
             json!({"k": "tool", "id": "p1", "name": "TodoWrite", "cat": "todo", "todos": [{"text": "Reproduce the rounding bug", "status": "completed"}, {"text": "Fix cart.rs", "status": "completed"},
                 {"text": "Run all checkout tests again", "status": "in_progress"}, {"text": "Report back to the master", "status": "pending"}]}),
         ],
+        ("shop", 1) => vec![
+            user("Where does each worker stand?"),
+            said("Here is where they stand:\n\n| Worker | State | What it is doing | Tests |\n|---|:---:|---|---:|\n| `checkout-tests` | **busy** | Fixing the rounding in `cart.rs` before the tax step | 47/48 |\n| `publish-build` | waiting | Ready to deploy the web build, needs your yes | 112/112 |\n| `schema-migrate` | waiting | Editing `0042_orders.sql` | 9/9 |\n| `price-api` | **busy** | Running `cargo test -p price` | — |\n\nAnswer the two that wait and the rest goes on by itself."),
+        ],
         ("api", 1) => vec![user("Merge every reviewed PR in this round"), said("PR #218 passed review but QA is not done. Asking to be sure.")],
         _ => vec![user("How is it going?"), said(&format!("{name}: working on it, I will report when it is done."))],
     }
@@ -169,7 +173,7 @@ impl Sample {
                 pane(5, "price-api", "busy", 18_000, "Running cargo test -p price"),
                 pane(6, "copy-review", "idle", 23 * MIN, "Done: 12 strings reviewed, 3 need a decision"),
             ],
-            json!([item("i1", "asks", "Decide the shipping fee for small orders", "today"), item("i2", "waiting", "Map API key from the partner", "tomorrow"), item("i3", "later", "New icon for the empty screen", "")]),
+            json!([item("i1", "ask", "Decide the shipping fee for small orders: orders under 200k now ship for 30k, the courier asks 36k from January. Keep the price and take the loss, raise it to 35k, or make shipping free above 200k? Finance needs the answer before the checkout page is translated.", "today"), item("i2", "wait", "Map API key from the partner", "tomorrow"), item("i3", "later", "New icon for the empty screen", "")]),
             json!([{"name": "icon-export", "summary": "Exported 24 icons", "how": "stopped"}]),
         );
         let docs = Window::new(
@@ -177,7 +181,7 @@ impl Sample {
             "docs",
             "docs-site",
             vec![pane(1, "Master", "busy", MIN, "Waiting for 3 workers"), pane(2, "api-pages", "busy", MIN, "Writing the API pages"), pane(3, "search", "busy", 2 * MIN, "Building the search index"), pane(4, "screenshots", "busy", 4 * MIN, "Retaking screenshots")],
-            json!([item("i4", "waiting", "Screenshots of the new build", "26 Dec")]),
+            json!([item("i4", "wait", "Screenshots of the new build", "26 Dec")]),
             json!([]),
         );
         let levels = Window::new(
@@ -193,7 +197,7 @@ impl Sample {
             "api",
             "api-v2",
             vec![pane(1, "Master", "idle", 11 * MIN, ""), pane(2, "rate-limit", "busy", 2 * MIN, "Writing tests for the 429 limit"), pane(3, "migrate-ci", "busy", 5 * MIN, "Running CI on the release branch"), pane(4, "changelog", "idle", 40 * MIN, "Changelog written")],
-            json!([item("i5", "asks", "Merge PR #218 now or wait for QA?", "today"), item("i6", "waiting", "CI of the release branch", "today")]),
+            json!([item("i5", "ask", "Merge PR #218 now or wait for QA?", "today"), item("i6", "wait", "CI of the release branch", "today")]),
             json!([]),
         );
         let infra = Window::new("sample-studio", "infra", "infra", vec![pane(1, "Master", "idle", 120 * MIN, "Last known: 2 workers idle"), pane(2, "dns", "idle", 130 * MIN, "Records updated"), pane(3, "backup", "idle", 140 * MIN, "Backup verified")], json!([]), json!([]));
@@ -234,7 +238,7 @@ impl Sample {
                 done(json!({"items": items, "offset": feed.len(), "reset": after.is_none(), "more": false, "start": 0}), None, None)
             }
             "screen" => done(json!({"rows": ["$ cargo test -p price", "running 48 tests", p["line"].clone()]}), None, None),
-            "commands" => done(json!({"items": [{"n": "/compact", "d": "Summarise the conversation so far"}, {"n": "/clear", "d": "Start a new conversation"}, {"n": "/model", "d": "Choose the model"}, {"n": "/review", "d": "Review the current diff"}]}), None, None),
+            "commands" => done(json!({"items": commands()}), None, None),
             "send" => {
                 if p["ask"].is_object() {
                     return no("dialog", "a question is open");
@@ -258,6 +262,12 @@ impl Sample {
             "keys" => {
                 if p["ask"].is_object() && req["ask"] != p["ask"]["id"] {
                     return no("dialog", "the question changed");
+                }
+                if p["ui"] == "busy" && req["keys"] == json!(["Esc"]) {
+                    w.append(n, json!({"k": "note", "text": "Interrupted"}));
+                    w.set(n, "idle", "Interrupted", Value::Null);
+                    let changed = w.state(now);
+                    return done(json!({}), Some(changed), None);
                 }
                 done(json!({}), None, None)
             }
@@ -300,4 +310,26 @@ impl Sample {
         }
         Some((w.mac, w.state(now)))
     }
+}
+
+/// The made-up command list of the demo: built-in commands, a project's own and skills, as a Mac would send them.
+fn commands() -> Vec<Value> {
+    [
+        ("clear", "Start a new conversation"),
+        ("code-review", "Review the current diff for bugs"),
+        ("compact", "Summarise the conversation so far"),
+        ("context", "Show what fills the context"),
+        ("deploy-preview", "Project: build and publish a preview"),
+        ("init", "Write a CLAUDE.md for this project"),
+        ("model", "Choose the model"),
+        ("new-pr", "Skill: open a pull request with screenshots"),
+        ("qa-workflow", "Skill: test a change and collect evidence"),
+        ("rename", "Name this conversation"),
+        ("review", "Review a pull request"),
+        ("security-review", "Look for security problems in the changes"),
+        ("usage", "Plan usage limits"),
+    ]
+    .iter()
+    .map(|(n, d)| json!({"n": n, "d": d}))
+    .collect()
 }

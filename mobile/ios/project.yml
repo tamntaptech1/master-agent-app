@@ -63,7 +63,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSCameraUsageDescription: Scan the QR code shown on your Mac to pair with it
-        NSFaceIDUsageDescription: Confirm it is you before an answer is sent
+        NSFaceIDUsageDescription: Confirm it is you when you open a session
         NSLocalNetworkUsageDescription: Connect to master-agent on your Mac over your own network
         # only the system's ciphers (CryptoKit)
         ITSAppUsesNonExemptEncryption: false

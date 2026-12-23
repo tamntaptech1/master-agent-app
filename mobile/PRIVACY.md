@@ -25,7 +25,7 @@ Removing a Mac in the app removes what was kept for it. Deleting the app removes
 | Permission | Why |
 |---|---|
 | Camera | to scan the pairing code |
-| Face ID | to confirm it is you before an answer or message is sent |
+| Face ID | to confirm it is you when you open a session and when you come back to the app. Inside an open session, answers and messages are not asked about again. The titles of waiting questions and open items show on the lists without it |
 | Local network | to reach your Mac |
 | Notifications | to tell you a question is waiting |
 

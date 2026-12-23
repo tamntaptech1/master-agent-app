@@ -31,7 +31,14 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, mac_id: &str, master_id: &str, tab
     let top = nav(p, r, &master.name, &sub, c.dim, tablet.is_none(), pill_w + 8.0);
     p.conn(word, &ms, state, r.right() - 14.0, r.y + 13.0);
 
-    let composer = if tablet.is_none() { super::chat::composer_height(app, p, &crate::Key::new(mac_id, master_id, master.master_pane), r.w) + 20.0 + p.ui.insets.bottom } else { 0.0 };
+    let session = crate::Key::new(mac_id, master_id, master.master_pane);
+    if tablet.is_none() && app.locked(&session) {
+        return super::chat::locked(p, r, &session);
+    }
+    let slash = tablet.is_none().then(|| super::chat::slash_height(app, &session, r.h - top)).flatten();
+    // the master working: Stop over its message box, where the "/" list goes while one is typed
+    let working = tablet.is_none() && slash.is_none() && master.pane(master.master_pane).is_some_and(|m| m.busy());
+    let composer = if tablet.is_none() { super::chat::composer_height(app, p, &session, r.w) + 20.0 + p.ui.insets.bottom + slash.map_or(if working { 44.0 } else { 0.0 }, |h| h + 8.0) } else { 0.0 };
     let area = Rect::new(r.x, r.y + top, r.w, r.h - top - composer);
     let (x, w) = (r.x + 16.0, r.w - 32.0);
     let body = |p: &mut P, mut y: f32| -> f32 {
@@ -97,7 +104,16 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, mac_id: &str, master_id: &str, tab
         let y = area.bottom();
         p.fill(r.x, y, r.w, composer, 0.0, c.bg);
         p.fill(r.x, y, r.w, 1.0, 0.0, c.line);
-        super::chat::composer(app, p, &key, r.x + 12.0, y + 10.0, r.w - 24.0, &format!("Message the master of {}", master.name));
+        let mut cy = y + 10.0;
+        if working {
+            super::chat::stop_row(app, p, &key, r.x + 12.0, cy, r.w - 24.0);
+            cy += 44.0;
+        }
+        if let Some(h) = slash {
+            super::chat::slash_list(app, p, r.x + 12.0, cy, r.w - 24.0, h);
+            cy += h + 8.0;
+        }
+        super::chat::composer(app, p, &key, r.x + 12.0, cy, r.w - 24.0, &format!("Message the master of {}", master.name));
     }
 }
 

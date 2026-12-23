@@ -75,6 +75,92 @@ enum Sty {
     Code,
 }
 
+/// A word of a wrapped line: where it starts from the left, and how wide it is.
+pub struct Run {
+    pub x: f32,
+    pub w: f32,
+    text: String,
+    sty: Sty,
+    /// after a space inside one code span: its background runs through
+    glue: bool,
+}
+
+/// The words of `s`, with **bold** and `code` runs, wrapped into lines no wider than `w`.
+pub fn rich_lines(s: &str, w: f32, size: f32, bold: bool) -> Vec<Vec<Run>> {
+    let base = if bold { Sty::B } else { Sty::N };
+    let (mut words, mut sty, mut cur, mut sp) = (Vec::new(), base, String::new(), false);
+    let ch: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    // where the words of the open code span begin
+    let mut open = 0;
+    let mut glue = false;
+    let flush = |words: &mut Vec<(String, Sty, bool, bool)>, cur: &mut String, sp: &mut bool, glue: &mut bool, sty: Sty| {
+        if !cur.is_empty() {
+            words.push((std::mem::take(cur), sty, *sp, std::mem::take(glue)));
+            *sp = false;
+        }
+    };
+    while i < ch.len() {
+        if sty != Sty::Code && ch[i] == '*' && ch.get(i + 1) == Some(&'*') {
+            flush(&mut words, &mut cur, &mut sp, &mut glue, sty);
+            sty = if sty == Sty::B { Sty::N } else { Sty::B };
+            i += 2;
+            continue;
+        }
+        if ch[i] == '`' {
+            flush(&mut words, &mut cur, &mut sp, &mut glue, sty);
+            sty = if sty == Sty::Code { base } else { Sty::Code };
+            (open, glue) = (words.len(), false);
+            i += 1;
+            continue;
+        }
+        if ch[i] == ' ' || ch[i] == '\n' {
+            flush(&mut words, &mut cur, &mut sp, &mut glue, sty);
+            sp = true;
+            glue = sty == Sty::Code && words.len() > open;
+            i += 1;
+            continue;
+        }
+        cur.push(ch[i]);
+        i += 1;
+    }
+    flush(&mut words, &mut cur, &mut sp, &mut glue, sty);
+    let cs = size * 0.86;
+    let space = (measure("a a", size, false) - 2.0 * measure("a", size, false)).max(size * 0.22);
+    let width = |t: &str, st: Sty| if st == Sty::Code { measure_code(t, cs, false) + 6.0 } else { measure(t, size, st == Sty::B) };
+    let mut lines: Vec<Vec<Run>> = vec![Vec::new()];
+    let mut px = 0.0;
+    for (t, st, sp, glue) in words {
+        // a word wider than the line is cut into pieces that fit
+        let mut parts = vec![String::new()];
+        if width(&t, st) <= w {
+            parts[0] = t;
+        } else {
+            for ch in t.chars() {
+                let last = parts.last_mut().expect("one part");
+                last.push(ch);
+                if width(last, st) > w && last.chars().count() > 1 {
+                    last.pop();
+                    parts.push(ch.to_string());
+                }
+            }
+        }
+        for (n, text) in parts.into_iter().enumerate() {
+            let ww = width(&text, st);
+            if sp && n == 0 && px > 0.0 {
+                px += space;
+            }
+            if px + ww > w + 0.5 && px > 0.0 {
+                px = 0.0;
+                lines.push(Vec::new());
+            }
+            lines.last_mut().expect("one line").push(Run { x: px, w: ww, text, sty: st, glue: glue && n == 0 });
+            px += ww;
+        }
+    }
+    lines
+}
+
 impl P<'_> {
     pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
         if self.draw {
@@ -131,82 +217,31 @@ impl P<'_> {
     }
     /// A paragraph with **bold** and `code` runs. Returns the height.
     pub fn rich(&mut self, s: &str, x: f32, y: f32, w: f32, size: f32, c: u32, bold: bool) -> f32 {
-        let base = if bold { Sty::B } else { Sty::N };
-        let (mut words, mut sty, mut cur, mut sp) = (vec![], base, String::new(), false);
-        let ch: Vec<char> = s.chars().collect();
-        let mut i = 0;
-        let mut flush = |cur: &mut String, sp: &mut bool, sty: Sty| {
-            if !cur.is_empty() {
-                words.push((std::mem::take(cur), sty, *sp));
-                *sp = false;
-            }
-        };
-        while i < ch.len() {
-            if sty != Sty::Code && ch[i] == '*' && ch.get(i + 1) == Some(&'*') {
-                flush(&mut cur, &mut sp, sty);
-                sty = if sty == Sty::B { Sty::N } else { Sty::B };
-                i += 2;
-                continue;
-            }
-            if ch[i] == '`' {
-                flush(&mut cur, &mut sp, sty);
-                sty = if sty == Sty::Code { base } else { Sty::Code };
-                i += 1;
-                continue;
-            }
-            if ch[i] == ' ' || ch[i] == '\n' {
-                flush(&mut cur, &mut sp, sty);
-                sp = true;
-                i += 1;
-                continue;
-            }
-            cur.push(ch[i]);
-            i += 1;
+        let lines = rich_lines(s, w, size, bold);
+        let lh = size * 1.45;
+        for (n, line) in lines.iter().enumerate() {
+            self.runs(line, x, y + n as f32 * lh, lh, size, c);
         }
-        flush(&mut cur, &mut sp, sty);
-        let (lh, cs) = (size * 1.45, size * 0.86);
-        let space = (measure("a a", size, false) - 2.0 * measure("a", size, false)).max(size * 0.22);
-        let width = |t: &str, st: Sty| if st == Sty::Code { measure_code(t, cs, false) + 6.0 } else { measure(t, size, st == Sty::B) };
-        // a word wider than the line is cut into pieces that fit
-        let words: Vec<(String, Sty, bool)> = words
-            .into_iter()
-            .flat_map(|(t, st, sp)| {
-                if width(&t, st) <= w {
-                    return vec![(t, st, sp)];
-                }
-                let mut parts = vec![String::new()];
-                for ch in t.chars() {
-                    let last = parts.last_mut().expect("one part");
-                    last.push(ch);
-                    if width(last, st) > w && last.chars().count() > 1 {
-                        last.pop();
-                        parts.push(ch.to_string());
-                    }
-                }
-                parts.into_iter().enumerate().map(|(i, p)| (p, st, sp && i == 0)).collect()
-            })
-            .collect();
-        let (mut px, mut line) = (x, 0);
-        for (t, st, sp) in &words {
-            let ww = width(t, *st);
-            if *sp && px > x {
-                px += space;
-            }
-            if px + ww > x + w + 0.5 && px > x {
-                px = x;
-                line += 1;
-            }
-            let ty = y + line as f32 * lh;
-            if *st == Sty::Code {
+        lines.len() as f32 * lh
+    }
+
+    /// One wrapped line of `rich_lines`, `lh` tall.
+    pub fn runs(&mut self, line: &[Run], x: f32, y: f32, lh: f32, size: f32, c: u32) {
+        let cs = size * 0.86;
+        let mut end = 0.0;
+        for r in line {
+            if r.sty == Sty::Code {
                 let bg = self.c.raised;
-                self.fill(px, ty + 2.0, ww, lh - 4.0, 4.0, bg);
-                self.mono(t, px + 3.0, ty + (lh - 1.32 * cs) / 2.0, cs, false, c);
+                if r.glue && r.x > 0.0 {
+                    self.fill(x + end - 3.0, y + 2.0, r.x - end + 6.0, lh - 4.0, 0.0, bg);
+                }
+                end = r.x + r.w;
+                self.fill(x + r.x, y + 2.0, r.w, lh - 4.0, 4.0, bg);
+                self.mono(&r.text, x + r.x + 3.0, y + (lh - 1.32 * cs) / 2.0, cs, false, c);
             } else {
-                self.text_raw(t.clone(), Rect::new(px, ty, ww + 4.0, lh), size, *st == Sty::B, c, L);
+                self.text_raw(r.text.clone(), Rect::new(x + r.x, y, r.w + 4.0, lh), size, r.sty == Sty::B, c, L);
             }
-            px += ww;
         }
-        (line + 1) as f32 * lh
     }
 
     // ---- icons: strokes on a 24 x 24 grid ----

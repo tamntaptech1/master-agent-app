@@ -209,7 +209,8 @@ fn empty(p: &mut P, r: Rect) {
 
 // ---- open items ------------------------------------------------------------------------------------------------------------------------
 
-const KINDS: [(&str, &str); 3] = [("asks", "Asks you"), ("waiting", "Waiting"), ("later", "Later")];
+/// The kinds items.json holds (ma-notes, items.rs), each with the word of its chip.
+const KINDS: [(&str, &str); 3] = [("ask", "Asks you"), ("wait", "Waiting"), ("later", "Later")];
 
 pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
     let c = p.c;
@@ -218,7 +219,7 @@ pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
     title(p, r, "Open items", &format!("{} across {}", all.len(), count(windows, "master")), 16.0);
     let mut x = r.x + 16.0;
     let n = |k: &str| all.iter().filter(|(_, _, i)| i.kind == k).count();
-    let chips = [("All".to_string(), all.len()), (KINDS[0].1.into(), n("asks")), (KINDS[1].1.into(), n("waiting")), (KINDS[2].1.into(), n("later"))];
+    let chips = [("All".to_string(), all.len()), (KINDS[0].1.into(), n(KINDS[0].0)), (KINDS[1].1.into(), n(KINDS[1].0)), (KINDS[2].1.into(), n(KINDS[2].0))];
     for (i, (name, count)) in chips.iter().enumerate() {
         let s = format!("{name} {count}");
         let pw = chip_w(&s);
@@ -258,13 +259,13 @@ pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
                     }
                     let used = p.para(&i.text, x + 14.0, y + 9.0, w - 28.0, 15.0, true, c.fg, 3, L);
                     let (word, col) = match i.kind.as_str() {
-                        "asks" => ("asks you", c.alert_t),
-                        "waiting" => ("waiting", c.dim),
+                        "ask" => ("asks you", c.alert_t),
+                        "wait" => ("waiting", c.dim),
                         other => (other, c.dim),
                     };
                     p.t(word, x + 14.0, y + used + 13.0, 140.0, 13.0, false, col, L);
                     p.t(&i.due, x + w - 120.0, y + used + 13.0, 106.0, 13.0, false, if i.due == "today" { c.busy_t } else { c.faint }, R);
-                    p.hit(x, y, w, *h, &i.text, Action::OpenMaster(mac.saved.id.clone(), m.id.clone()));
+                    p.hit(x, y, w, *h, &i.text, Action::OpenItem(mac.saved.id.clone(), m.id.clone(), i.id.clone()));
                     y += h;
                 }
                 y += 18.0;
@@ -349,10 +350,10 @@ pub fn settings(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
         y += 23.0;
         p.boxed(x, y, w, 58.0, 14.0, c.surface, c.line);
         p.ic("face", x + 14.0, y + 17.0, 24.0, c.fg);
-        p.t("Face ID to answer or send", x + 50.0, y + 10.0, w - 126.0, 15.0, false, c.fg, L);
-        p.t("Reading needs no unlock", x + 50.0, y + 32.0, w - 126.0, 13.0, false, c.dim, L);
+        p.t("Face ID to open a session", x + 50.0, y + 10.0, w - 126.0, 15.0, false, c.fg, L);
+        p.t("And on return to the app", x + 50.0, y + 32.0, w - 126.0, 13.0, false, c.dim, L);
         p.switch(x + w - 64.0, y + 14.0, s.face_id);
-        p.hit(x, y, w, 58.0, &format!("Face ID to answer or send: {}", if s.face_id { "on" } else { "off" }), Action::Toggle(Switch::FaceId));
+        p.hit(x, y, w, 58.0, &format!("Face ID to open a session: {}", if s.face_id { "on" } else { "off" }), Action::Toggle(Switch::FaceId));
         y += 76.0;
 
         p.lane("App", "", x, y, w, false);

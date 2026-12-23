@@ -1,6 +1,7 @@
 //! Master Agent: the phone app. Every screen, rule and byte of the hub's protocol lives here in Rust; the hosts (ios/) draw the frames and
 //! give the platform: camera, Keychain, Face ID, push, CryptoKit.
-pub mod link;
+pub mod fuzzy;
+mod link;
 pub mod model;
 pub mod native;
 pub mod photos;
@@ -90,6 +91,8 @@ pub enum Screen {
     Consent,
     Update(String),
     Mac(String),
+    /// One open item, whole: (mac, master, item id).
+    Item(String, String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,17 +112,27 @@ pub enum Action {
     LeaveSample,
     OpenMaster(String, String),
     OpenChat(Key),
+    /// (mac, master, item id)
+    OpenItem(String, String, String),
+    /// The master's conversation with the item's id in its message box, not sent.
+    AskMaster(String, String, String),
     /// A choice of the question the card showed when it was drawn, named by its id: never the one that stands there at the tap.
     Answer(usize, String),
     /// A plain key at a question whose choices could not be read, or in the key row, with the question on screen when it was drawn.
     Key(String, Option<String>),
     Send,
+    /// The "/" key: the list of commands over the message box.
     Commands,
+    /// The "+" button: what can be added to a message.
+    Attach,
     Pick(usize),
+    /// The button of a locked session.
+    Unlock(Key),
     CloseSheet,
     AddPhoto,
     DropPhoto(usize),
-    NewLine,
+    /// Interrupt the turn of the agent that is working: Esc, as on the Mac.
+    Stop(Key),
     Expand(String),
     LoadOlder,
     Retry(String),
@@ -199,9 +212,36 @@ enum Pending {
 enum Guarded {
     /// Switching the Face ID check off.
     FaceIdOff,
+    /// Opening a session.
+    Open(Key),
+    /// Coming back to the app from the background.
+    Resume,
+}
+
+/// Something to do on the Mac from an open session.
+enum Deed {
     Answer { key: Key, ask: String, choice: usize },
     Keys { key: Key, ask: Option<String>, keys: Vec<String> },
     Send { key: Key, text: String, images: Vec<String>, queue: bool },
+}
+
+/// How long after the return to the app its check still covers the session opened next.
+const RESUME_MS: u64 = 10_000;
+/// How long a Stop waits for the turn to end before it can be pressed again.
+const STOP_AGAIN_MS: u64 = 15_000;
+
+/// The "/" list over the message box: open while the draft is a slash and one word.
+pub struct Slash {
+    pub key: Key,
+    pub all: Vec<Command>,
+    pub loading: bool,
+    /// what the message box held when the "/" key opened the list: it follows the command picked
+    held: String,
+}
+
+/// The word searched for, if the draft is a command being typed.
+pub fn slash_query(draft: &str) -> Option<&str> {
+    draft.strip_prefix('/').filter(|q| !q.chars().any(char::is_whitespace))
 }
 
 #[derive(Default)]
@@ -224,7 +264,8 @@ pub struct Command {
 }
 
 pub enum Sheet {
-    Commands(Vec<Command>),
+    /// photos, or the command list
+    Add,
     Confirm { title: String, body: String, button: String, action: Action },
 }
 
@@ -262,6 +303,19 @@ pub struct Phone {
     pub photos: Vec<String>,
     pub expanded: HashSet<String>,
     pub sheet: Option<Sheet>,
+    pub slash: Option<Slash>,
+    /// the sessions Face ID opened that are still on the stack
+    unlocked: Vec<Key>,
+    /// the session on screen at the last event
+    session: Option<Key>,
+    /// in the background, or not yet back from it
+    away: bool,
+    /// when the check at the return to the app passed with no session on screen
+    resumed: Option<u64>,
+    /// the pane Stop was last pressed for, and when
+    stopped: Option<(Key, u64)>,
+    /// the session whose message box takes the keyboard as soon as it is open
+    typing: Option<Key>,
     pub banner: Option<(Key, String, String)>,
     /// counts the banners, so that an old one's timer does not take a newer one away
     banners: u64,
@@ -323,6 +377,13 @@ impl App for Phone {
             photos: Vec::new(),
             expanded: HashSet::new(),
             sheet: None,
+            slash: None,
+            unlocked: Vec::new(),
+            session: None,
+            away: false,
+            resumed: None,
+            stopped: None,
+            typing: None,
             banner: None,
             banners: 0,
             toast: None,
@@ -352,6 +413,7 @@ impl App for Phone {
 
     fn update(&mut self, action: Action, cx: &mut Cx) {
         self.act(action, cx);
+        self.settle_screen(cx);
         self.watch();
     }
 
@@ -372,6 +434,7 @@ impl App for Phone {
 
     fn on_host(&mut self, event: PluginEvent, cx: &mut Cx) -> bool {
         self.host_event(event, cx);
+        self.settle_screen(cx);
         self.watch();
         true
     }
@@ -393,9 +456,11 @@ impl App for Phone {
         true
     }
 
-    fn on_edit(&mut self, field: &str, edit: Edit, _cx: &mut Cx) -> bool {
+    fn on_edit(&mut self, field: &str, edit: Edit, cx: &mut Cx) -> bool {
         let Some(key) = field.strip_prefix("composer:").and_then(Key::parse) else { return false };
-        edit.apply(self.drafts.entry(key).or_default())
+        let changed = edit.apply(self.drafts.entry(key).or_default());
+        self.sync_slash(cx);
+        changed
     }
 
     fn on_input(&mut self, field: &str, input: Input, cx: &mut Cx) -> bool {
@@ -446,6 +511,7 @@ impl App for Phone {
             Screen::Consent => "Consent".into(),
             Screen::Update(_) => "Update".into(),
             Screen::Mac(_) => "Mac".into(),
+            Screen::Item(..) => "Item".into(),
         }
     }
 
@@ -473,16 +539,20 @@ impl App for Phone {
             A::LeaveSample => "leave-sample".into(),
             A::OpenMaster(m, w) => format!("master:{m}/{w}"),
             A::OpenChat(k) => format!("chat:{}", k.id()),
+            A::OpenItem(m, w, i) => format!("item:{m}/{w}/{i}"),
+            A::AskMaster(m, w, i) => format!("ask-master:{m}/{w}/{i}"),
             A::Answer(n, ask) => format!("answer:{n}:{ask}"),
             A::Key(k, Some(ask)) => format!("key:{k}:{ask}"),
             A::Key(k, None) => format!("key:{k}"),
             A::Send => "send".into(),
             A::Commands => "commands".into(),
+            A::Attach => "add".into(),
+            A::Unlock(k) => format!("unlock:{}", k.id()),
             A::Pick(n) => format!("pick:{n}"),
             A::CloseSheet => "close".into(),
             A::AddPhoto => "photo".into(),
             A::DropPhoto(n) => format!("drop-photo:{n}"),
-            A::NewLine => "newline".into(),
+            A::Stop(k) => format!("stop:{}", k.id()),
             A::Expand(id) => format!("expand:{id}"),
             A::LoadOlder => "older".into(),
             A::Retry(m) => format!("retry:{m}"),
@@ -521,6 +591,12 @@ impl App for Phone {
             "leave-sample" => A::LeaveSample,
             "master" => arg.split_once('/').map(|(m, w)| A::OpenMaster(m.into(), w.into()))?,
             "chat" => A::OpenChat(Key::parse(arg)?),
+            "item" | "ask-master" => {
+                let (m, rest) = arg.split_once('/')?;
+                let (w, i) = rest.split_once('/')?;
+                let (m, w, i) = (m.into(), w.into(), i.into());
+                if name == "item" { A::OpenItem(m, w, i) } else { A::AskMaster(m, w, i) }
+            }
             "answer" => arg.split_once(':').and_then(|(n, ask)| Some(A::Answer(n.parse().ok()?, ask.into())))?,
             "key" => match arg.split_once(':') {
                 Some((k, ask)) => A::Key(k.into(), Some(ask.into())),
@@ -528,11 +604,13 @@ impl App for Phone {
             },
             "send" => A::Send,
             "commands" => A::Commands,
+            "add" => A::Attach,
+            "unlock" => A::Unlock(Key::parse(arg)?),
             "pick" => A::Pick(arg.parse().ok()?),
             "close" => A::CloseSheet,
             "photo" => A::AddPhoto,
             "drop-photo" => A::DropPhoto(arg.parse().ok()?),
-            "newline" => A::NewLine,
+            "stop" => A::Stop(Key::parse(arg)?),
             "expand" => A::Expand(arg_s()),
             "older" => A::LoadOlder,
             "retry" => A::Retry(arg_s()),
@@ -772,32 +850,70 @@ impl Phone {
                 }
             }
             Action::OpenChat(key) => self.show_chat(key, cx),
+            Action::OpenItem(mac, master, id) => self.nav.push(Screen::Item(mac, master, id), cx),
+            Action::AskMaster(mac, master, id) => {
+                let Some(pane) = self.mac(&mac).and_then(|m| m.master(&master)).map(|w| w.master_pane) else { return };
+                let key = Key::new(&mac, &master, pane);
+                if self.pane(&key).is_none() {
+                    return self.say("The master of this item is not running.", cx);
+                }
+                let draft = self.drafts.entry(key.clone()).or_default();
+                if !draft.split_whitespace().any(|w| w == id) {
+                    let kept = draft.trim_end();
+                    *draft = if kept.is_empty() { format!("{id} ") } else { format!("{kept} {id} ") };
+                }
+                self.typing = Some(key.clone());
+                self.show_chat(key, cx);
+            }
             Action::Answer(choice, ask) => {
                 let Some(key) = self.open_chat().cloned() else { return };
-                self.guard(Guarded::Answer { key, ask, choice }, cx);
+                self.deed(Deed::Answer { key, ask, choice }, cx);
             }
             Action::Key(k, ask) => {
                 let Some(key) = self.open_chat().cloned() else { return };
-                self.guard(Guarded::Keys { key, ask, keys: vec![k] }, cx);
+                self.deed(Deed::Keys { key, ask, keys: vec![k] }, cx);
             }
             Action::Send => self.send(cx),
-            Action::NewLine => cx.insert_newline(),
+            Action::Stop(key) => {
+                // one Esc a turn: a second one on the idle prompt would open Claude Code's rewind menu. Sent without a question's
+                // id, so the Mac refuses it should a dialog have come up meanwhile: Stop never answers anything.
+                if self.composer_key().as_ref() != Some(&key) || !self.pane(&key).is_some_and(|(_, _, p)| p.busy()) || self.stopping(&key) || self.locked(&key) {
+                    return;
+                }
+                self.stopped = Some((key.clone(), self.now));
+                self.deed(Deed::Keys { key, ask: None, keys: vec!["Esc".into()] }, cx);
+            }
             Action::Commands => {
                 let Some(key) = self.composer_key() else { return };
-                let id = key.mac.clone();
-                self.sheet = Some(Sheet::Commands(Vec::new()));
+                let draft = self.drafts.entry(key.clone()).or_default();
+                let held = if slash_query(draft).is_some() { String::new() } else { std::mem::replace(draft, "/".into()).trim().to_string() };
+                self.sheet = None;
+                self.sync_slash(cx);
+                if let Some(s) = self.slash.as_mut().filter(|_| !held.is_empty()) {
+                    s.held = held;
+                }
+                cx.focus_field(&format!("composer:{}", key.id()));
+            }
+            Action::Attach => {
                 cx.dismiss_keyboard();
-                self.request(&id, json!({"op": "commands", "master": key.master, "pane": key.pane}), Pending::Commands(key), cx);
+                self.sheet = Some(Sheet::Add);
             }
             Action::Pick(n) => {
-                let name = match &self.sheet {
-                    Some(Sheet::Commands(c)) => c.get(n).map(|c| c.name.clone()),
-                    _ => None,
-                };
-                self.sheet = None;
-                if let (Some(name), Some(key)) = (name, self.composer_key()) {
-                    self.drafts.insert(key.clone(), format!("{name} "));
-                    cx.focus_field(&format!("composer:{}", key.id()));
+                let Some(slash) = self.slash.take() else { return };
+                if let Some(c) = slash.all.get(n) {
+                    self.drafts.insert(slash.key.clone(), format!("{} {}", c.name, slash.held));
+                    cx.focus_field(&format!("composer:{}", slash.key.id()));
+                }
+                cx.animate(50.0);
+            }
+            Action::Unlock(key) => {
+                // on a wide screen a session can be shown that nothing opened yet
+                if self.composer_key().as_ref() != Some(&key) {
+                    self.show_chat(key.clone(), cx);
+                    self.session = Some(key.clone());
+                }
+                if self.locked(&key) {
+                    self.ask_face(Guarded::Open(key), "Open the session", cx);
                 }
             }
             Action::CloseSheet => self.sheet = None,
@@ -936,14 +1052,107 @@ impl Phone {
             return;
         }
         let queue = self.pane(&key).is_some_and(|(_, _, p)| p.busy());
-        self.guard(Guarded::Send { key, text, images: self.photos.clone(), queue }, cx);
+        self.deed(Deed::Send { key, text, images: self.photos.clone(), queue }, cx);
     }
 
-    /// Answering and sending take Face ID, unless the person switched that off.
-    fn guard(&mut self, what: Guarded, cx: &mut Cx) {
-        let (Guarded::Answer { key, .. } | Guarded::Keys { key, .. } | Guarded::Send { key, .. }) = &what else { return };
+    // ---- the check --------------------------------------------------------------------------------------------------------------------
+
+    /// Face ID opens a session: until it has, nothing of it is read, answered or sent.
+    pub fn locked(&self, key: &Key) -> bool {
+        self.settings.face_id && !self.unlocked.contains(key)
+    }
+
+    fn on_stack(&self, key: &Key) -> bool {
+        self.nav.stack().iter().any(|s| match s {
+            Screen::Chat(k) => k == key,
+            Screen::Master(mac, w) => key.mac == *mac && key.master == *w && self.mac(mac).and_then(|m| m.master(w)).is_some_and(|w| w.master_pane == key.pane),
+            _ => false,
+        })
+    }
+
+    /// After every event: a session that was left is locked again, and one that was just opened asks.
+    fn settle_screen(&mut self, cx: &mut Cx) {
+        let kept: Vec<Key> = self.unlocked.iter().filter(|k| self.on_stack(k)).cloned().collect();
+        self.unlocked = kept;
+        let shown = self.composer_key();
+        if shown != self.session {
+            self.session = shown.clone();
+            if let Some(key) = shown.filter(|k| self.locked(k) && !self.away) {
+                // the check at the return to the app covers the session it led to: never two prompts for one tap
+                if self.resumed.take().is_some_and(|t| self.now.saturating_sub(t) <= RESUME_MS) {
+                    self.unlocked.push(key);
+                } else {
+                    self.ask_face(Guarded::Open(key), "Open the session", cx);
+                }
+            }
+        }
+        // "Send to master": the keyboard comes up once the session is open to type in
+        if let Some(key) = self.typing.take() {
+            if self.composer_key().as_ref() == Some(&key) {
+                if self.locked(&key) {
+                    self.typing = Some(key);
+                } else {
+                    cx.focus_field(&format!("composer:{}", key.id()));
+                }
+            }
+        }
+        self.sync_slash(cx);
+    }
+
+    /// Opens, closes or keeps the "/" list as the draft says.
+    fn sync_slash(&mut self, cx: &mut Cx) {
+        let key = self.composer_key().filter(|k| !self.locked(k));
+        let typing = key.as_ref().is_some_and(|k| self.drafts.get(k).is_some_and(|d| slash_query(d).is_some()));
+        if let Some(open) = self.slash.take() {
+            if typing && Some(&open.key) == key.as_ref() {
+                self.slash = Some(open);
+                return;
+            }
+            // closed without a pick: what was there before the "/" key comes back
+            if !open.held.is_empty() {
+                self.drafts.entry(open.key).or_default().push_str(&open.held);
+            }
+        }
+        let Some(key) = key.filter(|_| typing) else { return };
+        let id = key.mac.clone();
+        self.slash = Some(Slash { key: key.clone(), all: Vec::new(), loading: true, held: String::new() });
+        self.request(&id, json!({"op": "commands", "master": key.master, "pane": key.pane}), Pending::Commands(key), cx);
+    }
+
+    fn ask_face(&mut self, what: Guarded, reason: &str, cx: &mut Cx) {
+        if self.guarded.is_none() {
+            let token = rustcanvas_plugin_biometric::authenticate(cx, reason, true);
+            self.guarded = Some((token, what));
+        }
+    }
+
+    fn passed(&mut self, what: Guarded) {
+        match what {
+            Guarded::FaceIdOff => {
+                self.settings.face_id = false;
+                self.save();
+            }
+            Guarded::Open(key) => self.unlocked.push(key),
+            Guarded::Resume => match self.composer_key() {
+                Some(key) => self.unlocked.push(key),
+                None => self.resumed = Some(self.now),
+            },
+        }
+    }
+
+    /// An Esc is on its way to this pane: the button waits for the turn to end, a few seconds at most.
+    pub fn stopping(&self, key: &Key) -> bool {
+        self.stopped.as_ref().is_some_and(|(k, at)| k == key && self.now.saturating_sub(*at) < STOP_AGAIN_MS)
+    }
+
+    /// Answering and sending, from an open session only: one tap, one answer.
+    fn deed(&mut self, what: Deed, cx: &mut Cx) {
+        let (Deed::Answer { key, .. } | Deed::Keys { key, .. } | Deed::Send { key, .. }) = &what;
+        if self.locked(key) {
+            return self.ask_face(Guarded::Open(key.clone()), "Open the session", cx);
+        }
         // a second tap while the first answer is on its way
-        if let Guarded::Answer { ask, .. } | Guarded::Keys { ask: Some(ask), .. } = &what {
+        if let Deed::Answer { ask, .. } | Deed::Keys { ask: Some(ask), .. } = &what {
             if self.answering(key, ask) {
                 return;
             }
@@ -951,30 +1160,9 @@ impl Phone {
         if !self.mac(&key.mac).is_some_and(Mac::can_control) {
             return self.say("This phone can only view. Change it on the Mac.", cx);
         }
-        if self.guarded.is_some() {
-            return;
-        }
-        if !self.settings.face_id {
-            return self.perform_guarded(what, cx);
-        }
-        let reason = match &what {
-            Guarded::FaceIdOff => "Switch off the check",
-            Guarded::Answer { .. } => "Answer the question",
-            Guarded::Keys { .. } => "Press a key on your Mac",
-            Guarded::Send { .. } => "Send to your Mac",
-        };
-        let token = rustcanvas_plugin_biometric::authenticate(cx, reason, true);
-        self.guarded = Some((token, what));
-    }
-
-    fn perform_guarded(&mut self, what: Guarded, cx: &mut Cx) {
         cx.haptic(Haptic::Light);
         match what {
-            Guarded::FaceIdOff => {
-                self.settings.face_id = false;
-                self.save();
-            }
-            Guarded::Answer { key, ask, choice } => {
+            Deed::Answer { key, ask, choice } => {
                 if let Some(c) = self.chats.get_mut(&key) {
                     c.stale = false;
                 }
@@ -982,7 +1170,7 @@ impl Phone {
                 let id = key.mac.clone();
                 self.request(&id, json!({"op": "answer", "master": key.master, "pane": key.pane, "ask": ask, "choice": choice}), Pending::Answer(key), cx);
             }
-            Guarded::Keys { key, ask, keys } => {
+            Deed::Keys { key, ask, keys } => {
                 let id = key.mac.clone();
                 let mut req = json!({"op": "keys", "master": key.master, "pane": key.pane, "keys": keys});
                 if let Some(a) = ask {
@@ -991,7 +1179,7 @@ impl Phone {
                 }
                 self.request(&id, req, Pending::Keys, cx);
             }
-            Guarded::Send { key, text, images, queue } => {
+            Deed::Send { key, text, images, queue } => {
                 let id = key.mac.clone();
                 let req = json!({"op": "send", "master": key.master, "pane": key.pane, "text": text, "images": images, "queue": queue});
                 self.request(&id, req, Pending::Send(key), cx);
@@ -1124,12 +1312,22 @@ impl Phone {
         if ev.ns == "lifecycle" {
             match ev.name.as_str() {
                 "Background" => {
+                    // every session is locked again; a prompt the system took down with the app is asked afresh
+                    self.away = true;
+                    self.unlocked.clear();
+                    self.resumed = None;
+                    self.guarded.take_if(|(_, g)| !matches!(g, Guarded::FaceIdOff));
                     if self.pairing.is_none() && self.scan.is_none() && self.guarded.is_none() {
                         self.disconnect_all();
                     }
                     self.save();
                 }
                 "Foreground" => {
+                    // sent at every return to the front, Face ID's own prompt included: only one from the background counts
+                    if std::mem::take(&mut self.away) && self.settings.face_id && !self.macs.is_empty() {
+                        self.session = self.composer_key();
+                        self.ask_face(Guarded::Resume, "Unlock Master Agent", cx);
+                    }
                     self.system_dark = native::native().system_dark();
                     let ids: Vec<String> = self.macs.iter().filter(|m| !m.sample && m.link.is_none() && m.net != Net::Unpaired).map(|m| m.saved.id.clone()).collect();
                     for id in ids {
@@ -1203,19 +1401,18 @@ impl Phone {
         } else if let Some(b) = BiometricEvent::parse(&ev) {
             match b {
                 BiometricEvent::Passed { token } => {
-                    if let Some((t, what)) = self.guarded.take() {
-                        if t == token {
-                            self.perform_guarded(what, cx);
-                        }
+                    if let Some((_, what)) = self.guarded.take_if(|(t, _)| *t == token) {
+                        self.passed(what);
                     }
                 }
-                BiometricEvent::Refused { why, .. } => {
+                BiometricEvent::Refused { token, why } => {
+                    let Some((_, what)) = self.guarded.take_if(|(t, _)| *t == token) else { return };
                     // a phone with no passcode has nothing to check with: let the person drop the check rather than lock them out
-                    if let (Some((_, Guarded::FaceIdOff)), true) = (self.guarded.take(), why == FaceRefusal::Unavailable) {
-                        return self.perform_guarded(Guarded::FaceIdOff, cx);
+                    if matches!(what, Guarded::FaceIdOff) && why == FaceRefusal::Unavailable {
+                        return self.passed(what);
                     }
                     if why != FaceRefusal::Cancelled {
-                        let text = if why == FaceRefusal::Unavailable { "Set a passcode or Face ID on this phone, or switch the check off in Settings." } else { "Not recognised. Nothing was sent." };
+                        let text = if why == FaceRefusal::Unavailable { "Set a passcode or Face ID on this phone, or switch the check off in Settings." } else { "Not recognised. The session stays locked." };
                         self.say(text, cx);
                     }
                 }
@@ -1488,16 +1685,13 @@ impl Phone {
                 }
             }
             Pending::Commands(key) => {
-                if self.composer_key() != Some(key) {
-                    return;
-                }
-                if let Some(Sheet::Commands(list)) = &mut self.sheet {
-                    *list = msg["items"].as_array().into_iter().flatten().filter_map(|c| {
-                        let name = c["n"].as_str()?;
-                        let name = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
-                        Some(Command { name, desc: c["d"].as_str().unwrap_or("").to_string() })
-                    }).collect();
-                }
+                let Some(slash) = self.slash.as_mut().filter(|s| s.key == key) else { return };
+                slash.loading = false;
+                slash.all = msg["items"].as_array().into_iter().flatten().filter_map(|c| {
+                    let name = c["n"].as_str()?;
+                    let name = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+                    Some(Command { name, desc: c["d"].as_str().unwrap_or("").to_string() })
+                }).collect();
             }
             Pending::Send(key) => {
                 if ok {

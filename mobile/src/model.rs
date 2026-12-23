@@ -56,7 +56,7 @@ impl Pane {
 #[serde(default)]
 pub struct Item {
     pub id: String,
-    /// `asks`, `waiting`, `later`.
+    /// `ask`, `wait`, `later`, as items.json holds them.
     pub kind: String,
     pub text: String,
     pub session: Value,
