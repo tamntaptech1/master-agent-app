@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-23
+
 ### Changed
 - The line the master's terminal shows when the window's events wake it reads `master-agent events` instead of Claude Code's `Stop hook feedback`. A master that was already running gets it when its claude starts again.
 
@@ -201,6 +203,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.9.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.2
 [0.9.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.1
 [0.9.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.0
 [0.8.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.8.1
