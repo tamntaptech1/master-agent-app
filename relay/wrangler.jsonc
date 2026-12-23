@@ -1,0 +1,18 @@
+{
+  "name": "master-agent-relay",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // the relay writes no logs: keep every kind off
+  "observability": { "enabled": false, "logs": { "enabled": false, "invocation_logs": false }, "traces": { "enabled": false } },
+  "logpush": false,
+  "upload_source_maps": false,
+  "vars": { "TEAM_ID": "WVYA86B7LC", "TOPIC": "com.quangtran.masteragent", "KID_SANDBOX": "F362U3BP2H", "KID_PRODUCTION": "9N22RAMCD2" },
+  // per Cloudflare location and approximate; counters only, nothing is stored
+  "ratelimits": [
+    { "name": "PER_IP", "namespace_id": "47830", "simple": { "limit": 120, "period": 60 } },
+    { "name": "PER_DEVICE", "namespace_id": "47831", "simple": { "limit": 20, "period": 60 } },
+    { "name": "REGISTER", "namespace_id": "47832", "simple": { "limit": 5, "period": 60 } }
+  ]
+}

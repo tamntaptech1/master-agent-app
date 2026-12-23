@@ -1,0 +1,158 @@
+//! The hub's side of notifications: what a phone hears when a pane begins to wait and the app is not looking. The content is sealed with a
+//! key of that phone's pairing and handed to the relay (relay/) with the phone's ticket, so the relay, Apple and Google see a ticket, a
+//! time and a length. docs/hub/protocol.md, "Notifications".
+use super::server::{Attention, Push};
+use super::wire;
+use serde_json::json;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
+
+/// The file in the hub's folder that names the relay: one line. The address is not in the source.
+pub const FILE: &str = "relay.url";
+/// What a release was built with, from the publisher's own value (scripts/sign-release.sh). Other builds have none.
+const BUILT_IN: Option<&str> = option_env!("MA_RELAY_URL");
+/// A name as long as this is cut: the whole note must fit a notification.
+const NAME: usize = 60;
+/// Notes waiting for a slow relay; more are dropped.
+const QUEUE: usize = 64;
+
+struct Job {
+    ticket: String,
+    sealed: String,
+}
+
+pub struct Relay {
+    url: String,
+    tx: SyncSender<Job>,
+    gone: Arc<Mutex<Vec<String>>>,
+}
+
+/// MASTER_AGENT_RELAY, else the hub folder's relay.url, else what the release was built with. The first that is there counts, also
+/// when it is empty: that turns notifications off.
+fn address(env: Option<String>, file: Option<String>, built_in: Option<&str>) -> String {
+    env.or(file).or_else(|| built_in.map(String::from)).unwrap_or_default().trim().trim_end_matches('/').to_string()
+}
+
+/// The relay of the hub whose folder is `dir`. A debug build (a test) never takes the built-in one.
+pub fn configured(dir: &Path) -> Box<dyn Push> {
+    let file = dir.join(FILE);
+    let built_in = BUILT_IN.filter(|_| !cfg!(debug_assertions));
+    match address(std::env::var("MASTER_AGENT_RELAY").ok(), std::fs::read_to_string(&file).ok(), built_in).as_str() {
+        "" => eprintln!("hub: notifications are off: no relay address (MASTER_AGENT_RELAY or {})", file.display()),
+        url if safe(url) => return Box::new(Relay::new(url.to_string())),
+        url => eprintln!("hub: notifications are off: the relay must be https ({url})"),
+    }
+    Box::new(super::server::NoPush)
+}
+
+/// https, or a relay on this Mac.
+fn safe(url: &str) -> bool {
+    url.starts_with("https://") || url.strip_prefix("http://127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok())
+}
+
+/// One request; the answer's status. Through curl like the updater: no TLS stack in the binary, the system's trust and proxy. The body
+/// goes on stdin, so no other process reads the ticket in the list of commands.
+fn post(url: &str, body: &str) -> std::io::Result<u16> {
+    let mut curl = Command::new("curl")
+        .args(["-sS", "--tlsv1.2", "--proto", "=https,http", "--max-time", "15", "--noproxy", "127.0.0.1", "-H", "content-type: application/json"])
+        .args(["--data-binary", "@-", "-o", "/dev/null", "-w", "%{http_code}", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    curl.stdin.take().expect("piped").write_all(body.as_bytes())?;
+    let out = curl.wait_with_output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0))
+}
+
+impl Relay {
+    fn new(url: String) -> Relay {
+        let (tx, rx) = sync_channel::<Job>(QUEUE);
+        let gone = Arc::new(Mutex::new(Vec::new()));
+        let dead = gone.clone();
+        let push = format!("{url}/v1/push");
+        // the hub holds its lock while it tells of a question: the network is for another thread
+        std::thread::spawn(move || {
+            for job in rx {
+                match post(&push, &json!({"ticket": job.ticket, "sealed": job.sealed}).to_string()) {
+                    Ok(200) => {}
+                    // the ticket is no good, or the phone's token is dead: the app sends a new one when it next connects
+                    Ok(401 | 410) => dead.lock().unwrap().push(job.ticket),
+                    Ok(0) => eprintln!("hub: a notification was not sent: the relay does not answer"),
+                    Ok(code) => eprintln!("hub: a notification was not sent: the relay answered {code}"),
+                    Err(e) => eprintln!("hub: a notification was not sent: {e}"),
+                }
+            }
+        });
+        Relay { url, tx, gone }
+    }
+}
+
+fn cut(s: &str) -> String {
+    s.chars().take(NAME).collect()
+}
+
+/// What the phone reads: enough to say who needs it and to open that pane. No command, path or text of the question.
+fn note(what: &Attention, at_ms: u64) -> String {
+    json!({"v": 1, "at": at_ms, "mac": {"id": what.mac_id, "name": cut(what.mac)}, "master": {"id": what.master_id, "name": cut(what.master)},
+           "pane": what.pane, "worker": cut(what.worker), "role": what.role, "ask": what.ask})
+    .to_string()
+}
+
+impl Push for Relay {
+    fn url(&self) -> Option<&str> {
+        Some(&self.url)
+    }
+    fn attention(&self, what: &Attention) {
+        let (now, note) = (crate::remote::unix_ms(), note(what, crate::remote::unix_ms()));
+        // connected devices too: a phone that just went to sleep still looks connected for a while, and the app in front shows none
+        for d in what.devices.iter().filter(|d| !d.expired(now)) {
+            let Some(ticket) = d.push.clone() else { continue };
+            let _ = self.tx.try_send(Job { ticket, sealed: wire::seal_push(&d.key, &note) });
+        }
+    }
+    fn gone(&self) -> Vec<String> {
+        std::mem::take(&mut self.gone.lock().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_opens_with_its_phones_key_alone_and_fits_a_notification() {
+        let long = "ệ".repeat(500);
+        let what = Attention { devices: &[], mac_id: "m", mac: &long, master_id: "w", master: &long, pane: 2, worker: &long, role: "worker", ask: "a1" };
+        let plain = note(&what, 7);
+        let sealed = wire::seal_push(&[1; 32], &plain);
+        assert!(sealed.len() <= 3000, "the relay refuses more: {}", sealed.len());
+        assert_eq!(wire::open_push(&[1; 32], &sealed).as_deref(), Some(plain.as_str()));
+        assert_eq!(wire::open_push(&[2; 32], &sealed), None);
+        assert_ne!(sealed, wire::seal_push(&[1; 32], &plain), "a new nonce each time");
+        assert_eq!(wire::open_push(&[1; 32], "AAAA"), None);
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_file_and_the_file_over_the_release() {
+        let some = |s: &str| Some(s.to_string());
+        let built = Some("https://built.example");
+        assert_eq!(address(some("https://env.example"), some("https://file.example"), built), "https://env.example");
+        assert_eq!(address(None, some("https://file.example/\n"), built), "https://file.example");
+        assert_eq!(address(None, None, built), "https://built.example");
+        // there and empty is off, not "ask the next one"
+        assert_eq!((address(some(""), some("https://file.example"), built), address(None, some("\n"), built)), (String::new(), String::new()));
+        assert_eq!(address(None, None, None), "");
+    }
+
+    #[test]
+    fn only_https_or_this_mac_is_a_relay() {
+        assert!(safe("https://relay.example") && safe("http://127.0.0.1:8787"));
+        for no in ["http://relay.example", "http://127.0.0.1:1@evil.example", "file:///etc/passwd", "-K/etc/passwd"] {
+            assert!(!safe(no), "{no}");
+        }
+    }
+}

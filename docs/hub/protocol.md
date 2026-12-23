@@ -32,7 +32,7 @@ A message that starts with `{` is plain; anything else is sealed.
 
 `box` = sealed `{"proto":[min,max],"name":"My iPhone","platform":"ios"}`.
 
-`welcome`: `{"t":"welcome","proto":1,"upgrade":null|"mac"|"app","mode":"control"|"view","device":<id>,"mac":{"id","name"},"addrs":["host:port",...],"version":"0.9.1","epk":<base64, pairing only>}`
+`welcome`: `{"t":"welcome","proto":1,"upgrade":null|"mac"|"app","mode":"control"|"view","device":<id>,"mac":{"id","name"},"addrs":["host:port",...],"relay":<url>|null,"version":"0.9.1","epk":<base64, pairing only>}`
 
 - `upgrade` not null: no common version. The named side must update; the connection reads only.
 - `denied` reasons: `code` (pairing code wrong, used or expired), `unpaired` (unknown, revoked or expired device, or wrong key: offer to pair again), `refused` (malformed), `busy` (64 devices are connected). `denied` is not sealed, so anyone who answers at the address can send it: a device **never deletes its key** because of it, and tries the next address. Only a `bye` with `revoked`, which is sealed, does that.
@@ -106,7 +106,7 @@ After `welcome`: one `master` per window, then `ready`.
 | `view_only` | | | this device drops to view (only the Mac gives control back) |
 | `logout` | | | this device is forgotten, the connection ends |
 | `revoke` | ✓ | `device` | |
-| `push_register` | | | `unsupported` (notifications come later) |
+| `push_register` | | `ticket` (≤ 2048), or `null` to stop | |
 
 - **Feed.** No `after`: the last turns. Keep `offset`, pass it as `after` for what is new (poll while the chat is open). `reset`: replace. `more`: pass `start` as `before` for older. Items, keyed by (`o`, `i`), by `k`: `user` (`text`, `from`), `assistant` (`text`, `end`), `tool` (`id`, `name`, `cat`, `target`, `input`, `diff`, `todos`, `ask`), `result` (`id`, `text`, `err`, `cut`, `diff`, `pics`), `note` (`text`, `err`, `pic`). Pictures only for `control`.
 - **send** is refused at a dialog, a screen with no input box, a busy pane (unless `queue`) or a dead pane. Text typed on the Mac is set aside and comes back.
@@ -119,6 +119,31 @@ After `welcome`: one `master` per window, then `ready`.
 | `dialog`, `busy`, `draft`, `dead`, `no_pane`, `not_submitted` | the pane refused; `not_submitted`: typed, the turn did not start |
 | `gone` | the window closed or did not answer in 60 s |
 | `empty`, `image`, `bad_request`, `unknown_op`, `unsupported` | the request |
+
+## Notifications
+
+```
+phone ── device token ──> relay        /v1/register: the ticket is pushed to that token, never returned
+phone <── Apple / Google ── relay      {ma_ticket}
+phone ── push_register {ticket} ──> hub
+hub ── {ticket, sealed} ──> relay ── Apple / Google ──> phone, which opens `sealed`
+```
+
+The relay is [`relay/`](../../relay/README.md). `<relay>` is `welcome.relay` of that Mac: the app holds no relay address of its own. Keep the latest one with the device key; Macs that name different relays each need their own registration. `null`: this Mac sends no notifications, say so in the app.
+
+| | |
+|---|---|
+| Register | `POST <relay>/v1/register` `{"service":"apns"\|"apns-sandbox"\|"fcm","token":<device token>}` → 202, 400, 429; 410: the token is dead |
+| Ticket, iOS | an alert "Notifications are on" with `ma_ticket` in the payload and `mutable-content`. The service extension keeps it; the app in front shows nothing for it |
+| Ticket, Android | a data message `{"ma_ticket"}` |
+| Lifetime | 30 days. Register again at launch when the ticket is a week old, or the token changed, and send it with `push_register` |
+| Alert, iOS | `{"aps":{"alert":{"body":"A master needs you"},"mutable-content":1,"sound":"default"},"ma":<sealed>}` |
+| Alert, Android | a data message `{"ma": <sealed>}`: the app words the notification |
+| Sealed | `base64(nonce 12 ‖ ciphertext ‖ tag)`, ChaCha20-Poly1305 (CryptoKit `SealedBox(combined:)`), random nonce, no associated data |
+| Key | HKDF-SHA256(ikm = device key, salt = empty, info = `"ma-hub/1 push"`), 32 bytes. Several Macs: try each |
+| Opened | `{"v":1,"at":<ms>,"mac":{"id","name"},"master":{"id","name"},"pane":n,"worker":<name>,"role":"master"\|"worker","ask":<ask id>}`. Names are cut at 60 characters. No command, path or text of the question |
+
+The hub sends one for each new question, to every phone with a ticket, connected or not: a phone that just went to sleep still looks connected. The app in front does not show it. A ticket the relay refuses, or whose token is dead, is forgotten. A simulator gets alerts from Apple's sandbox, not background pushes.
 
 ## Limits and lifetime
 

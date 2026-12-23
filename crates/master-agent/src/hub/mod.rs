@@ -6,6 +6,7 @@ pub mod link;
 mod net;
 mod ops;
 pub mod panel;
+mod push;
 mod server;
 mod store;
 mod wire;
@@ -152,6 +153,9 @@ fn print_status(v: &Value) {
         l if l.is_empty() => println!("not listening (no paired device and no code on offer)"),
         l => println!("listening on {l}"),
     }
+    if v["notifications"] == false {
+        println!("notifications: off, no relay address (write it to {})", Paths::from_env().dir.join(push::FILE).display());
+    }
     if let Some(e) = v["error"].as_str() {
         println!("error: {e}");
     }
@@ -182,7 +186,8 @@ pub fn run(cmd: Cmd) -> Result<()> {
             }
             let listen = listen.filter(|l| !l.is_empty()).map(|l| address(&l)).transpose()?;
             let opts = server::Options { dir: paths.dir, sock: paths.sock, listen, pair_ttl: Duration::from_secs(pair_ttl), reusable_code: false, name: None };
-            server::run(opts, Box::new(server::NoPush), &|| crate::STOP.load(Ordering::SeqCst))?;
+            let push = push::configured(&opts.dir);
+            server::run(opts, push, &|| crate::STOP.load(Ordering::SeqCst))?;
         }
         Cmd::Install => install::install(&paths)?,
         Cmd::Uninstall => install::uninstall(&paths)?,

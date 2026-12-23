@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 - The hub, the Mac side of the coming phone app: `master-agent hub` serves every window and the daemon on one port, one QR code carries every address (Wi-Fi, Tailscale or both), and a paired phone stays signed in across restarts (one key per phone, revoke from any window, forgotten after 7 days unused). View-only is enforced on the Mac, and an answer to a question that has changed is refused. `Ctrl-] m` then `a` shows the code; `hub install` starts it at login. See `docs/hub/`.
+- Notifications for that app: when a pane begins to wait, the hub sends a note sealed with the phone's own key through a relay (`relay/`, a Cloudflare Worker that stores and logs nothing). Apple and Google see only that a master needs you. Nothing is sent until a phone asks for it; `MASTER_AGENT_RELAY=` turns it off. The relay's address comes from `~/.config/master-agent/hub/relay.url`, or is built into a release: a build of your own sends none.
 
 ### Security
 - Releases are signed with a maintainer key held outside GitHub, and the updater refuses a release whose signature is missing or does not verify. Until now it trusted the `.sha256` published in the same release, so whoever took over the GitHub account could ship a binary. 0.9.3 and older update to this version as before; from this version on the signature is required ([SECURITY.md](SECURITY.md#release-signing)).

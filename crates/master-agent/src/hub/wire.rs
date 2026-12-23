@@ -55,6 +55,27 @@ pub fn device_key(shared: &[u8; 32], qr: &[u8; 32], salt: &[u8]) -> [u8; 32] {
     hkdf(&[shared.as_slice(), qr].concat(), salt, "ma-hub/1 device")
 }
 
+/// The key that seals a phone's notifications: of its pairing, and of nothing else.
+fn push_key(device_key: &[u8; 32]) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new(&hkdf(device_key, &[], "ma-hub/1 push").into())
+}
+
+/// A notification's content: base64(nonce, ciphertext and tag), the nonce random (CryptoKit's `ChaChaPoly.SealedBox(combined:)`).
+pub fn seal_push(device_key: &[u8; 32], plain: &str) -> String {
+    let nonce = random::<12>();
+    let ct = push_key(device_key).encrypt(&nonce.into(), plain.as_bytes()).expect("seal");
+    B64.encode([&nonce[..], &ct].concat())
+}
+
+/// The phone's side of [seal_push] (the app's, and the tests').
+#[cfg(test)]
+pub fn open_push(device_key: &[u8; 32], sealed: &str) -> Option<String> {
+    let bytes = B64.decode(sealed).ok()?;
+    let (nonce, ct) = bytes.split_at_checked(12)?;
+    let plain = push_key(device_key).decrypt(&<[u8; 12]>::try_from(nonce).ok()?.into(), ct).ok()?;
+    String::from_utf8(plain).ok()
+}
+
 /// One direction each way: base64(ciphertext and tag), the nonce is the message's number in its direction (four zero bytes, then 64 bits big
 /// endian). Nothing is replayed, reordered or reflected.
 pub struct Channel {

@@ -48,6 +48,10 @@ with the tree left as it is. Any other changed file stops it too.
 Tests: `scripts/test.sh`, see below. A red run leaves the edits in the tree (`git restore .` undoes them); the commit is made only after a green run.
 `--no-test` makes the edits and the commit only.
 
+## The relay address
+
+The hub's notifications go through a relay whose address is kept out of git ([hub](../hub/README.md#notifications)). `scripts/sign-release.sh` builds it into the published binaries from `~/.config/master-agent/hub/relay.url` on the maintainer's Mac (`MA_RELAY_URL` overrides it) and stops when there is none. CI's draft archives have no address: they are replaced before the release is published.
+
 ## scripts/test.sh: the suite, one command for every gate
 
 `scripts/release.sh`, the Release workflow (on the tag) and the CI workflow (by hand) all run `scripts/test.sh [LOGDIR]`, so a release cannot pass on the Mac

@@ -43,21 +43,38 @@ const MAX_PER_SEC: u32 = 300;
 const PORT: u16 = 47832;
 /// A window that did not answer a request in this long never will.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
+/// A relay's ticket is a few hundred bytes; an FCM one, the longest, stays under this.
+const MAX_TICKET: usize = 2048;
 /// Frames a slow device may fall behind before it is dropped.
 const QUEUE: usize = 1024;
 
 /// A pane began to wait for an answer: the seam for the notification relay.
-#[allow(dead_code)] // the relay reads these; nothing here does yet
 pub struct Attention<'a> {
     pub devices: &'a [Device],
+    pub mac_id: &'a str,
+    pub mac: &'a str,
+    pub master_id: &'a str,
     pub master: &'a str,
+    pub pane: u64,
     pub worker: &'a str,
-    pub question: &'a str,
+    /// "master" or "worker"
+    pub role: &'a str,
+    /// the question's id
+    pub ask: &'a str,
 }
 
-/// How a device that is not connected hears it is needed. The relay is not built: [NoPush] does nothing.
+/// How a phone that is not looking hears it is needed: through the relay ([super::push]), or not at all ([NoPush]).
 pub trait Push: Send + Sync {
+    /// Called with the hub's state locked: it must not wait.
     fn attention(&self, what: &Attention);
+    /// The relay a phone registers with for this hub; None: this hub sends no notifications.
+    fn url(&self) -> Option<&str> {
+        None
+    }
+    /// Tickets that turned out to be dead since the last call: the hub forgets them.
+    fn gone(&self) -> Vec<String> {
+        vec![]
+    }
 }
 pub struct NoPush;
 impl Push for NoPush {
@@ -152,6 +169,8 @@ struct State {
     tail: Result<Tailnet, String>,
     tail_at: Option<Instant>,
     next: u64,
+    /// there is a relay to send notifications through
+    notifications: bool,
 }
 
 struct Hub {
@@ -188,7 +207,6 @@ pub fn run(opts: Options, push: Box<dyn Push>, stop: &dyn Fn() -> bool) -> std::
     let hub = Arc::new(Hub {
         name: opts.name.clone().unwrap_or_else(net::computer_name),
         local: net::local_name(),
-        push,
         st: Mutex::new(State {
             cfg,
             devices,
@@ -204,7 +222,9 @@ pub fn run(opts: Options, push: Box<dyn Push>, stop: &dyn Fn() -> bool) -> std::
             tail: Err("Tailscale has not been asked yet".into()),
             tail_at: None,
             next: 0,
+            notifications: push.url().is_some(),
         }),
+        push,
         conns: AtomicUsize::new(0),
         waiting: Mutex::new(vec![]),
         quit: AtomicBool::new(false),
@@ -286,6 +306,12 @@ impl Hub {
         let st = &mut *guard;
         let now = now_ms();
         let connected: HashSet<String> = st.phones.values().map(|p| p.device.clone()).collect();
+        for ticket in self.push.gone() {
+            for d in st.devices.iter_mut().filter(|d| d.push.as_ref() == Some(&ticket)) {
+                d.push = None;
+                st.dirty = true;
+            }
+        }
         let before = st.devices.len();
         st.devices.retain(|d| connected.contains(&d.id) || !d.expired(now));
         for d in st.devices.iter_mut().filter(|d| connected.contains(&d.id)) {
@@ -487,6 +513,7 @@ fn status(st: &State) -> Value {
         "addrs": addrs(st),
         "error": st.bind_error.clone().or_else(|| st.plan.error.clone()),
         "masters": st.sources.len(),
+        "notifications": st.notifications,
         "pairing": pairing,
         "devices": device_list(st, None),
     })
@@ -702,7 +729,9 @@ fn told(hub: &Hub, st: &mut State, id: &str, conn: u64, state: Value) {
         let Some(ask) = p["ask"]["id"].as_str() else { continue };
         let key = format!("{}:{ask}", p["pane"]);
         if !s.asked.contains(&key) {
-            hub.push.attention(&Attention { devices: &st.devices, master: &s.name, worker: p["name"].as_str().unwrap_or(""), question: p["ask"]["title"].as_str().unwrap_or("") });
+            let text = |k: &str| p[k].as_str().unwrap_or("");
+            let (devices, mac_id, pane) = (&st.devices[..], st.cfg.id.as_str(), p["pane"].as_u64().unwrap_or(0));
+            hub.push.attention(&Attention { devices, mac_id, mac: &hub.name, master_id: id, master: &s.name, pane, worker: text("name"), role: text("role"), ask });
         }
         now.insert(key);
     }
@@ -880,7 +909,7 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
     };
     let range = (said["proto"][0].as_u64().unwrap_or(1) as u32, said["proto"][1].as_u64().unwrap_or(1) as u32);
     let (proto, upgrade) = wire::negotiate((wire::PROTO_MIN, wire::PROTO), range);
-    let mut welcome = json!({"t": "welcome", "proto": proto, "upgrade": upgrade, "mac": {"id": st.cfg.id, "name": hub.name}, "addrs": addrs(&st), "version": env!("CARGO_PKG_VERSION")});
+    let mut welcome = json!({"t": "welcome", "proto": proto, "upgrade": upgrade, "mac": {"id": st.cfg.id, "name": hub.name}, "addrs": addrs(&st), "relay": hub.push.url(), "version": env!("CARGO_PKG_VERSION")});
 
     let (device, mode, next) = if pairing {
         let epk: [u8; 32] = B64.decode(auth["epk"].as_str().unwrap_or("")).ok().and_then(|v| v.try_into().ok()).or_else(|| deny(ws, "refused"))?;
@@ -893,7 +922,7 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
         let (secret, mode) = (code.secret, code.mode);
         let key = wire::device_key(shared.as_bytes(), &secret, &salt);
         let id = wire::hex(&wire::random::<8>());
-        st.devices.push(Device { id: id.clone(), key, label: clean_label(said["name"].as_str().unwrap_or("")), mode, created_ms: now, last_seen_ms: now, tailnet });
+        st.devices.push(Device { id: id.clone(), key, label: clean_label(said["name"].as_str().unwrap_or("")), mode, created_ms: now, last_seen_ms: now, tailnet, push: None });
         if !hub.opts.reusable_code {
             st.code = None;
         }
@@ -1060,7 +1089,24 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
             return ok && id != me.device;
         }
         "feed" | "screen" | "send" | "keys" | "answer" | "commands" => {}
-        "push_register" => return reply(ws, &rid, no("unsupported", "notifications are not built yet")),
+        // hearing of questions is reading: a view-only device may, too
+        "push_register" => {
+            let ticket = match &v["ticket"] {
+                Value::Null => None,
+                Value::String(t) if !t.is_empty() && t.len() <= MAX_TICKET => Some(t.clone()),
+                _ => return reply(ws, &rid, no("bad_request", "not a ticket")),
+            };
+            // one phone, one ticket: a phone that paired again must not hear everything twice
+            for d in st.devices.iter_mut() {
+                if d.id == me.device {
+                    d.push = ticket.clone();
+                } else if d.push == ticket {
+                    d.push = None;
+                }
+            }
+            hub.save(&mut st);
+            return reply(ws, &rid, done);
+        }
         _ => return reply(ws, &rid, no("unknown_op", "this Mac does not know this request")),
     }
     if writes && me.readonly {
@@ -1095,7 +1141,7 @@ mod tests {
 
     #[test]
     fn the_device_list_says_when_the_phone_needs_tailscale() {
-        let mut d = Device { id: "a".into(), key: [0; 32], label: "p".into(), mode: Mode::View, created_ms: 0, last_seen_ms: 0, tailnet: false };
+        let mut d = Device { id: "a".into(), key: [0; 32], label: "p".into(), mode: Mode::View, created_ms: 0, last_seen_ms: 0, tailnet: false, push: None };
         assert_eq!(tailscale_need(&plan(&[true, true]), &d), Some("needs"), "no other address is served");
         assert_eq!(tailscale_need(&plan(&[false, true]), &d), None, "it came over the LAN");
         d.tailnet = true;
