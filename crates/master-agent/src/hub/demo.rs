@@ -169,7 +169,7 @@ impl Window {
                 }
             }
             "screen" => (json!({"ok": true, "rows": ["$ cargo test -p price", "running 48 tests", p["line"].clone()]}), None),
-            "commands" => (json!({"ok": true, "items": [{"name": "compact", "desc": "Summarise the conversation so far", "kind": "builtin"}, {"name": "clear", "desc": "Start a new conversation", "kind": "builtin"}]}), None),
+            "commands" => (json!({"ok": true, "items": [{"n": "compact", "d": "Summarise the conversation so far", "k": "builtin"}, {"n": "clear", "d": "Start a new conversation", "k": "builtin"}]}), None),
             "send" => {
                 if p["ask"].is_object() {
                     return no("dialog", "permission");
