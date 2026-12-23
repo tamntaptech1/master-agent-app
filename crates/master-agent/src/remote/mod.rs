@@ -5,20 +5,25 @@
 //! (Manager::watch: the attached UI is not cut off). Pairing: a one-time token (128 bit, short TTL) in the URL fragment of a QR; the first message of a
 //! connection redeems it for a session secret. The key in the same fragment seals every message (NaCl secretbox), LAN included. The connection handler
 //! (conn.rs) does not know where its bytes come from, so a relay leg that dials out can serve it later.
-mod auth;
-mod catalog;
-mod conn;
-mod feed;
+pub(crate) mod auth;
+pub(crate) mod catalog;
+pub(crate) mod conn;
+pub(crate) mod feed;
 mod http;
-mod images;
+pub(crate) mod images;
 mod lan;
-mod pics;
+pub(crate) mod pics;
 mod secret;
 mod tailscale;
 mod ui;
 
 pub use auth::{DeviceInfo, Mode};
-pub use lan::Iface;
+/// What the hub (../hub) shares with this server: the request head, the socket pipe, the network's addresses, the frame limits.
+pub(crate) use conn::Pipe;
+pub(crate) use http::read_head;
+pub(crate) use images::{MAX_FRAME, SMALL_FRAME};
+pub use lan::{interfaces, Iface};
+pub(crate) use tailscale::detect as tailnet;
 pub use ma_ui::remote::Net;
 pub use tailscale::Tailnet;
 use crossbeam_channel::{Receiver, Sender};

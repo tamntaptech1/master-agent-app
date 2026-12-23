@@ -1,0 +1,35 @@
+# Hub: every window, one pairing
+
+The Mac side of the Master Agent phone app. The browser page of one window ([remote](../remote/README.md)) is separate and unchanged.
+
+```
+phone ── encrypted WebSocket, one port ──> hub <── local socket ── window · window · daemon
+```
+
+## Use
+
+| | |
+|---|---|
+| Start at login (macOS) | `master-agent hub install` (undo: `hub uninstall`) |
+| Pair a phone | `Ctrl-] m`, `a`, then `s` (control) or `v` (view only); or `master-agent hub pair` |
+| Devices | `Ctrl-] m`, `a`, `d`; or `master-agent hub status`, `hub revoke <id\|all>` |
+| Network | `[1]` Wi-Fi `[2]` Tailscale `[3]` both on the app page; or `hub net lan\|tailscale\|both` |
+
+Without `install`, the hub starts when the app page or `hub pair` is opened, and any window restarts it while a device is paired.
+
+## What it guarantees
+
+- Listens only while a device is paired or a code is shown, only on this Mac's Wi-Fi / Ethernet and tailnet addresses, never `0.0.0.0`.
+- One key per phone. The QR secret works once, for 2 minutes.
+- View only is enforced on the Mac. An answer to a question that changed is refused.
+- A paired phone is forgotten after 7 days without a connection, or when revoked.
+- A process inside a pane is refused when it tries to pair or change devices. This stops an agent doing it by accident; it is **not** a sandbox: any program running as you can read the hub's files.
+
+## Files
+
+| | |
+|---|---|
+| `~/.config/master-agent/hub/` | `hub.json` (port, network), `devices.json` (keys, mode 0600), `hub.log` when started at login |
+| `/tmp/master-agent-<uid>/` | `hub.sock`, `hub.log` when a window started it |
+
+`MASTER_AGENT_HUB_DIR`, `MASTER_AGENT_DIR` and `MASTER_AGENT_HUB_LISTEN` move them (tests; a debug build's windows join a hub only when `MASTER_AGENT_HUB_DIR` is set). Protocol: [protocol.md](protocol.md).

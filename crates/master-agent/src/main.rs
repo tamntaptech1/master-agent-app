@@ -1,6 +1,7 @@
 mod commands;
 mod handoff;
 mod home;
+mod hub;
 mod reap;
 mod restart;
 mod restore;
@@ -94,6 +95,11 @@ enum Cmd {
         /// only used when this call starts the daemon: the master pane's command
         #[arg(last = true)]
         claude: Vec<String>,
+    },
+    /// The phone app's hub: one per Mac, for every window and daemon (pair, install at login)
+    Hub {
+        #[command(subcommand)]
+        cmd: hub::Cmd,
     },
     /// Check for a newer release and install it (the running window is not touched: restart it, Ctrl-] R, to use it). `auto on|off` sets the automatic check.
     Update {
@@ -476,6 +482,7 @@ fn main() -> Result<()> {
         Some(Cmd::WaitEvents) => std::process::exit(wait_events()),
         Some(Cmd::Update { check, rollback, args }) => std::process::exit(update::run(cli.no_auto_update, check, rollback, &args)),
         Some(Cmd::Home { out }) => home_cmd(out),
+        Some(Cmd::Hub { cmd }) => hub::run(cmd),
         Some(Cmd::Ctl { json, sock }) => ctl(json, sock),
         Some(Cmd::Mcp) => std::process::exit(ma_mcp::stdio::run()),
         Some(Cmd::GuardBash) => std::process::exit(ma_guard::master_guard::hook_main()),
@@ -665,6 +672,7 @@ fn ui(cli: Cli) -> Result<()> {
     restart::spawn_done();
     m.master.store(master, Ordering::SeqCst);
     update::start(&m, cli.no_auto_update);
+    hub::link::start(m.clone());
     if let Some(shim) = shim.clone() {
         resume::start(&m, shim, restarted.as_ref(), None);
     }
@@ -672,8 +680,9 @@ fn ui(cli: Cli) -> Result<()> {
         restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
     let notifier = notifier(m.clone());
+    let panel = hub::panel::Panel::new();
     let (r, ui_file) = loop {
-        let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps: caps.clone(), col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui: restore_ui.take(), notice: notice.take(), remote: Some(remote_ctl.clone()), notifier: Some(notifier.clone()) });
+        let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps: caps.clone(), col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui: restore_ui.take(), notice: notice.take(), remote: Some(remote_ctl.clone()), hub: Some(panel.clone()), notifier: Some(notifier.clone()) });
         let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
         let layout = if window { m.ui_state.lock().unwrap().clone() } else { None };
         let ui_file = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
@@ -821,6 +830,7 @@ pub(crate) fn daemon_loop(m: &std::sync::Arc<Manager>, sock: &std::path::Path, s
     m.is_daemon.store(true, Ordering::SeqCst);
     m.spawn_state_ticker();
     update::start(m, no_update);
+    hub::link::start(m.clone());
     if let Some(shim) = shim.clone() {
         resume::start(m, shim, seed.as_ref(), takeover);
     }
@@ -921,7 +931,7 @@ fn attach_cmd(prefix: String, master_pct: u16, claude: Vec<String>, no_update: b
     let notice = ma_core::mirror::version_skew(a.daemon_version.as_deref(), ma_core::mirror::VERSION)
         .or(handed)
         .or_else(|| window_restarted.then(|| format!("window restarted; the daemon and every pane kept running (daemon {})", a.daemon_version.as_deref().unwrap_or("?"))));
-    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: None, notifier: Some(notifier(a.manager.clone())) };
+    let opts = ma_ui::UiOpts { prefix, master: a.master, caps, col_pct: master_pct.clamp(20, 80), ask_master: a.ask_master, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: None, hub: Some(hub::panel::Panel::new()), notifier: Some(notifier(a.manager.clone())) };
     let mgr = a.manager.clone();
     let exit = ma_ui::run(a.manager, opts)?;
     if ma_ui::outertty::gone() {

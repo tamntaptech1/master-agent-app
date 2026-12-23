@@ -22,7 +22,7 @@ expression: snap(&o)
                             │   q           quit: ends the master and every worker (asks first)                                    │
                             │   R           restart the app, asks first. y: new binary here, panes keep running; e: all resume     │
                             │   u           update: what is installed, check now, restart to apply, auto-update on / off           │
-                            │   m           phone: remote control from a phone's browser (QR, paired phones, stop)                 │
+                            │   m           phone: the app's pairing code, or a browser page (QR, paired phones)                   │
                             │   d           detach (attach mode): panes keep running     ?  this help                              │
                             │                                                                                                      │
                             │ mouse: click focuses · wheel scrolls (or goes to claude) · drag selects and copies                   │

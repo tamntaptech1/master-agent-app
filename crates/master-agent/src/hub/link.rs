@@ -1,0 +1,183 @@
+//! A window's (or the daemon's) side of the hub: it dials `hub.sock`, says what its panes hold whenever that changes, and answers the hub's
+//! requests. With no hub it tries again now and then and costs a failed connect. A window that only mirrors a daemon never links: the daemon
+//! owns the panes.
+use super::{ops, server, wire, Paths};
+use crate::remote;
+use ma_core::Manager;
+use ma_master::worker_redact::redact;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const RETRY: Duration = Duration::from_secs(2);
+/// How often the panes are looked at: while a device watches, and otherwise (a question must still reach the hub).
+const WATCHED: Duration = Duration::from_millis(500);
+const UNWATCHED: Duration = Duration::from_secs(2);
+const AGAIN: Duration = Duration::from_secs(30);
+/// A hub is not started more often than this.
+const START_EVERY: Duration = Duration::from_secs(30);
+
+pub fn start(m: Arc<Manager>) {
+    let paths = Paths::from_env();
+    if m.remote().is_some() || !paths.may_link() {
+        return;
+    }
+    std::thread::spawn(move || run(m, paths));
+}
+
+fn run(m: Arc<Manager>, paths: Paths) {
+    let id = wire::hex(&wire::random::<8>());
+    let images = Arc::new(remote::images::Store::new(ma_core::server::socket_dir().join("remote-images")));
+    let mut started: Option<Instant> = None;
+    while !m.shutdown.load(Ordering::SeqCst) {
+        if let Ok(s) = UnixStream::connect(&paths.sock) {
+            if ma_core::server::peer_is_me(&s) {
+                session(&m, &images, &id, s);
+            }
+        } else if started.is_none_or(|t| t.elapsed() >= START_EVERY) && paths.may_autostart() && !super::store::devices_in(&paths.dir).is_empty() {
+            // paired devices and no hub (the Mac was restarted): they must find it again
+            started = Some(Instant::now());
+            super::spawn_hub();
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+/// The folder of the window's work: the master pane's, which every worker was started from.
+fn folder(m: &Manager) -> std::path::PathBuf {
+    let master = m.master.load(Ordering::SeqCst);
+    m.pane(master).map(|p| p.launch().0).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
+}
+
+fn session(m: &Arc<Manager>, images: &Arc<remote::images::Store>, id: &str, s: UnixStream) {
+    let (Ok(out), Ok(read)) = (s.try_clone(), s.try_clone()) else { return };
+    let out = Arc::new(Mutex::new(out));
+    let write = |v: &Value| writeln!(out.lock().unwrap(), "{v}").is_ok();
+    // the master pane may not be there yet: its folder names this window
+    let t = Instant::now();
+    while m.pane(m.master.load(Ordering::SeqCst)).is_err() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let folder = folder(m);
+    let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let kind = if m.is_daemon.load(Ordering::SeqCst) { "daemon" } else { "window" };
+    if !write(&json!({"t": "source", "link": server::LINK, "id": id, "kind": kind, "name": name, "path": folder})) {
+        return;
+    }
+    let watched = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    {
+        let (m, images, out, watched, closed) = (m.clone(), images.clone(), out.clone(), watched.clone(), closed.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(read).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                match v["t"].as_str() {
+                    Some("watched") => watched.store(v["on"] == true, Ordering::SeqCst),
+                    Some("req") => {
+                        // a send waits for its proof: never on the thread that reads
+                        let (m, images, out) = (m.clone(), images.clone(), out.clone());
+                        std::thread::spawn(move || {
+                            let res = ops::handle(&m, &images, &v["req"]);
+                            let _ = writeln!(out.lock().unwrap(), "{}", json!({"t": "res", "rid": v["rid"], "res": res}));
+                        });
+                    }
+                    Some("error") => eprintln!("hub: {}", v["error"].as_str().unwrap_or("?")),
+                    _ => {}
+                }
+            }
+            closed.store(true, Ordering::SeqCst);
+        });
+    }
+    let (mut sent, mut at): (Option<Value>, Instant) = (None, Instant::now());
+    let mut looked: Option<Instant> = None;
+    while !closed.load(Ordering::SeqCst) && !m.shutdown.load(Ordering::SeqCst) {
+        let every = if watched.load(Ordering::SeqCst) { WATCHED } else { UNWATCHED };
+        if looked.is_none_or(|t| t.elapsed() >= every) {
+            looked = Some(Instant::now());
+            let state = state(m);
+            let key = without_ages(&state);
+            if sent.as_ref() != Some(&key) || at.elapsed() >= AGAIN {
+                if !write(&json!({"t": "state", "state": state})) {
+                    break;
+                }
+                (sent, at) = (Some(key), Instant::now());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = s.shutdown(std::net::Shutdown::Both);
+}
+
+/// Screen text for a device: redacted, no control characters.
+fn text(s: &str) -> String {
+    redact(s).chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The question's lines as a device shows them: redacted, without the box's side borders, the indentation they all share and the blank
+/// lines at either end. The id is over the screen's own lines, so nothing here changes which question an answer is for.
+fn body_lines(body: &[String]) -> Vec<String> {
+    let lines: Vec<String> = redact(&body.join("\n")).lines().map(|l| {
+        let l = l.trim_end();
+        let l = l.strip_suffix('│').unwrap_or(l);
+        let l = l.trim_start().strip_prefix('│').unwrap_or(l);
+        l.chars().filter(|c| !c.is_control()).collect::<String>().trim_end().to_string()
+    }).collect();
+    let indent = lines.iter().filter(|l| !l.is_empty()).map(|l| l.len() - l.trim_start_matches(' ').len()).min().unwrap_or(0);
+    let first = lines.iter().position(|l| !l.is_empty()).unwrap_or(lines.len());
+    let last = lines.iter().rposition(|l| !l.is_empty()).map_or(first, |i| i + 1);
+    lines[first..last].iter().map(|l| l.get(indent..).unwrap_or("").to_string()).collect()
+}
+
+fn pane_of(p: &ma_core::pane::Pane, master: u32) -> Value {
+    let s = p.state();
+    let title = s["title"].as_str().unwrap_or("");
+    let ask = p.ask().map(|a| {
+        let options: Vec<Value> = a.options.iter().map(|o| json!({"n": o.n, "text": text(&o.text), "cursor": o.cursor})).collect();
+        let body = body_lines(&a.body);
+        json!({"id": a.id, "kind": a.kind, "title": text(&a.title), "body": body, "options": options})
+    });
+    let chat = s["transcript"].as_str().is_some_and(|t| !t.is_empty());
+    json!({
+        "pane": p.id, "name": p.name, "role": if p.id == master { "master" } else { "worker" },
+        "proc": s["proc"], "ui": s["ui"], "since_ms": s["since_ms"], "ended_ms": s["ended_ms"], "exit_status": s["exit_status"],
+        "line": text(&ma_ui::cards::last_line(&p.screen_text(40, false), title)), "title": text(title),
+        "draft": s["draft"], "held": s["held"], "chat": chat, "ask": ask,
+    })
+}
+
+/// Everything a device shows of this window.
+pub fn state(m: &Manager) -> Value {
+    let master = m.master.load(Ordering::SeqCst);
+    let mut panes: Vec<Value> = m.panes().iter().map(|p| pane_of(p, master)).collect();
+    panes.sort_by_key(|p| p["pane"].as_u64());
+    let board = serde_json::to_value(m.board_items()).unwrap_or_default();
+    json!({"at": remote::unix_ms(), "master_pane": master, "panes": panes, "focus": board["focus"], "items": board["items"], "done": board["done"]})
+}
+
+/// The state without what grows by itself, to tell whether anything changed.
+fn without_ages(state: &Value) -> Value {
+    let mut s = state.clone();
+    if let Value::Object(o) = &mut s {
+        o.remove("at");
+    }
+    for p in s["panes"].as_array_mut().into_iter().flatten() {
+        if let Value::Object(o) = p {
+            o.remove("since_ms");
+            o.remove("ended_ms");
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_device_gets_the_questions_lines_without_the_box_and_the_shared_indentation() {
+        let screen: Vec<String> = ["", "│ Bash command", "│", "│   ls -a | wc -l        │", "│   | sort", ""].map(String::from).into();
+        assert_eq!(super::body_lines(&screen), ["Bash command", "", "  ls -a | wc -l", "  | sort"]);
+        assert!(super::body_lines(&[]).is_empty());
+    }
+}

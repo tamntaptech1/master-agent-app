@@ -96,7 +96,7 @@ fn unix_ms() -> u64 {
 }
 
 /// A device name from the phone: printable, short; "phone" when there is none.
-fn clean_label(s: &str) -> String {
+pub(crate) fn clean_label(s: &str) -> String {
     let t: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
     let t = t.trim();
     if t.is_empty() { "phone".into() } else { t.into() }

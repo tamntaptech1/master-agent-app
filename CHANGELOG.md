@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- The hub, the Mac side of the coming phone app: `master-agent hub` serves every window and the daemon on one port, one QR code carries every address (Wi-Fi, Tailscale or both), and a paired phone stays signed in across restarts (one key per phone, revoke from any window, forgotten after 7 days unused). View-only is enforced on the Mac, and an answer to a question that has changed is refused. `Ctrl-] m` then `a` shows the code; `hub install` starts it at login. See `docs/hub/`.
+
 ### Security
 - Releases are signed with a maintainer key held outside GitHub, and the updater refuses a release whose signature is missing or does not verify. Until now it trusted the `.sha256` published in the same release, so whoever took over the GitHub account could ship a binary. 0.9.3 and older update to this version as before; from this version on the signature is required ([SECURITY.md](SECURITY.md#release-signing)).
 - Release archives are built and signed on the maintainer's Mac; the Release workflow is the test gate and leaves a draft. Its actions are pinned to commits, only the publishing job can write, and the history and dependencies are scanned (gitleaks, cargo audit).
