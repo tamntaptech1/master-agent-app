@@ -10,8 +10,14 @@
 # public half is not the one compiled into the updater.
 #
 # Env: MA_SIGNING_KEY (the minisign secret key, default in the maintainer's iCloud DevelopmentCertificates folder; never in the repository),
+#      MA_SIGNING_PASSWORD (the key's password, fed to minisign on stdin; without it minisign asks, if the key has one),
 #      CARGO_TARGET_DIR (default <repo>/target/sign). Needs minisign, gh, and both apple-darwin rustup targets. Docs: docs/release/README.md
 set -eu
+
+# Taken out of the environment before anything runs: the build (dependencies' build scripts), git and gh must never see it.
+unset SIGNING_PASSWORD
+SIGNING_PASSWORD=${MA_SIGNING_PASSWORD:-}
+unset MA_SIGNING_PASSWORD
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -60,9 +66,18 @@ PUB=$(sed -n 's/^pub const RELEASE_PUBLIC_KEY: &str = "\(.*\)";$/\1/p' "$WORK/sr
 say "building $TAG ($COMMIT) for both targets"
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT/target/sign"} "$WORK/src/scripts/package-release.sh" "$TAG"
 
+# printf is a shell builtin: the password is never in a process's arguments
+sign() {
+  if [ -n "$SIGNING_PASSWORD" ]; then
+    printf '%s\n' "$SIGNING_PASSWORD" | minisign -S -s "$KEY" -m "$1" -x "$1.minisig" -t "$(basename "$1")"
+  else
+    minisign -S -s "$KEY" -m "$1" -x "$1.minisig" -t "$(basename "$1")"
+  fi
+}
+
 DIST="$WORK/src/dist"
 for f in "$DIST"/*.tar.gz; do
-  minisign -S -s "$KEY" -m "$f" -x "$f.minisig" -t "$(basename "$f")" >/dev/null || die "signing $(basename "$f") failed"
+  sign "$f" >/dev/null || die "signing $(basename "$f") failed"
   minisign -V -q -P "$PUB" -m "$f" -x "$f.minisig" || die "$KEY is not the key compiled into the updater"
   say "signed $(basename "$f")"
 done

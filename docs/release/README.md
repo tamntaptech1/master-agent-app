@@ -17,6 +17,15 @@ The updater installs only archives signed by the release key (minisign, Ed25519;
 
 Needs `minisign` (`brew install minisign`), `gh` logged in, `cargo` and both apple-darwin rustup targets.
 
+The key has a password, typed at each release. At a terminal, hand it over without putting it in the shell history:
+
+```sh
+printf 'key password: '; read -rs MA_SIGNING_PASSWORD; echo
+MA_SIGNING_PASSWORD="$MA_SIGNING_PASSWORD" scripts/sign-release.sh vX.Y.Z; unset MA_SIGNING_PASSWORD
+```
+
+The script takes `MA_SIGNING_PASSWORD` out of the environment before it runs anything and feeds it to `minisign` on stdin only: the build, `git` and `gh` never see it, and nothing prints or stores it. Without the variable `minisign` asks for the password itself. A forgotten password is a lost key (below).
+
 It refuses: a tag that is not the same commit on origin; no successful Release run for that commit; a release that is already published; a key that is not the compiled-in one. It builds what `git archive` gives for the tag, so nothing uncommitted gets in, and publishes only after the draft's assets, downloaded again, are byte for byte what it signed.
 
 `scripts/sign-release.sh --build-only <ref> <dir>` is a rehearsal: build and sign into `<dir>`, nothing on GitHub is read or changed.
