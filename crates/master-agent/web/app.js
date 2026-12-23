@@ -142,7 +142,12 @@
       case 'removed': if (p) { p.term.dispose(); p.el?.remove(); S.panes.delete(m.pane); render(); } break;
       case 'exit': if (p) { p.exited = true; render(); } break;
       case 'reset': if (p) { p.term.reset(); p.term.resize(m.cols, m.rows); p.rows = m.rows; p.cols = m.cols; p.exited = false; dirty(); } break;
-      case 'state': for (const st of m.panes) { const q = S.panes.get(st.pane); if (q) { q.state = st; q.at = performance.now(); feedSoon(q.id); } } dirty(); break;
+      case 'state': for (const st of m.panes) { const q = S.panes.get(st.pane); if (q) {
+        const id = st.ask?.id;
+        if (id && id !== q.state.ask?.id) q.askAt = performance.now();
+        // answered one question and another one stands there: show that one at once
+        if (id && S.answered && S.answered.pane === q.id && S.answered.ask !== id) S.answered = null;
+        q.state = st; q.at = performance.now(); feedSoon(q.id); } } dirty(); break;
       case 'items': S.items = m; render(); break;
       case 'feed': gotFeed(m); break;
       case 'mode': S.mode = m.mode; render(); break;
@@ -160,7 +165,8 @@
           if (opensMenu(m.pane, S.sentText)) location.hash = '#t/' + m.pane; } else { S.guard = { pane: m.pane, text: m.error || 'The Mac refused it.' }; }
         render(); break;
       case 'answered':
-        if (!m.ok) { S.answered = null; S.dlgErr = m.code === 'dialog' ? 'The dialog changed while you tapped. Nothing was sent: look at the options again.' : (m.error || 'The Mac refused it.'); }
+        if (!m.ok) { S.answered = null; S.dlgErr = m.code === 'dialog' ? 'The dialog changed while you tapped. Nothing was sent: look at the options again.' : (m.error || 'The Mac refused it.');
+          if (S.route.v !== 'd') toast(m.code === 'dialog' ? 'The question changed. Nothing was sent' : S.dlgErr); }
         render(); break;
       case 'error': S.sending = null; S.guard = { pane: S.route.id, text: (m.for || '') + ': ' + (m.error || 'refused') }; render(); break;
       case 'quit': S.final = true; signedOut('The master-agent window was closed.'); break;
@@ -373,9 +379,20 @@
   const KEYS = [['Esc', ['Esc'], 'Escape'], ['Tab', ['Tab'], 'Tab'], ['⇧⏎', 'shift-enter', 'Shift Enter, new line'], ['⌫', ['Backspace'], 'Backspace'], ['^C', ['C-c'], 'Control C', 1], ['^D', ['C-d'], 'Control D', 1],
     ['←', ['Left'], 'Left'], ['↑', ['Up'], 'Up'], ['↓', ['Down'], 'Down'], ['→', ['Right'], 'Right'], ['⏎', ['Enter'], 'Enter']];
   const keyBtn = (l, a, hold) => '<button class="key' + (hold ? ' hold' : '') + '" data-key="' + esc(l) + '" aria-label="' + esc(a) + (hold ? ' (hold)' : '') + '">' + esc(l) + '</button>';
+  // The question a tap is for. The Mac takes an answer only for the question that stands on its screen; a tap that was already on its way when
+  // a new question appeared here was not made for it either.
+  function justChanged(p) {
+    if (!p || p.askAt == null || performance.now() - p.askAt > 700) return false;
+    toast('The question just changed: read it first');
+    return true;
+  }
+  // keys from the terminal screen carry the question that screen shows; the chat shows none, so its keys cannot answer one
   function sendKey(pane, spec) {
-    if (spec === 'shift-enter') tx({ t: 'input', pane, b64: b2s(new Uint8Array([0x1b, 0x0d])) });
-    else tx({ t: 'keys', pane, keys: spec });
+    const p = S.panes.get(pane), shown = S.route.v === 't';
+    if (shown && justChanged(p)) return;
+    const ask = (shown && p?.state.ask?.id) || undefined;
+    if (spec === 'shift-enter') tx({ t: 'input', pane, ask, b64: b2s(new Uint8Array([0x1b, 0x0d])) });
+    else tx({ t: 'keys', pane, ask, keys: spec });
   }
   function renderWorker() {
     const p = S.panes.get(S.route.id), k = kindOf(p), view = S.mode === 'view', ended = k === 'dead' || k === 'done';
@@ -620,7 +637,9 @@
     const title = p.state.dialog_title || 'The session waits for you';
     const opts = p.state.dialog_options || [];
     const off = view ? ' disabled' : '';
-    const key = (k, label, cls) => '<button class="' + (cls || 'opt') + '" data-answer="' + esc(k) + '"' + off + '>' + label + '</button>';
+    // every button carries the question it was drawn with: a state that arrived since does not lend it another one
+    const ask = ' data-ask="' + esc(p.state.ask?.id || '') + '"';
+    const key = (k, label, cls) => '<button class="' + (cls || 'opt') + '" data-answer="' + esc(k) + '"' + ask + off + '>' + label + '</button>';
     const ctx = dialogContext(p);
     let h = '<div class="q"><span class="dot dialog" aria-hidden="true">!</span><span>' + esc(title) + '</span></div>' + (ctx ? '<pre class="cmd">' + esc(ctx) + '</pre>' : '') +
       (view ? '<div class="lock">' + SV(PATH.lock) + '<span>View only: buttons are off.</span></div>' : '') + (S.dlgErr ? '<div class="guard"><span class="dot dialog">!</span><div class="grow">' + esc(S.dlgErr) + '</div></div>' : '');
@@ -628,7 +647,7 @@
       h += '<div class="working-line"><span class="dot busy"><span class="spin">⠹</span></span>sent “' + esc(a.key) + '”: waiting for claude…</div>';
     } else if (opts.length >= 2) {
       // the choices as the screen shows them: the one with the highlight is the dialog's own default
-      h += '<div class="opts-land">' + opts.map((o, i) => '<button class="opt' + (o.cursor ? ' sel' : '') + '" data-choice="' + i + '"' + off + '><span class="num">' + esc(o.n ?? i + 1) + '</span><span>' + esc(o.text) + '</span></button>').join('') + '</div>';
+      h += '<div class="opts-land">' + opts.map((o, i) => '<button class="opt' + (o.cursor ? ' sel' : '') + '" data-choice="' + i + '"' + ask + off + '><span class="num">' + esc(o.n ?? i + 1) + '</span><span>' + esc(o.text) + '</span></button>').join('') + '</div>';
     } else {
       // the options could not be read from the screen: plain keys for the highlighted choice
       h += (view ? '' : '<p class="dim hint">The options are in the terminal: move to one, then confirm.</p>') +
@@ -638,31 +657,29 @@
     h += '<div class="alt"><a class="btn quiet sm" href="#t/' + p.id + '">See it in the terminal</a>' + key('Esc', 'Esc', 'btn quiet sm') + '</div>';
     el.innerHTML = h;
   }
-  // what a tool permission asks about (the command, the file): the lines above the question, back to the rule that opens the box
+  // what the question asks about (the command, the file): the lines of it that the Mac named with the question's id
   function dialogContext(p) {
-    const t = (p.state.dialog_title || '').trim(); if (!t || kindOf(p) !== 'permission') return '';
-    const r = rows(p, 60).map((l) => l.replace(/^[│|\s]+|[│|\s]+$/g, ''));
-    let i = r.length - 1; while (i >= 0 && !r[i].startsWith(t)) i--;
-    if (i < 0) return '';
-    const out = [];
-    for (let j = i - 1; j >= 0 && out.length < 10; j--) { if (/^─{8,}$/.test(r[j])) break; if (/^[╌─]+$/.test(r[j])) continue; out.unshift(r[j]); }
-    return out.join('\n').replace(/^\n+|\n+$/g, '').replace(/\n{2,}/g, '\n');
+    const l = (p.state.ask?.lines || []).map((x) => x.replace(/^\s*[│|]|[│|]\s*$/g, ''));
+    const pad = Math.min(...l.filter((x) => x.trim()).map((x) => x.length - x.trimStart().length));
+    return l.map((x) => x.slice(pad)).join('\n').replace(/^\n+|\n+$/g, '');
   }
-  function choose(i) {
+  function choose(i, ask) {
     const p = S.panes.get(S.route.id), o = p && (p.state.dialog_options || [])[i];
-    if (!o || S.mode !== 'control') return;
-    S.dlgErr = null; S.answered = { pane: p.id, key: o.text };
-    tx({ t: 'answer', pane: p.id, title: p.state.dialog_title || '', choice: i, text: o.text });
+    if (!o || S.mode !== 'control' || justChanged(p)) return;
+    // drawn with a question that is gone: draw the one that stands now
+    if (ask !== (p.state.ask?.id || '')) return render();
+    S.dlgErr = null; S.answered = { pane: p.id, key: o.text, ask };
+    tx({ t: 'answer', pane: p.id, ask, choice: i, text: o.text });
     const id = p.id;
     setTimeout(() => { if (S.answered && S.answered.pane === id) { S.answered = null; render(); } }, 8000);
     render();
   }
-  function answer(key) {
+  function answer(key, ask) {
     const id = S.route.id;
-    if (S.mode !== 'control') return;
-    tx({ t: 'keys', pane: id, keys: [key] });
+    if (S.mode !== 'control' || justChanged(S.panes.get(id))) return;
+    tx({ t: 'keys', pane: id, ask: ask || undefined, keys: [key] });
     if (key === 'Up' || key === 'Down') return; // moving the highlight answers nothing
-    S.answered = { pane: id, key };
+    S.answered = { pane: id, key, ask };
     setTimeout(() => { if (S.answered && S.answered.pane === id) { S.answered = null; render(); } }, 8000);
     render();
   }
@@ -764,8 +781,8 @@
     else if (t.dataset.revoke) { S.sheet = { id: +t.dataset.revoke, label: t.dataset.label }; renderSheet(); }
     else if (t.hasAttribute('data-revoke-yes')) { tx({ t: 'revoke', device: S.sheet.id }); S.sheet = null; renderSheet(); }
     else if (t.hasAttribute('data-sheet-no')) { S.sheet = null; renderSheet(); }
-    else if (t.dataset.choice !== undefined && !t.disabled) choose(+t.dataset.choice);
-    else if (t.dataset.answer && !t.disabled) answer(t.dataset.answer);
+    else if (t.dataset.choice !== undefined && !t.disabled) choose(+t.dataset.choice, t.dataset.ask);
+    else if (t.dataset.answer && !t.disabled) answer(t.dataset.answer, t.dataset.ask);
     else if (t.hasAttribute('data-send')) { /* the send button has its own id */ }
     else if (t.id === 'w-send') sendText();
     else if (t.dataset.rm) { const l = S.att.get(S.route.id) || []; S.att.set(S.route.id, l.filter((x) => String(x.id) !== t.dataset.rm)); S.imgErr = ''; render(); }

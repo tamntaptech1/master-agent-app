@@ -238,9 +238,10 @@ pub fn defs() -> &'static [ToolDef] {
                         ("name", s("worker name")),
                         ("text", s("the message")),
                         ("queue", b("send even when busy: it is read after the current turn")),
-                        ("force", b("send into a dialog or a held screen (needs user_quote)")),
+                        ("force", b("send into a dialog or a held screen (needs user_quote, and `ask` for a dialog)")),
                         ("buffered", b("type the brief held for a trust dialog instead of text")),
                         ("any_focus", b("another focus's worker (needs user_quote)")),
+                        ("ask", s("force into a dialog: the ASK id of the question as worker_read showed it")),
                         ("user_quote", s("the user's own words that allow force or any_focus")),
                     ],
                     &["name", "text"],
@@ -250,12 +251,13 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "worker_keys",
             roles: M,
-            description: "Type named keys into a worker's pane, with no Enter of its own: Up Down Left Right Enter Esc Tab Space Backspace, C-<letter> (Ctrl), or literal text. Arrows follow the pane's keyboard mode. While the pane shows a dialog (folder trust, permission, ...) it is refused without user_quote: use it there only on the user's explicit word, never to answer a dialog on your own.",
+            description: "Type named keys into a worker's pane, with no Enter of its own: Up Down Left Right Enter Esc Tab Space Backspace, C-<letter> (Ctrl), or literal text. Arrows follow the pane's keyboard mode. While the pane shows a dialog (folder trust, permission, ...) it is refused without user_quote and `ask` (the ASK id worker_read gave for that dialog: refused if the dialog changed since): use it there only on the user's explicit word, never to answer a dialog on your own.",
             schema: || {
                 obj(
                     vec![
                         ("name", s("worker name")),
                         ("keys", arr("keys in order, e.g. [\"Down\", \"Enter\"]; an entry that is exactly a key name is that key, any other entry is typed as text")),
+                        ("ask", s("keys into a dialog: the ASK id of the question as worker_read showed it")),
                         ("user_quote", s("the user's own words that allow keys into a dialog")),
                     ],
                     &["name", "keys"],
@@ -265,7 +267,7 @@ pub fn defs() -> &'static [ToolDef] {
         ToolDef {
             name: "worker_read",
             roles: M,
-            description: "Read a worker: its screen, its last full turn, or its transcript. Redacted.",
+            description: "Read a worker: its screen, its last full turn, or its transcript. Redacted. A screen that shows a dialog ends with its ASK id (see worker_keys).",
             schema: || {
                 obj(
                     vec![

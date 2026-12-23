@@ -1312,7 +1312,9 @@ fn real_claude_permission_prompt_of_a_worker_reaches_a_busy_master() {
     type_as_the_user(&mut c, master, &format!("Note this and reply with OK, call no tool: {words}."));
     let ask1 = c.req("list", json!({}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "ask1").unwrap()["pane"].as_u64().unwrap() as u32;
     wait_for("the daemon heard the user's prompt", 30, || (state(&mut c, master)["signals"]["submits"].as_u64() > Some(submits)).then_some(()));
-    let r = tool(&mut c, "worker_keys", json!({"name": "ask1", "keys": ["Enter"], "user_quote": words}));
+    let read = tool(&mut c, "worker_read", json!({"name": "ask1"}));
+    let ask = read["text"].as_str().unwrap().lines().find_map(|l| l.strip_prefix("ASK\task1\t")).expect("an ASK line").to_string();
+    let r = tool(&mut c, "worker_keys", json!({"name": "ask1", "keys": ["Enter"], "user_quote": words, "ask": ask}));
     assert_eq!(r["is_error"], false, "{r}");
     let s = wait_for("ask1's turn ends", 90, || Some(state(&mut c, ask1)).filter(|s| s["ui"] == "idle" && s["signals"]["stops"] == 1));
     let answered = std::fs::read_to_string(s["transcript"].as_str().unwrap()).unwrap();
@@ -1397,20 +1399,26 @@ fn real_claude_trust_dialog_of_a_worker_is_answered_through_worker_keys() {
         let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": [], "user_quote": words}));
         (!r["text"].as_str().unwrap_or("").contains("user_quote refused")).then_some(()) // an empty keys list is refused AFTER the gate: the gate passed
     });
+    let ask = |c: &mut Conn| {
+        let read = tool(c, "worker_read", json!({"name": "real1"}));
+        read["text"].as_str().unwrap().lines().find_map(|l| l.strip_prefix("ASK\treal1\t")).expect("an ASK line").to_string()
+    };
     let on_yes = |c: &mut Conn| screen(c).contains("❯ 1. Yes") || screen(c).contains("❯ Yes, I trust");
     let mut presses = 0;
     wait_for("Yes, I trust highlighted", 40, || {
         if on_yes(&mut c) {
             return Some(());
         }
-        let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Down"], "user_quote": words}));
+        let id = ask(&mut c);
+        let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Down"], "user_quote": words, "ask": id}));
         assert_eq!(r["is_error"], false, "{r}");
         presses += 1;
         std::thread::sleep(Duration::from_millis(1500));
         None
     });
     let highlighted = screen(&mut c);
-    let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Enter"], "user_quote": words}));
+    let id = ask(&mut c);
+    let r = tool(&mut c, "worker_keys", json!({"name": "real1", "keys": ["Enter"], "user_quote": words, "ask": id}));
     assert_eq!(r["is_error"], false, "{r}");
     let end = Instant::now() + Duration::from_secs(60);
     while worker(&mut c).unwrap()["ui"] != "idle" {

@@ -5,6 +5,7 @@ use crate::screen::Screen;
 use ma_proto::Ui;
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -186,6 +187,47 @@ pub fn attention_title(rows: &[String], ui: Ui) -> String {
         Ui::Permission => permission_title(rows),
         Ui::Starting | Ui::Idle | Ui::Busy => String::new(),
     }
+}
+
+/// The question a pane waits on, as somebody away from the screen (a phone, the master) is shown it. `id` names all of its content, not the
+/// highlight: two commands under the same "Do you want to proceed?" / "Yes" have two ids, and an answer is taken only for the id that was shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub id: String,
+    pub kind: Ui,
+    pub title: String,
+    /// what it asks about: the dialog's lines above the question line (the tool, the command, its description)
+    pub body: Vec<String>,
+    /// empty when the choices cannot be read for certain: plain keys then
+    pub options: Vec<DialogOption>,
+}
+
+pub fn ask(rows: &[String], s1: &S1) -> Option<Ask> {
+    let kind = dialog_kind(rows).or_else(|| question_shown(rows, s1).then_some(Ui::Dialog))?;
+    Some(ask_as(rows, kind))
+}
+
+/// `ask` for a caller that already knows the pane waits, and how (a window's copy of a daemon's pane has no hooks to tell it).
+pub fn ask_as(rows: &[String], kind: Ui) -> Ask {
+    let title = attention_title(rows, kind);
+    let options = dialog_options(rows, kind);
+    // the highlight marker is blanked, so moving the highlight does not read as another question; indentation is kept
+    let lines: Vec<String> = rows.iter().map(|l| match l.trim_start_matches([' ', '│', '|']).starts_with(PROMPT) {
+        true => l.replacen(PROMPT, " ", 1),
+        false => l.clone(),
+    }).map(|l| l.trim_end().to_string()).collect();
+    // The dialog starts below the rule that opens its box: a rule of the full line, so that a command cannot draw one (the box indents
+    // what it shows) and hide what is above it. A question with no title line may have rules of its own: then it is the whole screen.
+    let at = (!title.is_empty()).then(|| rows.iter().rposition(|l| strip_box(l) == title)).flatten();
+    let top = at.and_then(|at| rows[..at].iter().rposition(|l| l.len() > 8 && l.trim_end().chars().all(|c| c == '─'))).map_or(0, |r| r + 1);
+    let mut h = Sha256::new();
+    for part in [format!("{kind:?}"), title.clone()].iter().chain(options.iter().map(|o| &o.text)).chain(&lines[top..]) {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    let id = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let body = lines[top..at.unwrap_or(lines.len())].iter().filter(|l| !l.trim().chars().all(|c| matches!(c, '╌' | '─' | '╭' | '╮' | '╰' | '╯'))).cloned().collect();
+    Ask { id, kind, title, body, options }
 }
 
 pub fn busy_shown(rows: &[String]) -> bool {
@@ -394,4 +436,52 @@ pub fn ui(i: &Inputs, t: &Timing) -> Verdict {
         Ui::Starting
     };
     Verdict { ui, s3_busy: s3, prompt, healed }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    fn permission() -> Vec<String> {
+        include_str!("../../../fixtures/screens/permission.txt").lines().map(String::from).collect()
+    }
+
+    fn of(rows: &[String]) -> Ask {
+        ask(rows, &S1::default()).expect("a question")
+    }
+
+    #[test]
+    fn a_questions_id_follows_what_it_asks_about_and_not_the_highlight() {
+        let screen = permission();
+        let with = |from: &str, to: &str| screen.iter().map(|l| l.replace(from, to)).collect::<Vec<_>>();
+        let first = of(&screen);
+        assert_eq!((first.title.as_str(), first.options.len()), ("Do you want to proceed?", 4));
+        assert!(first.body.iter().any(|l| l.trim() == "echo hello > out.txt"), "{:?}", first.body);
+        // the highlight moved: the same question
+        let moved: Vec<String> = with("❯ 1. Yes", "  1. Yes").iter().map(|l| l.replace("  4. No", "❯ 4. No")).collect();
+        assert!(of(&moved).options[3].cursor);
+        assert_eq!(of(&moved).id, first.id);
+        // the same words and options over another command: another question
+        let other = of(&with("echo hello > out.txt", "rm -rf build"));
+        assert_eq!((&other.title, &other.options.len()), (&first.title, &4));
+        assert_ne!(other.id, first.id);
+    }
+
+    #[test]
+    fn a_long_command_or_one_that_draws_a_rule_hides_nothing_from_the_id() {
+        let screen = permission();
+        let at = screen.iter().position(|l| l.trim() == "echo hello > out.txt").unwrap();
+        let with = |first: &str, rule: &str| {
+            let mut s = screen.clone();
+            let mut command = vec![format!(" {first}"), format!(" {rule}")];
+            command.extend((0..60).map(|i| format!(" echo {i}")));
+            s.splice(at..at, command);
+            of(&s)
+        };
+        for rule in ["echo", "────────────────────", "  ──────────────────── "] {
+            let (a, b) = (with("ls", rule), with("rm -rf ~", rule));
+            assert_ne!(a.id, b.id, "{rule:?}");
+            assert!(b.body.iter().any(|l| l.trim() == "rm -rf ~"), "{rule:?} {:?}", b.body);
+        }
+    }
 }
