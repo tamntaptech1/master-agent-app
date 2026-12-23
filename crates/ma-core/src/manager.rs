@@ -215,7 +215,7 @@ impl Manager {
     }
 
     /// Freeze this manager for a handoff: no new request starts, no message is typed, every reader is parked and nothing is written to a pane
-    /// from here on. Waits up to `timeout` for what is in flight. Err (nothing changed): why not.
+    /// from here on. Waits for what is in flight: up to `timeout` for the requests, then again for the panes. Err (nothing changed): why not.
     pub fn handoff_freeze(&self, timeout: Duration) -> Result<Frozen, String> {
         self.freeze_once(timeout).map_err(|(why, _)| why)
     }
@@ -286,8 +286,9 @@ impl Manager {
             return undo(self, &panes, why, true);
         }
         // a child that ended just now: its status is being recorded (a moment); a snapshot of it as alive would lose the status
+        let recorded_by = Instant::now() + Duration::from_secs(2);
         while let Some(p) = panes.iter().find(|p| p.end_not_recorded()) {
-            if Instant::now() >= end {
+            if Instant::now() >= recorded_by {
                 return undo(self, &panes, format!("the end of {} is still being recorded", p.name), true);
             }
             std::thread::sleep(Duration::from_millis(10));

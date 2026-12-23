@@ -63,8 +63,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// (the terminal was cooked, the handler of the first run still installed) is not a request to quit, and what was typed meanwhile is not for a pane.
 /// A SIGTERM or SIGHUP that came meanwhile is kept: the new `run` ends at once, as it always does after one.
 pub fn forget_input_and_signals() {
-    if !STOP_BY_OTHER.load(Ordering::SeqCst) {
-        STOP.store(false, Ordering::SeqCst);
+    STOP.store(false, Ordering::SeqCst);
+    // (checked after the store: a SIGTERM that comes in between is not lost)
+    if STOP_BY_OTHER.load(Ordering::SeqCst) {
+        STOP.store(true, Ordering::SeqCst);
     }
     unsafe {
         libc::tcflush(0, libc::TCIFLUSH);
