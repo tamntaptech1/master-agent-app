@@ -296,8 +296,10 @@ pub fn dialog_kind(rows: &[String]) -> Option<Ui> {
 /// The first row of the input box. The box has a rule right above it: a "❯ message" in the history or a "❯ 1. Yes" option has none.
 /// Looked for well above the bottom: a draft of many lines pushes its first row up.
 fn prompt_row(rows: &[String]) -> Option<usize> {
-    let from = rows.len().saturating_sub(30);
-    (from.max(1)..rows.len()).rev().find(|&r| rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─'))
+    // counted from the last line with anything on it: a new session draws at the top of a tall screen
+    let end = rows.iter().rposition(|r| !r.trim().is_empty()).map_or(0, |i| i + 1);
+    let from = end.saturating_sub(30);
+    (from.max(1)..end).rev().find(|&r| rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─'))
 }
 
 /// claude's input box is on screen. A dialog or a question (AskUserQuestion) takes its place.
@@ -483,6 +485,15 @@ mod ask_tests {
 
     fn of(rows: &[String]) -> Ask {
         ask(rows, &S1::default()).expect("a question")
+    }
+
+    /// A new session draws from the top, so the input box of a tall window sits far above its bottom. Missing it, the hub would take no
+    /// message from the phone until the first turn had filled the screen.
+    #[test]
+    fn an_input_box_at_the_top_of_a_tall_screen_is_seen() {
+        let mut rows: Vec<String> = ["Claude Code", "", "──────────", "❯ Try \"how does <filepath> work?\"", "──────────", "  ? for shortcuts"].map(String::from).into();
+        rows.resize(60, String::new());
+        assert!(input_box_shown(&rows));
     }
 
     #[test]
