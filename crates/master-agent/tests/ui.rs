@@ -7197,6 +7197,133 @@ fn a_kill_9_of_the_old_window_after_the_handoff_does_not_end_the_panes() {
     assert_eq!(pane_state(&mut c2, "tools")["exit_status"].as_i64(), Some(-1), "no parent left to read the status from: unknown (-1), not a guess");
 }
 
+/// SIGCONT for a process a test stopped, when the test ends (or fails) with it still stopped.
+struct Resume(i64);
+impl Drop for Resume {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0 as i32, libc::SIGCONT) };
+    }
+}
+
+/// Pass: the daemon is stopped (as under a load that starves it) while a pane's child ends, and stays stopped for longer than the 1.5 s the window,
+/// the child's parent, used to leave an ended child before it waited for it: the window keeps the ended child until the daemon has read how it
+/// ended, and the pane reports the real status (3), not -1 (which the board shows as a crash).
+#[test]
+fn a_daemon_that_is_late_still_reads_the_exit_status_of_a_child_that_ended() {
+    let d = format!("/tmp/ma-ui-{}-handlate", std::process::id());
+    let mut o = restartable("handlate", 180, 40, &[]);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let r = c.call(json!({"op": "spawn", "name": "late", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", "sleep 15; exit 3"]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let late = pane_state(&mut c, "late")["pid"].as_i64().unwrap();
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+    let daemon = daemon_json(&o).unwrap()["pid"].as_i64().unwrap();
+    assert!(pid_alive(late) && !proc_stat(late).starts_with('Z'), "the child is still running at the handoff: {}", proc_stat(late));
+    let _resume = Resume(daemon);
+    unsafe { libc::kill(daemon as i32, libc::SIGSTOP) };
+    until("the child ended (nobody has read it: the daemon is stopped)", 30, || proc_stat(late).starts_with('Z'));
+    std::thread::sleep(Duration::from_secs(5)); // far past the old 1.5 s (and the 250 ms of its rounds)
+    assert!(proc_stat(late).starts_with('Z'), "the ended child is kept for the daemon that has not read it: {:?}", proc_stat(late));
+    unsafe { libc::kill(daemon as i32, libc::SIGCONT) };
+    let mut c2 = o.ctl();
+    until("the daemon read the end", 20, || pane_state(&mut c2, "late")["proc"] == "dead");
+    assert_eq!(pane_state(&mut c2, "late")["exit_status"].as_i64(), Some(3), "the real status, not -1");
+    until("the window removed the child once the status was read", 10, || proc_stat(late).is_empty());
+}
+
+/// A pane whose child stops reading its input, takes a flood of typed text (the window's keyboard thread is stuck in that write) and then asks the
+/// terminal something (its reader is stuck in the answer): the pane cannot be paused. `then`: what the child does once it reads again.
+fn slow_pane(o: &Outer, c: &mut Ctl, then: &str) -> u64 {
+    let script = format!("stty raw -echo; echo raw; sleep 3; printf '\\033[6n'; {then}");
+    let r = c.call(json!({"op": "spawn", "name": "slow", "cwd": o.dir, "env": {"PATH": "/usr/bin:/bin"}, "argv": ["sh", "-c", script]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let slow = r["pane"].as_u64().unwrap();
+    let r = c.call(json!({"op": "layout", "action": "focus", "pane": slow}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.wait_focus("slow");
+    until("the child put its terminal in raw mode", 30, || screen_rows(c, slow).contains("raw"));
+    slow
+}
+
+/// Pass: a pane that stays too slow to pause does not cost every pane its session. The restart is refused ("restart not done", with the reason), the
+/// window goes on as it was (same process, same panes with the same pids, no daemon, nothing started again), and when the pane is free again the
+/// same R, y hands the panes over.
+#[test]
+fn a_restart_that_cannot_pause_a_slow_pane_keeps_the_window_and_every_pane_and_says_why() {
+    let d = format!("/tmp/ma-ui-{}-handslow", std::process::id());
+    let mut o = restartable("handslow", 180, 40, &[("MASTER_AGENT_FREEZE_WAIT_S", "1")]);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let ana = c.worker("ana", "idle", &[]);
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    let slow = slow_pane(&o, &mut c, "sleep 600");
+    std::thread::sleep(Duration::from_millis(300));
+    o.send(&vec![b'x'; 20000]);
+    std::thread::sleep(Duration::from_secs(4)); // the query came: the pane's reader sits in its answer
+    let (before, win, starts) = (pane_pids(&mut c), o.child.process_id(), argv_starts(&o).len());
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    let t = o.wait_for("restart not done");
+    assert!(t.contains("every pane keeps running"), "{t}");
+    assert_eq!(o.child.process_id(), win, "the same window");
+    let mut c2 = o.ctl();
+    assert_eq!(pane_pids(&mut c2), before, "every pane runs on, none started again");
+    assert!(daemon_json(&o).is_none(), "no daemon was started");
+    assert_eq!(argv_starts(&o).len(), starts, "no pane was started again");
+    assert_eq!(pane_state(&mut c2, "ana")["pane"].as_u64(), Some(ana));
+    // the window works: a key reaches the other pane (it is not frozen or blocked)
+    // (a debug build on a loaded machine can take more than the 2 s the window gives one focus request: ask again)
+    until("the window takes a focus request", 30, || c2.call(json!({"op": "layout", "action": "focus", "pane": ana}))["ok"] == true);
+    o.wait_focus("ana");
+    // the pane is free again (its child ends): the same restart now works
+    let r = c2.call(json!({"op": "kill", "pane": slow, "remove": true, "drop_hold": true}));
+    assert_eq!(r["ok"], true, "{r}");
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+    let dj = daemon_json(&o).expect("daemon.json: the panes were handed over this time");
+    assert_ne!(dj["pid"].as_i64(), win.map(i64::from));
+    let live: Vec<_> = before.iter().filter(|(n, _)| n != "slow").cloned().collect();
+    assert_eq!(pane_pids(&mut o.ctl()), live, "the other panes kept their pids");
+}
+
+/// Pass: a pane that is slow for a while (its child reads again after a few seconds) does not stop the restart either: the window waits for it and
+/// hands the panes over, every pane with its own pid.
+#[test]
+fn a_restart_waits_for_a_pane_that_catches_up_and_then_keeps_every_pane() {
+    let d = format!("/tmp/ma-ui-{}-handwait", std::process::id());
+    let mut o = restartable("handwait", 180, 40, &[("MASTER_AGENT_FREEZE_WAIT_S", "2")]);
+    let _left = Leftovers(PathBuf::from(&d), vec![]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    c.worker("ana", "idle", &[]);
+    o.wait("ana idle", |t| t.contains("○ ana"));
+    slow_pane(&o, &mut c, "sleep 7; cat > /dev/null; sleep 600");
+    std::thread::sleep(Duration::from_millis(300));
+    o.send(&vec![b'x'; 20000]);
+    std::thread::sleep(Duration::from_secs(3));
+    let (before, win) = (pane_pids(&mut c), o.child.process_id());
+    o.send(PREFIX);
+    o.send(b"R");
+    o.wait_for("restart?");
+    o.send(b"y");
+    o.wait_for("handed to a daemon");
+    let dj = daemon_json(&o).expect("daemon.json");
+    assert_ne!(dj["pid"].as_i64(), win.map(i64::from));
+    assert_eq!(pane_pids(&mut o.ctl()), before, "every pane kept its pid, the slow one too");
+}
+
 /// Pass: the default (home-screen) master survives the handoff: its pane, its PATH shim and saved choice (shim-<window pid>) stay where the pane
 /// expects them, the master's claude goes on, and when it ends the home screen comes back in the new window and runs the saved command again;
 /// quitting then ends the daemon and removes its files (socket, daemon.json, shim).

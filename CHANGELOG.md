@@ -9,6 +9,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 - A master started as a single-shot claude (`claude -p …`, also as a saved command of the home screen) hung before its first turn since 0.9.0: Claude Code runs a background hook in the foreground there. It gets no such hook now; its events are typed as before.
+- Restart that keeps the panes running (`Ctrl-] R`, `y`): a pane that ended after the handoff could show as a crash (exit status -1) when the machine was loaded. The window, which is the parent of the ended child, now keeps it until the new daemon has read how it ended.
+- The same restart was refused (`the output of … could not be paused`) and then restarted every pane, cutting the running turns: an ended pane made it fail every time, and a pane that was slow to read its input (a loaded machine) made it fail or hang. Ended panes are no longer in the way, a slow pane is waited for (up to about 40 s), and if it never catches up the window goes on as it was with every pane running and says `restart not done`.
+- A test of the phone page's size limit failed now and then (the server may reset the connection while the test was still sending the frame it cuts off).
 
 ## [0.9.1] - 2026-12-23
 

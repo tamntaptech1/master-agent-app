@@ -655,8 +655,8 @@ fn ui(cli: Cli) -> Result<()> {
     let remote_ctl: std::sync::Arc<dyn ma_ui::remote::RemoteCtl> = remote_for(&m, false);
     let size = ratatui::crossterm::terminal::size().map(|(c, r)| (r.saturating_sub(2).max(5), c)).unwrap_or((24, 80));
     let restarted = restart::take_from_env();
-    let restore_ui = restart::take_ui_from_env();
-    let notice = restart::take_note();
+    let mut restore_ui = restart::take_ui_from_env();
+    let mut notice = restart::take_note();
     if let Some(n) = &notice {
         let _ = restore::NOTE.set(n.clone());
     }
@@ -671,13 +671,31 @@ fn ui(cli: Cli) -> Result<()> {
     if let Some(mf) = restarted {
         restore::after_boot(m.clone(), mf, restore::Mode::Restart);
     }
-    let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps, col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui, notice, remote: Some(remote_ctl), notifier: Some(notifier(m.clone())) });
-    let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
-    let ui_file = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
-    if window {
+    let notifier = notifier(m.clone());
+    let (r, ui_file) = loop {
+        let r = ma_ui::run(m.clone(), ma_ui::UiOpts { prefix, master, caps: caps.clone(), col_pct: cli.master_pct.clamp(20, 80), ask_master: ask, can_restart: Some(std::sync::Arc::new(restart::preflight)), arrange_file: Some(ui_prefs_file()), restore_ui: restore_ui.take(), notice: notice.take(), remote: Some(remote_ctl.clone()), notifier: Some(notifier.clone()) });
+        let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
+        let layout = if window { m.ui_state.lock().unwrap().clone() } else { None };
+        let ui_file = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { save_ui_state(&m) } else { None };
+        if !window {
+            break (r, ui_file);
+        }
         // prefix R, y: the panes are not ended. They go to a daemon (own process), this process becomes its window
         let w = handoff::Window { sock: sock.clone(), token: token.clone(), shim: shim.clone(), state_file: cli.state_file.clone(), no_update: cli.no_auto_update };
         match handoff::hand_over(&m, &w) {
+            Err(handoff::Refused::Kept(why)) => {
+                // the panes could not be frozen (one stays too slow): nothing was touched, so nothing is ended. The window goes on as it was, says
+                // why, and R asks again. (Restarting every pane here would cut the turns that run in them, for a restart that was meant to keep them.)
+                eprintln!("handoff: {why}");
+                if let Some(f) = &ui_file {
+                    let _ = std::fs::remove_file(f);
+                }
+                m.draining.store(false, Ordering::SeqCst);
+                ma_ui::app::forget_input_and_signals();
+                restore_ui = layout;
+                notice = Some(format!("restart not done: {why}; every pane keeps running here, R tries again"));
+                continue;
+            }
             Ok((daemon_pid, children)) => {
                 let mut args: Vec<std::ffi::OsString> = vec!["attach".into(), "--prefix".into(), cli.prefix.clone().into(), "--master-pct".into(), cli.master_pct.to_string().into()];
                 if cli.no_auto_update {
@@ -694,10 +712,12 @@ fn ui(cli: Cli) -> Result<()> {
             Err(why) => {
                 eprintln!("handoff: {why}");
                 // never silently: the panes are restarted the way they always were, and the new window says why
-                std::env::set_var(restart::ENV_NOTE, format!("panes not kept: {}", why.chars().take(70).collect::<String>()));
+                std::env::set_var(restart::ENV_NOTE, format!("panes not kept: {}", why.to_string().chars().take(70).collect::<String>()));
             }
         }
-    }
+        break (r, ui_file);
+    };
+    let window = matches!(r, Ok(ma_ui::Exit::RestartWindow));
     // a restart leaves the panes to us: end them (and write what the next start needs) before the same binary runs again
     let manifest = if window || matches!(r, Ok(ma_ui::Exit::Restart)) { Some(wind_down(&m, true, shim.as_deref())) } else { None };
     let _ = std::fs::remove_file(&sock);

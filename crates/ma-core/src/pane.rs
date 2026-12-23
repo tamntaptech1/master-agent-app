@@ -27,6 +27,15 @@ impl ApiErr {
     }
 }
 
+/// Why a pane could not be frozen for a handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeStop {
+    /// its reader did not park in time (busy, or stuck in a write its child does not read)
+    Reader,
+    /// a write into it is still going on (its child does not read its input)
+    Writing,
+}
+
 struct InputState {
     /// a send (paste + Enter + ack wait) is in flight: user keys and query replies wait here
     sending: bool,
@@ -79,6 +88,8 @@ pub struct Pane {
     gate: Mutex<Option<Arc<crate::pty::Gate>>>,
     /// the pane was handed to another process: nothing is written to it from here any more
     handed: AtomicBool,
+    /// a send is in flight (a copy of `InputState::sending` that can be read without waiting for a write that does not end)
+    sending_now: AtomicBool,
 }
 
 /// What an attach needs of one pane.
@@ -158,6 +169,7 @@ impl Pane {
             mcp: AtomicBool::new(false),
             gate: Mutex::new(None),
             handed: AtomicBool::new(false),
+            sending_now: AtomicBool::new(false),
         })
     }
 
@@ -211,17 +223,29 @@ impl Pane {
 
     /// A message is being typed into the pane (a send is in flight).
     pub fn is_sending(&self) -> bool {
-        self.input.lock().unwrap().sending
+        self.sending_now.load(Ordering::SeqCst)
     }
 
-    /// Park the reader and stop writing: from here on the master fd has no user in this process. False: the reader did not park in time.
-    pub fn freeze(&self, timeout: Duration) -> bool {
+    /// Park the reader and stop writing: from here on the master fd has no user in this process. Err: why not (the pane is left as it was,
+    /// call `thaw`): its reader did not park in time (it sits in a write its child does not read), or a write is still going on.
+    pub fn freeze(&self, timeout: Duration) -> Result<(), FreezeStop> {
+        let end = Instant::now() + timeout;
         let gate = self.gate.lock().unwrap().clone();
-        let parked = gate.map_or(true, |g| g.pause(timeout));
-        if parked {
-            self.handed.store(true, Ordering::SeqCst);
+        if !gate.map_or(true, |g| g.pause(timeout)) {
+            return Err(FreezeStop::Reader);
         }
-        parked
+        // a write that is in flight holds the writer: wait for it (its bytes must reach the child before the new owner writes), then close
+        // the door while holding it, so no write can start after this
+        loop {
+            if let Ok(_w) = self.writer.try_lock() {
+                self.handed.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            if Instant::now() >= end {
+                return Err(FreezeStop::Writing);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Undo `freeze` (the handoff failed): the reader goes on where it stopped.
@@ -230,6 +254,13 @@ impl Pane {
         if let Some(g) = self.gate.lock().unwrap().as_ref() {
             g.resume();
         }
+    }
+
+    /// The child is gone (its output ended) but the pane does not know yet: its waiter is still reading the status. A snapshot taken now would
+    /// say "alive" for a child nobody can wait for any more, and the new owner could only report -1.
+    pub fn end_not_recorded(&self) -> bool {
+        let closed = self.gate.lock().unwrap().as_ref().is_some_and(|g| g.is_closed());
+        closed && self.st.lock().unwrap().proc == Proc::Alive
     }
 
     /// The master fd of a running child (ours: a receiver gets its own copy).
@@ -394,6 +425,7 @@ impl Pane {
         {
             let mut i = self.input.lock().unwrap();
             i.sending = false;
+            self.sending_now.store(false, Ordering::SeqCst);
             i.pending.clear();
         }
         self.run(sp.reader, sp.waiter, sp.gate, gen);
@@ -405,6 +437,7 @@ impl Pane {
         *self.gate.lock().unwrap() = Some(gate);
         let reader_done = Arc::new(AtomicBool::new(false));
         let (me, rd_done) = (self.clone(), reader_done.clone());
+        let gate_end = self.gate.lock().unwrap().clone();
         let mut reader = reader;
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16384];
@@ -418,6 +451,10 @@ impl Pane {
                 }
             }
             rd_done.store(true, Ordering::SeqCst);
+            // nobody reads this pane any more: a freeze has nothing to wait for (an ended pane is not a reason to refuse a handoff)
+            if let Some(g) = gate_end {
+                g.close();
+            }
         });
         let me = self.clone();
         std::thread::spawn(move || {
@@ -515,10 +552,11 @@ impl Pane {
     // ---- input -----------------------------------------------------------------------------------------------
 
     fn write_raw(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut w = self.writer.lock().unwrap();
+        // (checked under the writer: `freeze` closes the door while it holds it)
         if self.handed.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the pane was handed to another process"));
         }
-        let mut w = self.writer.lock().unwrap();
         match w.as_mut() {
             Some(w) => {
                 w.write_all(bytes)?;
@@ -549,6 +587,7 @@ impl Pane {
     fn set_sending(&self, on: bool) {
         let mut i = self.input.lock().unwrap();
         i.sending = on;
+        self.sending_now.store(on, Ordering::SeqCst);
         if !on && !i.pending.is_empty() {
             let p = std::mem::take(&mut i.pending);
             let _ = self.write_raw(&p);

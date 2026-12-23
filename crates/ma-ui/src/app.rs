@@ -58,6 +58,15 @@ pub enum Exit {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
+
+/// A window that goes on after a restart that did not happen (the panes could not be paused) starts a new `run`: a Ctrl-C typed while it waited
+/// (the terminal was cooked, the handler of the first run still installed) is not a request to quit, and what was typed meanwhile is not for a pane.
+pub fn forget_input_and_signals() {
+    STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::tcflush(0, libc::TCIFLUSH);
+    }
+}
 /// The kitty keyboard flag was pushed on the outer terminal and still has to be popped (restore_modes also runs from the panic hook).
 static KEYS_PUSHED: AtomicBool = AtomicBool::new(false);
 /// SIGCONT arrived (the window was stopped and continued): whatever ran meanwhile may have changed the terminal, so it is checked at once.
@@ -71,6 +80,45 @@ extern "C" fn on_cont(_: libc::c_int) {
 
 enum Cmd {
     Layout(String, Option<u32>),
+}
+
+/// The thread that reads the terminal's input into the window's loop; dropping this ends it (and waits for it).
+struct InputReader {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputReader {
+    fn start(tx: crossbeam_channel::Sender<Event>) -> InputReader {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match event::poll(Duration::from_millis(100)) {
+                    Ok(true) => match event::read() {
+                        Ok(ev) => {
+                            if tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        InputReader { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for InputReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 enum Mode {
@@ -2931,13 +2979,9 @@ pub fn run(m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
 
 fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> anyhow::Result<Exit> {
     let (in_tx, in_rx) = unbounded::<Event>();
-    std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            if in_tx.send(ev).is_err() {
-                break;
-            }
-        }
-    });
+    // The reader of the terminal's input ends with this loop (it looks every 100 ms): a window that goes on after a restart that did not happen
+    // starts a loop of its own, and a reader left behind would take its first key.
+    let _input = InputReader::start(in_tx);
     let (key_tx, key_rx) = unbounded::<(u32, Vec<u8>)>();
     {
         // writes to a child can block when it does not read: never on the UI thread
@@ -3155,7 +3199,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         app.info_at = Instant::now() - Duration::from_secs(10);
         app.refresh_info();
         *m.ui_state.lock().unwrap() = Some(app.ui_state());
-        // the daemon is not told: it keeps every pane; the caller runs this binary again and attaches to it
+        // the daemon is not told: it keeps every pane; the caller runs this binary again and attaches to it. (Standalone, the panes are handed to
+        // a daemon, and when that is refused the window goes on: it takes the event stream again.)
+        m.return_events(ui_rx);
         return Ok(Exit::RestartWindow);
     }
     if app.restart && app.lost.is_none() {

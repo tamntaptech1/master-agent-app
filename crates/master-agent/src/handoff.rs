@@ -38,8 +38,33 @@ fn waits() -> (Duration, Duration) {
         None => (ADOPT_WAIT, LIVE_WAIT),
     }
 }
-/// How long the freeze waits for what is in flight (a tool call, a message being typed, a reader between two reads).
+/// How long one try of the freeze waits for what is in flight (a tool call, a message being typed, a reader between two reads), and how long the
+/// tries go on in all: a pane that is slow (its program does not read its input just now, the machine is under load) catches up in a while, and a
+/// handoff that is refused costs the user their panes' turns. MASTER_AGENT_FREEZE_WAIT_S sets the try (tests); the patience is five tries.
 const FREEZE_WAIT: Duration = Duration::from_secs(8);
+const FREEZE_TRIES: u32 = 5;
+
+fn freeze_waits() -> (Duration, Duration) {
+    let one = std::env::var("MASTER_AGENT_FREEZE_WAIT_S").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).map_or(FREEZE_WAIT, Duration::from_secs_f64);
+    (one, one * FREEZE_TRIES)
+}
+
+/// Why panes were not handed over.
+#[derive(Debug)]
+pub enum Refused {
+    /// the panes could not be frozen (one is too slow, a tool call does not end): nothing was touched, every pane runs in this window as before
+    Kept(String),
+    /// the handoff began and failed, or cannot be tried: the caller restarts the panes the way it always did
+    Failed(String),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Kept(s) | Refused::Failed(s) => f.write_str(s),
+        }
+    }
+}
 
 /// What the window gives the daemon besides the panes.
 pub struct Window {
@@ -64,16 +89,20 @@ fn live_daemon() -> Option<u32> {
 /// Hand the panes of `m` to a new daemon. Ok: the daemon runs, owns the panes and answers on the same control socket (and daemon.json); the
 /// caller must not touch the panes any more and runs the window again. Err: nothing was handed over, everything runs as before (the manager is thawed).
 /// Returns the daemon's pid and the pids of the children the window stays the parent of.
-pub fn hand_over(m: &Arc<Manager>, w: &Window) -> Result<(u32, Vec<u32>), String> {
+pub fn hand_over(m: &Arc<Manager>, w: &Window) -> Result<(u32, Vec<u32>), Refused> {
     if let Some(pid) = live_daemon() {
-        return Err(format!("another daemon already runs here (pid {pid}, daemon.json)"));
+        return Err(Refused::Failed(format!("another daemon already runs here (pid {pid}, daemon.json)")));
     }
     let listener = m.listener_fd.load(std::sync::atomic::Ordering::SeqCst);
     if listener < 0 {
-        return Err("the control socket is not served from this process".into());
+        return Err(Refused::Failed("the control socket is not served from this process".into()));
     }
     let t0 = std::time::Instant::now();
-    let frozen = m.handoff_freeze(FREEZE_WAIT)?;
+    let (attempt, patience) = freeze_waits();
+    // a slow pane gets time to catch up (each try lets the waiting requests through before the next one); only a pane that never does is a refusal
+    let frozen = m
+        .handoff_freeze_patiently(attempt, patience, |why, after| eprintln!("restart: waiting, {why} ({} s)", after.as_secs()))
+        .map_err(Refused::Kept)?;
     let t_frozen = t0.elapsed();
     let pids: Vec<u32> = frozen.snap.panes.iter().filter(|p| p.alive).map(|p| p.pid).collect();
     let r = (|| -> Result<u32, String> {
@@ -109,6 +138,7 @@ pub fn hand_over(m: &Arc<Manager>, w: &Window) -> Result<(u32, Vec<u32>), String
         }
         Ok(pid)
     })();
+    let r = r.map_err(Refused::Failed);
     match r {
         Ok(pid) => {
             // the gap in which nothing on the control socket was answered (connections wait in its queue): hooks retry for 1.2 s, tools for 3
