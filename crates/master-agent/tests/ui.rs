@@ -7094,7 +7094,8 @@ fn standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running() {
     until("the window (their parent) removed the ended children", 10, || !proc_stat(clean_pid).starts_with('Z') && !proc_stat(crash_pid).starts_with('Z'));
 
     // none of the 150 hooks was lost in the gap (they wait in the socket's queue for the daemon)
-    until("the spam pane ended", 30, || pane_state(&mut c2, "spam")["proc"] == "dead");
+    // (150 starts of the hook binary, a debug build: on a machine under load they take minutes, not seconds)
+    until("the spam pane ended", 150, || pane_state(&mut c2, "spam")["proc"] == "dead");
     let sent = pane_state(&mut c2, "spam");
     let submits = c2.call(json!({"op": "state", "pane": sent["pane"]}))["signals"]["submits"].as_u64().unwrap();
     assert_eq!(submits, 150, "every hook of the loop reached a pane object (before or after the handoff): {sent}");
