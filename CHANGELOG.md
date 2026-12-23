@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-23
+
 ### Added
 - Master Agent for iPhone and iPad (`mobile/`): see your masters and workers, answer their questions and send messages from the phone, over your own network. It opens without a Mac on a built-in demo (**Try the demo**, or scan the demo QR code). Face ID is asked when you open a session and when you come back to the app. Typing `/` lists commands and skills with fuzzy search; **Stop** shows while an agent works and does what Esc does on the Mac; tables in the chat are drawn as tables; an open item opens whole, with **Send to master**; pictures show in the chat and open full screen.
 - The hub, the Mac side of the phone app: `master-agent hub` serves every window and the daemon on one port, one QR code carries every address (Wi-Fi, Tailscale or both), and a paired phone stays signed in across restarts (one key per phone, revoke from any window, forgotten after 7 days unused). View-only is enforced on the Mac, and an answer to a question that has changed is refused. `Ctrl-] m` then `a` shows the code; `hub install` starts it at login. See `docs/hub/`.
@@ -222,6 +224,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.10.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.10.0
 [0.9.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.3
 [0.9.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.2
 [0.9.1]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.1
