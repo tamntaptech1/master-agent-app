@@ -66,8 +66,11 @@ impl Link {
 enum End {
     /// The app dropped the link.
     Closed,
-    /// The hub refused this device or this code: do not try again.
-    Denied(String),
+    /// Refused, in words that are not sealed: whoever answers at an address can say them. A pairing gives up; a paired link keeps its key and
+    /// tries again.
+    Refused(String),
+    /// The hub itself (sealed) says this phone is revoked.
+    Revoked,
     Lost,
 }
 
@@ -91,7 +94,9 @@ fn run(mut spec: Spec, rx: Receiver<Cmd>, mailbox: Mailbox) {
         out.post("connecting", json!({}));
         match session(&mut spec, &rx, &out, &mut watch) {
             End::Closed => return,
-            End::Denied(reason) => return out.post("denied", json!({"reason": reason})),
+            End::Revoked => return out.post("denied", json!({"reason": "revoked"})),
+            End::Refused(reason) if matches!(spec.start, Start::Pair { .. }) => return out.post("denied", json!({"reason": reason})),
+            End::Refused(reason) => out.post("refused", json!({"reason": reason})),
             End::Lost if pairing && matches!(spec.start, Start::Pair { .. }) => return out.post("unreachable", json!({})),
             End::Lost => {}
         }
@@ -115,17 +120,14 @@ fn run(mut spec: Spec, rx: Receiver<Cmd>, mailbox: Mailbox) {
     }
 }
 
-fn dial(addrs: &[String]) -> Option<(WebSocket<TcpStream>, String)> {
-    for addr in addrs {
-        let Ok(found) = addr.to_socket_addrs() else { continue };
-        for a in found {
-            let Ok(stream) = TcpStream::connect_timeout(&a, DIAL) else { continue };
-            let _ = stream.set_read_timeout(Some(DIAL));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-            let _ = stream.set_nodelay(true);
-            if let Ok((ws, _)) = tungstenite::client(format!("ws://{addr}/hub"), stream) {
-                return Some((ws, addr.clone()));
-            }
+fn dial(addr: &str) -> Option<WebSocket<TcpStream>> {
+    for a in addr.to_socket_addrs().ok()? {
+        let Ok(stream) = TcpStream::connect_timeout(&a, DIAL) else { continue };
+        let _ = stream.set_read_timeout(Some(DIAL));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.set_nodelay(true);
+        if let Ok((ws, _)) = tungstenite::client(format!("ws://{addr}/hub"), stream) {
+            return Some(ws);
         }
     }
     None
@@ -169,7 +171,7 @@ fn shake(spec: &mut Spec, ws: &mut WebSocket<TcpStream>) -> Result<(Channel, Val
     if answer.starts_with('{') {
         let v: Value = serde_json::from_str(&answer).map_err(|_| End::Lost)?;
         return Err(match v["reason"].as_str() {
-            Some(r) if v["t"] == "denied" => End::Denied(r.to_string()),
+            Some(r) if v["t"] == "denied" => End::Refused(r.to_string()),
             _ => End::Lost,
         });
     }
@@ -188,12 +190,22 @@ fn shake(spec: &mut Spec, ws: &mut WebSocket<TcpStream>) -> Result<(Channel, Val
     Ok((ch, welcome, key))
 }
 
+/// The first address whose hello ends in a sealed welcome: another computer at one of them does not stand in the way of the rest.
 fn session(spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool) -> End {
-    let Some((mut ws, addr)) = dial(&spec.addrs) else { return End::Lost };
-    let (mut ch, welcome, key) = match shake(spec, &mut ws) {
-        Ok(x) => x,
-        Err(e) => return e,
-    };
+    let mut refused = None;
+    for addr in spec.addrs.clone() {
+        let Some(mut ws) = dial(&addr) else { continue };
+        match shake(spec, &mut ws) {
+            Ok((ch, welcome, key)) => return talk(ws, ch, addr, welcome, key, spec, rx, out, watch),
+            Err(End::Refused(reason)) => refused = Some(reason),
+            Err(_) => {}
+        }
+    }
+    refused.map_or(End::Lost, End::Refused)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn talk(mut ws: WebSocket<TcpStream>, mut ch: Channel, addr: String, welcome: Value, key: Option<Vec<u8>>, spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool) -> End {
     out.post("welcome", json!({"msg": welcome, "addr": addr, "key": key.map(|k| B64.encode(k))}));
     let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(50)));
     let start = Instant::now();
@@ -211,7 +223,7 @@ fn session(spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool) -> 
                 }
                 if msg["ev"] == "bye" {
                     out.post("msg", json!({"msg": msg}));
-                    return if msg["reason"] == "revoked" { End::Denied("unpaired".into()) } else { End::Lost };
+                    return if msg["reason"] == "revoked" { End::Revoked } else { End::Lost };
                 }
                 out.post("msg", json!({"msg": msg}));
             }

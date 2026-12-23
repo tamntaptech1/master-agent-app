@@ -111,10 +111,19 @@ fn gone(p: &mut P, r: Rect, back: bool) {
 pub fn offline(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) -> f32 {
     let c = p.c;
     let unpaired = mac.net == Net::Unpaired;
-    let title = if unpaired { format!("{} forgot this phone", mac.saved.name) } else { format!("{} is not answering", mac.saved.name) };
+    let refused = !unpaired && mac.refused;
+    let title = if unpaired {
+        format!("{} forgot this phone", mac.saved.name)
+    } else if refused {
+        format!("{} did not accept this phone", mac.saved.name)
+    } else {
+        format!("{} is not answering", mac.saved.name)
+    };
     let seen = age(now_ms().saturating_sub(mac.saved.seen));
     let text = if unpaired {
         "It was revoked or not used for a week. Pair again to go on.".to_string()
+    } else if refused {
+        "Removed there? Pair again. Another computer at its address says the same, so the pairing is kept and tried again.".to_string()
     } else {
         let when = if seen == "now" { "just now".to_string() } else { format!("{seen} ago") };
         format!("Showing what it said {when}. It may be asleep, or this phone is on another network.")
@@ -135,9 +144,10 @@ pub fn offline(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) -> f32 {
         p.t(&wait, x + 46.0, by + 9.0, w - 160.0, 13.0, false, c.busy_t, L);
     }
     p.fill(x + w - 98.0, by, 84.0, 34.0, 10.0, c.raised);
-    let label = if unpaired { "Pair again" } else { "Try now" };
+    let pair = unpaired || refused;
+    let label = if pair { "Pair again" } else { "Try now" };
     p.t(label, x + w - 98.0, by + 8.0, 84.0, 13.0, true, c.fg, C);
-    p.hit(x + w - 98.0, by - 4.0, 84.0, 42.0, label, if unpaired { Action::Pair } else { Action::Retry(mac.saved.id.clone()) });
+    p.hit(x + w - 98.0, by - 4.0, 84.0, 42.0, label, if pair { Action::Pair } else { Action::Retry(mac.saved.id.clone()) });
     h
 }
 

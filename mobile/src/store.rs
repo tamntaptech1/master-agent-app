@@ -75,6 +75,11 @@ impl Store {
         Store { path: (!data_dir.is_empty()).then(|| PathBuf::from(data_dir).join("state.json")) }
     }
 
+    /// No state was ever written here: a new install.
+    pub fn fresh(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| !p.exists())
+    }
+
     pub fn load(&self) -> State {
         self.path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }

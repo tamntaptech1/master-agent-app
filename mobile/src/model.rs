@@ -19,6 +19,8 @@ pub struct Ask {
     pub title: String,
     pub body: Vec<String>,
     pub options: Vec<Opt>,
+    /// `cut`, `redacted` or `unseen`: the Mac cannot show this phone all that an answer would approve. It may only cancel.
+    pub blind: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

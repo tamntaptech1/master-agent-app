@@ -127,3 +127,93 @@ fn pair_read_answer_and_send_over_a_real_hub() {
     app.until("the Mac is said to be away", |a| a.see().contains("is not answering"));
     assert!(app.see().contains("publish-build") && app.see().contains("Try now"), "{}", app.see());
 }
+
+/// Somebody else at one of the Mac's addresses: a WebSocket that answers every hello with an unsealed "denied".
+fn rogue(at: &str) {
+    let l = std::net::TcpListener::bind(at).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let Ok(mut ws) = tungstenite::accept(s) else { continue };
+            let _ = ws.send(tungstenite::Message::text(r#"{"t":"hub","proto":[1,1],"nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#));
+            let _ = ws.read();
+            let _ = ws.send(tungstenite::Message::text(r#"{"t":"denied","reason":"unpaired"}"#));
+            let _ = ws.read();
+        }
+    });
+}
+
+fn hub_bin() -> Option<String> {
+    let bin = std::env::var("MA_HUB_BIN").ok().map(|b| std::fs::canonicalize(b).unwrap().display().to_string());
+    if bin.is_none() {
+        eprintln!("skipped: set MA_HUB_BIN to a master-agent binary");
+    }
+    bin
+}
+
+fn paired(name: &str, url: &str) -> App {
+    let mut app = start(name);
+    app.cmd(&format!("plugin qr set {}", serde_json::json!({ "text": url })));
+    app.tap("pair");
+    app.until("paired", |a| a.rt.app.macs.first().is_some_and(|m| m.net == Net::Online && m.saved.masters.len() == 3));
+    app
+}
+
+#[test]
+fn a_stranger_at_the_address_does_not_cost_the_phone_its_key() {
+    let Some(bin) = hub_bin() else { return };
+    let mut hub = Hub::start(&bin);
+    let port = hub.url.split("p=").nth(1).unwrap().split('&').next().unwrap().to_string();
+    // the stranger holds the first address of the code: pairing goes on to the next
+    rogue(&format!("[::1]:{port}"));
+    let mut app = paired("rogue", &hub.url.replace("a=127.0.0.1", "a=::1,127.0.0.1"));
+    let mac = app.rt.app.macs[0].saved.id.clone();
+    // the Mac leaves; the stranger now answers where it was
+    let _ = hub.child.kill();
+    let _ = hub.child.wait();
+    rogue(&format!("127.0.0.1:{port}"));
+    app.until("the phone hears the refusal", |a| {
+        a.act(Action::Retry(mac.clone()));
+        a.rt.app.macs[0].refused || a.rt.app.macs[0].net == Net::Unpaired
+    });
+    assert_ne!(app.rt.app.macs[0].net, Net::Unpaired, "one unsealed line unpaired the phone");
+    assert_eq!(app.rt.plugin::<rustcanvas_plugin_secure::Secure>().map(|s| rustcanvas::Plugin::state(s)["items"].clone()), Some(serde_json::json!(4)), "the device key, the index, the push keys and preferences");
+}
+
+#[test]
+fn a_second_tap_sends_nothing_while_the_first_answer_is_on_its_way() {
+    let Some(bin) = hub_bin() else { return };
+    let hub = Hub::start(&bin);
+    let mut app = paired("twice", &hub.url);
+    app.tap(&format!("open-paired:{}", app.rt.app.macs[0].saved.id));
+    app.tap("consent:false");
+    let publish = key(&app, "publish-build");
+    app.chat(&publish);
+    let ask = app.ask_of(&publish).unwrap();
+    // the Mac is slow: nothing answers until it goes on
+    let stop = |sig: &str| assert!(Command::new("kill").args([sig, &hub.child.id().to_string()]).status().unwrap().success());
+    stop("-STOP");
+    app.answer(&publish, 0);
+    let seen = app.see();
+    stop("-CONT");
+    assert!(!seen.contains(&format!("answer:0:{ask}")), "the buttons stay live: {seen}");
+    app.until("the question goes away", |a| a.ask_of(&publish).is_none());
+}
+
+#[test]
+fn a_new_install_drops_the_keys_an_older_one_left_in_the_keychain() {
+    use rustcanvas::Plugin;
+    use rustcanvas_plugin_secure::Secure;
+    let Some(bin) = hub_bin() else { return };
+    let hub = Hub::start(&bin);
+    let mut old = paired("old-install", &hub.url);
+    let keychain = std::mem::take(old.rt.plugin::<Secure>().unwrap());
+    assert!(keychain.state()["items"].as_u64().unwrap() >= 1);
+    // deleted and installed again: the app's files are gone, the Keychain is not
+    let dir = std::env::temp_dir().join(format!("ma-mobile-test-new-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rt = rustcanvas::Runtime::<ma_mobile::Phone>::new(dir.to_str().unwrap());
+    *rt.plugin::<Secure>().unwrap() = keychain;
+    let mut app = App { rt, dir };
+    app.until("the old keys are gone", |a| a.rt.plugin::<Secure>().unwrap().state()["items"] == 0);
+}

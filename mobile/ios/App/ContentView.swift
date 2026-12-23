@@ -173,8 +173,7 @@ struct ContentView: View {
     /// Where Rust keeps settings and saves.
     private static func dataDir() -> String {
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url.path
+        return privateDataDir(url).path
     }
 
     /// Re-reads what Rust wants from the host: more frames, the keyboard.

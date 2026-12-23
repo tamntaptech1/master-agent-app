@@ -470,7 +470,14 @@ fn plan(p: &mut P, e: &Entry, x: f32, y: f32, w: f32) -> f32 {
 fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, master: &Master, pane: &Pane, chat: Option<&Chat>) -> f32 {
     let c = p.c;
     let Some(ask) = &pane.ask else { return 0.0 };
-    let can = mac.can_control() && mac.net == Net::Online;
+    let sending = app.answering(key, &ask.id);
+    let can = mac.can_control() && mac.net == Net::Online && !sending;
+    let blind = match ask.blind.as_str() {
+        "" => None,
+        "cut" => Some("Not all of this fits on the Mac's screen, so it cannot be approved here. Answer on the Mac."),
+        "redacted" => Some("Something that looks like a secret is hidden, so this cannot be approved here. Answer on the Mac."),
+        _ => Some("This holds characters nobody can see, so it cannot be approved here. Answer on the Mac."),
+    };
     let (x, w) = (r.x + 10.0, r.w - 20.0);
     let stale = chat.is_some_and(|ch| ch.stale);
 
@@ -490,9 +497,11 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
     let body_lines: Vec<String> = lines.iter().flat_map(|l| if mono { wrap_code(l, inner_w, 13.0, false) } else { wrap(l, inner_w, 14.0, false) }).collect();
     let body_full = body_lines.len() as f32 * 20.0 + if body_lines.is_empty() { 0.0 } else { 20.0 };
 
-    let option_h: Vec<f32> = ask.options.iter().map(|o| 29.0 + wrap(&o.text, w - 78.0, 15.0, false).len().clamp(1, 4) as f32 * 21.0).collect();
-    let options_h = if ask.options.is_empty() { 58.0 } else { option_h.iter().map(|h| h + 8.0).sum() };
-    let title_h = wrap(&ask.title, w - 32.0, 15.0, false).len().clamp(1, 4) as f32 * 21.0 + 10.0;
+    // a choice and the question are never cut short: "always allow" says how far it goes at its end
+    let option_h: Vec<f32> = ask.options.iter().map(|o| 29.0 + wrap(&o.text, w - 78.0, 15.0, false).len().max(1) as f32 * 21.0).collect();
+    let blind_h = blind.map_or(0.0, |why| wrap(why, w - 32.0, 14.0, false).len() as f32 * 19.6 + 10.0);
+    let options_h = if blind.is_some() { blind_h + 58.0 } else if ask.options.is_empty() { 58.0 } else { option_h.iter().map(|h| h + 8.0).sum() };
+    let title_h = wrap(&ask.title, w - 32.0, 15.0, false).len().max(1) as f32 * 21.0 + 10.0;
     let view_h = if can { 0.0 } else { 34.0 };
     let fixed = 46.0 + title_h + options_h + view_h + 10.0;
     let bottom = p.ui.insets.bottom + if app.sample_on() && r.w < TABLET_W && p.ui.viewport.w >= TABLET_W { 70.0 } else { 0.0 };
@@ -538,14 +547,21 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
         });
         at += body_h;
     }
-    let th = p.para(&ask.title, x + 16.0, at + 6.0, w - 32.0, 15.0, true, c.fg, 4, L);
+    let th = p.para(&ask.title, x + 16.0, at + 6.0, w - 32.0, 15.0, true, c.fg, usize::MAX, L);
     at += th + 16.0;
     if !can {
-        let why = if mac.net != Net::Online { "Offline: answer when the Mac is back." } else if mac.upgrade.is_some() { "Update needed to answer." } else { "View only: answer on the Mac." };
+        let why = if mac.net != Net::Online { "Offline: answer when the Mac is back." } else if mac.upgrade.is_some() { "Update needed to answer." } else if sending { "Sending to the Mac…" } else { "View only: answer on the Mac." };
         p.t(why, x + 16.0, at, w - 32.0, 13.0, false, c.busy_t, L);
         at += view_h;
     }
-    if ask.options.is_empty() {
+    if let Some(why) = blind {
+        at += p.para(why, x + 16.0, at, w - 32.0, 14.0, false, c.busy_t, usize::MAX, L) + 10.0;
+        p.fill(x + 12.0, at, w - 24.0, 50.0, 12.0, c.row);
+        p.t("Cancel the question (Esc)", x + 12.0, at + 15.0, w - 24.0, 15.0, true, if can { c.fg } else { c.faint }, C);
+        if can {
+            p.hit(x + 12.0, at, w - 24.0, 50.0, "Cancel the question", Action::Key("Esc".into(), Some(ask.id.clone())));
+        }
+    } else if ask.options.is_empty() {
         // the choices cannot be read for certain: plain keys
         let keys = [("↑", "Up"), ("↓", "Down"), ("Enter", "Enter"), ("Esc", "Esc")];
         let kw = (w - 24.0 - 3.0 * 8.0) / 4.0;
@@ -566,8 +582,8 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
                 p.fill(x + 12.0, at, w - 24.0, *h, 12.0, c.row);
             }
             p.t(&o.n.to_string(), x + 24.0, at + h / 2.0 - 10.0, 14.0, 15.0, true, c.dim, L);
-            let n = wrap(&o.text, w - 78.0, 15.0, false).len().clamp(1, 4) as f32;
-            p.para(&o.text, x + 48.0, at + (h - n * 21.0) / 2.0, w - 78.0, 15.0, first, if can { c.fg } else { c.faint }, 4, L);
+            let n = wrap(&o.text, w - 78.0, 15.0, false).len().max(1) as f32;
+            p.para(&o.text, x + 48.0, at + (h - n * 21.0) / 2.0, w - 78.0, 15.0, first, if can { c.fg } else { c.faint }, usize::MAX, L);
             if can {
                 p.hit(x + 12.0, at, w - 24.0, *h, &o.text, Action::Answer(i, ask.id.clone()));
             }

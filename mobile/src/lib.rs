@@ -164,6 +164,8 @@ pub struct Mac {
     pub rtt: Option<u64>,
     /// seconds until the next attempt
     pub retry_in: u64,
+    /// an address of it said no, unsealed: the key is kept and the link keeps trying
+    pub refused: bool,
     /// `mac` or `app`: the side that is too old
     pub upgrade: Option<String>,
     pub version: String,
@@ -195,6 +197,8 @@ enum Pending {
 /// What waits for Face ID. The question it was about is kept: a changed one is refused by the hub.
 #[derive(Clone, Debug)]
 enum Guarded {
+    /// Switching the Face ID check off.
+    FaceIdOff,
     Answer { key: Key, ask: String, choice: usize },
     Keys { key: Key, ask: Option<String>, keys: Vec<String> },
     Send { key: Key, text: String, images: Vec<String>, queue: bool },
@@ -267,6 +271,10 @@ pub struct Phone {
     next_conn: u64,
     pairing: Option<Pairing>,
     guarded: Option<(u64, Guarded)>,
+    /// the question whose answer is on its way to the Mac: its buttons are off until the Mac replied
+    answering: Option<(Key, String)>,
+    /// no state file at launch: a new install, while the Keychain may still hold an older one's keys
+    fresh: bool,
     secure: HashMap<u64, String>,
     scan: Option<u64>,
     push: PushState,
@@ -285,12 +293,15 @@ pub struct Phone {
 const PUSH_KEYS: &str = "push.keys";
 const PUSH_PREFS: &str = "push.prefs";
 const PUSH_TICKET: &str = "push.ticket";
+/// The ids of the Macs a key is kept for: what a new install removes, since the Keychain outlives the app.
+const DEVICE_INDEX: &str = "device.index";
 
 impl App for Phone {
     type Action = Action;
 
     fn new(env: &Env) -> Self {
         let store = Store::new(&env.data_dir);
+        let fresh = store.fresh();
         let state = store.load();
         let macs = state.macs.into_iter().map(|saved| Mac { saved, ..Mac::default() }).collect();
         Phone {
@@ -318,6 +329,8 @@ impl App for Phone {
             next_conn: 1,
             pairing: None,
             guarded: None,
+            answering: None,
+            fresh,
             secure: HashMap::new(),
             scan: None,
             push: PushState::default(),
@@ -587,6 +600,13 @@ impl Phone {
 
     /// At the first frame: the keys from the Keychain, then the links.
     fn start(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.fresh) {
+            let token = rustcanvas_plugin_secure::get(cx, DEVICE_INDEX, Scope::App);
+            self.secure.insert(token, DEVICE_INDEX.into());
+            for key in [PUSH_KEYS, PUSH_PREFS, PUSH_TICKET] {
+                rustcanvas_plugin_secure::delete(cx, key, Scope::Shared);
+            }
+        }
         for i in 0..self.macs.len() {
             let id = self.macs[i].saved.id.clone();
             let token = rustcanvas_plugin_secure::get(cx, &format!("device.{id}"), Scope::App);
@@ -623,6 +643,14 @@ impl Phone {
         rustcanvas_plugin_secure::set(cx, PUSH_KEYS, &Value::Array(keys).to_string(), Scope::Shared);
         let prefs = json!({"workers": self.settings.notify_workers, "master": self.settings.notify_master}).to_string();
         rustcanvas_plugin_secure::set(cx, PUSH_PREFS, &prefs, Scope::Shared);
+        let real = if self.sample.is_some() { &self.parked } else { &self.macs };
+        let ids: Vec<&str> = real.iter().map(|m| m.saved.id.as_str()).collect();
+        rustcanvas_plugin_secure::set(cx, DEVICE_INDEX, &json!(ids).to_string(), Scope::App);
+    }
+
+    /// The answer to this question is on its way.
+    pub fn answering(&self, key: &Key, ask: &str) -> bool {
+        self.answering.as_ref().is_some_and(|(k, a)| k == key && a == ask)
     }
 
     // ---- requests -------------------------------------------------------------------------------------------------------------------
@@ -652,6 +680,7 @@ impl Phone {
             link.send(Cmd::Send(req));
         } else {
             self.pending.remove(&rid);
+            self.answering = None;
             self.say("Your Mac is not answering. Nothing was sent.", cx);
         }
     }
@@ -907,7 +936,13 @@ impl Phone {
 
     /// Answering and sending take Face ID, unless the person switched that off.
     fn guard(&mut self, what: Guarded, cx: &mut Cx) {
-        let (Guarded::Answer { key, .. } | Guarded::Keys { key, .. } | Guarded::Send { key, .. }) = &what;
+        let (Guarded::Answer { key, .. } | Guarded::Keys { key, .. } | Guarded::Send { key, .. }) = &what else { return };
+        // a second tap while the first answer is on its way
+        if let Guarded::Answer { ask, .. } | Guarded::Keys { ask: Some(ask), .. } = &what {
+            if self.answering(key, ask) {
+                return;
+            }
+        }
         if !self.mac(&key.mac).is_some_and(Mac::can_control) {
             return self.say("This phone can only view. Change it on the Mac.", cx);
         }
@@ -918,6 +953,7 @@ impl Phone {
             return self.perform_guarded(what, cx);
         }
         let reason = match &what {
+            Guarded::FaceIdOff => "Switch off the check",
             Guarded::Answer { .. } => "Answer the question",
             Guarded::Keys { .. } => "Press a key on your Mac",
             Guarded::Send { .. } => "Send to your Mac",
@@ -929,10 +965,15 @@ impl Phone {
     fn perform_guarded(&mut self, what: Guarded, cx: &mut Cx) {
         cx.haptic(Haptic::Light);
         match what {
+            Guarded::FaceIdOff => {
+                self.settings.face_id = false;
+                self.save();
+            }
             Guarded::Answer { key, ask, choice } => {
                 if let Some(c) = self.chats.get_mut(&key) {
                     c.stale = false;
                 }
+                self.answering = Some((key.clone(), ask.clone()));
                 let id = key.mac.clone();
                 self.request(&id, json!({"op": "answer", "master": key.master, "pane": key.pane, "ask": ask, "choice": choice}), Pending::Answer(key), cx);
             }
@@ -940,6 +981,7 @@ impl Phone {
                 let id = key.mac.clone();
                 let mut req = json!({"op": "keys", "master": key.master, "pane": key.pane, "keys": keys});
                 if let Some(a) = ask {
+                    self.answering = Some((key.clone(), a.clone()));
                     req["ask"] = a.into();
                 }
                 self.request(&id, req, Pending::Keys, cx);
@@ -954,7 +996,14 @@ impl Phone {
 
     fn toggle(&mut self, s: Switch, cx: &mut Cx) {
         match s {
-            Switch::FaceId => self.settings.face_id = !self.settings.face_id,
+            // off takes the same check it removes: an unlocked phone in another hand cannot drop it
+            Switch::FaceId if self.settings.face_id => {
+                if self.guarded.is_none() {
+                    let token = rustcanvas_plugin_biometric::authenticate(cx, "Switch off the check", true);
+                    self.guarded = Some((token, Guarded::FaceIdOff));
+                }
+            }
+            Switch::FaceId => self.settings.face_id = true,
             Switch::NotifyWorkers => self.settings.notify_workers = !self.settings.notify_workers,
             Switch::NotifyMaster => self.settings.notify_master = !self.settings.notify_master,
             Switch::Notify => {
@@ -1083,6 +1132,16 @@ impl Phone {
             match s {
                 SecureEvent::Value { token, value, .. } => {
                     let Some(what) = self.secure.remove(&token) else { return };
+                    if what == DEVICE_INDEX {
+                        let ids: Vec<String> = value.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+                        for id in ids.iter().filter(|id| !self.macs.iter().any(|m| m.saved.id == **id)) {
+                            rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
+                        }
+                        rustcanvas_plugin_secure::delete(cx, DEVICE_INDEX, Scope::App);
+                        // a state file from now on: the next launch is not a new install. Not before: the cleanup must have happened.
+                        self.save();
+                        return;
+                    }
                     if what == PUSH_TICKET {
                         if let Some(t) = value.filter(|t| !t.is_empty()) {
                             self.got_ticket(&t, cx);
@@ -1107,7 +1166,7 @@ impl Phone {
                     }
                 }
                 SecureEvent::Failed { token, why } => {
-                    if self.secure.remove(&token).is_some_and(|w| w != PUSH_TICKET) {
+                    if self.secure.remove(&token).is_some_and(|w| w != PUSH_TICKET && w != DEVICE_INDEX) {
                         self.say(&format!("The Keychain refused: {why}"), cx);
                     }
                 }
@@ -1123,7 +1182,10 @@ impl Phone {
                     }
                 }
                 BiometricEvent::Refused { why, .. } => {
-                    self.guarded = None;
+                    // a phone with no passcode has nothing to check with: let the person drop the check rather than lock them out
+                    if let (Some((_, Guarded::FaceIdOff)), true) = (self.guarded.take(), why == FaceRefusal::Unavailable) {
+                        return self.perform_guarded(Guarded::FaceIdOff, cx);
+                    }
                     if why != FaceRefusal::Cancelled {
                         let text = if why == FaceRefusal::Unavailable { "Set a passcode or Face ID on this phone, or switch the check off in Settings." } else { "Not recognised. Nothing was sent." };
                         self.say(text, cx);
@@ -1195,6 +1257,7 @@ impl Phone {
                 mac.retry_in = v["in"].as_u64().unwrap_or(0);
                 // requests on the way are lost with the connection
                 self.pending.retain(|_, (m, _)| *m != id);
+                self.answering = self.answering.take().filter(|(k, _)| k.mac != id);
                 for (k, c) in &mut self.chats {
                     if k.mac == id {
                         c.loading = false;
@@ -1208,10 +1271,15 @@ impl Phone {
                 rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
                 self.share_push_keys(cx);
             }
+            "refused" => mac.refused = true,
             "rtt" => mac.rtt = v["ms"].as_u64(),
             "unsent" => {
                 if let Some(rid) = v["rid"].as_u64() {
-                    if self.pending.remove(&rid).is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys)) {
+                    let lost = self.pending.remove(&rid);
+                    if lost.as_ref().is_some_and(|(_, p)| matches!(p, Pending::Answer(_) | Pending::Keys)) {
+                        self.answering = None;
+                    }
+                    if lost.is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys)) {
                         self.say("The connection dropped. Nothing was sent.", cx);
                     }
                 }
@@ -1228,9 +1296,11 @@ impl Phone {
     }
 
     fn welcomed(&mut self, id: &str, w: &Value, cx: &mut Cx) {
+        // whatever was on its way when the last connection went is not answered any more
+        self.answering = self.answering.take().filter(|(k, _)| k.mac != id);
         let Some(mac) = self.mac_mut(id) else { return };
         mac.net = Net::Online;
-        mac.ready = false;
+        (mac.ready, mac.refused) = (false, false);
         apply_welcome(mac, w);
         // the windows of the last connection go; the new ones follow
         mac.saved.masters.retain(|m| m.received > 0);
@@ -1334,6 +1404,9 @@ impl Phone {
 
     fn reply(&mut self, mac_id: &str, msg: Value, cx: &mut Cx) {
         let Some((_, what)) = msg["rid"].as_u64().and_then(|r| self.pending.remove(&r)) else { return };
+        if matches!(what, Pending::Answer(_) | Pending::Keys) {
+            self.answering = None;
+        }
         let ok = msg["ok"] == true;
         let code = msg["code"].as_str().unwrap_or("");
         match what {

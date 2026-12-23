@@ -22,7 +22,7 @@ Report a problem: [issues](https://github.com/trmquang93/master-agent-app/issues
 The UI is Rust ([RustCanvas](https://github.com/trmquang93/rustcanvas)); `ios/` is the thin host.
 
 ```sh
-./setup.sh <path to a rustcanvas checkout with plugins/qr, secure, biometric, push>
+./setup.sh <path to a rustcanvas checkout>            # at the commit in RUSTCANVAS_REV (RUSTCANVAS_ANY=1: any)
 cargo test                                             # the app, headless
 MA_HUB_BIN=../target/debug/master-agent cargo test     # and against a real hub (`hub demo`)
 ./build-ios.sh && (cd ios && xcodegen generate)        # then build the MasterAgent scheme

@@ -69,6 +69,7 @@ pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&
             y += 25.0;
             if mac.saved.masters.is_empty() {
                 let text = match mac.net {
+                    Net::Offline | Net::Connecting if mac.refused => "Refused, still trying. Removed on the Mac? Tap to pair.",
                     Net::Online => "No master-agent window is open on this Mac.",
                     Net::Unpaired => "This Mac forgot this phone. Tap to pair again.",
                     Net::Connecting => "Connecting…",
@@ -77,7 +78,7 @@ pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&
                 let surface = c.surface;
                 p.boxed(x, y, w, 48.0, 14.0, surface, c.line);
                 p.t(text, x + 14.0, y + 15.0, w - 28.0, 13.0, false, c.dim, L);
-                if mac.net == Net::Unpaired {
+                if mac.net == Net::Unpaired || mac.refused {
                     p.hit(x, y, w, 48.0, "Pair again", Action::Pair);
                 }
                 y += 48.0;
