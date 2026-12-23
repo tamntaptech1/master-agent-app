@@ -449,10 +449,13 @@ fn keys_into_a_dialog_need_the_users_words_and_then_answer_it() {
     h.until("typed", || h.typed().last().map_or(false, |t| t == "the brief"));
 }
 
-/// The ASK id at the end of a worker's screen read.
+/// The ASK id at the end of a worker's screen read, as the master gets it: every tool output is redacted on the way out, and an id that
+/// reads as a secret would leave no dialog answerable.
 fn ask_id(h: &H, name: &str) -> String {
-    let read = h.ok("worker_read", json!({"name": name}));
-    read.iter().find_map(|l| l.strip_prefix(&format!("ASK\t{name}\t"))).expect("an ASK line").to_string()
+    let read = ma_guard::redact(&h.ok("worker_read", json!({"name": name})).join("\n"));
+    let id = read.lines().find_map(|l| l.strip_prefix(&format!("ASK\t{name}\t"))).expect("an ASK line").to_string();
+    assert_ne!(id, "[redacted]", "{read}");
+    id
 }
 
 #[test]

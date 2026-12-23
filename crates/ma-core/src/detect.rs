@@ -225,7 +225,8 @@ pub fn ask_as(rows: &[String], kind: Ui) -> Ask {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
-    let id = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
+    // 24 hex characters: a run of 32 or more reads as a secret, and the tool output that carries the id is redacted
+    let id = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
     let body = lines[top..at.unwrap_or(lines.len())].iter().filter(|l| !l.trim().chars().all(|c| matches!(c, '╌' | '─' | '╭' | '╮' | '╰' | '╯'))).cloned().collect();
     Ask { id, kind, title, body, options }
 }
