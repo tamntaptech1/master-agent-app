@@ -15,10 +15,10 @@ use crossbeam_channel::{after, bounded, select, unbounded, Receiver, Sender};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,7 +30,14 @@ pub const LINK: u64 = 1;
 const HELLO_WAIT: Duration = Duration::from_secs(5);
 /// A device pings every few seconds: one that said nothing for this long is gone.
 const IDLE: Duration = Duration::from_secs(40);
+/// Paired devices connected at once.
 const MAX_CONNS: usize = 64;
+/// Connections that have not proved a key yet, all together and from one address. Full: the oldest is dropped for the newest, so that
+/// somebody who holds connections open cannot keep a paired phone out.
+const MAX_WAITING: usize = 32;
+const MAX_WAITING_IP: usize = 8;
+/// A bound on threads while dropped connections wind down.
+const MAX_THREADS: usize = 256;
 const MAX_PER_SEC: u32 = 300;
 /// Tried first when this hub has no port yet; taken: any free one. Kept from then on (hub.json).
 const PORT: u16 = 47832;
@@ -155,6 +162,8 @@ struct Hub {
     push: Box<dyn Push>,
     st: Mutex<State>,
     conns: AtomicUsize,
+    /// connections before their hello: id, address, the socket to shut it by (oldest first)
+    waiting: Mutex<Vec<(u64, IpAddr, TcpStream)>>,
     quit: AtomicBool,
     /// watched by a device: the windows look more often
     watched: AtomicBool,
@@ -197,6 +206,7 @@ pub fn run(opts: Options, push: Box<dyn Push>, stop: &dyn Fn() -> bool) -> std::
             next: 0,
         }),
         conns: AtomicUsize::new(0),
+        waiting: Mutex::new(vec![]),
         quit: AtomicBool::new(false),
         watched: AtomicBool::new(false),
         store,
@@ -397,6 +407,11 @@ impl Hub {
         std::thread::sleep(Duration::from_millis(100)); // the byes leave
     }
 
+    /// A connection is no longer waiting for its hello: it proved a key, or it ended.
+    fn proved(&self, ticket: u64) {
+        self.waiting.lock().unwrap().retain(|w| w.0 != ticket);
+    }
+
     fn set_watched(&self, st: &State) {
         let on = !st.phones.is_empty();
         if self.watched.swap(on, Ordering::SeqCst) != on {
@@ -540,10 +555,15 @@ fn local(hub: Arc<Hub>, s: UnixStream) {
     }
 }
 
-/// A process started inside a pane of a window: a claude, or what it ran. It may not pair devices or change them.
-fn from_a_pane(st: &State, pid: Option<u32>) -> bool {
+/// A process started inside a pane of a window: a claude, or what it ran. It may not pair devices or change them. Known by its parents, and,
+/// once it let its parent die, by the environment a pane gives (defence in depth, not a sandbox: a process that sets out to can shed both).
+fn from_a_pane(st: &State, hub_sock: &Path, pid: Option<u32>) -> bool {
     let sources: HashSet<u32> = st.sources.values().filter_map(|s| s.pid).collect();
     let Some(mut cur) = pid else { return true };
+    // a window's own panel connects as the window, whatever started the window
+    if !sources.contains(&cur) && has_pane_env(hub_sock, cur) {
+        return true;
+    }
     for _ in 0..64 {
         match ma_core::server::parent_of(cur) {
             Some(p) if sources.contains(&p) => return true,
@@ -554,10 +574,17 @@ fn from_a_pane(st: &State, pid: Option<u32>) -> bool {
     false
 }
 
+/// Its environment names the socket of a window that this hub serves (one in the hub's folder), or cannot be read at all.
+fn has_pane_env(hub_sock: &Path, pid: u32) -> bool {
+    let Some(env) = ma_core::procenv::proc_env(pid) else { return true };
+    let dir = |p: &Path| p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    env.iter().find_map(|v| v.strip_prefix("MASTER_AGENT_SOCK=")).is_some_and(|s| dir(Path::new(s)) == dir(hub_sock))
+}
+
 fn admin(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: &Sender<Value>, v: &Value) {
     let cmd = v["cmd"].as_str().unwrap_or("");
     let mut st = hub.st.lock().unwrap();
-    if !matches!(cmd, "status" | "watch") && from_a_pane(&st, pid) {
+    if !matches!(cmd, "status" | "watch") && from_a_pane(&st, &hub.opts.sock, pid) {
         let _ = tx.send(json!({"t": "error", "error": "a pane of a master-agent window may not manage the paired devices: use the window's own panel (Ctrl-] m) or a shell outside it"}));
         return;
     }
@@ -694,16 +721,40 @@ fn accept(hub: Arc<Hub>, listener: TcpListener, stop: Arc<AtomicBool>, tailnet: 
             return;
         }
         let Ok(s) = s else { continue };
-        if hub.conns.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
+        let (Ok(peer), Ok(kill)) = (s.peer_addr(), s.try_clone()) else { continue };
+        if hub.conns.fetch_add(1, Ordering::SeqCst) >= MAX_THREADS {
             hub.conns.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
+        let ticket = {
+            let id = {
+                let mut st = hub.st.lock().unwrap();
+                st.next += 1;
+                st.next
+            };
+            let mut waiting = hub.waiting.lock().unwrap();
+            let ips: Vec<IpAddr> = waiting.iter().map(|w| w.1).collect();
+            if let Some(i) = to_drop(&ips, peer.ip()) {
+                let _ = waiting.remove(i).2.shutdown(Shutdown::Both);
+            }
+            waiting.push((id, peer.ip(), kill));
+            id
+        };
         let hub = hub.clone();
         std::thread::spawn(move || {
-            device(&hub, s, tailnet);
+            device(&hub, s, tailnet, ticket);
+            hub.proved(ticket);
             hub.conns.fetch_sub(1, Ordering::SeqCst);
         });
     }
+}
+
+/// Which waiting connection (`ips` oldest first) makes room for one from `new`, if the pool or that address's share of it is full.
+fn to_drop(ips: &[IpAddr], new: IpAddr) -> Option<usize> {
+    if ips.iter().filter(|ip| **ip == new).count() >= MAX_WAITING_IP {
+        return ips.iter().position(|ip| *ip == new);
+    }
+    (ips.len() >= MAX_WAITING).then_some(0)
 }
 
 struct Ws {
@@ -741,7 +792,7 @@ impl Ws {
 }
 
 /// One device's connection, from its HTTP upgrade to its end.
-fn device(hub: &Arc<Hub>, mut tcp: TcpStream, tailnet: bool) {
+fn device(hub: &Arc<Hub>, mut tcp: TcpStream, tailnet: bool, ticket: u64) {
     let _ = tcp.set_nodelay(true);
     let mut head = vec![];
     let Some(h) = remote::read_head(&mut tcp, &mut head) else { return };
@@ -764,7 +815,7 @@ fn device(hub: &Arc<Hub>, mut tcp: TcpStream, tailnet: bool) {
     let cfg = WebSocketConfig::default().max_message_size(Some(remote::SMALL_FRAME)).max_frame_size(Some(remote::SMALL_FRAME));
     if let Ok(ws) = tungstenite::accept_with_config(remote::Pipe::new(head, out), Some(cfg)) {
         let mut ws = Ws { ws, channel: None };
-        session(hub, &mut ws, &brx, kill, tailnet);
+        session(hub, &mut ws, &brx, kill, tailnet, ticket);
         let _ = ws.ws.close(None);
         let _ = ws.ws.flush();
     }
@@ -809,6 +860,9 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
 
     let mut st = hub.st.lock().unwrap();
     let now = now_ms();
+    if st.phones.len() >= MAX_CONNS {
+        return deny(ws, "busy");
+    }
     let psk = if pairing {
         match st.code.as_ref().filter(|c| Instant::now() < c.until) {
             Some(c) => c.secret,
@@ -844,6 +898,11 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
             st.code = None;
         }
         welcome["epk"] = B64.encode(x25519_dalek::PublicKey::from(&mine).as_bytes()).into();
+        let label = st.devices.last().map(|d| d.label.clone()).unwrap_or_default();
+        eprintln!("hub: a new device was paired: {label} ({}), id {id}", mode.name());
+        for s in st.sources.values() {
+            let _ = s.tx.send(json!({"t": "paired", "label": label, "mode": mode.name()}));
+        }
         (id, mode, Some(wire::Channel::new(&key, &salt, true)))
     } else {
         let d = st.devices.iter_mut().find(|d| Some(d.id.as_str()) == auth["device"].as_str())?;
@@ -877,8 +936,9 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
     Some(Paired { conn, device, proto, readonly: upgrade.is_some(), rx })
 }
 
-fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, tailnet: bool) {
+fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, tailnet: bool, ticket: u64) {
     let Some(me) = hello(hub, ws, brx, sock, tailnet) else { return };
+    hub.proved(ticket);
     let mut last_in = Instant::now();
     let mut rate = (Instant::now(), 0u32);
     'conn: while ws.ws.flush().is_ok() {
@@ -1041,5 +1101,16 @@ mod tests {
         d.tailnet = true;
         assert_eq!(tailscale_need(&plan(&[false, true]), &d), Some("away"), "it came over Tailscale last time");
         assert_eq!(tailscale_need(&plan(&[]), &Device { tailnet: false, ..d }), None);
+    }
+
+    #[test]
+    fn a_waiting_connection_makes_room_from_its_own_address_first() {
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let mut full: Vec<IpAddr> = (0..MAX_WAITING as u8).map(|i| ip(i / 8)).collect();
+        assert_eq!(to_drop(&full[..7], ip(0)), None);
+        assert_eq!(to_drop(&full, ip(2)), Some(16), "its own oldest");
+        assert_eq!(to_drop(&full, ip(9)), Some(0), "all full: the oldest");
+        full.truncate(9);
+        assert_eq!(to_drop(&full, ip(1)), None, "one address at its share does not cost another its place");
     }
 }

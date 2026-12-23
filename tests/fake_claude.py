@@ -9,6 +9,9 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_MODE       idle (default) | trust (the folder-trust dialog first) | permission (every message works FAKE_WORK_S, then opens the numbered "Do you want to proceed?" dialog;
                      arrows move, a digit or Enter answers, Esc is "No"; the answer is one line {"dialog": "permission", "choice": N} in FAKE_LOG)
      FAKE_WORK_S     seconds a turn takes (default 1)
+     FAKE_MORE=x     a line under the permission dialog's choices (claude's "↑ 38 more lines")
+     FAKE_NEXT=cmd   a second permission dialog, for cmd, as soon as the first is answered
+     FAKE_UNREAD=1   instead of the input box, a screen the detector cannot name
      FAKE_ANIMATE=1  repaint twice a second while a turn runs (a silent busy pane is healed to idle after 2 s)
      FAKE_QUERIES=1  send DA1, XTVERSION, kitty and CPR queries at start
      FAKE_SOURCE=x   the "source" of the SessionStart hook (default: resume with --resume / --continue, else startup)
@@ -197,7 +200,19 @@ def draw():
         put(top + 4, " Do you want to proceed?")
         for i, o in enumerate(PERM_OPTS):
             put(top + 5 + i, " " + ("❯ " if state["choice"] == i else "  ") + "%d. %s" % (i + 1, o))
+        if os.environ.get("FAKE_MORE"):  # a dialog too tall for the pane: claude says how much is scrolled away
+            put(top + 9, " " + os.environ["FAKE_MORE"])
         put(top + 10, " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel")
+        out.append("\x1b[?2026l")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        return
+    if os.environ.get("FAKE_UNREAD"):
+        put(rows - 6, "─" * cols)
+        put(rows - 4, " Would you like to go on?")
+        put(rows - 3, " ❯ 1. Yes")
+        put(rows - 2, "   2. No")
+        put(rows - 1, " ctrl+g to edit")
         out.append("\x1b[?2026l")
         sys.stdout.write("".join(out))
         sys.stdout.flush()
@@ -301,6 +316,9 @@ def answer_permission():
     if os.environ.get("FAKE_LOG"):
         with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
             f.write(json.dumps({"dialog": "permission", "choice": c + 1}) + "\n")
+    if os.environ.get("FAKE_NEXT") and not state.get("nexted"):  # a queued second tool call: its dialog takes the first one's place
+        state.update(mode="permission", choice=0, nexted=True, perm_text=os.environ["FAKE_NEXT"], dirty=True)
+        return
     state["mode"] = "idle"
     if c < len(PERM_OPTS) - 1:
         state["busy_until"] = time.time() + WORK

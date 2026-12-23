@@ -1,0 +1,39 @@
+  50 row-50
+  51 row-51
+  52 row-52
+  53 row-53
+  54 row-54
+  55 row-55
+  56 row-56
+  57 row-57
+  58 row-58
+  59 row-59
+  60 row-60
+  61 row-61
+  62 row-62
+  63 row-63
+  64 row-64
+  65 row-65
+  66 row-66
+  67 row-67
+  68 row-68
+  69 row-69
+  70 row-70
+  71 row-71
+  72 row-72
+  73 row-73
+  74 row-74
+  75 row-75
+  76 row-76
+  77 row-77
+  78 row-78
+  79 row-79
+  80 row-80
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to create big.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)
+   3. No
+ ↑ 54 more lines
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

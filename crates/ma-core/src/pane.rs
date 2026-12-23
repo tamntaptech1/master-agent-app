@@ -90,7 +90,14 @@ pub struct Pane {
     handed: AtomicBool,
     /// a send is in flight (a copy of `InputState::sending` that can be read without waiting for a write that does not end)
     sending_now: AtomicBool,
+    /// one answer or key press from away at a time: the look at the screen and the typing go together
+    away: Mutex<()>,
+    /// the question last answered from away, until the screen has moved on: a second answer to it (a double tap, another device) types nothing
+    answered: Mutex<Option<(String, Instant)>>,
 }
+
+/// After this long the same question on screen may be answered again: the first Enter did not take.
+const ANSWERED: Duration = Duration::from_secs(5);
 
 /// What an attach needs of one pane.
 pub struct Snap {
@@ -170,6 +177,8 @@ impl Pane {
             gate: Mutex::new(None),
             handed: AtomicBool::new(false),
             sending_now: AtomicBool::new(false),
+            away: Mutex::new(()),
+            answered: Mutex::new(None),
         })
     }
 
@@ -372,6 +381,7 @@ impl Pane {
             }
             events
         };
+        self.moved_on();
         for e in events {
             let _ = self.tx.try_send(UiEvent::Screen(self.id, e));
         }
@@ -515,6 +525,7 @@ impl Pane {
             }
             self.watch_send(|| Frame::Out(self.id, data.to_vec()));
         }
+        self.moved_on();
         for r in replies {
             self.write_internal(&r);
         }
@@ -769,17 +780,52 @@ impl Pane {
     /// not the dialog takes digits). Another command under the same title and choices is another question: nothing is typed. Returns how
     /// many keys were sent.
     pub fn answer_ask(&self, id: &str, choice: usize) -> Result<usize, ApiErr> {
+        let _one = self.away.lock().unwrap();
         let ask = self.check_seen(Some(id))?.ok_or_else(changed)?;
         let (Some(_), Some(at)) = (ask.options.get(choice), ask.options.iter().position(|o| o.cursor)) else { return Err(changed()) };
         let mut keys: Vec<String> = vec![(if choice > at { "Down" } else { "Up" }).to_string(); choice.abs_diff(at)];
         keys.push("Enter".into());
-        self.send_keys(&keys)
+        self.confirm(&ask.id, &keys)
+    }
+
+    /// Type keys that confirm the question `id`, once.
+    fn confirm(&self, id: &str, keys: &[String]) -> Result<usize, ApiErr> {
+        {
+            let mut done = self.answered.lock().unwrap();
+            if done.as_ref().is_some_and(|(a, t)| a == id && t.elapsed() < ANSWERED) {
+                return Err(ApiErr::new(code::DIALOG, "this question was already answered"));
+            }
+            // before the keys: the screen they change is what forgets it
+            *done = Some((id.to_string(), Instant::now()));
+        }
+        self.send_keys(keys).inspect_err(|_| *self.answered.lock().unwrap() = None)
+    }
+
+    /// The screen changed: an answered question that gave way to the input box or to another question is forgotten.
+    fn moved_on(&self) {
+        if self.answered.lock().unwrap().is_none() {
+            return;
+        }
+        let now = self.ask().map(|a| a.id);
+        let back = self.input_box();
+        let mut done = self.answered.lock().unwrap();
+        if done.as_ref().is_some_and(|(id, _)| back || now.as_ref().is_some_and(|n| n != id)) {
+            *done = None;
+        }
+    }
+
+    /// claude's input box is on screen (a dialog, a question or a menu takes its place).
+    pub fn input_box(&self) -> bool {
+        self.screen_says(|s| detect::input_box_shown(&s.rows()))
     }
 
     /// [`Pane::send_keys`] for somebody who is not at this screen (see [`Pane::check_seen`]).
     pub fn send_keys_seen(&self, seen: Option<&str>, keys: &[String]) -> Result<usize, ApiErr> {
-        self.check_seen(seen)?;
-        self.send_keys(keys)
+        let _one = self.away.lock().unwrap();
+        match self.check_seen(seen)? {
+            Some(ask) if keys.iter().any(|k| k == "Enter") => self.confirm(&ask.id, keys),
+            _ => self.send_keys(keys),
+        }
     }
 
     /// [`Pane::user_input`] for somebody who is not at this screen (see [`Pane::check_seen`]).
@@ -1164,7 +1210,20 @@ mod tests {
         assert!(s["ask"]["lines"].to_string().contains("echo hello > out.txt"));
         // the cursor is on 1: choice 3 is two Downs and Enter, choice 1 is just Enter
         assert_eq!(p.answer_ask(&id, 2).unwrap(), b"\x1b[B\x1b[B\r".len());
+        // the same question again (a double tap, a second device), even after its highlight moved: nothing is typed
+        p.feed(b"\x1b[s\x1b[u");
+        assert_eq!(p.answer_ask(&id, 0).unwrap_err().code, ma_proto::code::DIALOG);
+        assert_eq!(p.send_keys_seen(Some(&id), &["Enter".into()]).unwrap_err().code, ma_proto::code::DIALOG);
+        // the screen moved on and the question is back: a new one, which may be answered
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&fixture("idle"));
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&fixture("permission"));
         assert_eq!(p.answer_ask(&id, 0).unwrap(), 1);
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&fixture("idle"));
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&fixture("permission"));
         // another question, no such choice, keys or bytes without the id of this one: nothing is typed
         assert_eq!(p.answer_ask("0123", 0).unwrap_err().code, ma_proto::code::DIALOG);
         assert_eq!(p.answer_ask(&id, 9).unwrap_err().code, ma_proto::code::DIALOG);

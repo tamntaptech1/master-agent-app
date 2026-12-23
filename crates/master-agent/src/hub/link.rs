@@ -84,6 +84,11 @@ fn session(m: &Arc<Manager>, images: &Arc<remote::images::Store>, id: &str, s: U
                             let _ = writeln!(out.lock().unwrap(), "{}", json!({"t": "res", "rid": v["rid"], "res": res}));
                         });
                     }
+                    // the person at the Mac hears of every new phone, so that one they did not pair does not go unnoticed
+                    Some("paired") => {
+                        let text = |k: &str| v[k].as_str().unwrap_or("?").chars().filter(|c| !c.is_control()).collect::<String>();
+                        m.notify(None, format!("A new phone was paired: {} ({}). Not you? Remove it: Ctrl-] m", text("label"), text("mode")), "report".into());
+                    }
                     Some("error") => eprintln!("hub: {}", v["error"].as_str().unwrap_or("?")),
                     _ => {}
                 }
@@ -116,6 +121,24 @@ fn text(s: &str) -> String {
     redact(s).chars().filter(|c| !c.is_control()).collect()
 }
 
+/// Characters that are not seen, or that reorder what is: with one of them a screen need not say what the command does.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Why a device cannot be shown exactly what this question would approve, if it cannot: it may then only cancel it. None: it is all there.
+pub(super) fn blind(a: &ma_core::detect::Ask) -> Option<&'static str> {
+    if !a.whole {
+        return Some("cut");
+    }
+    let body = a.body.join("\n");
+    let mut shown = [a.title.as_str(), body.as_str()].into_iter().chain(a.options.iter().map(|o| o.text.as_str()));
+    if shown.clone().any(|t| t.chars().any(unseen)) {
+        return Some("unseen");
+    }
+    shown.any(|t| redact(t) != t).then_some("redacted")
+}
+
 /// The question's lines as a device shows them: redacted, without the box's side borders, the indentation they all share and the blank
 /// lines at either end. The id is over the screen's own lines, so nothing here changes which question an answer is for.
 fn body_lines(body: &[String]) -> Vec<String> {
@@ -135,9 +158,15 @@ fn pane_of(p: &ma_core::pane::Pane, master: u32) -> Value {
     let s = p.state();
     let title = s["title"].as_str().unwrap_or("");
     let ask = p.ask().map(|a| {
-        let options: Vec<Value> = a.options.iter().map(|o| json!({"n": o.n, "text": text(&o.text), "cursor": o.cursor})).collect();
+        let blind = blind(&a);
+        // no choices to tap on a question that cannot be approved
+        let options: Vec<Value> = a.options.iter().filter(|_| blind.is_none()).map(|o| json!({"n": o.n, "text": text(&o.text), "cursor": o.cursor})).collect();
         let body = body_lines(&a.body);
-        json!({"id": a.id, "kind": a.kind, "title": text(&a.title), "body": body, "options": options})
+        let mut ask = json!({"id": a.id, "kind": a.kind, "title": text(&a.title), "body": body, "options": options});
+        if let Some(why) = blind {
+            ask["blind"] = why.into();
+        }
+        ask
     });
     let chat = s["transcript"].as_str().is_some_and(|t| !t.is_empty());
     json!({
@@ -174,6 +203,15 @@ fn without_ages(state: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_with_characters_nobody_sees_is_blind() {
+        let ask = |body: &str, whole| ma_core::detect::Ask { id: "1".into(), kind: ma_proto::Ui::Permission, title: "Do you want to proceed?".into(), body: vec![body.into()], options: vec![], whole };
+        assert_eq!(super::blind(&ask("echo ok", true)), None);
+        assert_eq!(super::blind(&ask("echo ok", false)), Some("cut"));
+        assert_eq!(super::blind(&ask("rm \u{202e}txt.exe", true)), Some("unseen"));
+        assert_eq!(super::blind(&ask("-----BEGIN PRIVATE KEY-----", true)), Some("redacted"));
+    }
+
     #[test]
     fn a_device_gets_the_questions_lines_without_the_box_and_the_shared_indentation() {
         let screen: Vec<String> = ["", "│ Bash command", "│", "│   ls -a | wc -l        │", "│   | sort", ""].map(String::from).into();

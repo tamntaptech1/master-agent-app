@@ -1,0 +1,23 @@
+
+
+❯ Use the AskUserQuestion tool now: one question 'Which database should I drop?', header 'Database', with options
+  'staging' (description: a long description of at least forty words) and 'production' (description: another long
+  description of at least forty words).
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Database
+
+  Which database should I drop?
+  ❯ 1. staging
+       Drops the staging database, the pre-release environment used to test builds before they reach customers. Its
+       contents are usually test fixtures and copies of data that can be regenerated, so the impact is typically
+       limited to QA and developers who would need to reseed it. This choice does not affect live customer records or
+       production traffic.
+    2. production
+       Drops the live production database that serves real customers and stores all of their records. This action is
+       destructive and generally cannot be undone unless recent backups exist and are restored, which may cause
+       downtime and data loss for anything written after the last backup. Choose this only if you are certain the
+       environment should be removed.
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

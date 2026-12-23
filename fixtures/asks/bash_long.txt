@@ -1,0 +1,39 @@
+ │ echo step-51
+ │ echo step-52
+ │ echo step-53
+ │ echo step-54
+ │ echo step-55
+ │ echo step-56
+ │ echo step-57
+ │ echo step-58
+ │ echo step-59
+ │ echo step-60
+ │ echo step-61
+ │ echo step-62
+ │ echo step-63
+ │ echo step-64
+ │ echo step-65
+ │ echo step-66
+ │ echo step-67
+ │ echo step-68
+ │ echo step-69
+ │ echo step-70
+ │ echo step-71
+ │ echo step-72
+ │ echo step-73
+ │ echo step-74
+ │ echo step-75
+ │ echo step-76
+ │ echo step-77
+ │ echo step-78
+ │ echo step-79
+ │ echo step-80
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /private/tmp/ma-cap-bash_long from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+ ↑ 56 more lines
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

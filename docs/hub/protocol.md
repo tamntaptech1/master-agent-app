@@ -35,7 +35,7 @@ A message that starts with `{` is plain; anything else is sealed.
 `welcome`: `{"t":"welcome","proto":1,"upgrade":null|"mac"|"app","mode":"control"|"view","device":<id>,"mac":{"id","name"},"addrs":["host:port",...],"version":"0.9.1","epk":<base64, pairing only>}`
 
 - `upgrade` not null: no common version. The named side must update; the connection reads only.
-- `denied` reasons: `code` (pairing code wrong, used or expired), `unpaired` (unknown, revoked or expired device, or wrong key: forget it and pair again), `refused` (malformed).
+- `denied` reasons: `code` (pairing code wrong, used or expired), `unpaired` (unknown, revoked or expired device, or wrong key: offer to pair again), `refused` (malformed), `busy` (64 devices are connected). `denied` is not sealed, so anyone who answers at the address can send it: a device **never deletes its key** because of it, and tries the next address. Only a `bye` with `revoked`, which is sealed, does that.
 
 ## Keys
 
@@ -80,9 +80,11 @@ After `welcome`: one `master` per window, then `ready`.
 | `line`, `title` | last line of the screen, terminal title (redacted) |
 | `draft`, `held` | text is typed on the Mac and not sent; a message of another session waits |
 | `chat` | `feed` has a transcript; else show `screen` |
-| `ask` | null, or `{"id","kind","title","body":[line],"options":[{"n","text","cursor"}]}` |
+| `ask` | null, or `{"id","kind","title","body":[line],"options":[{"n","text","cursor"}],"blind"?}` |
 
 "Needs you" = `ask` not null.
+
+`blind` is there when the device cannot be shown exactly what an answer would approve: `cut` (the dialog is taller than the pane, claude says it leaves something out, or its choices cannot be read), `redacted` (something that looks like a secret was taken out), `unseen` (characters that are not seen or that reorder the text). `options` is then empty, `answer` and every key but `Esc` and `C-c` are refused (`code:"blind"`): show "answer on the Mac" and a way to cancel.
 
 ## Requests (device → hub)
 
@@ -107,9 +109,9 @@ After `welcome`: one `master` per window, then `ready`.
 | `push_register` | | | `unsupported` (notifications come later) |
 
 - **Feed.** No `after`: the last turns. Keep `offset`, pass it as `after` for what is new (poll while the chat is open). `reset`: replace. `more`: pass `start` as `before` for older. Items, keyed by (`o`, `i`), by `k`: `user` (`text`, `from`), `assistant` (`text`, `end`), `tool` (`id`, `name`, `cat`, `target`, `input`, `diff`, `todos`, `ask`), `result` (`id`, `text`, `err`, `cut`, `diff`, `pics`), `note` (`text`, `err`, `pic`). Pictures only for `control`.
-- **send** is refused at a dialog, a busy pane (unless `queue`) or a dead pane. Text typed on the Mac is set aside and comes back.
-- **answer.** `ask.id` names the question *and what it asks about*. If the screen shows anything else, nothing is typed: `code:"dialog"`. Show "the question changed" with the new `ask`.
-- **keys**: `Up Down Left Right Enter Esc Tab Space Backspace C-c`.
+- **send** is refused at a dialog, a screen with no input box, a busy pane (unless `queue`) or a dead pane. Text typed on the Mac is set aside and comes back.
+- **answer.** `ask.id` names the question *and what it asks about*. If the screen shows anything else, nothing is typed: `code:"dialog"`. Show "the question changed" with the new `ask`. A question is answered once: a second answer to it is refused the same way (for 5 s, or until the screen has moved on).
+- **keys**: `Up Down Left Right Enter Esc Tab Space Backspace C-c`. `Enter` and `Space` are refused (`blind`) on a screen that has neither the input box nor a question.
 
 | `code` | |
 |---|---|
@@ -122,5 +124,6 @@ After `welcome`: one `master` per window, then `ready`.
 
 - Ping every 15 s: 40 s of silence ends the connection.
 - Messages: 20 MB (control), 256 KB (view and before pairing). 300 requests a second.
+- 64 devices at once. Connections that have not said `auth` yet: 32, 8 per address; one more drops the oldest.
 - A device not connected for 7 days is forgotten. If it was the only one the hub stops listening, so the device gets no `denied`: after 7 days without a connection, or when no address answers, offer "pair again".
 - Versions: the hub speaks the last 2. Ignore fields and events you do not know.
