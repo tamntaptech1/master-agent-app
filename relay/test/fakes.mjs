@@ -18,7 +18,7 @@ export function env(limits = {}) {
     TEAM_ID: 'TEAM', TOPIC: 'com.example.app', KID_SANDBOX: 'KS', KID_PRODUCTION: 'KP',
     APNS_KEY_SANDBOX: pem(sandbox.privateKey), APNS_KEY_PRODUCTION: pem(production.privateKey),
     FCM_SERVICE_ACCOUNT: JSON.stringify({ project_id: 'p', client_email: 'relay@p', token_uri: 'https://oauth2.googleapis.com/token', private_key: pem(google.privateKey) }),
-    TICKET_KEY: 'test ticket key',
+    TICKET_KEY: 'test ticket key, 32 characters long',
     PER_IP: limiter(limits.ip ?? 1000), PER_DEVICE: limiter(limits.device ?? 1000), REGISTER: limiter(limits.register ?? 1000),
   };
 }

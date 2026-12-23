@@ -100,3 +100,15 @@ test('a dead token is told apart from a failure, and nothing is ever written to 
   assert.deepEqual(await push(ticket), { status: 500, code: 'failed' });
   assert.deepEqual(written, []);
 });
+
+test('without a real TICKET_KEY the relay does nothing, so that nobody can make a ticket', async () => {
+  for (const key of [undefined, '', 'short']) {
+    const e = env(), calls = upstream();
+    // the ticket a stranger works out from the missing secret
+    const forged = await makeTicket({ TICKET_KEY: key }, 'apns-sandbox', TOKEN);
+    e.TICKET_KEY = key;
+    assert.deepEqual(await post(e, '/v1/push', { ticket: forged, sealed: 'c2VhbGVk' }), { status: 500, code: 'not_configured' });
+    assert.deepEqual(await post(e, '/v1/register', { service: 'apns-sandbox', token: TOKEN }), { status: 500, code: 'not_configured' });
+    assert.equal(calls.length, 0);
+  }
+});

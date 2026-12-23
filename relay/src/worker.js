@@ -14,6 +14,8 @@ const HEX = /^[0-9a-f]{64,200}$/;
 const TOKEN = { apns: HEX, 'apns-sandbox': HEX, fcm: /^[A-Za-z0-9_:-]{64,1024}$/ };
 export const TICKET_S = 30 * 24 * 3600;
 const MAX_BODY = 4096;
+/** The shortest TICKET_KEY the relay works with: without a secret one, anyone could make a ticket. */
+export const MIN_TICKET_KEY = 32;
 export const MAX_SEALED = 3000;
 export const ALERT = 'A master needs you';
 export const WELCOME = 'Notifications are on';
@@ -160,6 +162,8 @@ const send = (env, service, token, message) => (service === 'fcm' ? fcm(env, tok
 async function handle(req, env) {
   const path = new URL(req.url).pathname;
   if (req.method !== 'POST' || (path !== '/v1/register' && path !== '/v1/push')) return answer(404, 'not_found');
+  // a missing or short secret hashes to a key anyone can work out: do nothing at all
+  if (typeof env.TICKET_KEY !== 'string' || env.TICKET_KEY.length < MIN_TICKET_KEY) return answer(500, 'not_configured');
   const from = req.headers.get('cf-connecting-ip') || '?';
   if (!(await within(path === '/v1/push' ? env.PER_IP : env.REGISTER, from))) return answer(429, 'slow_down');
   const v = await body(req);
