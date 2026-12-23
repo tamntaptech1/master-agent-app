@@ -5,7 +5,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
-- The hub, the Mac side of the coming phone app: `master-agent hub` serves every window and the daemon on one port, one QR code carries every address (Wi-Fi, Tailscale or both), and a paired phone stays signed in across restarts (one key per phone, revoke from any window, forgotten after 7 days unused). View-only is enforced on the Mac, and an answer to a question that has changed is refused. `Ctrl-] m` then `a` shows the code; `hub install` starts it at login. See `docs/hub/`.
+- Master Agent for iPhone and iPad (`mobile/`): see your masters and workers, answer their questions and send messages from the phone, over your own network. It opens without a Mac on made-up sample data.
+- The hub, the Mac side of the phone app: `master-agent hub` serves every window and the daemon on one port, one QR code carries every address (Wi-Fi, Tailscale or both), and a paired phone stays signed in across restarts (one key per phone, revoke from any window, forgotten after 7 days unused). View-only is enforced on the Mac, and an answer to a question that has changed is refused. `Ctrl-] m` then `a` shows the code; `hub install` starts it at login. See `docs/hub/`.
 - Notifications for that app: when a pane begins to wait, the hub sends a note sealed with the phone's own key through a relay (`relay/`, a Cloudflare Worker that stores and logs nothing). Apple and Google see only that a master needs you. Nothing is sent until a phone asks for it; `MASTER_AGENT_RELAY=` turns it off. The relay's address comes from `~/.config/master-agent/hub/relay.url`, or is built into a release: a build of your own sends none.
 
 ### Security

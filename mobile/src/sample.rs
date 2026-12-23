@@ -1,5 +1,5 @@
 //! The sample data: three made-up Macs inside the app that answer like a hub, so every screen and action can be seen without one. The
-//! same data as `master-agent hub demo` and the app's mockups. Nothing leaves the phone.
+//! same shape of data as `master-agent hub demo` and the app's mockups. Nothing leaves the phone.
 use serde_json::{json, Value};
 
 const MIN: u64 = 60_000;
@@ -46,8 +46,8 @@ fn ask_of(window: &str, pane: u64) -> Option<Value> {
     Some(match (window, pane) {
         ("shop", 2) => permission("sample-publish", &["Bash command", "Deploy the web build to hosting", "npm run build && firebase deploy --only hosting"], "Yes, and don't ask again for firebase deploy in this folder"),
         ("shop", 3) => permission("sample-migrate", &["Edit file", "db/migrations/0042_orders.sql", "+ALTER TABLE orders ADD COLUMN paid_at timestamptz;"], "Yes, and don't ask again this session"),
-        ("api", 1) => json!({"id": "sample-merge", "kind": "dialog", "title": "Gộp PR #218 trước hay chờ QA xong?", "body": ["The master asks", "PR #218 đã qua review. QA đang chạy, còn khoảng 20 phút."], "options": [
-            {"n": 1, "text": "Gộp ngay", "cursor": true}, {"n": 2, "text": "Chờ QA xong", "cursor": false}]}),
+        ("api", 1) => json!({"id": "sample-merge", "kind": "dialog", "title": "Merge PR #218 now or wait for QA?", "body": ["The master asks", "PR #218 passed review. QA is running, about 20 minutes left."], "options": [
+            {"n": 1, "text": "Merge now", "cursor": true}, {"n": 2, "text": "Wait for QA", "cursor": false}]}),
         _ => return None,
     })
 }
@@ -81,14 +81,14 @@ fn result(id: &str, text: &str) -> Value {
 fn chat(window: &str, pane: u64, name: &str) -> Vec<Value> {
     match (window, pane) {
         ("shop", 2) => vec![
-            user("Build bản web rồi đưa lên hosting"),
-            said("Bản build sạch, 0 cảnh báo. Bước cuối là đưa lên hosting."),
+            user("Build the web app and put it on hosting"),
+            said("The build is clean, 0 warnings. The last step is the deploy to hosting."),
             tool("t1", "Bash", "run", "npm run build", "npm run build"),
             result("t1", "built in 12s, 0 warnings"),
         ],
         ("shop", 4) => vec![
-            user("Test giỏ hàng đang đỏ ở bước tính thuế, sửa giúp anh nhé"),
-            said("Lỗi nằm ở phép làm tròn: `sum` bị đổi sang `f32` rồi mới nhân thuế, nên đơn trên 16 triệu lệch **1 đồng**."),
+            user("The cart test fails at the tax step. Can you fix it?"),
+            said("It is the rounding: `sum` is cast to `f32` before the tax is applied, so orders above 16 million are off by **1 dong**."),
             tool("r1", "Read", "read", "cart.rs", "src/cart.rs"),
             result("r1", "fn total(lines: &[u64]) -> u64 {"),
             tool("r2", "Read", "read", "tax.rs", "src/tax.rs"),
@@ -102,12 +102,12 @@ fn chat(window: &str, pane: u64, name: &str) -> Vec<Value> {
             json!({"k": "tool", "id": "e1", "name": "Edit", "cat": "edit", "target": "cart.rs", "input": "src/cart.rs", "diff": {"path": "src/cart.rs", "add": 2, "del": 1, "rows": [
                 [" ", 41, "let sum = lines.iter().sum();"], ["-", 42, "sum as f32 * 1.08"], ["+", 42, "// VND has no minor unit"], ["+", 43, "(sum * 108 + 50) / 100"], [" ", 44, "}"]]}}),
             result("e1", "The file src/cart.rs has been updated."),
-            said("Đã chuyển sang số nguyên. Đang chạy lại 48 test thanh toán."),
-            json!({"k": "tool", "id": "p1", "name": "TodoWrite", "cat": "todo", "todos": [{"text": "Tái hiện lỗi làm tròn", "status": "completed"}, {"text": "Sửa cart.rs", "status": "completed"},
-                {"text": "Chạy lại toàn bộ test thanh toán", "status": "in_progress"}, {"text": "Báo kết quả cho master", "status": "pending"}]}),
+            said("Switched to integers. Running the 48 checkout tests again."),
+            json!({"k": "tool", "id": "p1", "name": "TodoWrite", "cat": "todo", "todos": [{"text": "Reproduce the rounding bug", "status": "completed"}, {"text": "Fix cart.rs", "status": "completed"},
+                {"text": "Run all checkout tests again", "status": "in_progress"}, {"text": "Report back to the master", "status": "pending"}]}),
         ],
-        ("api", 1) => vec![user("Đợt này gộp hết PR đã review nhé"), said("PR #218 đã qua review nhưng QA chưa xong. Em hỏi lại cho chắc.")],
-        _ => vec![user("Tiến độ thế nào?"), said(&format!("{name}: đang làm, sẽ báo khi xong."))],
+        ("api", 1) => vec![user("Merge every reviewed PR in this round"), said("PR #218 passed review but QA is not done. Asking to be sure.")],
+        _ => vec![user("How is it going?"), said(&format!("{name}: working on it, I will report when it is done."))],
     }
 }
 
@@ -159,29 +159,29 @@ impl Sample {
             "shop",
             "shop-app",
             vec![
-                pane(1, "Master", "busy", MIN, "Đang chờ 2 worker trả kết quả rồi mới gộp"),
+                pane(1, "Master", "busy", MIN, "Waiting for 2 workers before merging"),
                 pane(2, "publish-build", "idle", 2 * MIN, ""),
                 pane(3, "schema-migrate", "idle", 6 * MIN, ""),
-                pane(4, "checkout-tests", "busy", 1000, "Sửa làm tròn tiền trong cart.rs"),
+                pane(4, "checkout-tests", "busy", 1000, "Fixing money rounding in cart.rs"),
                 pane(5, "price-api", "busy", 18_000, "Running cargo test -p price"),
-                pane(6, "copy-review", "idle", 23 * MIN, "Xong: 12 chuỗi đã rà, 3 chuỗi cần chốt"),
+                pane(6, "copy-review", "idle", 23 * MIN, "Done: 12 strings reviewed, 3 need a decision"),
             ],
-            json!([item("i1", "asks", "Chốt giá ship cho đơn dưới 200k", "today"), item("i2", "waiting", "Khoá API bản đồ từ đối tác", "tomorrow"), item("i3", "later", "Đổi icon màn hình trống", "")]),
+            json!([item("i1", "asks", "Decide the shipping fee for small orders", "today"), item("i2", "waiting", "Map API key from the partner", "tomorrow"), item("i3", "later", "New icon for the empty screen", "")]),
             json!([{"name": "icon-export", "summary": "Exported 24 icons", "how": "stopped"}]),
         );
         let docs = Window::new(
             "sample-mbp",
             "docs",
             "docs-site",
-            vec![pane(1, "Master", "busy", MIN, "Chờ 3 worker"), pane(2, "api-pages", "busy", MIN, "Viết trang API"), pane(3, "search", "busy", 2 * MIN, "Đánh chỉ mục tìm kiếm"), pane(4, "screenshots", "busy", 4 * MIN, "Chụp lại ảnh")],
-            json!([item("i4", "waiting", "Ảnh chụp màn hình bản mới", "26 Dec")]),
+            vec![pane(1, "Master", "busy", MIN, "Waiting for 3 workers"), pane(2, "api-pages", "busy", MIN, "Writing the API pages"), pane(3, "search", "busy", 2 * MIN, "Building the search index"), pane(4, "screenshots", "busy", 4 * MIN, "Retaking screenshots")],
+            json!([item("i4", "waiting", "Screenshots of the new build", "26 Dec")]),
             json!([]),
         );
         let levels = Window::new(
             "sample-mbp",
             "levels",
             "game-levels",
-            vec![pane(1, "Master", "idle", 14 * MIN, "Xong việc của hôm nay"), pane(2, "level-editor", "idle", 14 * MIN, "Đã thêm 4 màn"), pane(3, "balance", "idle", 31 * MIN, "Đã chỉnh độ khó")],
+            vec![pane(1, "Master", "idle", 14 * MIN, "Done for today"), pane(2, "level-editor", "idle", 14 * MIN, "Added 4 levels"), pane(3, "balance", "idle", 31 * MIN, "Tuned the difficulty")],
             json!([]),
             json!([]),
         );
@@ -189,11 +189,11 @@ impl Sample {
             "sample-mini",
             "api",
             "api-v2",
-            vec![pane(1, "Master", "idle", 11 * MIN, ""), pane(2, "rate-limit", "busy", 2 * MIN, "Viết test cho giới hạn 429"), pane(3, "migrate-ci", "busy", 5 * MIN, "Chạy CI trên nhánh release"), pane(4, "changelog", "idle", 40 * MIN, "Đã viết xong changelog")],
-            json!([item("i5", "asks", "Gộp PR #218 trước hay chờ QA?", "today"), item("i6", "waiting", "CI của nhánh release", "today")]),
+            vec![pane(1, "Master", "idle", 11 * MIN, ""), pane(2, "rate-limit", "busy", 2 * MIN, "Writing tests for the 429 limit"), pane(3, "migrate-ci", "busy", 5 * MIN, "Running CI on the release branch"), pane(4, "changelog", "idle", 40 * MIN, "Changelog written")],
+            json!([item("i5", "asks", "Merge PR #218 now or wait for QA?", "today"), item("i6", "waiting", "CI of the release branch", "today")]),
             json!([]),
         );
-        let infra = Window::new("sample-studio", "infra", "infra", vec![pane(1, "Master", "idle", 120 * MIN, "Last known: 2 workers idle"), pane(2, "dns", "idle", 130 * MIN, "Đã đổi bản ghi"), pane(3, "backup", "idle", 140 * MIN, "Đã kiểm tra bản sao lưu")], json!([]), json!([]));
+        let infra = Window::new("sample-studio", "infra", "infra", vec![pane(1, "Master", "idle", 120 * MIN, "Last known: 2 workers idle"), pane(2, "dns", "idle", 130 * MIN, "Records updated"), pane(3, "backup", "idle", 140 * MIN, "Backup verified")], json!([]), json!([]));
         Sample { windows: vec![shop, docs, levels, api, infra], refused: false }
     }
 
@@ -247,7 +247,7 @@ impl Sample {
                 }
                 let text = text.as_str();
                 w.append(n, user(text));
-                w.append(n, said("Đã nhận."));
+                w.append(n, said("Got it."));
                 w.set(n, "busy", text, Value::Null);
                 let changed = w.state(now);
                 done(json!({"result": {"delivered": true}}), Some(changed), Some((3000, w.id.to_string(), n)))
@@ -293,7 +293,7 @@ impl Sample {
                 let ui = if a["kind"] == "permission" { "permission" } else { "dialog" };
                 w.set(n, ui, &line, a)
             }
-            None => w.set(n, "idle", "Xong", Value::Null),
+            None => w.set(n, "idle", "Done", Value::Null),
         }
         Some((w.mac, w.state(now)))
     }
