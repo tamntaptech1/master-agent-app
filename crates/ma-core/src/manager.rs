@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::pane::{ApiErr, Pane};
+use crate::pane::{ApiErr, FreezeStop, Pane};
 use crate::pane::Snap;
 use crate::screen::ScreenEvent;
 use crate::tap::{Frame, Remote, Tap};
@@ -215,18 +215,42 @@ impl Manager {
     }
 
     /// Freeze this manager for a handoff: no new request starts, no message is typed, every reader is parked and nothing is written to a pane
-    /// from here on. Waits up to `timeout` for what is in flight. Err (nothing changed): why not.
+    /// from here on. Waits for what is in flight: up to `timeout` for the requests, then again for the panes. Err (nothing changed): why not.
     pub fn handoff_freeze(&self, timeout: Duration) -> Result<Frozen, String> {
+        self.freeze_once(timeout).map_err(|(why, _)| why)
+    }
+
+    /// `handoff_freeze` again and again, for up to `patience`, while what stands in the way is something that passes (a tool call or a message in
+    /// flight, a pane whose child is slow to read: busy, or the machine is under load). `waiting(why, elapsed)` is told before each new try.
+    /// Every try thaws first (requests wait only while a try is under way). Err: why it never worked (nothing changed).
+    pub fn handoff_freeze_patiently(&self, attempt: Duration, patience: Duration, mut waiting: impl FnMut(&str, Duration)) -> Result<Frozen, String> {
+        let start = Instant::now();
+        loop {
+            match self.freeze_once(attempt) {
+                Ok(f) => return Ok(f),
+                Err((why, passes)) => {
+                    if !passes || start.elapsed() >= patience {
+                        return Err(why);
+                    }
+                    waiting(&why, start.elapsed());
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    /// One try. Err: why not, and whether a later try may work.
+    fn freeze_once(&self, timeout: Duration) -> Result<Frozen, (String, bool)> {
         let end = Instant::now() + timeout;
         let was_draining = self.draining.swap(true, Ordering::SeqCst);
-        let undo = |m: &Manager, panes: &[Arc<Pane>], msg: String| {
+        let undo = |m: &Manager, panes: &[Arc<Pane>], msg: String, passes: bool| {
             for p in panes {
                 p.thaw();
             }
             m.reqs.lock().unwrap().0 = false;
             m.reqs_cv.notify_all();
             m.draining.store(was_draining, Ordering::SeqCst);
-            Err(msg)
+            Err((msg, passes))
         };
         {
             let mut g = self.reqs.lock().unwrap();
@@ -235,7 +259,7 @@ impl Manager {
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     drop(g);
-                    return undo(self, &[], "a tool call is still running".into());
+                    return undo(self, &[], "a tool call is still running".into(), true);
                 }
                 g = self.reqs_cv.wait_timeout(g, left).unwrap().0;
             }
@@ -243,18 +267,31 @@ impl Manager {
         let panes = self.panes();
         while let Some(p) = panes.iter().find(|p| p.is_sending()) {
             if Instant::now() >= end {
-                return undo(self, &[], format!("a message is being typed into {}", p.name));
+                return undo(self, &[], format!("a message is being typed into {}", p.name), true);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // park the readers in parallel (each notices within one poll timeout)
-        let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
-        let results: Vec<bool> = std::thread::scope(|s| {
-            let hs: Vec<_> = panes.iter().map(|p| s.spawn(move || p.freeze(left))).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+        // park the readers in parallel (each notices within one poll timeout). The panes get the whole time of a try, not what the wait for
+        // the requests left over: a try that began late is no reason to give up on a pane that needs a moment.
+        let results: Vec<Result<(), FreezeStop>> = std::thread::scope(|s| {
+            let hs: Vec<_> = panes.iter().map(|p| s.spawn(move || p.freeze(timeout))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(Err(FreezeStop::Reader))).collect()
         });
-        if let Some(i) = results.iter().position(|ok| !ok) {
-            return undo(self, &panes, format!("the output of {} could not be paused", panes[i].name));
+        if let Some((i, stop)) = results.iter().enumerate().find_map(|(i, r)| r.err().map(|e| (i, e))) {
+            let name = &panes[i].name;
+            let why = match stop {
+                FreezeStop::Reader => format!("the output of {name} could not be paused"),
+                FreezeStop::Writing => format!("{name} is still being written to (its program is not reading its input)"),
+            };
+            return undo(self, &panes, why, true);
+        }
+        // a child that ended just now: its status is being recorded (a moment); a snapshot of it as alive would lose the status
+        let recorded_by = Instant::now() + Duration::from_secs(2);
+        while let Some(p) = panes.iter().find(|p| p.end_not_recorded()) {
+            if Instant::now() >= recorded_by {
+                return undo(self, &panes, format!("the end of {} is still being recorded", p.name), true);
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         let mut fds = vec![];
         let mut snaps = vec![];
@@ -262,7 +299,7 @@ impl Manager {
             let alive = p.st.lock().unwrap().proc == ma_proto::Proc::Alive;
             let fd = if alive { p.master_fd() } else { None };
             if alive && fd.is_none() {
-                return undo(self, &panes, format!("{} has no master fd to hand over", p.name));
+                return undo(self, &panes, format!("{} has no master fd to hand over", p.name), false);
             }
             let idx = fd.map(|f| {
                 fds.push(f);
@@ -572,6 +609,12 @@ impl Manager {
     /// The single event stream for the UI; None after the first call.
     pub fn take_events(&self) -> Option<Receiver<UiEvent>> {
         self.rx.lock().unwrap().take()
+    }
+
+    /// The UI that took the stream (`take_events`) ends and the window goes on (a restart that did not happen): the next UI takes it from here,
+    /// with whatever came meanwhile.
+    pub fn return_events(&self, rx: Receiver<UiEvent>) {
+        *self.rx.lock().unwrap() = Some(rx);
     }
 
     pub fn sender(&self) -> Sender<UiEvent> {

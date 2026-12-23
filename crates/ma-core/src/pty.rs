@@ -40,6 +40,8 @@ pub struct Gate {
 struct GateSt {
     paused: bool,
     parked: bool,
+    /// the reader ended (its child is gone): there is nobody to park, a pause is done at once
+    closed: bool,
 }
 
 impl Gate {
@@ -47,7 +49,7 @@ impl Gate {
         let mut g = self.st.lock().unwrap();
         g.paused = true;
         let end = Instant::now() + timeout;
-        while !g.parked {
+        while !g.parked && !g.closed {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 g.paused = false;
@@ -61,6 +63,17 @@ impl Gate {
 
     pub fn resume(&self) {
         self.st.lock().unwrap().paused = false;
+        self.cv.notify_all();
+    }
+
+    /// The reader's thread has ended (see `close`).
+    pub fn is_closed(&self) -> bool {
+        self.st.lock().unwrap().closed
+    }
+
+    /// The reader's thread ends (end of file): nothing reads any more, so a pause has nothing to wait for.
+    pub fn close(&self) {
+        self.st.lock().unwrap().closed = true;
         self.cv.notify_all();
     }
 

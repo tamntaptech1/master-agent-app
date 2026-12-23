@@ -492,6 +492,11 @@ mod tests {
             let s = self.c.seal(&v.to_string());
             self.ws.send(Message::text(s)).unwrap();
         }
+        /// `send` for a frame the server cuts the connection for: it may reset the connection while the frame is still being written (false)
+        fn try_send(&mut self, v: Value) -> bool {
+            let s = self.c.seal(&v.to_string());
+            self.ws.send(Message::text(s)).is_ok()
+        }
         /// the next message, None when the server closed or said nothing for 30 s (a deadline for a loaded machine: a message that comes ends the wait)
         fn recv(&mut self) -> Option<Value> {
             loop {
@@ -1022,7 +1027,8 @@ mod tests {
         // view only: the old 256 KB limit, enforced by the server
         let (r2, _m2, _pane2, addr2) = started(Mode::View);
         let (mut v, _, _) = pair(&r2, addr2, "view");
-        v.send(big.clone());
+        // (the server cuts the connection at 256 KB: the rest of the frame may find it reset, which is the same cut)
+        v.try_send(big.clone());
         assert!(v.recv_until(|x| x["ev"] == "pong").is_none(), "a view only phone is cut off");
         // not paired yet: the same
         let (r3, _m3, _pane3, addr3) = started(Mode::Control);
@@ -1034,7 +1040,7 @@ mod tests {
         // and a phone that goes down to view only loses the bigger limit at once
         p.send(json!({"t": "me", "mode": "view"}));
         assert_eq!(p.recv_until(|x| x["ev"] == "mode").unwrap()["mode"], "view");
-        p.send(big);
+        p.try_send(big);
         assert!(p.recv_until(|x| x["ev"] == "pong").is_none());
     }
 

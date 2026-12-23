@@ -84,16 +84,18 @@ the hook binary and the MCP client send it again (nothing was looked at, so noth
 
 **Exit status of a pane that ends later.** The new daemon is not the parent of the children (the old window process, which keeps its pid through the exec, is), so it cannot `waitpid`. It polls the process table instead
 (macOS: `sysctl KERN_PROC_PID`; Linux: `/proc/<pid>/stat`, untested): a zombie shows its wait status, which becomes the exit code (a signal: 1, as before). The window's `reap` thread
-waits for the child 1.5 s after the daemon could see the zombie, so none is left. If the old window is gone (killed), launchd / init reaps the child and the status is **unknown (-1)**.
+waits for the child only after the daemon has taken its status: each round (250 ms) it asks the daemon (`list` on the control socket, which every version answers) and removes an ended child once its pane shows as dead with an exit status, or is not in the daemon's list. A daemon that is stopped or swapped out (a loaded machine) is waited for, however late: the old fixed 1.5 s lost the status then and the board showed a crash. The waits that remain: 1.5 s when no daemon answers on `daemon.json` (nobody can be waiting), 120 s at most for one that answers and never takes the status. (A child that ends in the ~100 ms between the freeze and the exec is waited for by the old process's own waiter thread, so its status is lost: -1. A window of an older version still reaps after 1.5 s: its handoff to a new daemon has the old weakness once.) If the old window is gone (killed), launchd / init reaps the child and the status is **unknown (-1)**.
 On the board unknown means *Needs you* / "(dead)", not Done: `board.rs` treats `dead && !stopped && exit_status != Some(0)` as a crash, and "(done)" needs `Some(0)` or a stop through the window.
-Tests: `::standalone_r_y_...` (exit 0 and exit 3 after the handoff), `::a_kill_9_of_the_old_window_...` (-1).
+Tests: `::standalone_r_y_...` (exit 0 and exit 3 after the handoff), `::a_kill_9_of_the_old_window_...` (-1), `::a_daemon_that_is_late_still_reads_the_exit_status_of_a_child_that_ended` (daemon stopped past the old grace: status 3), `reap.rs` unit tests.
+
+**A pane that is slow to pause.** The freeze parks every pane's reader and waits for a write that is in flight into a pane (a child that does not read its input holds it). A pane that has ended has nothing to park (it used to fail the freeze). A slow pane does not end the handoff: the freeze is tried again for up to five tries of 8 s (`MASTER_AGENT_FREEZE_WAIT_S` sets the try; requests are let through between tries; the window's stderr says what it waits for). If a pane never catches up, nothing was touched and nothing is ended: the window goes on as it was (same process, same panes), the banner says `restart not done: <reason>; every pane keeps running here, R tries again`, and `R`, `y` asks again. Only a handoff that began and failed (daemon refused, no answer) falls back to `e` as above. Tests: `::a_restart_that_cannot_pause_a_slow_pane_keeps_the_window_and_every_pane_and_says_why`, `::a_restart_waits_for_a_pane_that_catches_up_and_then_keeps_every_pane`, `ma-core/tests/handoff.rs`.
 
 **Behaviour change:** after `y` the window is an attach client, so closing the terminal leaves the daemon and the panes running (`master-agent attach` returns); `q` still ends everything. The daemon runs the binary at
 `current_exe`, so an update installed on disk is applied to the window AND the daemon in one `y` (the panes' own claude processes are untouched).
 
 | Box key (standalone) | |
 | --- | --- |
-| `y` | hand over, as above; falls back to `e` with the reason |
+| `y` | hand over, as above; a pane that cannot be paused: refused, the window goes on; a handoff that fails: falls back to `e` with the reason |
 | `e` | restart everything (the flow below): every pane is ended and resumed with `--resume` |
 | `w` (busy panes only) | wait for no busy pane, then restart everything (unchanged) |
 | ctl | `restart_window` = `y`, `restart` = `e` |
@@ -101,7 +103,7 @@ Tests: `::standalone_r_y_...` (exit 0 and exit 3 after the handoff), `::a_kill_9
 Honest limits: bytes a child writes while its reader is parked wait in the kernel's pty buffer (a child that fills it blocks for the ~90 ms: not lost); a half-written escape sequence is carried in the
 snapshot (`partial`); terminal queries a claude sends in the gap (cursor position, colours) go unanswered, so claude may wait for its own timeout; the **busy flag and held text** travel in the snapshot, but a `Stop` hook
 that fires between freeze and `go` is served late; the in-memory state of the tool layer does not travel: the events already told to the master (`told`), the pending SESSION ask and the **user-quote ledger** (a
-`worker_start` that quotes an earlier user prompt may be refused until the user types again). One handed-over daemon per `MASTER_AGENT_DIR`. Tool calls still running after 8 s turn the handoff into the fallback.
+`worker_start` that quotes an earlier user prompt may be refused until the user types again). One handed-over daemon per `MASTER_AGENT_DIR`. Tool calls still running through the whole patience (about 40 s) make the restart refused (the window goes on).
 Not verified: real claude (fake claude only), Linux.
 
 Code: `ma-core/src/handoff.rs` (snapshot types, SCM_RIGHTS), `pty.rs` (`adopt`, `Gate`, `proc_state`), `pane.rs` (`freeze`, `snapshot`, `Pane::adopt`), `manager.rs` (`handoff_freeze`, `adopt`, `try_enter`),
