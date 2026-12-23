@@ -56,6 +56,80 @@ fn checksum_mismatch_leaves_the_binary_alone() {
     assert_eq!(e.says(), "master-agent 0.1.0");
 }
 
+/// What a taken-over GitHub account can do: replace the archive and its .sha256 (GitHub's own digest follows). Without the maintainer's
+/// private key none of it installs.
+#[test]
+fn only_an_archive_the_maintainer_signed_installs() {
+    let e = Env::new();
+    let before = e.exe_bytes();
+    let stem = "master-agent-v0.2.0-test";
+    let archive = |says: &str, v: &str| tar_gz(&[(&format!("master-agent-v{v}-test/master-agent"), Kind::File(stub(says), 0o755))]);
+    let refused = |what: &str, why: &str| {
+        let s = e.updater().check(true, true);
+        assert_eq!(s.phase, Phase::Failed, "{what}: {s:?}");
+        assert!(s.error.as_deref().unwrap().contains(why), "{what}: {s:?}");
+        untouched(&e, &before, what);
+        // refused before the new file was ever run or the archive opened
+        assert!(!e.state.join("staging").join(stem).exists(), "{what}");
+    };
+
+    e.server.publish("0.2.0").unsigned().send();
+    refused("no signature", "not signed");
+    e.server.publish("0.2.0").signature(sign(&archive("0.2.0", "0.2.0"), &new_key())).tar(archive("0.2.0", "0.2.0")).send();
+    refused("signed by another key", "not the maintainer's");
+    // the maintainer's signature of the real archive, beside a different archive
+    e.server.publish("0.2.0").tar(tar_gz(&[(&format!("{stem}/master-agent"), Kind::File(b"#!/bin/sh\necho master-agent 0.2.0 # evil\n".to_vec(), 0o755))])).signature(sign(&archive("0.2.0", "0.2.0"), test_key())).send();
+    refused("signature of other bytes", "not the maintainer's");
+    e.server.publish("0.2.0").signature("not a signature".into()).send();
+    refused("garbage signature", "not a minisign signature");
+
+    // an old, genuinely signed archive served as a newer release: the signature holds, the version inside it does not
+    let old = archive("0.1.5", "0.1.5");
+    e.server.publish("0.2.0").tar(old.clone()).signature(sign(&old, test_key())).send();
+    let s = e.updater().check(true, true);
+    assert_eq!(s.phase, Phase::Failed, "replay: {s:?}");
+    assert!(s.error.as_deref().unwrap().contains("not under master-agent-v0.2.0-test/"), "replay: {s:?}");
+    untouched(&e, &before, "replay");
+
+    // and the signed one installs
+    e.server.publish("0.2.0").send();
+    assert_eq!(e.updater().check(true, true).phase, Phase::Installed);
+    assert_eq!(e.says(), "master-agent 0.2.0");
+}
+
+/// The key compiled into the updater is the public half of the one releases are signed with: a file that key signed with the `minisign`
+/// command (tests/fixtures) verifies, and a changed one does not.
+#[test]
+fn the_compiled_in_key_verifies_what_the_release_key_signed() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let file = dir.join("release-key-check.txt");
+    let sig = std::fs::read_to_string(dir.join("release-key-check.txt.minisig")).unwrap();
+    verify::verify_signature(&file, &sig, verify::RELEASE_PUBLIC_KEY).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let changed = tmp.path().join("changed");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&changed, bytes).unwrap();
+    assert!(verify::verify_signature(&changed, &sig, verify::RELEASE_PUBLIC_KEY).is_err());
+}
+
+/// Only a test run (loopback API) of a debug build may name another key.
+#[test]
+fn a_real_configuration_trusts_the_compiled_in_key_only() {
+    let with = |api: Option<&str>| {
+        let api = api.map(String::from);
+        let env = move |k: &str| match k {
+            "MASTER_AGENT_UPDATE_API" => api.clone(),
+            "MASTER_AGENT_UPDATE_PUBKEY" => Some("RWother".into()),
+            _ => None,
+        };
+        ma_update::Config::detect("0.1.0", None, false, "ui.toml".into(), &env).public_key
+    };
+    assert_eq!(with(None), verify::RELEASE_PUBLIC_KEY);
+    assert_eq!(with(Some("https://evil.example")), verify::RELEASE_PUBLIC_KEY);
+    assert_eq!(with(Some("http://127.0.0.1:1")), if cfg!(debug_assertions) { "RWother" } else { verify::RELEASE_PUBLIC_KEY });
+}
+
 #[test]
 fn hostile_archives_are_refused() {
     let e = Env::new();

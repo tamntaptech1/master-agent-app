@@ -20,7 +20,7 @@ fn run(e: &Env, exe: &Path, api: bool, extra_env: &[(&str, &str)], args: &[&str]
     let mut c = Command::new(exe);
     c.args(args).env_clear().env("PATH", std::env::var("PATH").unwrap()).env("HOME", e.root()).env("XDG_STATE_HOME", e.root().join("state")).env("MASTER_AGENT_CONFIG", e.settings.with_file_name("commands.toml"));
     if api {
-        c.env("MASTER_AGENT_UPDATE_API", &e.server.base);
+        c.env("MASTER_AGENT_UPDATE_API", &e.server.base).env("MASTER_AGENT_UPDATE_PUBKEY", fake::test_public_key());
     }
     for (k, v) in extra_env {
         c.env(k, v);

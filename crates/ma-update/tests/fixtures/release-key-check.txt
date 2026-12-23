@@ -1,0 +1,1 @@
+master-agent release key check: this file is signed with the maintainer key whose public half is compiled into the updater.

@@ -1,24 +1,27 @@
-//! The archive the release workflow builds, through every check of the updater (opt-in: it needs a release build, see docs/update/README.md).
+//! The archive a release publishes, through every check of the updater with the compiled-in key (opt-in: it needs the release builds).
 //!
-//!   MA_RELEASE_TARGET=aarch64-apple-darwin cargo build --release --target aarch64-apple-darwin -p master-agent
-//!   (the workflow's Sign and Package steps, for tag v0.1.0, in a folder)
-//!   MA_RELEASE_ARCHIVE=<that folder> MA_RELEASE_TARGET=aarch64-apple-darwin cargo test -p ma-update --test release_archive -- --ignored
+//!   scripts/sign-release.sh --build-only HEAD /tmp/ma-rehearsal
+//!   MA_RELEASE_ARCHIVE=/tmp/ma-rehearsal MA_RELEASE_TARGET=aarch64-apple-darwin cargo test -p ma-update --test release_archive -- --ignored
 mod common;
 use common::*;
-use ma_update::Phase;
+use ma_update::{verify, Phase};
 
 #[test]
-#[ignore = "needs MA_RELEASE_ARCHIVE (a folder with the workflow's tar.gz and .sha256 of tag v0.1.0) and MA_RELEASE_TARGET"]
-fn the_archive_the_release_workflow_builds_passes_every_check() {
+#[ignore = "needs MA_RELEASE_ARCHIVE (the folder scripts/sign-release.sh --build-only writes) and MA_RELEASE_TARGET"]
+fn the_signed_archive_a_release_publishes_passes_every_check() {
     let (dir, target) = (std::env::var("MA_RELEASE_ARCHIVE").expect("MA_RELEASE_ARCHIVE"), std::env::var("MA_RELEASE_TARGET").expect("MA_RELEASE_TARGET"));
-    let tar = std::fs::read(format!("{dir}/master-agent-v0.1.0-{target}.tar.gz")).unwrap();
-    let sha = std::fs::read_to_string(format!("{dir}/master-agent-v0.1.0-{target}.tar.gz.sha256")).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let asset = format!("{dir}/master-agent-v{version}-{target}.tar.gz");
+    let tar = std::fs::read(&asset).unwrap();
+    let sha = std::fs::read_to_string(format!("{asset}.sha256")).unwrap();
+    let minisig = std::fs::read_to_string(format!("{asset}.minisig")).unwrap();
     let e = Env::new();
-    e.server.publish("0.1.0").target(&target).tar(tar).sha_hash(sha.split_whitespace().next().unwrap()).send();
+    e.server.publish(version).target(&target).tar(tar).sha_hash(sha.split_whitespace().next().unwrap()).signature(minisig).send();
     let mut c = e.cfg();
     c.target = target.clone();
-    c.running = "0.0.1".into(); // an older install: the Mach-O, its signature and its --version are checked for real
+    c.public_key = verify::RELEASE_PUBLIC_KEY.into();
+    c.running = "0.0.1".into(); // an older install: the signature, the Mach-O, its code signature and its --version are checked for real
     let s = ma_update::Updater::new(c).check(true, true);
-    assert_eq!((s.phase, s.version.as_deref()), (Phase::Installed, Some("0.1.0")), "{s:?}");
-    assert_eq!(e.says(), "master-agent 0.1.0", "the installed file is the real binary and runs");
+    assert_eq!((s.phase, s.version.as_deref()), (Phase::Installed, Some(version)), "{s:?}");
+    assert_eq!(e.says(), format!("master-agent {version}"), "the installed file is the real binary and runs");
 }

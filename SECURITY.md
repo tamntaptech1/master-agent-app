@@ -19,13 +19,30 @@ Master Agent starts `claude` processes, types into them and reads their output f
 - redaction: a secret in a worker's output reaching the master's context, an event or a log;
 - the `--guard-master` hook letting a write through;
 - the restart manifest and the `claude` shim on `PATH`;
-- the updater: an archive or a redirect that makes it install or run something that is not the release asset, write outside its folders, or leave a broken binary behind.
+- the updater: an archive or a redirect that makes it install or run something the maintainer did not sign, write outside its folders, or leave a broken binary behind.
 
 Out of scope: what a `claude` session does with the permissions you give it, and vulnerabilities in Claude Code itself (report those to Anthropic).
+
+## Release signing
+
+Each archive of a release has a [minisign](https://jedisct1.github.io/minisign/) (Ed25519) signature beside it, `<archive>.minisig`. The public key is compiled into the updater, and is:
+
+```
+RWQS4Y1G3dDSD/Y1k+YGBesTWfmZjOFqISRCTDSvYCPocvgUwSEqaoJH
+```
+
+Check a download by hand: `minisign -Vm master-agent-<tag>-<target>.tar.gz -P RWQS4Y1G3dDSD/Y1k+YGBesTWfmZjOFqISRCTDSvYCPocvgUwSEqaoJH`.
+
+- The private key is held outside GitHub, on the maintainer's Mac. No workflow, secret or token of this repository can sign.
+- What is published is built on that Mac from the tagged source and signed there ([docs/release](docs/release/README.md)). GitHub Actions is the test gate only; the workflow leaves a draft release, which the updater never sees.
+- The updater refuses a release without a signature, or with one that does not verify, before it opens the archive. An older signed archive served as a newer version is refused too: the version is part of the signed content.
+- So a taken-over GitHub account can delete or hide releases, but cannot make an installed copy run its binary. It does not protect against harmful source code that gets into a tag the maintainer builds.
+- **0.9.3 and older do not check signatures.** Their next update is trusted on the GitHub release alone, as before; from the version it installs on, a signature is required. To skip that last step of trust, download the new version and run the `minisign` command above before installing it.
+- A lost or leaked key is replaced by a release signed with the old key that carries the new public key; if the old key cannot be used, a new version has to be installed by hand.
 
 ## Good to know
 
 - Master Agent makes one kind of network call of its own: the update check (and, when a newer release exists, its download). A release build asks `api.github.com` for the latest release of `trmquang93/master-agent-app` 20 seconds after the window starts and every 6 hours after that (at most once an hour per machine), and then downloads the archive from `github.com` / `*.githubusercontent.com`. GitHub sees your IP address and `User-Agent: master-agent/<version>`; nothing else is sent: no identifier, no token, no usage data. Turn it off with `MASTER_AGENT_NO_UPDATE=1`, `master-agent --no-auto-update`, `auto_update = false` in `~/.config/master-agent/ui.toml` or `master-agent update auto off`. A build you compiled yourself (cargo build / install) never makes this call. Details: [docs/update](docs/update/README.md).
-- The update is as trustworthy as the GitHub release it comes from: the archive is checked against its `.sha256` (and GitHub's own digest), its layout, its CPU, its code signature and its `--version`, and only then put in place by `rename`, with the old binary kept for `master-agent update --rollback`. The archive is not signed by a key of the maintainer yet, so a stolen GitHub account or release workflow could ship a binary that passes these checks.
+- Releases are signed (from the first release after 0.9.3; see [Release signing](#release-signing)). Before anything is put in place the updater checks the maintainer's signature, the `.sha256` (and GitHub's own digest), the archive's layout, the CPU, the code signature and `--version`; then it `rename`s the new binary in and keeps the old one for `master-agent update --rollback`.
 - It writes nothing to `~/.claude`; project notes live in `<project>/.claude/session-bridge-notes`, saved commands in `~/.config/master-agent/`.
 - Redaction is pattern-based: it catches common token and key shapes, not every secret. Do not rely on it as the only barrier.

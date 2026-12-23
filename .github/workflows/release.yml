@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A green tag run makes a DRAFT release, which no updater sees. It is published, signed, from the maintainer's Mac: scripts/sign-release.sh.
   # A dry run: `gh workflow run Release --ref <branch> [-f runner=macos-26-intel]`. Same steps as a tag run (suite, both archives, artifacts) but nothing is published:
   # the publish job runs only for a tag, and the archives are named for the crate version.
   workflow_dispatch:
@@ -12,16 +13,14 @@ on:
         required: false
         default: macos-26-intel
 
+# Read-only; only the publish job, which runs no code from the repository, may write.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
-# The asset names and the MA_RELEASE_TARGET marker are a contract with the updater of every installed copy (crates/ma-update):
-#   master-agent-<tag>-<target>.tar.gz   holding  master-agent-<tag>-<target>/{master-agent,LICENSE,README.md,CHANGELOG.md}
-#   master-agent-<tag>-<target>.tar.gz.sha256   (shasum -a 256 output)
-# Add targets, never rename. A binary built without MA_RELEASE_TARGET never updates itself.
+# The archives are made by scripts/package-release.sh, the same script sign-release.sh runs for what is published.
 # One macOS job does everything (tag check, suite, both archives): a macOS runner is the scarce resource, and one job waits for one runner where three jobs
 # (test, then each target) waited three times. Both targets are built with the other one's rustup target added (the arm64 binary is cross-built, not run, here).
 # The label is macos-26-intel (a standard runner, free for public repos, 4 CPU / 14 GB): the arm64 pool (macos-latest, 3 CPU) queued 5 to 70 minutes and sometimes
@@ -38,7 +37,9 @@ jobs:
       # empty on a dry run (workflow_dispatch): the archives are then named for the crate version
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin && rustup default stable
       - name: The tag is the crate version
@@ -61,42 +62,14 @@ jobs:
         run: scripts/test.sh "$RUNNER_TEMP/test-logs"
       - name: Keep the test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs
           path: ${{ runner.temp }}/test-logs
           if-no-files-found: ignore
       - name: Archives for both targets
-        run: |
-          set -eu
-          mkdir dist
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            MA_RELEASE_TARGET="$target" cargo build --release --locked --target "$target" -p master-agent
-            bin="target/$target/release/master-agent"
-            # the linker signs arm64 output; a cross-built x86_64 binary is unsigned until here. The updater refuses a binary whose signature does not verify.
-            codesign --force --sign - "$bin"
-            codesign --verify --strict "$bin"
-            # the binary is the architecture of its name
-            case "$target" in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
-            test "$(lipo -archs "$bin")" = "$arch"
-            name="master-agent-$VERSION_TAG-$target"
-            mkdir "$name"
-            cp "$bin" LICENSE README.md CHANGELOG.md "$name/"
-            tar -czf "dist/$name.tar.gz" "$name"
-            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
-            # exactly the members the updater accepts
-            test "$(tar -tzf "dist/$name.tar.gz" | LC_ALL=C sort | tr '\n' ' ')" = "$name/ $name/CHANGELOG.md $name/LICENSE $name/README.md $name/master-agent "
-            # a binary that says the version it is released as, when this runner can run it: natively, or x86_64 under Rosetta
-            run=""
-            if [ "$(uname -m)" = "$arch" ]; then run="exec"; elif [ "$arch" = x86_64 ] && arch -x86_64 /usr/bin/true 2>/dev/null; then run="arch -x86_64"; fi
-            if [ -n "$run" ]; then
-              test "$($run "$name/master-agent" --version)" = "master-agent ${VERSION_TAG#v}"
-            else
-              echo "::notice::$target binary not run: this runner ($(uname -m)) cannot run it"
-            fi
-          done
-          ls -l dist
-      - uses: actions/upload-artifact@v4
+        run: scripts/package-release.sh "$VERSION_TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-${{ runner.arch }}
           path: dist/*
@@ -104,17 +77,19 @@ jobs:
 
   publish:
     needs: build
+    permissions:
+      contents: write
     # never on a dry run (workflow_dispatch), not even one dispatched on a tag
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
-      - name: Publish the release
+      - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -123,6 +98,6 @@ jobs:
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
           ls -l dist
-          gh release create "$GITHUB_REF_NAME" dist/* $pre --repo "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" dist/* $pre --draft --verify-tag --repo "$GITHUB_REPOSITORY" \
             --title "Master Agent $GITHUB_REF_NAME" \
-            --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Each archive has its sha256 beside it: shasum -a 256 -c <archive>.sha256"
+            --notes "See [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md). Each archive is signed: minisign -Vm <archive> -P RWQS4Y1G3dDSD/Y1k+YGBesTWfmZjOFqISRCTDSvYCPocvgUwSEqaoJH"

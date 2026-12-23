@@ -9,7 +9,7 @@ replaced by the old one again, and a build that did not come from the release wo
 
 | | |
 | --- | --- |
-| Source | `GET https://api.github.com/repos/trmquang93/master-agent-app/releases/latest` (newest non-draft, non-prerelease), `If-None-Match` with the last ETag; asset `master-agent-v<ver>-<target>.tar.gz` + `.sha256` |
+| Source | `GET https://api.github.com/repos/trmquang93/master-agent-app/releases/latest` (newest non-draft, non-prerelease), `If-None-Match` with the last ETag; asset `master-agent-v<ver>-<target>.tar.gz` + `.sha256` + `.minisig` |
 | Sent | `User-Agent: master-agent/<version>`, `Accept`, `X-GitHub-Api-Version`. No token, no cookie, no identifier, no body. Hosts: `api.github.com`, `github.com`, `*.githubusercontent.com`, https only (redirects checked) |
 | When | 20 s after the window is up, then every 6 h ± 10 min; at most one network check per hour on a machine (all windows share `update.json`); 304 costs nothing. A check you ask for ignores the gap |
 | Errors | silent (no banner, no stderr): `last_error` in the overlay only; backoff 1 h, 6 h, 24 h; a rate-limit answer is waited out |
@@ -18,7 +18,7 @@ replaced by the old one again, and a build that did not come from the release wo
 
 ## Checks before anything is replaced
 
-sha256 of the tarball = the `.sha256` file (which must name this asset) = GitHub's `digest` when it gives one; size = the announced size; the
+`.minisig` is the maintainer's signature of the tarball (minisign, Ed25519; the public key is compiled in, `verify::RELEASE_PUBLIC_KEY`; see [SECURITY.md](../../SECURITY.md#release-signing)): no signature, or one that does not verify, refuses the release before the archive is opened. Also: sha256 of the tarball = the `.sha256` file (which must name this asset) = GitHub's `digest` when it gives one; size = the announced size; the
 archive holds only regular files under `master-agent-v<ver>-<target>/` (no `..`, no absolute path, no link, nothing but `master-agent`, `LICENSE`,
 `README.md`, `CHANGELOG.md`, `master-agent` exactly once); the file is a thin Mach-O (or ELF) of the target's CPU; `codesign --verify --strict`
 (macOS; never re-signed here); `<new> --version` says `master-agent <ver>` within 3 s. Then: stage in the folder of the binary, copy the old one to
@@ -37,7 +37,7 @@ A symlink stays a symlink (its target is replaced).
 | no asset for this target | notice "no build for this platform" |
 
 `MASTER_AGENT_UPDATE_API=http://127.0.0.1:<port>` (loopback only, anything else is ignored) points the updater at a fake server, lifts the dev-build
-guards and sets the target to `test`; `MASTER_AGENT_UPDATE_FIRST_DELAY_MS` (only with it) shortens the 20 s. For tests; do not document it for users.
+guards and sets the target to `test`; a debug build then also takes `MASTER_AGENT_UPDATE_PUBKEY` (the key the fake releases are signed with; release builds ignore it); `MASTER_AGENT_UPDATE_FIRST_DELAY_MS` (only with it) shortens the 20 s. For tests; do not document it for users.
 
 ## In the window
 
@@ -67,10 +67,7 @@ available; 1: failed; 2: nothing done because of the build or a setting (dev bui
 
 The version commit, the release build and the test run are `scripts/release.sh X.Y.Z`; it prints the push and tag commands. See [docs/release](../release/README.md).
 
-`.github/workflows/release.yml`: one macOS job that builds `aarch64-apple-darwin` and `x86_64-apple-darwin` (the second cross-built on the same runner: one runner to wait for), each with
-`MA_RELEASE_TARGET` set (that is what makes a binary updatable), ad-hoc signed and verified, packaged as above, then one `publish` job creates the
-release (`--prerelease` when the tag has a suffix, so `latest` never points at `v0.2.0-rc1`). The tag must equal the crate version (checked first). The job's first steps (the suite through `scripts/test.sh`, the command `scripts/release.sh` runs, less the tests in `scripts/ci-skip.txt`: a failed test is rerun alone once) run before the archives are built and gate them: Actions does not test pull requests or `main`, so the tag is the first time the suite runs on a runner. If a test fails twice, nothing is built or published and the tag stays without a release: fix, then release the next patch version (see [docs/release](../release/README.md)). Asset names
-never change; a target can be added. The first release that has the updater cannot be reached by 0.1.0 (no updater): install it by hand once.
+`.github/workflows/release.yml`: one macOS job that runs the suite (`scripts/test.sh`, less `scripts/ci-skip.txt`) and then `scripts/package-release.sh` (both targets, each with `MA_RELEASE_TARGET` set, which is what makes a binary updatable, ad-hoc code-signed and verified, packaged as above); the `publish` job leaves a **draft** release (`--prerelease` when the tag has a suffix, so `latest` never points at `v0.2.0-rc1`), which the updater never sees. `scripts/sign-release.sh vX.Y.Z` on the maintainer's Mac then builds the same archives from the tag with the same script, signs them, puts them on the draft and publishes. The tag must equal the crate version. If a test fails twice, nothing is built and the tag stays without a release: fix, then release the next patch version (see [docs/release](../release/README.md)). Asset names never change; a target can be added. The first release that has the updater cannot be reached by 0.1.0 (no updater): install it by hand once. 0.9.3 and older ignore `.minisig`, so they reach the first signed release by their old checks.
 
 ## Tests (headless: a fake GitHub on loopback, the real curl, the real binary; nothing touches the network or the real config)
 
@@ -85,6 +82,7 @@ never change; a target can be added. The first release that has the updater cann
 | an install waiting for a restart is known without network; shown even when updating is off; never on a dev build | `check.rs::pending_restart_is_known_without_network`, `policy.rs::an_install_waiting_for_a_restart_is_shown_even_when_updating_is_off_but_never_on_a_dev_build` |
 | dismiss hides one version, the next is back; first-run line once | `check.rs::dismissing_hides_one_version_and_the_next_one_is_back`, `::the_first_run_line_is_given_once` |
 | the thread checks after its delay and reports each change | `check.rs::the_background_thread_checks_and_reports_each_change` |
+| no signature, another key's, a signature of other bytes, garbage, an old signed archive replayed as newer: refused, binary untouched; the compiled-in key verifies what the release key signed; only a debug test run may name another key | `install.rs::only_an_archive_the_maintainer_signed_installs`, `::the_compiled_in_key_verifies_what_the_release_key_signed`, `::a_real_configuration_trusts_the_compiled_in_key_only` |
 | every checksum mismatch, a garbage or missing .sha256, a wrong size: binary byte-identical, staging empty | `install.rs::checksum_mismatch_leaves_the_binary_alone` |
 | 11 hostile archives (`..`, absolute, links, extra, wrong layout, twice, nested, not a tar): each refused for its own reason, nothing extracted outside | `install.rs::hostile_archives_are_refused` |
 | Mach-O of the right CPU, signature verifies (ad hoc signed copy of a real binary passes, a changed one fails), ELF | `install.rs::payload_must_be_a_signed_binary_of_this_target`, `::a_payload_of_the_wrong_kind_never_replaces_the_binary` |
@@ -97,7 +95,7 @@ never change; a target can be added. The first release that has the updater cann
 | opt-out: env, flag, file (precedence), dev build, 0 requests; the file spares a manual check | `policy.rs::opt_out_means_no_request`, `::a_dev_build_makes_no_request_at_all` |
 | Homebrew: notice, 0 downloads; read-only folder: staged file verified + command (skipped as root); no asset: notice; `--check` only looks | `policy.rs::homebrew_is_notice_only`, `::not_writable_dir_gives_the_manual_command`, `::a_release_without_a_build_for_this_platform_is_a_notice`, `::check_only_looks_and_installs_nothing` |
 | `ui.toml`: either writer keeps the other's keys; garbage means on | `settings.rs::*`, `ma-ui` `prefs::tests::saving_the_arrangement_keeps_the_other_keys_and_lines` |
-| the archive the workflow's own commands build passes every check (opt-in, `--ignored`) | `release_archive.rs::the_archive_the_release_workflow_builds_passes_every_check` |
+| the archive `sign-release.sh` builds and signs passes every check with the compiled-in key (opt-in, `--ignored`) | `release_archive.rs::the_signed_archive_a_release_publishes_passes_every_check` |
 | dev build and opt-out make 0 requests; `update --check`, `update`, exit codes, `auto on|off`, package manager exit 2 | `master-agent` `tests/update.rs::*` |
 | the status reaches `master_status` and an attached client (attach reply, event, `Request::Update`, a bad action refused); a dev daemon says nothing | `daemon.rs::update_status_reaches_the_master_status_and_an_attached_client`, `::a_daemon_of_a_dev_build_says_nothing_about_updates` |
 | the master line says only what it may and never tells it to act | `ma-master` `tests/master.rs::the_update_line_says_only_what_the_master_may_know_and_never_tells_it_to_act` |

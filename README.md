@@ -49,6 +49,8 @@ curl -fsSL https://github.com/trmquang93/master-agent-app/releases/download/$V/$
 mkdir -p ~/.local/bin && install -m 755 $N/master-agent ~/.local/bin/   # any directory on PATH
 ```
 
+Releases after 0.9.3 are signed: to check an archive before installing it, see [release signing](SECURITY.md#release-signing).
+
 **With Cargo** (needs a [Rust toolchain](https://rustup.rs)):
 
 ```sh
@@ -180,7 +182,7 @@ If a test does not show:
 
 ## Updating
 
-Release builds update themselves: 20 seconds after the window starts, and every 6 hours, the window looks for a newer release on GitHub, checks it (sha256, archive, CPU, signature, `--version`) and puts it next to the old one. Nothing running is touched: a chip `↻ v0.2.0` in the status bar says it is ready, and `Ctrl-] R` applies it (the master and every worker come back). `Ctrl-] u` opens the update panel; `master-agent update` checks by hand, `master-agent update --rollback` goes back one version. Turn it off with `MASTER_AGENT_NO_UPDATE=1`, `--no-auto-update`, or `master-agent update auto off`. A binary you built yourself, or installed by Homebrew, never replaces itself (it tells you the command). See [docs/update](docs/update/README.md).
+Release builds update themselves: 20 seconds after the window starts, and every 6 hours, the window looks for a newer release on GitHub, checks it (the [maintainer's signature](SECURITY.md#release-signing), sha256, archive, CPU, code signature, `--version`) and puts it next to the old one. Nothing running is touched: a chip `↻ v0.2.0` in the status bar says it is ready, and `Ctrl-] R` applies it (the master and every worker come back). `Ctrl-] u` opens the update panel; `master-agent update` checks by hand, `master-agent update --rollback` goes back one version. Turn it off with `MASTER_AGENT_NO_UPDATE=1`, `--no-auto-update`, or `master-agent update auto off`. A binary you built yourself, or installed by Homebrew, never replaces itself (it tells you the command). See [docs/update](docs/update/README.md).
 
 The first release with the updater has to be installed by hand once (0.1.0 cannot update itself).
 

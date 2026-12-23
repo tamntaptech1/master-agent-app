@@ -5237,7 +5237,8 @@ impl UpdWorld {
         let d = format!("/tmp/ma-ui-{}-{name}", std::process::id());
         let (sock_dir, argv) = (format!("{d}/ma"), format!("{d}/argv.log"));
         let (state, bin) = (self.path().join("state").display().to_string(), self.bin.display().to_string());
-        let mut env = vec![("MASTER_AGENT_DIR", sock_dir.as_str()), ("FAKE_ARGV", argv.as_str()), ("MASTER_AGENT_UPDATE_API", self.srv.base.as_str()), ("MASTER_AGENT_UPDATE_FIRST_DELAY_MS", "300"), ("XDG_STATE_HOME", state.as_str()), ("MA_TEST_BIN", bin.as_str())];
+        let key = fake::test_public_key();
+        let mut env = vec![("MASTER_AGENT_DIR", sock_dir.as_str()), ("FAKE_ARGV", argv.as_str()), ("MASTER_AGENT_UPDATE_API", self.srv.base.as_str()), ("MASTER_AGENT_UPDATE_PUBKEY", key.as_str()), ("MASTER_AGENT_UPDATE_FIRST_DELAY_MS", "300"), ("XDG_STATE_HOME", state.as_str()), ("MA_TEST_BIN", bin.as_str())];
         env.extend_from_slice(extra);
         Outer::launch(name, cols, rows, &env)
     }

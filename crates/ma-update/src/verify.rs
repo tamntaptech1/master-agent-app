@@ -1,6 +1,7 @@
 //! What must hold before a downloaded binary may replace the running one. Everything here is read-only on the archive and refuses; nothing is "fixed".
 use crate::release::asset_stem;
 use crate::version::Version;
+use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -203,7 +204,14 @@ pub fn run_version(exe: &Path) -> Result<String, String> {
     }
 }
 
-/// Reserved for signed releases (minisign): a no-op until a public key is compiled in and `<asset>.minisig` exists.
-pub fn verify_signature(_tarball: &Path, _minisig: Option<&Path>) -> Result<(), String> {
-    Ok(())
+/// The maintainer's minisign public key (Ed25519). The private half is held outside GitHub; `scripts/sign-release.sh` signs each archive with it.
+pub const RELEASE_PUBLIC_KEY: &str = "RWQS4Y1G3dDSD/Y1k+YGBesTWfmZjOFqISRCTDSvYCPocvgUwSEqaoJH";
+
+/// The archive carries the maintainer's signature: `minisig` (the text of `<asset>.minisig`) is over these exact bytes and verifies under
+/// `public_key`. The checksums only say the download is what GitHub serves; this says who made it. Checked before anything reads the archive.
+pub fn verify_signature(tarball: &Path, minisig: &str, public_key: &str) -> Result<(), String> {
+    let key = PublicKey::from_base64(public_key).map_err(|e| format!("release public key: {e}"))?;
+    let sig = Signature::decode(minisig).map_err(|e| format!("the signature file is not a minisign signature: {e}"))?;
+    let bytes = std::fs::read(tarball).map_err(|e| format!("{}: {e}", tarball.display()))?;
+    key.verify(&bytes, &sig, false).map_err(|_| "the signature of the download is not the maintainer's".into())
 }

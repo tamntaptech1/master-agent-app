@@ -1,14 +1,29 @@
 # Releasing
 
-One command makes the version commit and proves it; a person pushes, tags and watches the Release workflow.
+One command makes the version commit and proves it; a person pushes, tags and watches the Release workflow, then one command on the maintainer's Mac signs and publishes.
 
 | Step | Who | What |
 | --- | --- | --- |
 | 1 | `scripts/release.sh X.Y.Z` | from a clean `development`: the "Version X.Y.Z" edits, release build, `--version` check, the suite (`scripts/test.sh`), then the commit |
 | 2 | you | run the three commands it prints: push `development`, tag `vX.Y.Z`, push the tag; nothing is pushed or tagged by the script |
-| 3 | Release workflow (`.github/workflows/release.yml`) | tag = crate version, the suite again on a runner with the same command (`scripts/test.sh`, less `scripts/ci-skip.txt`), then the arm64 and x86_64 archives and the GitHub release, all in one macOS job on `macos-26-intel` (one runner to wait for, started in seconds where `macos-latest` queued for minutes to hours; `gh workflow run Release --ref <branch>` is a dry run that publishes nothing); no `gh run rerun`: a flaky test is already rerun inside the job |
-| 4 | you, after 3 succeeded and the assets are verified | fast-forward `main` to the released commit (`git push origin vX.Y.Z^{commit}:refs/heads/main`), then install from the archive with `install -m 755`, never `cp`; `main` never moves before this |
+| 3 | Release workflow (`.github/workflows/release.yml`) | tag = crate version, the suite again on a runner with the same command (`scripts/test.sh`, less `scripts/ci-skip.txt`), then the arm64 and x86_64 archives (`scripts/package-release.sh`) in one macOS job, and a **draft** release, on `macos-26-intel` (one runner to wait for, started in seconds where `macos-latest` queued for minutes to hours; `gh workflow run Release --ref <branch>` is a dry run that publishes nothing); no `gh run rerun`: a flaky test is already rerun inside the job |
+| 4 | you, on the maintainer's Mac | `scripts/sign-release.sh vX.Y.Z`: builds both targets from the local tag, signs them with the release key, replaces the draft's assets and publishes ([below](#signing-scriptssign-releasesh-vxyz)) |
+| 5 | you, after 4 succeeded | fast-forward `main` to the released commit (`git push origin vX.Y.Z^{commit}:refs/heads/main`), then install from the archive with `install -m 755`, never `cp`; `main` never moves before this |
 | - | optional | `scripts/ship-check.sh`, when step 1's verdict says RECOMMENDED |
+
+## Signing: scripts/sign-release.sh vX.Y.Z
+
+The updater installs only archives signed by the release key (minisign, Ed25519; public half: `RELEASE_PUBLIC_KEY` in `crates/ma-update/src/verify.rs`). The private key is never in the repository or on GitHub: the script reads `MA_SIGNING_KEY`, by default `master-agent-release.minisign.key` in the maintainer's iCloud `DevelopmentCertificates` folder, mode 600.
+
+Needs `minisign` (`brew install minisign`), `gh` logged in, `cargo` and both apple-darwin rustup targets.
+
+It refuses: a tag that is not the same commit on origin; no successful Release run for that commit; a release that is already published; a key that is not the compiled-in one. It builds what `git archive` gives for the tag, so nothing uncommitted gets in, and publishes only after the draft's assets, downloaded again, are byte for byte what it signed.
+
+`scripts/sign-release.sh --build-only <ref> <dir>` is a rehearsal: build and sign into `<dir>`, nothing on GitHub is read or changed.
+
+Never publish a draft by hand: it holds CI's unsigned archives, which 0.9.3 and older would install and newer versions refuse. A new Mac needs the key file (iCloud) before it can release. Changing the key: ship a release signed with the old key that has the new `RELEASE_PUBLIC_KEY`, sign with the new one from the next release on.
+
+Turning the signature on needed nothing from installed copies: 0.9.3 ignores the `.minisig` assets and updates as before; the version it installs requires them.
 
 ## scripts/release.sh X.Y.Z [--no-test]
 
