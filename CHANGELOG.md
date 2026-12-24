@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Phone app: a notification is removed once its question is over or being read, a newer one for the same pane replaces the older, and forgetting a Mac removes that Mac's. Removing one while the app is closed needs the updated relay, and iOS may hold back or drop that silent push; opening the app tidies up.
+- Phone app: a pill over the message box says the model and effort each session runs on; tapping it changes them for that session only (your default for new sessions stays). The pill appears once claude has answered in the session; your status line is not touched. Needs the Mac on the same version.
+- Phone app: a long press on any shown text (messages, code, tables, tool output, question and master cards) selects it in place, with Copy and Select All.
+- A password or code an agent needs is asked in a hidden-input dialog on the Mac and, at the same time, on a paired iPhone with control; the first answer wins and closes the other. The hub puts the value where it goes itself (a field of a page in Safari, the login keychain, a file, or one command) and nothing returns it. A page request says up front what happens next (the field's form button, or a named button); both screens show it, the hub does it after filling and says only whether the page moved, shows an error or asks for more. See `docs/hub/protocol.md`, "Secrets". Needs safari-mcp's matching change and this app build.
+- When a worker is closed (`worker_stop`, or a `job` worker after its report), the master is told to clean up what it left, keeping uncommitted work and anything still in use.
+
+### Changed
+- Phone app: a master's card shows its folder, the home as `~`, cut at the start when long so the last folder stays. **Needs you** moved under the masters, lists the longest wait first, and shows the folders of masters that share a name.
+- The hub: a session's line on the phone says what the session is doing (its question, the step it is on, its report or reply), read from the transcript, instead of the last line of its screen, which could be Claude Code's own update notice.
+- One way to connect a phone or a browser: the hub. The web page is now the hub's page, paired once for every window (`Ctrl-] m`, `s`, then `w`; or `master-agent hub pair --web`), with the screens, wording and rules of the phone app: the same questions may be approved, view only is enforced on the Mac. It has **Needs you** under the masters, each master's folder, and the window's event messages as closed cards. After updating, `master-agent hub install` restarts a hub that is already running.
+- A message from the phone (app or web page) to a working pane goes at once: claude reads it at its next step, not after the turn. It shows in the chat from the tap on Send. A dialog, a question, or text typed at the Mac in a working pane still refuses it.
+- Phone app: the window's events in a master's chat are a card each, opened by a tap.
+
+### Removed
+- The per-window browser remote: its pairing, its device list, the live terminal and key row on the phone, the `◉ phone` status and `docs/remote`. `--remote-web` and its companion flags are accepted and ignored, so a window restarted with them still starts. Pair the browser again.
+
+### Fixed
+- Phone app: a permission question with Claude Code's running countdown ("will automatically block this request in 1:59") can be answered. The countdown gave the question a new id every second, so every tap was refused as "the question changed".
+- Phone app: the trust question of a git worktree ("Trust this repository?", Claude Code 2.1.357) is now seen and can be answered, under a header that says the same.
+- Phone app: a window no longer vanishes from the phone while one of its panes shows a trust question (its choices have no numbers).
+- Phone app: a message read in the middle of a turn shows in the chat (it was left out), and two messages sent close together no longer run into one.
+
+### Security
+- A permission question that was still being drawn could be offered to a phone as complete, without the line saying it is cut off, and approved (also in 0.10.0 and 0.11.0). A question is now offered and answered only once claude's frame is finished and it has stood for a quarter of a second; claude is asked to mark its frames (`CLAUDE_CODE_FORCE_SYNC_OUTPUT`, a value you set yourself wins).
+- The web page's key covers every window of the Mac (it used to cover one window for one run), so the page is served over HTTPS only, through Tailscale (`master-agent hub https on`, port 8443, certificate included). Plain HTTP serves no page and no browser socket, and there is no HTTP link to fall back to. A browser outside your tailnet cannot use it: use the app.
+
 ## [0.11.0] - 2026-12-24
 
 ### Security

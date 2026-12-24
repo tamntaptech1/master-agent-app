@@ -277,6 +277,140 @@ fn the_box_is_left_alone_when_it_cannot_be_set_aside_safely() {
     assert!(h.log("n").is_empty());
 }
 
+/// The call a phone's message goes through: a working pane takes it (claude reads it at its next step), two at once arrive as two, and
+/// what somebody types at the Mac stays in the box.
+#[test]
+fn a_message_from_the_phone_reaches_a_working_pane_and_leaves_a_draft_alone() {
+    let h = H::new();
+    let mut c = h.client();
+    let p = c.spawn(h.fake("w", "idle", true, &[("FAKE_WORK_S", "60")]));
+    c.idle(p);
+    h.m.send_around_draft(p as u32, "start").unwrap();
+    c.wait(p, "busy", |s| s["ui"] == "busy");
+    let h = &h;
+    std::thread::scope(|t| {
+        let sends: Vec<_> = ["first steer", "second steer"].map(|w| t.spawn(move || h.m.send_around_draft(p as u32, w))).into_iter().collect();
+        for s in sends {
+            s.join().unwrap().unwrap();
+        }
+    });
+    let mut got: Vec<String> = h.log("w").iter().map(|l| l["text"].as_str().unwrap().to_string()).collect();
+    got.sort();
+    assert_eq!(got, ["first steer", "second steer", "start"], "each once, none joined to another");
+
+    h.pane(p).user_input(b"half a thou");
+    c.wait(p, "draft seen", |s| s["draft"] == true && s["ui"] == "busy");
+    let before = h.raw("w").len();
+    assert_eq!(h.m.send_around_draft(p as u32, "from the phone").unwrap_err().code, "draft");
+    assert_eq!(h.raw("w").len(), before, "not one byte was typed");
+}
+
+#[test]
+fn a_pane_says_its_model_and_it_changes_for_that_session_only() {
+    let h = H::new();
+    let mut c = h.client();
+    let transcript = h.file("w.jsonl");
+    let p = c.spawn(h.fake("w", "idle", true, &[("FAKE_WORK_S", "4"), ("FAKE_CONFIRM", "1"), ("FAKE_MODEL", "sonnet"), ("FAKE_TRANSCRIPT", transcript.to_str().unwrap())]));
+    c.idle(p);
+    let id = p as u32;
+    let model = || h.pane(p).model().unwrap_or_default();
+    let until = |want: Value| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while model() != want {
+            assert!(Instant::now() < end, "{} instead of {want}", model());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert_eq!(model(), Value::Null, "no answer yet: nothing");
+    // the first answer says it (an id of no known shape is its own name)
+    h.m.send_around_draft(id, "hello").unwrap();
+    until(json!({"id": "claude-fake-sonnet-2", "name": "claude-fake-sonnet-2", "effort": "high"}));
+    c.idle(p);
+
+    // an idle pane stays idle: the command starts no turn; what was chosen shows at once
+    let now = h.m.set_model(id, "Opus Fake 2", "claude-fake-opus-2", None).unwrap();
+    assert_eq!(now, json!({"id": "claude-fake-opus-2", "name": "Opus Fake 2", "effort": "high"}));
+    assert_eq!(h.pane(p).state()["ui"], "idle");
+    assert_eq!(model(), now);
+
+    // a switch at the Mac: claude's menu, by hand. It writes down the name; the next answer says the rest
+    let pane = h.pane(p);
+    pane.user_input(b"/model\r");
+    c.wait(p, "the menu", |_| pane.screen_text(30, false).join("\n").contains("Select model"));
+    pane.user_input(b"\x1b[B");
+    std::thread::sleep(Duration::from_millis(200));
+    pane.user_input(b"s");
+    c.wait(p, "the question", |_| pane.screen_text(30, false).join("\n").contains("Switch model?"));
+    pane.user_input(b"\r");
+    until(json!({"id": "", "name": "Sonnet Fake 2"}));
+
+    // a working pane: the menu opens over the turn, claude's own question is answered, and the turn goes on
+    h.m.send_around_draft(id, "start").unwrap();
+    c.wait(p, "busy", |s| s["ui"] == "busy");
+    let now = h.m.set_model(id, "Opus Fake 2", "claude-fake-opus-2", Some("max")).unwrap();
+    assert_eq!(now, json!({"id": "claude-fake-opus-2", "name": "Opus Fake 2", "effort": "max"}));
+    let s = h.pane(p).state();
+    assert_eq!((s["ui"].as_str(), s["ask"].is_null()), (Some("busy"), true), "{s}");
+    // under "More models", and without effort levels
+    assert_eq!(h.m.set_model(id, "Haiku Fake 1", "claude-fake-haiku-1", None).unwrap(), json!({"id": "claude-fake-haiku-1", "name": "Haiku Fake 1"}));
+    h.m.set_model(id, "Sonnet Fake 2", "claude-fake-sonnet-2", Some("low")).unwrap();
+
+    // what cannot be done leaves the menu closed and everything as it was
+    assert_eq!(h.m.set_model(id, "Model That Is Not", "x", None).unwrap_err().code, "bad_request");
+    assert!(h.pane(p).input_box());
+    assert_eq!(h.m.set_model(id, "Haiku Fake 1", "claude-fake-haiku-1", Some("low")).unwrap_err().code, "bad_request");
+    assert!(h.pane(p).input_box());
+    assert_eq!(model()["id"], "claude-fake-sonnet-2");
+
+    let log = h.log("w");
+    assert!(log.iter().all(|l| l["saved_default"].is_null()), "no choice was saved as the default: {log:?}");
+    assert_eq!(log.iter().filter(|l| l["text"].is_string()).count(), 2, "the command is not a message: {log:?}");
+
+    // typed text on the Mac: not one byte
+    h.pane(p).user_input(b"half a thou");
+    c.wait(p, "draft seen", |s| s["draft"] == true);
+    let before = h.raw("w").len();
+    assert_eq!(h.m.set_model(id, "Opus Fake 2", "claude-fake-opus-2", None).unwrap_err().code, "draft");
+    assert_eq!(h.raw("w").len(), before);
+
+    // nor into a dialog
+    let q = c.spawn(h.fake("q", "permission", true, &[("FAKE_WORK_S", "0.2")]));
+    c.idle(q);
+    h.m.send_around_draft(q as u32, "go").unwrap();
+    c.wait(q, "the dialog", |s| s["ui"] == "permission");
+    let before = h.raw("q").len();
+    assert_eq!(h.m.set_model(q as u32, "Opus Fake 2", "claude-fake-opus-2", None).unwrap_err().code, "dialog");
+    assert_eq!(h.raw("q").len(), before);
+}
+
+/// A resumed claude is on the model of the session's last answer, before it has answered anything itself; its effort is not known.
+#[test]
+fn a_resumed_pane_shows_the_model_it_took_up() {
+    let h = H::new();
+    let mut c = h.client();
+    let session = "11111111-2222-4333-8444-555555555555";
+    let transcript = h.file(&format!("{session}.jsonl"));
+    let env = [("FAKE_TRANSCRIPT", transcript.to_str().unwrap()), ("FAKE_MODEL", "opus"), ("FAKE_WORK_S", "0.2")];
+    let with = |name: &str, flag: Option<&str>| {
+        let mut req = h.fake(name, "idle", true, &env);
+        req["argv"].as_array_mut().unwrap().extend(flag.into_iter().flat_map(|f| [f.into(), session.into()]));
+        req
+    };
+    let first = c.spawn(with("first", Some("--session-id")));
+    c.idle(first);
+    h.m.send_around_draft(first as u32, "hello").unwrap();
+    c.wait(first, "the answer", |s| s["signals"]["stops"] == 1);
+    assert_eq!(h.pane(first).model().map(|m| m["effort"].clone()), Some("high".into()));
+    // ended and resumed at once: what the claude before wrote a moment ago is not this one's
+    h.m.kill(first as u32, true, true).unwrap();
+    let resumed = c.spawn(with("resumed", Some("--resume")));
+    let other = c.spawn(with("other", None));
+    c.idle(resumed);
+    c.idle(other);
+    assert_eq!(h.pane(resumed).model(), Some(json!({"id": "claude-fake-opus-2", "name": "claude-fake-opus-2"})));
+    assert_eq!(h.pane(other).model(), None, "a claude that did not resume it has said nothing");
+}
+
 #[test]
 fn user_keys_wait_while_a_send_is_in_flight() {
     let h = H::new();

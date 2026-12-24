@@ -1,3 +1,4 @@
+use crate::model_use;
 use crate::config::Config;
 use crate::pane::{ApiErr, FreezeStop, Pane};
 use crate::pane::Snap;
@@ -714,14 +715,31 @@ impl Manager {
         Ok(r)
     }
 
-    /// A person's message from the remote page: sent around whatever the pane's input box holds (see [`Pane::send_around_draft`]).
+    /// A person's message from another device: a working pane takes it at once (claude reads it at its next step), an idle one even
+    /// around whatever its input box holds (see [`Pane::send_around_draft`]).
     pub fn send_around_draft(&self, id: u32, text: &str) -> Result<Value, ApiErr> {
         let pane = self.pane(id)?;
         if self.draining.load(Ordering::SeqCst) {
             return Err(ApiErr::new(code::BUSY, "the window is restarting after the current turns: nothing new is sent"));
         }
-        let ack = pane.send_around_draft(text, false)?;
+        let ack = pane.send_around_draft(text, true)?;
         Ok(json!({"delivered": true, "ack": ack}))
+    }
+
+    /// Change the model and effort of one pane's session, for that session only (see [`Pane::switch_model`]). `row`: the model's name in
+    /// claude's menu, `model`: its id. What was chosen is what the pane is on until its transcript says otherwise.
+    pub fn set_model(&self, id: u32, row: &str, model: &str, effort: Option<&str>) -> Result<Value, ApiErr> {
+        let pane = self.pane(id)?;
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(ApiErr::new(code::BUSY, "the window is restarting after the current turns: nothing is changed"));
+        }
+        // what the transcript held before the choice is read first, so that the choice comes after it
+        pane.model();
+        let effort = pane.switch_model(row, effort)?;
+        let name = model_use::name_of(model).unwrap_or_else(|| row.to_string());
+        let chosen = model_use::Model { id: model.to_string(), name, effort };
+        pane.chose_model(chosen.clone());
+        Ok(pane.model().unwrap_or_else(|| chosen.json()))
     }
 
     /// Named keys into a pane, no Enter added (see [`crate::keys`]); the bytes written.

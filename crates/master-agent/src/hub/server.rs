@@ -8,6 +8,7 @@
 //! It listens on the network only while a device is paired or a code is on offer.
 use super::net;
 use super::store::{Config, Device, Store};
+use super::secret;
 use super::wire::{self, B64, B64URL};
 use crate::remote::{self, auth::clean_label, Mode, Tailnet};
 use base64::Engine as _;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
+use zeroize::Zeroizing;
 
 /// The version of the windows' link; the hub takes this one and the one before.
 pub const LINK: u64 = 1;
@@ -41,6 +43,10 @@ const MAX_THREADS: usize = 256;
 const MAX_PER_SEC: u32 = 300;
 /// Tried first when this hub has no port yet; taken: any free one. Kept from then on (hub.json).
 const PORT: u16 = 47832;
+/// Behind `tailscale serve`: the only address the web page is served from.
+const WEB_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 47833);
+pub const WEB_TARGET: &str = "http://127.0.0.1:47833";
+const PLAIN_PAGE: &str = "The web page is served over HTTPS only. On the Mac, open the hub panel (Ctrl-] m) and press s, then w, for its link.";
 /// A window that did not answer a request in this long never will.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// A relay's ticket is a few hundred bytes; an FCM one, the longest, stays under this.
@@ -61,12 +67,26 @@ pub struct Attention<'a> {
     pub role: &'a str,
     /// the question's id
     pub ask: &'a str,
+    /// every question of this window that still waits, "pane:ask"
+    pub open: &'a [String],
+}
+
+/// Questions stopped waiting, with nothing new to tell of: the phone removes their notifications.
+pub struct Over<'a> {
+    pub devices: &'a [Device],
+    pub mac_id: &'a str,
+    /// None: every window of this Mac
+    pub master_id: Option<&'a str>,
+    /// what still waits there, "pane:ask"
+    pub open: &'a [String],
 }
 
 /// How a phone that is not looking hears it is needed: through the relay ([super::push]), or not at all ([NoPush]).
 pub trait Push: Send + Sync {
     /// Called with the hub's state locked: it must not wait.
     fn attention(&self, what: &Attention);
+    /// Called with the hub's state locked, like `attention`.
+    fn over(&self, _what: &Over) {}
     /// The relay a phone registers with for this hub; None: this hub sends no notifications.
     fn url(&self) -> Option<&str> {
         None
@@ -86,6 +106,8 @@ pub struct Options {
     pub sock: PathBuf,
     /// the one address to listen on, instead of this Mac's
     pub listen: Option<SocketAddr>,
+    /// where the HTTPS front of the web page sends its requests: WEB_ADDR when Tailscale serves it; with `listen`, only what is named here
+    pub web_listen: Option<SocketAddr>,
     /// how long a pairing code lives
     pub pair_ttl: Duration,
     /// the code stays good after a device used it (the sample hub of `hub demo` only)
@@ -130,6 +152,8 @@ struct Source {
     state: Value,
     /// the questions already told to [Push]
     asked: HashSet<String>,
+    /// the window is this program: what it says of its panes is believed when a secret is asked for
+    ours: bool,
 }
 
 impl Source {
@@ -164,6 +188,10 @@ struct State {
     watchers: HashMap<u64, Sender<Value>>,
     pending: HashMap<u64, Pending>,
     listeners: Vec<(SocketAddr, bool, Arc<AtomicBool>)>,
+    /// the loopback listener behind the HTTPS page
+    web: Option<(SocketAddr, Arc<AtomicBool>)>,
+    /// the Host the page is served under, or why there is no page
+    web_host: Result<String, String>,
     plan: net::Plan,
     bind_error: Option<String>,
     tail: Result<Tailnet, String>,
@@ -171,6 +199,43 @@ struct State {
     next: u64,
     /// there is a relay to send notifications through
     notifications: bool,
+    /// a secret is being asked for: one at a time
+    asking: bool,
+    secret: Option<Asked>,
+    /// when each pane asked (by the pid of the pane's process; 0: not from a pane)
+    asks: HashMap<u32, Vec<Instant>>,
+    /// when a request was refused after its target was looked at
+    refused: Vec<Instant>,
+    /// panes a phone refused to hear from again, until the hub restarts
+    blocked: HashSet<u32>,
+}
+
+/// The secret a phone is asked for now.
+struct Asked {
+    id: String,
+    /// what a device with control is told, without the time left
+    event: Value,
+    /// the hub's one-time key of this request
+    key: Zeroizing<[u8; 32]>,
+    until: Instant,
+    /// taken by the first answer
+    tx: Option<Sender<Answer>>,
+}
+
+impl Asked {
+    fn event(&self) -> Value {
+        let mut e = self.event.clone();
+        e["left_ms"] = (self.until.saturating_duration_since(Instant::now()).as_millis() as u64).into();
+        e
+    }
+}
+
+enum Answer {
+    Value(Zeroizing<String>),
+    Cancelled(&'static str),
+    Blocked,
+    /// no dialog could be shown and no phone is there to ask
+    Nobody,
 }
 
 struct Hub {
@@ -217,12 +282,19 @@ pub fn run(opts: Options, push: Box<dyn Push>, stop: &dyn Fn() -> bool) -> std::
             watchers: HashMap::new(),
             pending: HashMap::new(),
             listeners: vec![],
+            web: None,
+            web_host: Err(remote::NO_HTTPS.into()),
             plan: net::Plan::default(),
             bind_error: None,
             tail: Err("Tailscale has not been asked yet".into()),
             tail_at: None,
             next: 0,
             notifications: push.url().is_some(),
+            asking: false,
+            secret: None,
+            asks: HashMap::new(),
+            refused: Vec::new(),
+            blocked: HashSet::new(),
         }),
         push,
         conns: AtomicUsize::new(0),
@@ -346,14 +418,16 @@ impl Hub {
     fn look_for_tailscale(&self) {
         {
             let mut st = self.st.lock().unwrap();
-            let wanted = self.opts.listen.is_none() && net::parse(st.cfg.net.as_deref()) != Some(remote::Net::Lan);
+            let wanted = self.opts.listen.is_none();
             if !wanted || st.tail_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
                 return;
             }
             st.tail_at = Some(Instant::now());
         }
         let t = remote::tailnet();
-        self.st.lock().unwrap().tail = t;
+        let web = remote::web_host(WEB_TARGET);
+        let mut st = self.st.lock().unwrap();
+        (st.tail, st.web_host) = (t, web);
     }
 
     fn save(&self, st: &mut State) {
@@ -398,10 +472,28 @@ impl Hub {
                     let stop = Arc::new(AtomicBool::new(false));
                     st.listeners.push((addr, tailnet, stop.clone()));
                     let hub = self.clone();
-                    std::thread::spawn(move || accept(hub, l, stop, tailnet));
+                    std::thread::spawn(move || accept(hub, l, stop, tailnet, false));
                 }
                 Err(e) => error = Some(format!("cannot listen on {ip}:{port}: {e}")),
             }
+        }
+        // the page's own listener: up while something is served and there is an HTTPS front to send it here
+        let at = if self.opts.listen.is_some() { self.opts.web_listen } else { st.web_host.is_ok().then_some(WEB_ADDR) };
+        match at.filter(|_| wanted) {
+            Some(at) if st.web.is_none() => match TcpListener::bind(at).and_then(|l| l.local_addr().map(|a| (l, a))) {
+                Ok((l, addr)) => {
+                    if self.opts.listen.is_some() {
+                        st.web_host = Ok(addr.to_string());
+                    }
+                    let stop = Arc::new(AtomicBool::new(false));
+                    st.web = Some((addr, stop.clone()));
+                    let hub = self.clone();
+                    std::thread::spawn(move || accept(hub, l, stop, true, true));
+                }
+                Err(e) => error = Some(format!("the web page: cannot listen on {at}: {e}")),
+            },
+            Some(_) => {}
+            None => stop_web(st),
         }
         st.bind_error = error;
         let changed = st.plan != plan;
@@ -427,6 +519,7 @@ impl Hub {
             stop.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
         }
+        stop_web(&mut st);
         drop(st);
         self.quit.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_file(&self.opts.sock);
@@ -449,6 +542,9 @@ impl Hub {
 
     fn revoke(&self, st: &mut State, id: Option<&str>) {
         let gone = |d: &str| id.is_none_or(|id| id == d);
+        // the last thing this Mac tells them: what it announced goes away
+        let leaving: Vec<Device> = st.devices.iter().filter(|d| gone(&d.id)).cloned().collect();
+        self.push.over(&Over { devices: &leaving, mac_id: &st.cfg.id, master_id: None, open: &[] });
         st.devices.retain(|d| !gone(&d.id));
         for p in st.phones.values().filter(|p| gone(&p.device)) {
             p.send(Out::Bye("revoked"));
@@ -484,6 +580,19 @@ fn code_url(st: &State, code: &Code) -> Option<String> {
     Some(format!("masteragent://pair#v=1&p={}&k={}&a={}", st.cfg.port, B64URL.encode(code.secret), hosts.join(",")))
 }
 
+fn stop_web(st: &mut State) {
+    if let Some((addr, stop)) = st.web.take() {
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+    }
+}
+
+/// The same code for a browser: the page is the hub's own, over HTTPS only, and the secret is in the fragment, which a browser never sends.
+fn web_urls(st: &State, code: &Code) -> Vec<String> {
+    let k = B64URL.encode(code.secret);
+    st.web.iter().filter_map(|_| st.web_host.as_ref().ok()).map(|h| format!("https://{h}/#v=1&k={k}")).collect()
+}
+
 /// What a device has to know about Tailscale: nothing, that it needs it (no other address is served), or that it did last time.
 fn tailscale_need(plan: &net::Plan, d: &Device) -> Option<&'static str> {
     if !plan.hosts.is_empty() && plan.hosts.iter().all(|h| h.tailnet) {
@@ -505,7 +614,7 @@ fn device_list(st: &State, you: Option<&str>) -> Vec<Value> {
 }
 
 fn status(st: &State) -> Value {
-    let pairing = st.code.as_ref().and_then(|c| Some(json!({"url": code_url(st, c)?, "mode": c.mode.name(), "left_s": c.until.saturating_duration_since(Instant::now()).as_secs()})));
+    let pairing = st.code.as_ref().and_then(|c| Some(json!({"url": code_url(st, c)?, "web": web_urls(st, c), "mode": c.mode.name(), "left_s": c.until.saturating_duration_since(Instant::now()).as_secs()})));
     json!({
         "t": "status",
         "net": net::name(st.plan.net),
@@ -515,6 +624,7 @@ fn status(st: &State) -> Value {
         "masters": st.sources.len(),
         "notifications": st.notifications,
         "pairing": pairing,
+        "web_error": st.web.is_none().then(|| st.web_host.as_ref().err().map_or(remote::NO_HTTPS, String::as_str)),
         "devices": device_list(st, None),
     })
 }
@@ -552,6 +662,7 @@ fn local_accept(hub: Arc<Hub>, listener: UnixListener) {
 }
 
 fn local(hub: Arc<Hub>, s: UnixStream) {
+    // the lines are read on by another thread while a phone is asked for a secret
     let pid = ma_core::server::peer_pid(&s);
     let Ok(mut out) = s.try_clone() else { return };
     let (tx, rx) = unbounded::<Value>();
@@ -571,6 +682,7 @@ fn local(hub: Arc<Hub>, s: UnixStream) {
     };
     match first["t"].as_str() {
         Some("source") => source(&hub, conn, pid, tx, &first, lines),
+        Some("secret") => secret_request(&hub, pid, &tx, &first, lines),
         Some("admin") => {
             admin(&hub, conn, pid, &tx, &first);
             for v in lines {
@@ -679,11 +791,12 @@ fn source(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: Sender<Value>, hello:
         return;
     }
     let text = |k: &str| hello[k].as_str().unwrap_or("").to_string();
+    let ours = is_this_program(pid);
     {
         let mut st = hub.st.lock().unwrap();
         let _ = tx.send(json!({"t": "ok", "link": link}));
         let _ = tx.send(json!({"t": "watched", "on": !st.phones.is_empty()}));
-        st.sources.insert(id.clone(), Source { conn, pid, tx, kind: text("kind"), name: text("name"), path: text("path"), state: Value::Null, asked: HashSet::new() });
+        st.sources.insert(id.clone(), Source { conn, pid, tx, kind: text("kind"), name: text("name"), path: text("path"), state: Value::Null, asked: HashSet::new(), ours });
         tell_watchers(&st);
     }
     for v in lines {
@@ -707,7 +820,9 @@ fn source(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: Sender<Value>, hello:
     if st.sources.get(&id).map(|s| s.conn) != Some(conn) {
         return;
     }
-    st.sources.remove(&id);
+    if st.sources.remove(&id).is_some_and(|s| !s.asked.is_empty()) {
+        hub.push.over(&Over { devices: &st.devices, mac_id: &st.cfg.id, master_id: Some(&id), open: &[] });
+    }
     let lost: Vec<u64> = st.pending.iter().filter(|(_, p)| p.source == id).map(|(k, _)| *k).collect();
     for k in lost {
         if let Some(p) = st.pending.remove(&k) {
@@ -724,16 +839,25 @@ fn source(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: Sender<Value>, hello:
 fn told(hub: &Hub, st: &mut State, id: &str, conn: u64, state: Value) {
     let Some(s) = st.sources.get_mut(id).filter(|s| s.conn == conn) else { return };
     s.state = state;
-    let mut now = HashSet::new();
-    for p in s.state["panes"].as_array().into_iter().flatten() {
-        let Some(ask) = p["ask"]["id"].as_str() else { continue };
-        let key = format!("{}:{ask}", p["pane"]);
-        if !s.asked.contains(&key) {
-            let text = |k: &str| p[k].as_str().unwrap_or("");
-            let (devices, mac_id, pane) = (&st.devices[..], st.cfg.id.as_str(), p["pane"].as_u64().unwrap_or(0));
-            hub.push.attention(&Attention { devices, mac_id, mac: &hub.name, master_id: id, master: &s.name, pane, worker: text("name"), role: text("role"), ask });
-        }
-        now.insert(key);
+    let waiting: Vec<(String, &Value, &str)> = s.state["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["ask"]["id"].as_str().map(|ask| (format!("{}:{ask}", p["pane"]), p, ask)))
+        .collect();
+    let open: Vec<String> = waiting.iter().map(|w| w.0.clone()).collect();
+    let mut told_of_new = false;
+    for (_, p, ask) in waiting.iter().filter(|w| !s.asked.contains(&w.0)) {
+        let text = |k: &str| p[k].as_str().unwrap_or("");
+        let (devices, mac_id, pane) = (&st.devices[..], st.cfg.id.as_str(), p["pane"].as_u64().unwrap_or(0));
+        hub.push.attention(&Attention { devices, mac_id, mac: &hub.name, master_id: id, master: &s.name, pane, worker: text("name"), role: text("role"), ask, open: &open });
+        told_of_new = true;
+    }
+    drop(waiting);
+    let now: HashSet<String> = open.iter().cloned().collect();
+    // a new question's note carries what still waits: no second push for the ones it ended
+    if !told_of_new && !s.asked.is_subset(&now) {
+        hub.push.over(&Over { devices: &st.devices, mac_id: &st.cfg.id, master_id: Some(id), open: &open });
     }
     s.asked = now;
     let ev = json!({"ev": "master", "master": s.master(id)});
@@ -742,9 +866,227 @@ fn told(hub: &Hub, st: &mut State, id: &str, conn: u64, state: Value) {
     }
 }
 
+// ---- secrets ------------------------------------------------------------------------------------------------------
+
+/// Any process of this user can dial in and call itself a window: only one that runs this program's file is taken for one here.
+fn is_this_program(pid: Option<u32>) -> bool {
+    let real = |p: std::path::PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    pid.and_then(ma_core::server::exe_of).zip(std::env::current_exe().ok()).is_some_and(|(theirs, mine)| real(theirs) == real(mine))
+}
+
+/// Which pane the asking process is in: walked up its parents, never taken from what it says. ("", 0): none that is known.
+fn who(st: &State, pid: Option<u32>) -> (String, u32) {
+    let mut chain: Vec<u32> = vec![];
+    let mut cur = pid;
+    while let Some(p) = cur.filter(|p| *p > 1 && chain.len() < 64) {
+        chain.push(p);
+        cur = ma_core::server::parent_of(p);
+    }
+    for (i, p) in chain.iter().enumerate() {
+        // a window can only speak for panes it started
+        for s in st.sources.values().filter(|s| s.ours && s.pid.is_some_and(|w| chain[i..].contains(&w))) {
+            if let Some(pane) = s.state["panes"].as_array().into_iter().flatten().find(|pane| pane["pid"].as_u64() == Some(u64::from(*p))) {
+                let window = secret::clean(&s.name, 60);
+                let name = secret::clean(pane["name"].as_str().unwrap_or(""), 60);
+                return (if pane["role"] == "master" { format!("the master of {window}") } else { format!("worker {name} of {window}") }, *p);
+            }
+        }
+    }
+    let window = st.sources.values().find(|s| s.ours && s.pid.is_some_and(|w| chain.contains(&w)));
+    (window.map(|s| format!("a pane of {}", secret::clean(&s.name, 60))).unwrap_or_default(), 0)
+}
+
+fn controls(st: &State) -> Vec<Device> {
+    let now = now_ms();
+    st.devices.iter().filter(|d| d.mode == Mode::Control && !d.expired(now)).cloned().collect()
+}
+
+/// To every connected device that may control.
+fn tell_controls(st: &State, v: &Value) {
+    for p in st.phones.values().filter(|p| st.devices.iter().any(|d| d.id == p.device && d.mode == Mode::Control)) {
+        p.send(Out::Msg(v.clone()));
+    }
+}
+
+/// One request for a secret on `hub.sock`: ask on the Mac and on the phones at once, take the first answer, put the value where it goes
+/// and do what was declared, say how it went. The answer never holds the value.
+fn secret_request(hub: &Arc<Hub>, pid: Option<u32>, tx: &Sender<Value>, first: &Value, lines: impl Iterator<Item = Value> + Send + 'static) {
+    let end = |status: &str, error: &str, mut more: Value| {
+        more["t"] = "secret".into();
+        more["ok"] = (status == "done").into();
+        more["status"] = status.into();
+        if !error.is_empty() {
+            more["error"] = error.into();
+        }
+        let _ = tx.send(more);
+    };
+    let request = match secret::Request::parse(first) {
+        Ok(r) => r,
+        Err(e) => return end("refused", &e, json!({})),
+    };
+    let (from, key) = {
+        let mut st = hub.st.lock().unwrap();
+        let (from, key) = who(&st, pid);
+        if st.blocked.contains(&key) {
+            return end("refused", "the phone blocked requests from this pane", json!({}));
+        }
+        if st.asking {
+            return end("busy", "another secret is being asked for: try again when it is done", json!({}));
+        }
+        st.asks.values_mut().for_each(|t| t.retain(|t| t.elapsed() < secret::WINDOW));
+        if st.asks.get(&key).map_or(0, Vec::len) >= secret::PER_WINDOW {
+            return end("refused", "too many requests for a secret from this pane: wait some minutes", json!({}));
+        }
+        if st.asks.values().map(Vec::len).sum::<usize>() >= secret::PER_WINDOW_ALL {
+            return end("refused", "too many requests for a secret in a short while: wait some minutes", json!({}));
+        }
+        st.refused.retain(|t| t.elapsed() < secret::WINDOW);
+        if st.refused.len() >= secret::REFUSED_PER_WINDOW {
+            return end("refused", "too many requests for a secret that could not be asked: wait some minutes", json!({}));
+        }
+        st.asking = true;
+        (from, key)
+    };
+    // from here on, every way out gives the turn back
+    let done = |status: &str, error: &str, more: Value| {
+        let mut st = hub.st.lock().unwrap();
+        st.asking = false;
+        if let Some(a) = st.secret.take() {
+            let mut ev = json!({"ev": "secret_done", "id": a.id, "status": status});
+            if !error.is_empty() {
+                ev["error"] = error.into();
+            }
+            tell_controls(&st, &ev);
+        }
+        eprintln!("hub: a secret for {}: {status}", if from.is_empty() { "an unknown process" } else { &from });
+        drop(st);
+        end(status, error, more);
+    };
+    // looked at first: what cannot be done is said before anybody types
+    let ready = match request.ready() {
+        Ok(r) => r,
+        Err(e) => {
+            hub.st.lock().unwrap().refused.push(Instant::now());
+            return done("refused", &e, json!({}));
+        }
+    };
+    let (answer_tx, answer) = bounded::<Answer>(1);
+    let id = wire::hex(&wire::random::<8>());
+    let one_time = Zeroizing::new(wire::random::<32>());
+    {
+        let mut st = hub.st.lock().unwrap();
+        st.asks.entry(key).or_default().push(Instant::now());
+        let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*one_time));
+        let event = json!({"ev": "secret", "id": id, "kind": request.kind, "from": from, "title": ready.title, "rows": ready.rows,
+                           "warnings": ready.warnings, "note": request.note, "key": B64.encode(public.as_bytes())});
+        let asked = Asked { id: id.clone(), event, key: one_time, until: Instant::now() + request.wait, tx: Some(answer_tx) };
+        tell_controls(&st, &asked.event());
+        let devices = controls(&st);
+        let mac_id = st.cfg.id.clone();
+        st.secret = Some(asked);
+        if !devices.is_empty() {
+            hub.push.attention(&Attention { devices: &devices, mac_id: &mac_id, mac: &hub.name, master_id: "", master: "An agent", pane: 0, worker: &from, role: "secret", ask: &id, open: &[] });
+        }
+    }
+    // the person at the Mac is asked at the same time: whoever answers first is heard
+    let dialog = {
+        let (hub, id) = (hub.clone(), id.clone());
+        secret::Dialog::show(&ready.message(&from, &request.note), request.wait, move |typed| {
+            let mut st = hub.st.lock().unwrap();
+            let phones = !controls(&st).is_empty();
+            let Some(a) = st.secret.as_mut().filter(|a| a.id == id) else { return };
+            let answer = match typed {
+                secret::Typed::Value(v) => Answer::Value(v),
+                secret::Typed::Cancelled => Answer::Cancelled("refused on the Mac"),
+                secret::Typed::Nothing if !phones => Answer::Nobody,
+                secret::Typed::Nothing => return,
+            };
+            if let Some(tx) = a.tx.take() {
+                let _ = tx.send(answer);
+            }
+        })
+    };
+    let dialog = match dialog {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("hub: cannot show the dialog on the Mac: {e}");
+            None
+        }
+    };
+    if dialog.is_none() && controls(&hub.st.lock().unwrap()).is_empty() {
+        return done("failed", "no dialog can be shown on the Mac and no iPhone with control is paired", json!({}));
+    }
+    // the asker gone: nobody waits for the value
+    let (gone_tx, gone) = bounded::<()>(1);
+    std::thread::spawn(move || {
+        lines.for_each(drop);
+        let _ = gone_tx.send(());
+    });
+    let mut asker_left = false;
+    let answered = select! {
+        recv(answer) -> a => a.ok(),
+        recv(gone) -> _ => {
+            asker_left = true;
+            None
+        }
+        recv(after(request.wait)) -> _ => None,
+    };
+    // answered one way or not at all: the other way of asking goes away
+    if let Some(d) = &dialog {
+        d.close();
+    }
+    if let Some(a) = hub.st.lock().unwrap().secret.as_mut() {
+        a.tx = None;
+    }
+    match answered {
+        Some(Answer::Value(value)) => {
+            // an answer given is not one of the asks that wear a person down
+            if let Some(t) = hub.st.lock().unwrap().asks.get_mut(&key) {
+                t.pop();
+            }
+            match ready.put(&value) {
+                Ok(more) => done("done", "", more),
+                Err(e) => done("failed", &e, json!({})),
+            }
+        }
+        Some(Answer::Cancelled(where_)) => done("cancelled", where_, json!({})),
+        Some(Answer::Blocked) => {
+            hub.st.lock().unwrap().blocked.insert(key);
+            done("cancelled", "refused on the phone, and no more requests from this pane", json!({}))
+        }
+        Some(Answer::Nobody) => done("failed", "no dialog can be shown on the Mac and no iPhone with control is paired", json!({})),
+        None if asker_left => done("cancelled", "whoever asked went away", json!({})),
+        None => done("timed_out", "no answer on the Mac or the phone", json!({})),
+    }
+}
+
+/// A device's answer to the request it was told of.
+fn secret_answer(st: &mut State, device: &str, v: &Value) -> Value {
+    let no = |code: &str, error: &str| json!({"ok": false, "code": code, "error": error});
+    let Some(device_key) = st.devices.iter().find(|d| d.id == device).map(|d| d.key) else { return no("gone", "signed out") };
+    let now = Instant::now();
+    let Some(a) = st.secret.as_mut().filter(|a| v["id"].as_str() == Some(a.id.as_str()) && now < a.until && a.tx.is_some()) else {
+        return no("gone", "that request is over");
+    };
+    let answer = if v["block"] == true {
+        Answer::Blocked
+    } else if v["cancel"] == true {
+        Answer::Cancelled("refused on the phone")
+    } else {
+        match secret::open(&a.key, &device_key, &a.id, v["epk"].as_str().unwrap_or(""), v["sealed"].as_str().unwrap_or("")) {
+            Some(value) => Answer::Value(value),
+            None => return no("bad_request", "that does not open"),
+        }
+    };
+    if let Some(tx) = a.tx.take() {
+        let _ = tx.send(answer);
+    }
+    json!({"ok": true})
+}
+
 // ---- devices -----------------------------------------------------------------------------------------------------
 
-fn accept(hub: Arc<Hub>, listener: TcpListener, stop: Arc<AtomicBool>, tailnet: bool) {
+fn accept(hub: Arc<Hub>, listener: TcpListener, stop: Arc<AtomicBool>, tailnet: bool, web: bool) {
     for s in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             return;
@@ -771,7 +1113,7 @@ fn accept(hub: Arc<Hub>, listener: TcpListener, stop: Arc<AtomicBool>, tailnet: 
         };
         let hub = hub.clone();
         std::thread::spawn(move || {
-            device(&hub, s, tailnet, ticket);
+            device(&hub, s, tailnet, ticket, web);
             hub.proved(ticket);
             hub.conns.fetch_sub(1, Ordering::SeqCst);
         });
@@ -821,15 +1163,31 @@ impl Ws {
 }
 
 /// One device's connection, from its HTTP upgrade to its end.
-fn device(hub: &Arc<Hub>, mut tcp: TcpStream, tailnet: bool, ticket: u64) {
+fn device(hub: &Arc<Hub>, mut tcp: TcpStream, tailnet: bool, ticket: u64, web: bool) {
     let _ = tcp.set_nodelay(true);
     let mut head = vec![];
     let Some(h) = remote::read_head(&mut tcp, &mut head) else { return };
-    if !h.upgrade || h.path != "/hub" {
-        let _ = tcp.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    // the page is served on its own listener, behind HTTPS, under one name: another Host is a name pointed at this Mac (DNS rebinding)
+    let host = web.then(|| hub.st.lock().unwrap().web_host.clone().ok()).flatten();
+    if web && host.is_none() {
         return;
     }
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    let named = host.as_ref().is_some_and(|w| remote::host_ok(std::slice::from_ref(w), &h.host));
+    if !h.upgrade {
+        // the browser page: its own files, nothing else; never over a plain address
+        match remote::asset(&h.path).filter(|_| named) {
+            Some((ctype, body)) => remote::respond(&mut tcp, "200 OK", ctype, body.as_bytes(), &h.host),
+            None if !web && h.path == "/" => remote::respond(&mut tcp, "403 Forbidden", "text/plain; charset=utf-8", PLAIN_PAGE.as_bytes(), ""),
+            None => remote::respond(&mut tcp, "404 Not Found", "text/plain; charset=utf-8", b"not found", ""),
+        }
+        return;
+    }
+    // the app sends no Origin; a browser always does, and only the HTTPS page may open the socket
+    if h.path != "/hub" || !remote::socket_ok(host.as_deref(), h.origin.as_deref()) {
+        remote::respond(&mut tcp, "404 Not Found", "text/plain; charset=utf-8", b"not found", "");
+        return;
+    }
     let _ = tcp.set_read_timeout(None);
     let (Ok(mut rd), Ok(out), Ok(kill)) = (tcp.try_clone(), tcp.try_clone(), tcp.try_clone()) else { return };
     let (btx, brx) = bounded::<Vec<u8>>(64);
@@ -922,7 +1280,7 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
         let (secret, mode) = (code.secret, code.mode);
         let key = wire::device_key(shared.as_bytes(), &secret, &salt);
         let id = wire::hex(&wire::random::<8>());
-        st.devices.push(Device { id: id.clone(), key, label: clean_label(said["name"].as_str().unwrap_or("")), mode, created_ms: now, last_seen_ms: now, tailnet, push: None });
+        st.devices.push(Device { id: id.clone(), key, label: clean_label(said["name"].as_str().unwrap_or("")), mode, created_ms: now, last_seen_ms: now, tailnet, push: None, clears: false });
         if !hub.opts.reusable_code {
             st.code = None;
         }
@@ -959,6 +1317,9 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
         let _ = tx.try_send(Out::Msg(json!({"ev": "master", "master": s.master(id)})));
     }
     let _ = tx.try_send(Out::Msg(json!({"ev": "ready"})));
+    if let Some(a) = st.secret.as_ref().filter(|a| a.tx.is_some() && mode == Mode::Control && upgrade.is_none()) {
+        let _ = tx.try_send(Out::Msg(a.event()));
+    }
     st.phones.insert(conn, Phone { device: device.clone(), tx, sock });
     hub.set_watched(&st);
     tell_watchers(&st);
@@ -1029,7 +1390,7 @@ fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream
 }
 
 /// The fields of a request that a window gets: nothing else of what the device wrote.
-const FORWARDED: [&str; 10] = ["pane", "after", "before", "lines", "text", "images", "queue", "keys", "ask", "choice"];
+const FORWARDED: [&str; 12] = ["pane", "after", "before", "lines", "text", "images", "queue", "keys", "ask", "choice", "value", "effort"];
 
 fn reply(ws: &mut Ws, rid: &Value, mut a: Value) -> bool {
     a["ev"] = "reply".into();
@@ -1049,7 +1410,7 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
     };
     let no = |code: &str, error: &str| json!({"ok": false, "code": code, "error": error});
     let done = json!({"ok": true});
-    let writes = matches!(op, "send" | "keys" | "answer" | "commands");
+    let writes = matches!(op, "send" | "keys" | "answer" | "commands" | "models" | "model" | "secret");
     match op {
         "ping" => return reply(ws, &rid, json!({"ok": true, "ts": v["ts"]})),
         "devices" => return reply(ws, &rid, json!({"ok": true, "devices": device_list(&st, Some(&me.device))})),
@@ -1088,7 +1449,7 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
             tell_watchers(&st);
             return ok && id != me.device;
         }
-        "feed" | "screen" | "send" | "keys" | "answer" | "commands" => {}
+        "feed" | "screen" | "send" | "keys" | "answer" | "commands" | "models" | "model" | "secret" => {}
         // hearing of questions is reading: a view-only device may, too
         "push_register" => {
             let ticket = match &v["ticket"] {
@@ -1100,6 +1461,7 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
             for d in st.devices.iter_mut() {
                 if d.id == me.device {
                     d.push = ticket.clone();
+                    d.clears = v["clears"] == true;
                 } else if d.push == ticket {
                     d.push = None;
                 }
@@ -1114,6 +1476,11 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
     }
     if writes && mode != Mode::Control {
         return reply(ws, &rid, no("view_only", "this device may only view"));
+    }
+    // the hub's own: no window has a say in it
+    if op == "secret" {
+        let answer = secret_answer(&mut st, &me.device, v);
+        return reply(ws, &rid, answer);
     }
     let master = v["master"].as_str().unwrap_or("");
     let Some(tx) = st.sources.get(master).map(|s| s.tx.clone()) else { return reply(ws, &rid, no("gone", "that window is closed")) };
@@ -1141,7 +1508,7 @@ mod tests {
 
     #[test]
     fn the_device_list_says_when_the_phone_needs_tailscale() {
-        let mut d = Device { id: "a".into(), key: [0; 32], label: "p".into(), mode: Mode::View, created_ms: 0, last_seen_ms: 0, tailnet: false, push: None };
+        let mut d = Device { id: "a".into(), key: [0; 32], label: "p".into(), mode: Mode::View, created_ms: 0, last_seen_ms: 0, tailnet: false, push: None, clears: false };
         assert_eq!(tailscale_need(&plan(&[true, true]), &d), Some("needs"), "no other address is served");
         assert_eq!(tailscale_need(&plan(&[false, true]), &d), None, "it came over the LAN");
         d.tailnet = true;

@@ -74,6 +74,24 @@ pub fn peer_pid(s: &UnixStream) -> Option<u32> {
     }
 }
 
+/// The program file a process runs (None: gone, or not to be known).
+pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let n = libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32);
+        (n > 0).then(|| {
+            buf.truncate(n as usize);
+            std::ffi::OsString::from_vec(buf).into()
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+}
+
 /// The parent of a process (None: gone, or the top).
 pub fn parent_of(pid: u32) -> Option<u32> {
     #[cfg(target_os = "macos")]

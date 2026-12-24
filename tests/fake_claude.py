@@ -10,6 +10,7 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
                      arrows move, a digit or Enter answers, Esc is "No"; the answer is one line {"dialog": "permission", "choice": N} in FAKE_LOG)
      FAKE_WORK_S     seconds a turn takes (default 1)
      FAKE_MORE=x     a line under the permission dialog's choices (claude's "↑ 38 more lines")
+     FAKE_STALL=s    with FAKE_MORE: the frame is flushed without that line and stalls s seconds before the rest
      FAKE_NEXT=cmd   a second permission dialog, for cmd, as soon as the first is answered
      FAKE_UNREAD=1   instead of the input box, a screen the detector cannot name
      FAKE_ANIMATE=1  repaint twice a second while a turn runs (a silent busy pane is healed to idle after 2 s)
@@ -30,6 +31,11 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_IMAGES=1   like claude with an image path in the prompt: every absolute path to a png / jpg / gif / webp in a submitted message is opened and described
                      ({"images": [{path, bytes, kind, size}]} on that message's FAKE_LOG line; the transcript record gets an image block; the answer says what it saw)
      FAKE_TOOL=cmd   a turn runs a Bash tool call of cmd (the PreToolUse hook; in permission mode the PermissionRequest hook and the dialog show it)
+     FAKE_MODEL=x    the model it starts on (a value of MODELS below, default "sonnet"): answers in the transcript name it and the effort.
+                     "/model" opens claude's menu (2.1.358): Up/Down, "More models", Left/Right for the effort, "s" for this session only (written
+                     into the transcript as claude writes it), Enter to save as the default (logged as {"saved_default": name}; a change logs
+                     {"model", "effort"})
+     FAKE_CONFIRM=1  a choice asks "Switch model?" before it applies
      FAKE_CFG_DIR    a folder with <basename of the cwd>.json = {"mode": ..., "work_s": ..., "tool": ...}: one fake claude per folder behaves differently"""
 import fcntl
 import json
@@ -45,6 +51,16 @@ import threading
 import time
 import tty
 import uuid
+
+if "--input-format" in sys.argv:  # stream-JSON mode: only the `initialize` request, which lists the models of the account
+    sys.stdin.readline()
+    effort = ["low", "medium", "high", "xhigh", "max"]
+    models = [{"value": "default", "resolvedModel": "claude-fake-sonnet-2", "displayName": "Default (recommended)", "description": "Sonnet Fake 2", "supportedEffortLevels": effort},
+              {"value": "opus", "resolvedModel": "claude-fake-opus-2", "displayName": "Opus Fake 2", "description": "big", "supportedEffortLevels": effort},
+              {"value": "sonnet", "resolvedModel": "claude-fake-sonnet-2", "displayName": "Sonnet Fake 2", "description": "daily", "supportedEffortLevels": effort},
+              {"value": "claude-fake-haiku-1", "resolvedModel": "claude-fake-haiku-1", "displayName": "Haiku Fake 1", "description": "small", "overflow": True}]
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "response": {"models": models}}}), flush=True)
+    sys.exit(0)
 
 fd = sys.stdin.fileno()
 tty.setraw(fd)
@@ -83,6 +99,80 @@ SOURCE = os.environ.get("FAKE_SOURCE") or ("resume" if "--resume" in sys.argv or
 HOOKS = {}
 if os.environ.get("FAKE_HOOKS") and "--settings" in sys.argv:
     HOOKS = json.loads(sys.argv[sys.argv.index("--settings") + 1]).get("hooks", {})
+
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+EFFORT_NAMES = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "xHigh", "max": "Max"}
+# (value, id, name in the menu, has effort): the first five are the menu's short list, the rest sit under "More models"
+MODELS = [("default", "claude-fake-sonnet-2", "Default (recommended)", True), ("opus", "claude-fake-opus-2", "Opus Fake 2", True),
+          ("sonnet", "claude-fake-sonnet-2", "Sonnet Fake 2", True), ("claude-fake-haiku-1", "claude-fake-haiku-1", "Haiku Fake 1", False)]
+SHORT = 3
+model = {"at": next((i for i, m in enumerate(MODELS) if m[0] == os.environ.get("FAKE_MODEL", "sonnet")), 2), "effort": "high"}
+menu = {"at": 0, "open": False, "effort": "high"}  # "at" counts the "More models" row
+
+
+def menu_rows():
+    """The rows of the menu as they stand: a model's index, or None for "More models"."""
+    return list(range(SHORT)) + [None] + (list(range(SHORT, len(MODELS))) if menu["open"] else [])
+
+
+def stamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + ".%03dZ" % (int(time.time() * 1000) % 1000)
+
+
+def answer(entry):
+    """A transcript record of an answer, with the model and effort it was made with, as claude files them."""
+    m = MODELS[model["at"]]
+    entry["timestamp"] = stamp()
+    entry["message"]["model"] = m[1]
+    if m[3]:
+        entry["effort"] = entry["perTurnEffort"] = model["effort"]
+    return json.dumps(entry) + "\n"
+
+
+def command_said(text):
+    """What a local command wrote down."""
+    if TRANSCRIPT:
+        with open(TRANSCRIPT, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "rowSource": "local", "timestamp": stamp(), "uuid": str(uuid.uuid4()),
+                                "message": {"role": "user", "content": "<local-command-stdout>%s</local-command-stdout>" % text}}) + "\n")
+
+
+def note(entry):
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def apply_model():
+    changed = menu["effort"] != model["effort"]
+    model["at"], model["effort"] = menu_rows()[menu["at"]], menu["effort"]
+    state["mode"] = "idle"
+    state["last"].append("  ⎿  Set model to %s for this session only" % MODELS[model["at"]][2])
+    note({"model": MODELS[model["at"]][1], "effort": model["effort"] if MODELS[model["at"]][3] else None})
+    # the effort is named only when it was changed in the menu
+    command_said("Set model to `%s` for this session only%s" % (MODELS[model["at"]][2], " with `%s` effort" % model["effort"] if changed and MODELS[model["at"]][3] else ""))
+
+
+def menu_key(key):
+    rows = menu_rows()
+    if key in (b"A", b"B"):
+        menu["at"] = (menu["at"] + (1 if key == b"B" else -1)) % len(rows)
+    elif key in (b"C", b"D"):
+        i = EFFORTS.index(menu["effort"]) + (1 if key == b"C" else -1)
+        menu["effort"] = EFFORTS[min(max(i, 0), len(EFFORTS) - 1)]
+    elif key == b"\x1b":
+        state["mode"] = "idle"
+        state["last"].append("  ⎿  Kept model as %s" % MODELS[model["at"]][2])
+        command_said("Kept model as `%s`" % MODELS[model["at"]][2])
+    elif key == b"\r" and rows[menu["at"]] is None:
+        menu["open"] = not menu["open"]
+    elif key == b"\r":
+        state["mode"] = "idle"
+        note({"saved_default": MODELS[rows[menu["at"]]][2]})
+    elif key == b"s" and rows[menu["at"]] is not None:
+        if os.environ.get("FAKE_CONFIRM"):
+            state.update(mode="confirm", choice=0)
+        else:
+            apply_model()
 
 
 def size():
@@ -194,6 +284,35 @@ def draw():
     for line in state["last"]:
         put(r, line)
         r += 1
+    if state["mode"] in ("model", "confirm"):  # the menu takes the input box's place
+        lines = []
+        if state["mode"] == "confirm":
+            lines = ["  Switch model?", "  Your next response will be slower and use more tokens", "",
+                     "  %s 1. Yes, switch" % ("❯" if state["choice"] == 0 else " "), "  %s 2. No, go back" % ("❯" if state["choice"] == 1 else " "), "", "  enter to confirm · n to cancel"]
+        else:
+            lines = ["▔" * cols, "  Select model", "  Your pick is the default for new sessions. For other models, use --model.", ""]
+            number = 0
+            for i, m in enumerate(menu_rows()):
+                mark = "❯" if i == menu["at"] else " "
+                if m is None:
+                    lines.append("  %s %s   More models" % (mark, "▾" if menu["open"] else "▸"))
+                else:
+                    number += 1
+                    lines.append("  %s %d.  %-24s about it" % (mark, number, MODELS[m][2] + (" ✔" if m == model["at"] else "")))
+            on = menu_rows()[menu["at"]]
+            if on is None:
+                lines += ["", "  ↑/↓ to navigate · enter to expand · esc to cancel"]
+            else:
+                if MODELS[on][3]:
+                    lines += ["", "  ● %s effort ←/→ to adjust" % EFFORT_NAMES[menu["effort"]]]
+                lines += ["", "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel"]
+        top = max(rows - len(lines), 4)
+        for i, l in enumerate(lines):
+            put(top + i, l)
+        out.append("\x1b[?2026l")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        return
     if state["mode"] == "permission":
         top = rows - 11
         put(top, "─" * cols)
@@ -203,6 +322,11 @@ def draw():
         for i, o in enumerate(PERM_OPTS):
             put(top + 5 + i, " " + ("❯ " if state["choice"] == i else "  ") + "%d. %s" % (i + 1, o))
         if os.environ.get("FAKE_MORE"):  # a dialog too tall for the pane: claude says how much is scrolled away
+            if os.environ.get("FAKE_STALL"):  # the frame arrives in two pieces, the first ending before that line
+                sys.stdout.write("".join(out))
+                sys.stdout.flush()
+                del out[:]
+                time.sleep(float(os.environ["FAKE_STALL"]))
             put(top + 9, " " + os.environ["FAKE_MORE"])
         put(top + 10, " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel")
         out.append("\x1b[?2026l")
@@ -283,6 +407,10 @@ def submit(woken=None):
     raw = draft
     draft, stash = stash, b""  # the real claude puts a stashed prompt back after a submit
     text = raw.decode("utf-8", "replace").replace("\r", "\n")
+    if text == "/model":  # a local command: no turn, no hook
+        menu.update(at=menu_rows().index(model["at"]) if model["at"] in menu_rows() else 0, effort=model["effort"])
+        state["mode"] = "model"
+        return
     images = []
     if os.environ.get("FAKE_IMAGES"):
         images = [describe_image(m.group(1).replace("\\ ", " ")) for m in IMAGE_PATH.finditer(text)]
@@ -336,13 +464,13 @@ def finish_turn():
     seen = [("%s %s %dB" % (im["kind"], "x".join(map(str, im["size"])) if im.get("size") else "?", im["bytes"])) for im in state.pop("pending_images", []) if "bytes" in im]
     if seen:
         state["last"].append("⏺ I see: " + "; ".join(seen))
-    if TRANSCRIPT and (os.environ.get("FAKE_SESSIONS") or os.environ.get("FAKE_TOOLS")):
+    if TRANSCRIPT and any(os.environ.get(k) for k in ("FAKE_SESSIONS", "FAKE_TOOLS", "FAKE_MODEL")):
         with open(TRANSCRIPT, "a") as f:
             if os.environ.get("FAKE_TOOLS"):  # a turn as claude writes it: some words and a tool call, the tool's result, then the answer
                 tid = "toolu_" + uuid.uuid4().hex[:12]
-                f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "Let me look at the folder."}, {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": "ls -la src", "description": "list the sources"}}]}}) + "\n")
+                f.write(answer({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "Let me look at the folder."}, {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": "ls -la src", "description": "list the sources"}}]}}))
                 f.write(json.dumps({"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "total 8\nmain.rs\nlib.rs\nAPI_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"}]}}) + "\n")
-            f.write(json.dumps({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "done" + (" (I see: " + "; ".join(seen) + ")" if seen else "")}]}}) + "\n")
+            f.write(answer({"type": "assistant", "uuid": str(uuid.uuid4()), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "done" + (" (I see: " + "; ".join(seen) + ")" if seen else "")}]}}))
     hook("Stop")
 
 
@@ -357,14 +485,18 @@ def on_bytes(data, final=False):
             state["pasting"], pending = True, pending[6:]
         elif pending.startswith(b"\x1b[201~"):
             state["pasting"], pending = False, pending[6:]
-        elif not final and any(m.startswith(pending) for m in (b"\x1b[200~", b"\x1b[201~", b"\x1b[B", b"\x1b[A")) and len(pending) < 6:
+        elif not final and any(m.startswith(pending) for m in (b"\x1b[200~", b"\x1b[201~", b"\x1b[B", b"\x1b[A", b"\x1b[C", b"\x1b[D")) and len(pending) < 6:
             state["pending_in"] = pending
             break
         elif pending.startswith(b"\x1b\r") and not state.get("pasting") and state["mode"] != "trust":  # Shift/Alt+Enter: a newline in the draft
             draft += b"\r"
             pending = pending[2:]
-        elif pending.startswith(b"\x1b[B") or pending.startswith(b"\x1b[A"):
-            if state["mode"] == "trust":
+        elif pending[:2] == b"\x1b[" and pending[2:3] in (b"A", b"B", b"C", b"D"):
+            if state["mode"] == "model":
+                menu_key(pending[2:3])
+            elif state["mode"] == "confirm":
+                state["choice"] = 1 if pending[2:3] == b"B" else 0
+            elif state["mode"] == "trust":
                 state["choice"] = 1 if pending[2:3] == b"B" else 0
             elif state["mode"] == "permission":
                 state["choice"] = min(len(PERM_OPTS) - 1, state["choice"] + 1) if pending[2:3] == b"B" else max(0, state["choice"] - 1)
@@ -372,6 +504,16 @@ def on_bytes(data, final=False):
         else:
             ch, pending = pending[:1], pending[1:]
             pasting = state.get("pasting")
+            if state["mode"] == "model":
+                if not pasting:
+                    menu_key(ch)
+                continue
+            if state["mode"] == "confirm":
+                if ch == b"\r" and state["choice"] == 0:
+                    apply_model()
+                elif ch in (b"\r", b"\x1b", b"n"):
+                    state["mode"] = "idle"
+                continue
             if state["mode"] == "trust":
                 if ch == b"\r" and not pasting:
                     if state["choice"] == 0:

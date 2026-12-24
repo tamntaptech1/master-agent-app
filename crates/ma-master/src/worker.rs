@@ -40,6 +40,8 @@ pub trait WorkerEvents: Send + Sync {
     fn pane_ended(&self, _name: &str, _session: &str, _status: Option<i32>) {}
     /// A `job` worker finished its turn: its report (redacted, whole). Then its pane is stopped unless it was started with keep.
     fn job_report(&self, _name: &str, _text: &str, _interrupted: bool) {}
+    /// A `job` worker was closed after its report (nobody calls worker_stop for it).
+    fn job_closed(&self, _name: &str, _session: &str) {}
     /// A tool result told the master that this worker's pane waits on a dialog (its NEEDS_USER line): the window need not say it again.
     fn dialog_told(&self, _name: &str) {}
 }

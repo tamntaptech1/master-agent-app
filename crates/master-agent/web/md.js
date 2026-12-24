@@ -1,4 +1,4 @@
-// master-agent remote: a small markdown renderer for claude's words in the chat. It builds DOM nodes with createElement and createTextNode only:
+// The browser page: a small markdown renderer for claude's words in the chat. It builds DOM nodes with createElement and createTextNode only:
 // no innerHTML, no HTML from the transcript is ever parsed, so there is nothing to sanitize. A link is made only for an http or https address.
 // Supported: headings, paragraphs (a line break is a line break), bold, italic, strike, inline code, fenced code, bullet / numbered / task lists
 // (nested), blockquotes, rules, links, autolinks, and GitHub tables (header row, alignment row, rows). Anything else is shown as the text it is.
@@ -55,6 +55,8 @@
     if (s[e] === '"' || s[e] === "'") { const q = s[e], t = s.indexOf(q, e + 1); if (t < 0) return null; e = t + 1; while (s[e] === ' ') e++; }
     return s[e] === ')' ? { url, end: e + 1 } : null;
   }
+  // what a link that is not a web address does in this answer (a picture that came with it opens); null: it is only its label
+  let follow = () => null;
   function inline(parent, s, depth = 0) {
     let buf = '';
     const flush = () => { if (buf) { parent.appendChild(txt(buf)); buf = ''; } };
@@ -102,8 +104,10 @@
           // an image is never loaded: its alt text, as a link when the address is http(s)
           inline(holder, img ? (label || 'image') : label, depth + 1);
           const kids = [...holder.childNodes];
+          const act = href ? null : follow(t.url);
           if (href) parent.appendChild(link(href, img ? [txt('[image: '), ...kids, txt(']')] : kids));
-          else { for (const k of kids) parent.appendChild(k); parent.appendChild(txt(' (' + t.url + ')')); }
+          else if (act) { const b = mk('button', 'piclink'); b.type = 'button'; b._act = act; for (const k of kids) b.appendChild(k); parent.appendChild(b); }
+          else for (const k of kids) parent.appendChild(k);
           i = t.end; continue;
         }
       }
@@ -220,5 +224,5 @@
     if (tight && parent.childNodes.length - start >= 1) { const f = parent.childNodes[start]; if (f.nodeName === 'P') { while (f.firstChild) parent.insertBefore(f.firstChild, f); f.remove(); } }
   }
 
-  window.mdRender = (src) => { const root = mk('div', 'md'); try { blocks(String(src == null ? '' : src), root, 0); } catch (e) { root.textContent = String(src); } return root; };
+  window.mdRender = (src, onLink) => { const root = mk('div', 'md'); follow = onLink || (() => null); try { blocks(String(src == null ? '' : src), root, 0); } catch (e) { root.textContent = String(src); } return root; };
 })();

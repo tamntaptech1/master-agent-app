@@ -283,11 +283,12 @@ fn a_job_reports_when_its_turn_ends_and_is_then_stopped_unless_kept() {
     h.until("marked stopped", || h.meta("api")["stopped"] == true);
     h.until("disowned", || h.notes.workers_of(FOCUS).is_empty());
     assert!(h.notes.inbox().is_empty());
-    let _ = sid;
+    assert_eq!(*h.rec.closed.lock().unwrap(), [("api".to_string(), sid.clone())], "the master hears the job's worker was closed");
     h.ok("worker_start", json!({"name": "kept", "cwd": h.repo, "brief": "do it", "job": true, "keep": true}));
     h.until("the second report", || h.rec.jobs.lock().unwrap().len() == 2);
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(h.state("kept")["proc"], "alive", "keep leaves the pane");
+    assert_eq!(h.rec.closed.lock().unwrap().len(), 1, "a kept worker was not closed");
     assert_eq!(h.notes.workers_of(FOCUS).len(), 1);
 }
 
@@ -345,6 +346,16 @@ fn view_goes_to_the_windows_layout_and_prints_the_viewer_lines() {
     let pane = Some(h.pane("api"));
     assert_eq!(*seen.lock().unwrap(), [("column_hide".to_string(), None), ("column_show".to_string(), None), ("zoom".to_string(), pane), ("focus".to_string(), pane), ("rebalance".to_string(), None), ("arrange_grid".to_string(), None), ("arrange_dashboard".to_string(), None), ("arrange_dashboard".to_string(), None)]);
     assert!(h.refused("worker_view", json!({"action": "zoom"})).contains("zoom needs name"));
+}
+
+#[test]
+fn closing_a_worker_tells_the_master_to_clean_up_after_it() {
+    let h = H::with(|c| c.words = ma_master::worker_hints::Words::Tool);
+    h.start("api", "b");
+    h.settle("api");
+    let out = h.ok("worker_stop", json!({"name": "api", "summary": "did the job: all green"}));
+    let line = "do WORKER_STOPPED: clean up what it left (build outputs, temp folders, a finished worktree); keep uncommitted work and anything still in use";
+    assert_eq!(out.iter().filter(|l| *l == line).count(), 1, "{out:?}");
 }
 
 #[test]

@@ -3,11 +3,14 @@
 mod demo;
 mod install;
 pub mod link;
+mod models;
 mod net;
 mod ops;
 pub mod panel;
 mod push;
+mod secret;
 mod server;
+mod status;
 mod store;
 mod wire;
 
@@ -112,6 +115,9 @@ pub enum Cmd {
         /// listen on this IP[:port] only, instead of this Mac's addresses
         #[arg(long, env = "MASTER_AGENT_HUB_LISTEN")]
         listen: Option<String>,
+        /// with --listen: also serve the web page's requests on this address, as the HTTPS front would send them (tests)
+        #[arg(long, env = "MASTER_AGENT_HUB_WEB_LISTEN", hide = true)]
+        web_listen: Option<String>,
         /// seconds a pairing code lives
         #[arg(long, default_value_t = 120, hide = true)]
         pair_ttl: u64,
@@ -122,15 +128,20 @@ pub enum Cmd {
     Uninstall,
     /// Whether it runs, where it listens, the paired devices
     Status,
-    /// Show a pairing code for the phone app (one use, 2 minutes)
+    /// Show a pairing code for the phone app or a browser (one use, 2 minutes)
     Pair {
-        /// the phone may only watch
+        /// the device may only watch
         #[arg(long)]
         view: bool,
+        /// the code for a web browser: a link to open (it is the secret), and its QR
+        #[arg(long)]
+        web: bool,
         /// also print the code as text (it is the secret)
         #[arg(long)]
         show_url: bool,
     },
+    /// The web page over HTTPS to your tailnet (`tailscale serve`, port 8443): on or off
+    Https { state: String },
     /// The network served: lan, tailscale or both
     Net { net: String },
     /// Sign a paired device out: its id from `status`, or `all`
@@ -178,14 +189,15 @@ pub fn run(cmd: Cmd) -> Result<()> {
     let paths = Paths::from_env();
     let running = || UnixStream::connect(&paths.sock).ok();
     match cmd {
-        Cmd::Run { listen, pair_ttl } => {
+        Cmd::Run { listen, web_listen, pair_ttl } => {
             unsafe {
                 libc::signal(libc::SIGHUP, libc::SIG_IGN);
                 libc::signal(libc::SIGTERM, crate::on_term as *const () as usize);
                 libc::signal(libc::SIGINT, crate::on_term as *const () as usize);
             }
             let listen = listen.filter(|l| !l.is_empty()).map(|l| address(&l)).transpose()?;
-            let opts = server::Options { dir: paths.dir, sock: paths.sock, listen, pair_ttl: Duration::from_secs(pair_ttl), reusable_code: false, name: None };
+            let web_listen = web_listen.filter(|l| !l.is_empty()).map(|l| address(&l)).transpose()?;
+            let opts = server::Options { dir: paths.dir, sock: paths.sock, listen, web_listen, pair_ttl: Duration::from_secs(pair_ttl), reusable_code: false, name: None };
             let push = push::configured(&opts.dir);
             server::run(opts, push, &|| crate::STOP.load(Ordering::SeqCst))?;
         }
@@ -195,16 +207,38 @@ pub fn run(cmd: Cmd) -> Result<()> {
             Some(s) => print_status(&admin(s, json!({"t": "admin", "cmd": "status"}))?),
             None => println!("hub: not running (`master-agent hub install` starts it at every login)"),
         },
-        Cmd::Pair { view, show_url } => {
+        Cmd::Pair { view, web, show_url } => {
             let s = connect(&paths).context("the hub did not start (see hub.log next to the sockets)")?;
             let v = admin(s, json!({"t": "admin", "cmd": "pair", "mode": if view { "view" } else { "control" }}))?;
             let Some(url) = v["pairing"]["url"].as_str() else { bail!("no code: {}", v["error"].as_str().unwrap_or("the hub is not listening")) };
-            println!("{}", crate::remote::qr_ansi(&crate::remote::qr_modules(url)));
-            println!("Scan in the Master Agent app: one use, {} s, {}.", v["pairing"]["left_s"], v["pairing"]["mode"].as_str().unwrap_or("?"));
-            if show_url {
+            let links: Vec<&str> = v["pairing"]["web"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).collect();
+            let shown = if web {
+                let why = v["web_error"].as_str().unwrap_or("the hub gave no browser link (an older hub runs: restart it)");
+                links.first().copied().with_context(|| why.to_string())?
+            } else {
+                url
+            };
+            println!("{}", crate::remote::qr_ansi(&crate::remote::qr_modules(shown)));
+            let what = if web { "Open in a web browser" } else { "Scan in the Master Agent app" };
+            println!("{what}: one use, {} s, {}.", v["pairing"]["left_s"], v["pairing"]["mode"].as_str().unwrap_or("?"));
+            if web {
+                println!("{}\nThe page comes over HTTPS through Tailscale: the browser must be on your tailnet.", links.join("\n"));
+            } else if show_url {
                 println!("{url}");
             }
         }
+        Cmd::Https { state } => match state.as_str() {
+            "on" => {
+                let host = crate::remote::serve_on(server::WEB_TARGET).map_err(anyhow::Error::msg)?;
+                println!("The web page is served at https://{host}/ to your tailnet (kept by Tailscale, certificate included).");
+                println!("Pair a browser: `master-agent hub pair --web`. Off again: `master-agent hub https off`.");
+            }
+            "off" => {
+                let was = crate::remote::serve_off(server::WEB_TARGET).map_err(anyhow::Error::msg)?;
+                println!("{}", if was { "The web page is no longer served over HTTPS." } else { "The web page was not served: nothing was changed." });
+            }
+            s => bail!("unknown state {s:?}: on or off"),
+        },
         Cmd::Net { net: n } => {
             if net::parse(Some(&n)).is_none() {
                 bail!("unknown network {n:?}: lan, tailscale or both");

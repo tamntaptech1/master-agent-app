@@ -1,7 +1,7 @@
 //! The hub's side of notifications: what a phone hears when a pane begins to wait and the app is not looking. The content is sealed with a
 //! key of that phone's pairing and handed to the relay (relay/) with the phone's ticket, so the relay, Apple and Google see a ticket, a
 //! time and a length. docs/hub/protocol.md, "Notifications".
-use super::server::{Attention, Push};
+use super::server::{Attention, Over, Push};
 use super::wire;
 use serde_json::json;
 use std::io::Write as _;
@@ -18,8 +18,12 @@ const BUILT_IN: Option<&str> = option_env!("MA_RELAY_URL");
 const NAME: usize = 60;
 /// Notes waiting for a slow relay; more are dropped.
 const QUEUE: usize = 64;
+/// More waiting questions than this do not fit a note: it then names none, and nothing is removed on its word.
+const OPEN: usize = 32;
 
 struct Job {
+    /// the relay's path: a silent one has its own, which an older relay refuses instead of ringing the phone
+    path: &'static str,
     ticket: String,
     sealed: String,
 }
@@ -73,12 +77,18 @@ impl Relay {
         let (tx, rx) = sync_channel::<Job>(QUEUE);
         let gone = Arc::new(Mutex::new(Vec::new()));
         let dead = gone.clone();
-        let push = format!("{url}/v1/push");
+        let base = url.clone();
         // the hub holds its lock while it tells of a question: the network is for another thread
         std::thread::spawn(move || {
+            let mut old_relay = false;
             for job in rx {
-                match post(&push, &json!({"ticket": job.ticket, "sealed": job.sealed}).to_string()) {
+                match post(&format!("{base}{}", job.path), &json!({"ticket": job.ticket, "sealed": job.sealed}).to_string()) {
                     Ok(200) => {}
+                    Ok(404) if job.path == CLEAR => {
+                        if !std::mem::replace(&mut old_relay, true) {
+                            eprintln!("hub: the relay is too old to remove notifications: the phone removes them when its app is opened");
+                        }
+                    }
                     // the ticket is no good, or the phone's token is dead: the app sends a new one when it next connects
                     Ok(401 | 410) => dead.lock().unwrap().push(job.ticket),
                     Ok(0) => eprintln!("hub: a notification was not sent: the relay does not answer"),
@@ -97,10 +107,25 @@ fn cut(s: &str) -> String {
 
 /// What the phone reads: enough to say who needs it and to open that pane. No command, path or text of the question.
 fn note(what: &Attention, at_ms: u64) -> String {
-    json!({"v": 1, "at": at_ms, "mac": {"id": what.mac_id, "name": cut(what.mac)}, "master": {"id": what.master_id, "name": cut(what.master)},
-           "pane": what.pane, "worker": cut(what.worker), "role": what.role, "ask": what.ask})
-    .to_string()
+    let mut note = json!({"v": 1, "at": at_ms, "mac": {"id": what.mac_id, "name": cut(what.mac)}, "master": {"id": what.master_id, "name": cut(what.master)},
+                          "pane": what.pane, "worker": cut(what.worker), "role": what.role, "ask": what.ask});
+    if what.open.len() <= OPEN {
+        note["open"] = json!(what.open);
+    }
+    note.to_string()
 }
+
+/// What the phone's app reads out of a silent push; None: too many questions to name, so it says nothing.
+fn over_note(what: &Over, at_ms: u64) -> Option<String> {
+    let mut note = json!({"v": 1, "at": at_ms, "mac": {"id": what.mac_id}, "open": what.open});
+    if let Some(id) = what.master_id {
+        note["master"] = json!({"id": id});
+    }
+    (what.open.len() <= OPEN).then(|| note.to_string())
+}
+
+const PUSH: &str = "/v1/push";
+const CLEAR: &str = "/v1/clear";
 
 impl Push for Relay {
     fn url(&self) -> Option<&str> {
@@ -111,7 +136,15 @@ impl Push for Relay {
         // connected devices too: a phone that just went to sleep still looks connected for a while, and the app in front shows none
         for d in what.devices.iter().filter(|d| !d.expired(now)) {
             let Some(ticket) = d.push.clone() else { continue };
-            let _ = self.tx.try_send(Job { ticket, sealed: wire::seal_push(&d.key, &note) });
+            let _ = self.tx.try_send(Job { path: PUSH, ticket, sealed: wire::seal_push(&d.key, &note) });
+        }
+    }
+    fn over(&self, what: &Over) {
+        let now = crate::remote::unix_ms();
+        let Some(note) = over_note(what, now) else { return };
+        for d in what.devices.iter().filter(|d| d.clears && !d.expired(now)) {
+            let Some(ticket) = d.push.clone() else { continue };
+            let _ = self.tx.try_send(Job { path: CLEAR, ticket, sealed: wire::seal_push(&d.key, &note) });
         }
     }
     fn gone(&self) -> Vec<String> {
@@ -126,7 +159,8 @@ mod tests {
     #[test]
     fn a_note_opens_with_its_phones_key_alone_and_fits_a_notification() {
         let long = "ệ".repeat(500);
-        let what = Attention { devices: &[], mac_id: "m", mac: &long, master_id: "w", master: &long, pane: 2, worker: &long, role: "worker", ask: "a1" };
+        let open: Vec<String> = (0..OPEN).map(|n| format!("{}:{}", 1000 + n, "f".repeat(24))).collect();
+        let what = Attention { devices: &[], mac_id: "m", mac: &long, master_id: "w", master: &long, pane: 2, worker: &long, role: "worker", ask: "a1", open: &open };
         let plain = note(&what, 7);
         let sealed = wire::seal_push(&[1; 32], &plain);
         assert!(sealed.len() <= 3000, "the relay refuses more: {}", sealed.len());

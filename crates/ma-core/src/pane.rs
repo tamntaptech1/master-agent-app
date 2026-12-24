@@ -1,5 +1,7 @@
 use crate::config::{is_terminal_identity, Config};
 use crate::detect::{self, Inputs, S1};
+use crate::model_use;
+use crate::picker;
 use crate::pty::{self, PtyCtl};
 use crate::tap::{Frame, Remote, Tap};
 use crate::screen::{text_with_scrollback, Screen, ScreenEvent, Vt100Screen};
@@ -63,6 +65,8 @@ pub struct PaneState {
     ui_last: (Ui, Instant),
     pub stopped: bool,
     pub bell: bool,
+    /// the question on the last complete frame, and since when it has been there
+    asked: (Option<String>, Instant),
 }
 
 pub struct Pane {
@@ -90,6 +94,14 @@ pub struct Pane {
     handed: AtomicBool,
     /// a send is in flight (a copy of `InputState::sending` that can be read without waiting for a write that does not end)
     sending_now: AtomicBool,
+    /// one message at a time: a second paste must not land in the box before the first one's Enter
+    one_send: Mutex<()>,
+    /// the window itself has claude's model menu open: that menu is nothing for anybody to answer
+    switching: AtomicBool,
+    /// the model and effort claude is on, as far as its transcript has been read (see [`Pane::model`])
+    model: Mutex<model_use::Tracker>,
+    /// when this process started the child, unix ms; 0 for a child it took over
+    born_ms: std::sync::atomic::AtomicU64,
     /// one answer or key press from away at a time: the look at the screen and the typing go together
     away: Mutex<()>,
     /// the question last answered from away, until the screen has moved on: a second answer to it (a double tap, another device) types nothing
@@ -115,6 +127,8 @@ fn child_env(cfg: &Config, spec: &SpawnReq, id: u32) -> std::collections::BTreeM
     if cfg.hyperlinks {
         env.entry("FORCE_HYPERLINK".into()).or_insert_with(|| "1".into());
     }
+    // claude then marks where each frame begins and ends, so that half a dialog is never read as a question
+    env.entry("CLAUDE_CODE_FORCE_SYNC_OUTPUT".into()).or_insert_with(|| "1".into());
     env.insert("MASTER_AGENT_PANE".into(), id.to_string());
     if let Some(s) = &cfg.sock {
         env.insert("MASTER_AGENT_SOCK".into(), s.display().to_string());
@@ -165,8 +179,13 @@ impl Pane {
                 ui_last: (Ui::Starting, Instant::now()),
                 stopped: false,
                 bell: false,
+                asked: (None, Instant::now()),
             }),
             input: Mutex::new(InputState { sending: false, pending: vec![] }),
+            one_send: Mutex::new(()),
+            switching: AtomicBool::new(false),
+            model: Mutex::default(),
+            born_ms: Default::default(),
             writer: Mutex::new(None),
             ctl: Mutex::new(None),
             tap: Mutex::new(tap),
@@ -407,6 +426,8 @@ impl Pane {
             st.s1.session_id = v["session_id"].as_str().map(String::from);
         }
         *self.cached.lock().unwrap() = (v.clone(), Instant::now());
+        // the daemon's word can make a screen that is already drawn a question
+        self.moved_on();
         let _ = self.tx.try_send(UiEvent::Dirty(self.id));
     }
 
@@ -414,6 +435,7 @@ impl Pane {
     pub fn start(self: &Arc<Self>, spec: SpawnReq) -> Result<(), ApiErr> {
         let (rows, cols) = (spec.rows.unwrap_or(self.cfg.default_size.0), spec.cols.unwrap_or(self.cfg.default_size.1));
         let env = child_env(&self.cfg, &spec, self.id);
+        let born = model_use::unix_ms();
         let sp = pty::spawn(&spec.argv, &spec.cwd, &env, rows, cols).map_err(|e| ApiErr::new(code::SPAWN_FAILED, e))?;
         let gen;
         {
@@ -434,6 +456,8 @@ impl Pane {
             st.stopped = false;
             st.ui_last = (Ui::Starting, Instant::now());
         }
+        *self.model.lock().unwrap() = model_use::Tracker::default();
+        self.born_ms.store(born, Ordering::SeqCst);
         if let Some(t) = self.tap.lock().unwrap().as_ref() {
             t.send(Frame::Json(json!({"ev": "reset", "pane": self.id, "rows": rows, "cols": cols})));
         }
@@ -681,13 +705,17 @@ impl Pane {
         // "starting" means claude has not shown its prompt yet. A pane that was idle and now repaints (a resize or a zoom makes claude
         // redraw: the output resets quiet_ms and the input box may be gone for a moment) is not starting: keep idle until the output stops.
         let ui = if v.ui == Ui::Starting && st.ui_last.0 == Ui::Idle && quiet_ms < REPAINT_HOLD_MS { Ui::Idle } else { v.ui };
+        // while the window drives the model menu the screen is not claude asking anything
+        let switching = self.is_switching();
+        let ui = if switching { st.ui_last.0 } else { ui };
+        let draft = draft && !switching;
         if st.ui_last.0 != ui {
             st.ui_last = (ui, now);
         }
         json!({
             "pane": self.id, "name": self.name, "proc": st.proc, "ui": ui, "size": [st.screen.size().0, st.screen.size().1],
             "since_ms": age(st.ui_last.1),
-            "ask": shown(detect::ask(&rows, &st.s1)),
+            "ask": shown(if switching { None } else { detect::ask(&rows, &st.s1) }),
             "dialog_title": detect::attention_title(&rows, ui),
             "dialog_options": detect::dialog_options(&rows, ui).iter().map(|o| json!({"n": o.n, "text": o.text, "cursor": o.cursor})).collect::<Vec<_>>(),
             "ended_ms": st.ended_at.map(age),
@@ -702,6 +730,33 @@ impl Pane {
         })
     }
 
+    /// The model and effort this pane's claude is on, read from its transcript; `None` while that has not said, or with no claude.
+    pub fn model(&self) -> Option<Value> {
+        let (path, pid, argv, env) = {
+            let st = self.st.lock().unwrap();
+            if st.proc != Proc::Alive {
+                return None;
+            }
+            (st.s1.transcript.clone()?, st.pid, st.spec.argv.clone(), st.spec.env.clone())
+        };
+        let resumed = model_use::resumed_session(&argv, &env);
+        let born = || match self.born_ms.load(Ordering::SeqCst) {
+            0 => model_use::born_ms(pid),
+            ms => ms,
+        };
+        self.model.lock().unwrap().read(path.as_ref(), born, resumed).map(model_use::Model::json)
+    }
+
+    /// The window has just set this through claude's menu: [`Pane::model`] says so until the transcript says otherwise.
+    pub fn chose_model(&self, model: model_use::Model) {
+        self.model.lock().unwrap().chose(model);
+    }
+
+    /// The model menu is open because the window is changing the model (see [`Pane::switch_model`]).
+    pub fn is_switching(&self) -> bool {
+        self.switching.load(Ordering::SeqCst)
+    }
+
     pub fn screen_text(&self, lines: usize, scrollback: bool) -> Vec<String> {
         let mut st = self.st.lock().unwrap();
         let mut rows = if scrollback { text_with_scrollback(&mut *st.screen, lines.max(1)) } else { st.screen.rows() };
@@ -714,7 +769,14 @@ impl Pane {
 
     pub fn on_hook(&self, event: &str, payload: &Value) {
         self.st.lock().unwrap().s1.on_hook(event, payload);
+        // a hook alone can make a screen that is already drawn a question
+        self.moved_on();
         let _ = self.tx.try_send(UiEvent::Dirty(self.id));
+    }
+
+    /// The environment the pane's child was started with.
+    pub fn env(&self) -> std::collections::BTreeMap<String, String> {
+        self.st.lock().unwrap().spec.env.clone()
     }
 
     /// Where the pane was started: its folder and the Claude config folder it was given ("" env: none).
@@ -760,6 +822,28 @@ impl Pane {
         detect::ask(&rows, &st.s1).or_else(|| (told && !detect::input_box_shown(&rows)).then(|| detect::ask_as(&rows, Ui::Dialog)))
     }
 
+    /// Whether somebody away from the screen may act on the question `id`: it is what the screen asks, the frame is complete, and it has
+    /// stood for `question_settle_ms`. A dialog arrives in pieces, and the first of them can read like a whole question that it is not
+    /// (the line saying it is cut off comes after the choices).
+    pub fn settled(&self, id: &str) -> bool {
+        let now = self.note_question();
+        let st = self.st.lock().unwrap();
+        now.as_deref() == Some(id) && st.asked.1.elapsed() >= Duration::from_millis(self.cfg.question_settle_ms)
+    }
+
+    /// Note since when the screen asks what it asks. None: nothing, or a frame that is not finished (which is no change yet).
+    fn note_question(&self) -> Option<String> {
+        let now = self.ask().map(|a| a.id);
+        let mut st = self.st.lock().unwrap();
+        if st.screen.drawing() {
+            return None;
+        }
+        if st.asked.0 != now {
+            st.asked = (now.clone(), Instant::now());
+        }
+        now
+    }
+
     /// The guard of everything that types on behalf of somebody who is not at this screen: `seen` is the id of the question they were shown
     /// (None: they were shown none). Refused when the screen asks anything else by now, and then nothing may be typed.
     fn check_seen(&self, seen: Option<&str>) -> Result<Option<detect::Ask>, ApiErr> {
@@ -769,6 +853,9 @@ impl Pane {
         let ask = self.ask();
         if ask.as_ref().map(|a| a.id.as_str()) != seen {
             return Err(changed());
+        }
+        if ask.as_ref().is_some_and(|a| !self.settled(&a.id)) {
+            return Err(ApiErr::new(code::BUSY, "the question is still being drawn: try again"));
         }
         // keys are held back while a message is being typed, and would reach a later screen
         if ask.is_some() && self.is_sending() {
@@ -804,10 +891,10 @@ impl Pane {
 
     /// The screen changed: an answered question that gave way to the input box or to another question is forgotten.
     fn moved_on(&self) {
-        if self.answered.lock().unwrap().is_none() {
+        let now = self.note_question();
+        if self.answered.lock().unwrap().is_none() || self.st.lock().unwrap().screen.drawing() {
             return;
         }
-        let now = self.ask().map(|a| a.id);
         let back = self.input_box();
         let mut done = self.answered.lock().unwrap();
         if done.as_ref().is_some_and(|(id, _)| back || now.as_ref().is_some_and(|n| n != id)) {
@@ -836,11 +923,154 @@ impl Pane {
         Ok(())
     }
 
+    // ---- model -----------------------------------------------------------------------------------------------
+
+    /// Change what this session runs on through claude's own `/model` menu, **for this session only**: `/model <name>`, and Enter on
+    /// a row, would save the choice as the default of every new session, so Enter is pressed only on "More models" and on the "Yes"
+    /// of the question claude asks afterwards. `row`: the model's name as the menu lists it. Every key is typed only once the
+    /// screen shows what it is for; a dialog, a question or typed text on the Mac refuses it, as they refuse a message.
+    /// The effort the menu showed when the choice was made (`None`: the model has none).
+    pub fn switch_model(&self, row: &str, effort: Option<&str>) -> Result<Option<String>, ApiErr> {
+        let _one = self.one_send.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = self.state();
+        if s["proc"] != json!(Proc::Alive) {
+            return Err(ApiErr::new(code::DEAD, format!("pane {} is not running", self.id)));
+        }
+        let ui: Ui = serde_json::from_value(s["ui"].clone()).unwrap_or(Ui::Starting);
+        if ui == Ui::Starting {
+            return Err(ApiErr::new(code::BUSY, "claude is still starting"));
+        }
+        if matches!(ui, Ui::Trust | Ui::Dialog | Ui::Permission | Ui::Held) || !self.input_box() {
+            return Err(ApiErr::new(code::DIALOG, "the pane is asking something: answer it first"));
+        }
+        if s["draft"] == json!(true) {
+            return Err(ApiErr::new(code::DRAFT, "the input box holds a typed draft"));
+        }
+        self.switching.store(true, Ordering::SeqCst);
+        self.set_sending(true);
+        let r = self.drive_menu(row, effort);
+        if r.is_err() {
+            // Esc only while the menu is what is on screen: anywhere else it would interrupt the turn
+            for _ in 0..3 {
+                if self.screen_says(|s| picker::picker(&s.rows()).is_none() && picker::confirm(&s.rows()).is_none()) {
+                    break;
+                }
+                let _ = self.write_raw(b"\x1b");
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        self.set_sending(false);
+        self.switching.store(false, Ordering::SeqCst);
+        r
+    }
+
+    /// Wait (a few seconds at most) until `f` says something about the screen.
+    fn until<T>(&self, f: impl Fn(&[String]) -> Option<T>) -> Option<T> {
+        let end = Instant::now() + Duration::from_millis(3000);
+        loop {
+            let rows = self.st.lock().unwrap().screen.rows();
+            if let Some(v) = f(&rows) {
+                return Some(v);
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn drive_menu(&self, row: &str, effort: Option<&str>) -> Result<Option<String>, ApiErr> {
+        let io = |e: std::io::Error| ApiErr::new(code::DEAD, format!("write failed: {e}"));
+        let lost = || ApiErr::new(code::NOT_SUBMITTED, "the model menu did not answer as expected: nothing was changed");
+        let press = |name: &str| {
+            let modes = self.st.lock().unwrap().screen.modes();
+            let bytes = crate::keys::encode(&[name.to_string()], &modes).map_err(|e| ApiErr::new(code::BAD_REQUEST, e))?;
+            self.write_raw(&bytes).map_err(io)
+        };
+        // a key inside the menu, and the menu as it is once it has taken it
+        let step = |name: &str, seen: &picker::Picker| {
+            press(name)?;
+            self.until(|r| picker::picker(r).filter(|p| p != seen)).ok_or_else(lost)
+        };
+
+        if self.st.lock().unwrap().screen.modes().bracketed_paste {
+            self.write_raw(b"\x1b[200~/model\x1b[201~").map_err(io)?;
+        } else {
+            self.write_raw(b"/model").map_err(io)?;
+        }
+        std::thread::sleep(Duration::from_millis(self.cfg.paste_pause_ms));
+        if !self.input_box() {
+            return Err(ApiErr::new(code::DIALOG, "a question opened while the command was typed: nothing was confirmed"));
+        }
+        // (no `last_send`: the command starts no turn, and the pane must not read as working for it)
+        press("Enter")?;
+        let Some(mut menu) = self.until(picker::picker) else {
+            // the command is still in the box: take it out, it would block every later message
+            if self.screen_says(|s| detect::box_line(&s.rows()) == Some("/model")) {
+                for _ in 0.."/model".len() {
+                    press("Backspace")?;
+                }
+            }
+            return Err(lost());
+        };
+
+        let is = |r: &picker::Row| r.kind == picker::Kind::Model && r.name == row;
+        for _ in 0..80 {
+            let at = menu.rows.iter().position(|r| r.cursor).ok_or_else(lost)?;
+            if is(&menu.rows[at]) {
+                break;
+            }
+            let more = menu.rows.iter().position(|r| r.kind == picker::Kind::More(false));
+            let to = match menu.rows.iter().position(is).or(more) {
+                Some(to) => to,
+                None => return Err(ApiErr::new(code::BAD_REQUEST, format!("the menu on the Mac does not offer {row}"))),
+            };
+            menu = step(if to > at { "Down" } else if to < at { "Up" } else { "Enter" }, &menu)?;
+        }
+        if !menu.rows.iter().any(|r| r.cursor && is(r)) {
+            return Err(lost());
+        }
+
+        if let Some(want) = effort {
+            let level = |e: &str| picker::EFFORTS.iter().position(|x| *x == e);
+            for _ in 0..picker::EFFORTS.len() * 2 {
+                let have = menu.effort.as_deref().and_then(level).ok_or_else(|| ApiErr::new(code::BAD_REQUEST, format!("{row} has no effort levels")))?;
+                let want = level(want).ok_or_else(|| ApiErr::new(code::BAD_REQUEST, format!("no effort level {want}")))?;
+                if have == want {
+                    break;
+                }
+                menu = step(if want > have { "Right" } else { "Left" }, &menu)?;
+            }
+            if menu.effort.as_deref() != Some(want) {
+                return Err(ApiErr::new(code::BAD_REQUEST, format!("{row} does not offer {want} effort")));
+            }
+        }
+
+        let key = menu.session_key.filter(|k| k.len() == 1).ok_or_else(|| ApiErr::new(code::BAD_REQUEST, "this claude has no \"this session only\" key in its model menu: change it on the Mac"))?;
+        self.write_raw(key.as_bytes()).map_err(io)?;
+        // the menu closes; in a conversation with a cache claude asks first whether to read it all again
+        let asked = self.until(|r| picker::confirm(r).map(Some).or_else(|| picker::picker(r).is_none().then_some(None))).ok_or_else(lost)?;
+        let asked = asked.or_else(|| {
+            std::thread::sleep(Duration::from_millis(250));
+            picker::confirm(&self.st.lock().unwrap().screen.rows())
+        });
+        match asked {
+            None => {}
+            Some(false) => return Err(lost()),
+            Some(true) => {
+                press("Enter")?;
+                self.until(|r| picker::confirm(r).is_none().then_some(())).ok_or_else(lost)?;
+            }
+        }
+        Ok(menu.effort)
+    }
+
     // ---- send ------------------------------------------------------------------------------------------------
 
     /// Type one message (bracketed paste, pause, Enter) and wait for proof that the turn started.
     /// Refuses (never types) when the pane is dead, shows a dialog, is busy (unless queue), or holds a typed draft.
     pub fn send(&self, text: &str, queue: bool, force: bool) -> Result<&'static str, ApiErr> {
+        let _one = self.one_send.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.send_checked(text, queue, force, false)
     }
 
@@ -879,13 +1109,15 @@ impl Pane {
 
     /// `send` for a person writing from another device while the input box holds text of its own: the box is set aside with Claude Code's
     /// own prompt stash (Ctrl+S), the message is submitted as an ordinary prompt, and Claude Code puts the text back by itself (lines,
-    /// pasted blocks and all). Refuses, leaving the box as it was, when it cannot be sure the text is safe.
+    /// pasted blocks and all). Refuses, leaving the box as it was, when it cannot be sure the text is safe. A working pane is not set aside:
+    /// with `queue` the message goes into claude's own queue (read at its next step), and a draft there refuses it.
     pub fn send_around_draft(&self, text: &str, queue: bool) -> Result<&'static str, ApiErr> {
+        let _one = self.one_send.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = self.state();
         let ui: Ui = serde_json::from_value(s["ui"].clone()).unwrap_or(Ui::Starting);
         // every other refusal (dead, dialog, busy) is `send`'s, and comes before the box is touched
-        if s["draft"] != json!(true) || s["proc"] != json!(Proc::Alive) || matches!(ui, Ui::Trust | Ui::Dialog | Ui::Permission | Ui::Held) || (ui == Ui::Busy && !queue) {
-            return self.send(text, queue, false);
+        if s["draft"] != json!(true) || s["proc"] != json!(Proc::Alive) || matches!(ui, Ui::Trust | Ui::Dialog | Ui::Permission | Ui::Held | Ui::Busy) {
+            return self.send_checked(text, queue, false, false);
         }
         let refused = |why: &str| Err(ApiErr::new(code::DRAFT, why.to_string()));
         if self.screen_says(detect::stash_shown) {
@@ -985,8 +1217,8 @@ impl Pane {
         Err(ApiErr::new(code::NOT_SUBMITTED, "the pane did not start a turn"))
     }
 
-    /// Proof that the Enter took: the hook said so, the transcript grew, the screen shows work (a pane that was
-    /// already busy shows work anyway: there the proof is that the input box emptied).
+    /// Proof that the Enter took: the hook said so, the transcript grew, the screen shows work. A pane that was
+    /// already busy writes its transcript and shows work anyway: there the proof is that the input box emptied.
     fn wait_ack(&self, before_sub: u64, before_size: u64, was_busy: bool, around_stash: bool) -> Option<&'static str> {
         let start = Instant::now();
         let end = start + Duration::from_millis(self.cfg.ack_wait_ms);
@@ -999,7 +1231,7 @@ impl Pane {
                 if st.s1.submits > before_sub {
                     return Some("hook");
                 }
-                if transcript_size(&st.s1) > before_size {
+                if !was_busy && transcript_size(&st.s1) > before_size {
                     return Some("transcript");
                 }
                 if !was_busy && detect::busy_shown(&st.screen.rows()) {
@@ -1145,6 +1377,13 @@ mod tests {
         super::child_env(cfg, &spec, 3)
     }
 
+    #[test]
+    fn a_pane_asks_claude_to_mark_its_frames() {
+        let cfg = crate::config::Config::default();
+        assert_eq!(env_of(&cfg, &[]).get("CLAUDE_CODE_FORCE_SYNC_OUTPUT").map(String::as_str), Some("1"));
+        assert_eq!(env_of(&cfg, &[("CLAUDE_CODE_FORCE_SYNC_OUTPUT", "0")]).get("CLAUDE_CODE_FORCE_SYNC_OUTPUT").map(String::as_str), Some("0"), "the user's own value wins");
+    }
+
     /// claude shows its OSC 8 links only when it believes the terminal has them, and the terminal-identity variables that tell it are dropped
     /// from a pane's environment: so a window whose terminal passes links on says so with FORCE_HYPERLINK. Nothing is added otherwise, and a
     /// value the user set is theirs.
@@ -1277,11 +1516,95 @@ mod tests {
         assert_eq!((p.state()["ask"].is_null(), p.state()["dialog_options"].as_array().unwrap().len()), (true, 0));
     }
 
-    fn local() -> std::sync::Arc<super::Pane> {
+    #[test]
+    fn the_countdown_and_the_repository_trust_question_take_the_answer_that_was_seen() {
+        let p = local();
+        p.st.lock().unwrap().proc = super::Proc::Alive;
+        let show = |name: &str| {
+            let text = std::fs::read_to_string(format!("{}/../../fixtures/asks/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            p.feed(b"\x1b[2J\x1b[H");
+            p.feed(text.replace('\n', "\r\n").as_bytes());
+            p.state()
+        };
+        // the phone was shown the question; seconds pass; it taps Yes
+        let seen = show("bash_countdown")["ask"]["id"].as_str().expect("a question").to_string();
+        show("bash_countdown_later");
+        assert_eq!(p.answer_ask(&seen, 0).map_err(|e| e.msg), Ok(1), "Enter on Yes");
+        // trust: Down to Yes, Enter. The id of the question before types nothing.
+        let s = show("trust_repository");
+        assert_eq!(s["ui"], "trust", "{s}");
+        assert_eq!(p.answer_ask(&seen, 1).unwrap_err().code, ma_proto::code::DIALOG);
+        assert_eq!(p.answer_ask(s["ask"]["id"].as_str().unwrap(), 1).map_err(|e| e.msg), Ok(b"\x1b[B\r".len()));
+    }
+
+    /// The PTY hands a frame over in pieces (1 KB at a time on macOS), and claude says near the end of one that the dialog is cut off: the
+    /// piece before it reads like a whole question.
+    #[test]
+    fn a_question_still_being_drawn_cannot_be_approved_from_away() {
+        let head = "\x1b[2J\x1b[H────────────────────\r\n Bash command\r\n rm -rf build\r\n\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n";
+        // a program that does not mark its frames, caught right after the first piece; and claude, which does, stalled inside one
+        for (open, stall_ms) in [("", 0), ("\x1b[?2026h", 400)] {
+            let p = strict();
+            p.st.lock().unwrap().proc = super::Proc::Alive;
+            p.feed(format!("{open}{head}").as_bytes());
+            std::thread::sleep(std::time::Duration::from_millis(stall_ms));
+            let half = p.ask().expect("the half reads like a question").id;
+            assert!(p.answer_ask(&half, 0).is_err(), "approved while still being drawn (marked: {})", !open.is_empty());
+            assert!(p.send_keys_seen(Some(&half), &["Enter".into()]).is_err(), "Enter typed while still being drawn");
+            p.feed(" ↑ 38 more lines\r\n".as_bytes());
+            assert!(!p.ask().unwrap().whole);
+        }
+    }
+
+    /// A question the hooks name appears with no output: it stands from the hook, not from the first time somebody looks.
+    #[test]
+    fn a_question_that_only_a_hook_names_stands_from_the_hook() {
+        let p = strict();
+        p.st.lock().unwrap().proc = super::Proc::Alive;
+        p.on_hook("UserPromptSubmit", &serde_json::json!({}));
+        p.feed("\x1b[2J\x1b[H────────────────────\r\n Which one?\r\n ❯ 1. A\r\n   2. B\r\n".as_bytes());
+        assert!(p.ask().is_none());
+        p.on_hook("Notification", &serde_json::json!({"message": "Claude needs your attention"}));
+        let id = p.ask().expect("the question").id;
+        assert_eq!(p.st.lock().unwrap().asked.0.as_deref(), Some(id.as_str()));
+    }
+
+    /// The same pane takes the answer once the whole question has stood, and not while claude redraws it.
+    #[test]
+    fn a_question_that_has_stood_is_answered_and_a_redraw_in_progress_is_not() {
+        let p = strict();
+        p.st.lock().unwrap().proc = super::Proc::Alive;
+        p.feed(&fixture("permission"));
+        let id = p.ask().unwrap().id;
+        let stand = |p: &super::Pane| p.st.lock().unwrap().asked.1 -= std::time::Duration::from_secs(120);
+        assert_eq!(p.answer_ask(&id, 0).unwrap_err().code, ma_proto::code::BUSY, "it has only just appeared");
+        stand(&p);
+        assert!(p.settled(&id));
+        p.feed(b"\x1b[?2026h");
+        assert!(!p.settled(&id), "claude is drawing: what is on screen may be half of the next frame");
+        p.feed(b"\x1b[?2026l");
+        assert!(p.settled(&id), "the same question after a redraw has not gone away");
+        // gone and back again: it starts over
+        p.feed(b"\x1b[2J\x1b[H");
+        p.feed(&fixture("permission"));
+        assert!(!p.settled(&id));
+        stand(&p);
+        assert_eq!(p.answer_ask(&id, 0).unwrap(), 1);
+    }
+
+    /// `local` as it runs for real: a question must stand before it is acted on (here a minute, so no clock can pass it by itself).
+    fn strict() -> std::sync::Arc<super::Pane> {
+        with_config(crate::config::Config { question_settle_ms: 60_000, ..Default::default() })
+    }
+
+    fn with_config(cfg: crate::config::Config) -> std::sync::Arc<super::Pane> {
         let (tx, _rx) = crossbeam_channel::unbounded();
-        let cfg = std::sync::Arc::new(crate::config::Config::default());
         let spec = ma_proto::SpawnReq { name: "w".into(), argv: vec![], rows: Some(40), cols: Some(120), ..ma_proto::SpawnReq::default() };
-        super::Pane::build(1, spec, cfg, tx, None, None)
+        super::Pane::build(1, spec, std::sync::Arc::new(cfg), tx, None, None)
+    }
+
+    fn local() -> std::sync::Arc<super::Pane> {
+        with_config(crate::config::Config { question_settle_ms: 0, ..Default::default() })
     }
 
     fn fixture(name: &str) -> Vec<u8> {

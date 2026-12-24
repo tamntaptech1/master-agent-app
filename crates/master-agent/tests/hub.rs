@@ -77,6 +77,8 @@ impl World {
             ("MASTER_AGENT_HUB_DIR", at("hub")),
             // every hub of the test, also one a window starts by itself, listens on loopback only
             ("MASTER_AGENT_HUB_LISTEN", "127.0.0.1:0".into()),
+            // the web page's listener, which the test speaks to as the HTTPS front in front of it would
+            ("MASTER_AGENT_HUB_WEB_LISTEN", "127.0.0.1:0".into()),
             ("MASTER_AGENT_CONFIG", at("commands.toml")),
             ("MASTER_AGENT_NO_NOTIFY", "1".into()),
             ("MASTER_AGENT_NO_UPDATE", "1".into()),
@@ -95,8 +97,12 @@ impl World {
     }
 
     fn hub(&self) -> Proc {
+        self.hub_with(&[])
+    }
+
+    fn hub_with(&self, env: &[(&str, String)]) -> Proc {
         let log = std::fs::File::create(self.dir.join("hub.out")).unwrap();
-        let p = Proc(self.command("hub", &["hub", "run"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+        let p = Proc(self.command("hub", &["hub", "run"]).envs(env.iter().map(|(k, v)| (*k, v.clone()))).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
         until("the hub's socket", || UnixStream::connect(self.sock()).ok());
         p
     }
@@ -327,9 +333,19 @@ enum With<'a> {
 }
 
 fn connect(addr: &str, with: With, proto: (u32, u32)) -> Result<Phone, String> {
+    connect_from(addr, None, with, proto)
+}
+
+/// `origin`: what a browser sends; None: the app.
+fn connect_from(addr: &str, origin: Option<&str>, with: With, proto: (u32, u32)) -> Result<Phone, String> {
+    use tungstenite::client::IntoClientRequest as _;
     let tcp = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let (mut ws, _) = tungstenite::client(format!("ws://{addr}/hub"), tcp).map_err(|e| e.to_string())?;
+    let mut request = format!("ws://{addr}/hub").into_client_request().unwrap();
+    if let Some(o) = origin {
+        request.headers_mut().insert("Origin", o.parse().unwrap());
+    }
+    let (mut ws, _) = tungstenite::client(request, tcp).map_err(|e| e.to_string())?;
     let plain = |ws: &mut tungstenite::WebSocket<TcpStream>| -> Result<String, String> {
         loop {
             if let tungstenite::Message::Text(t) = ws.read().map_err(|e| e.to_string())? {
@@ -508,7 +524,7 @@ fn one_pairing_shows_two_windows_and_a_daemon_and_outlives_the_hub() {
     assert_eq!(again.names(), three);
     assert_eq!(w.status()["devices"].as_array().unwrap().len(), 1);
 
-    // a window attached to the daemon has the app's page too (the browser page is the standalone window's)
+    // a window attached to the daemon has the panel too
     let mut c = CommandBuilder::new(BIN);
     c.arg("attach");
     let mut attached = w.pty("attach", c, &w.folder("gamma"), &[]);
@@ -516,7 +532,40 @@ fn one_pairing_shows_two_windows_and_a_daemon_and_outlives_the_hub() {
     attached.send(PREFIX);
     attached.send(b"m");
     let t = attached.wait_for("paired devices (1)");
-    assert!(t.contains("Master Agent app"), "{t}");
+    assert!(t.contains("Pair once, every master-agent window"), "{t}");
+}
+
+#[test]
+fn a_phone_sees_the_model_of_a_pane_and_changes_it_for_that_session() {
+    let w = World::new("model");
+    let _hub = w.hub();
+    // the fake claude first: it is also the one asked for the list of models
+    let path = format!("{}:{}", w.dir.display(), std::env::var("PATH").unwrap());
+    let _alpha = w.window("alpha", None, &[("PATH", &path), ("FAKE_MODEL", "sonnet"), ("FAKE_WORK_S", "0.3")]);
+    w.wait_masters(1);
+    let mut a = pair(&w.pairing_url("control"));
+    let (id, pane) = a.wait_pane("alpha", "an idle master", |p| p["ui"] == "idle");
+    assert!(pane["model"].is_null(), "no answer yet: no model ({pane})");
+    let n = pane["pane"].clone();
+    let to = |mut v: Value| {
+        v["master"] = id.clone().into();
+        v["pane"] = n.clone();
+        v
+    };
+    assert_eq!(a.request(to(json!({"op": "send", "text": "hello"})))["ok"], true);
+    let (_, pane) = a.wait_pane("alpha", "the answer says its model", |p| p["model"].is_object() && p["ui"] == "idle");
+    assert_eq!(pane["model"], json!({"id": "claude-fake-sonnet-2", "name": "claude-fake-sonnet-2", "effort": "high"}));
+    let r = a.request(to(json!({"op": "models"})));
+    assert_eq!(r["models"].as_array().map(Vec::len), Some(4), "{r}");
+    assert_eq!(r["models"][3], json!({"value": "claude-fake-haiku-1", "id": "claude-fake-haiku-1", "name": "Haiku Fake 1", "desc": "small", "efforts": [], "more": true}));
+    let r = a.request(to(json!({"op": "model", "value": "opus", "effort": "low"})));
+    assert_eq!(r["model"], json!({"id": "claude-fake-opus-2", "name": "Opus Fake 2", "effort": "low"}), "{r}");
+    a.wait_pane("alpha", "the state follows", |p| p["model"]["id"] == "claude-fake-opus-2");
+    for bad in [json!({"op": "model", "value": "gpt"}), json!({"op": "model", "value": "claude-fake-haiku-1", "effort": "low"})] {
+        assert_eq!(a.request(to(bad.clone()))["code"], "bad_request", "{bad}");
+    }
+    let log = std::fs::read_to_string(w.dir.join("alpha.log")).unwrap_or_default();
+    assert!(log.contains("claude-fake-opus-2") && !log.contains("saved_default"), "{log}");
 }
 
 #[test]
@@ -547,10 +596,23 @@ fn the_mac_enforces_view_only_refuses_a_changed_question_and_revokes() {
     assert_eq!(first["id"].as_str().map(str::len), Some(24), "{first}");
     assert!(first["body"].to_string().contains("first command") && first["options"].as_array().unwrap().len() == 4, "{first}");
 
+    // pictures are for a device that may control: redaction cannot read pixels
+    let picture = json!({"type": "user", "message": {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG_8X8}}]}});
+    let mut t = std::fs::OpenOptions::new().append(true).open(w.dir.join("alpha.jsonl")).expect("the fake claude's transcript");
+    writeln!(t, "{picture}").unwrap();
+    let pics = |d: &mut Phone| {
+        let r = d.request(to(json!({"op": "feed"})));
+        let items = r["items"].as_array().unwrap_or_else(|| panic!("no items: {r}")).clone();
+        let note = items.iter().find(|i| i["text"] == "[image]").unwrap_or_else(|| panic!("no picture note: {r}"));
+        note.get("pic").is_some()
+    };
+    assert!(pics(&mut a), "a device that controls is sent the picture");
+    assert!(!pics(&mut b), "a view-only one is told there is one, and gets no pixel");
+
     // view only: it sees, it changes nothing
     let (_, seen) = b.wait_pane("alpha", "the question on the viewer", |p| p["ask"].is_object());
     assert_eq!(seen["ask"]["id"], first["id"]);
-    for v in [json!({"op": "answer", "ask": first["id"], "choice": 0}), json!({"op": "send", "text": "x"}), json!({"op": "keys", "keys": ["Enter"], "ask": first["id"]}), json!({"op": "commands"}), json!({"op": "revoke", "device": a.kept.device})] {
+    for v in [json!({"op": "answer", "ask": first["id"], "choice": 0}), json!({"op": "send", "text": "x"}), json!({"op": "keys", "keys": ["Enter"], "ask": first["id"]}), json!({"op": "commands"}), json!({"op": "models"}), json!({"op": "model", "value": "opus"}), json!({"op": "revoke", "device": a.kept.device})] {
         let r = b.request(to(v));
         assert_eq!(r["code"], "view_only", "{r}");
     }
@@ -633,8 +695,6 @@ fn the_panel_shows_a_code_that_pairs_and_revokes_and_a_pane_may_not_manage_devic
     assert!(UnixStream::connect(w.sock()).is_err(), "no device paired: a window starts no hub");
     alpha.send(PREFIX);
     alpha.send(b"m");
-    alpha.wait_for("[a] the Master Agent app");
-    alpha.send(b"a");
     let t = alpha.wait_for("paired devices (0)");
     assert!(t.contains("Network:") && t.contains("No code on offer"), "{t}");
     w.wait_masters(1);
@@ -661,8 +721,120 @@ fn the_panel_shows_a_code_that_pairs_and_revokes_and_a_pane_may_not_manage_devic
     assert_eq!(mode, "view");
     alpha.send(b"r");
     assert!(phone.end().iter().any(|e| e["ev"] == "bye" && e["reason"] == "revoked"));
-    alpha.wait_for("Devices paired with the app (0)");
+    alpha.wait_for("Paired devices (0)");
+
+    // the same panel pairs a web browser: the code as a link, since a computer has no camera
+    alpha.send(b"\x1b");
+    alpha.wait_for("[s] code (control)");
+    alpha.send(b"s");
+    alpha.wait_for("Scan in the Master Agent app");
+    alpha.send(b"w");
+    let t = alpha.wait_for("Open in a web browser");
+    let link = web_link_in(&t);
+    assert!(t.contains("over HTTPS") && !t.contains("http://"), "{t}");
+    assert_eq!(until("a readable code", || alpha.qr()), link, "the code is the link");
+    evidence("panel-web.txt", &t);
+    alpha.send(b"c");
+    alpha.wait_for("link copied");
+    let (addr, secret) = parse_web(&link);
+    let browser = connect_from(&addr, Some(&format!("https://{addr}")), With::Code(secret), (wire::PROTO_MIN, wire::PROTO)).unwrap();
+    assert_eq!(browser.welcome["mode"], "control");
+    alpha.wait_for("paired devices (1)");
+    // a code nobody is looking at is not left on offer
+    alpha.send(b"s");
+    alpha.wait_for("Open in a web browser");
+    alpha.send(b"\x1b");
+    until("the code to be withdrawn", || w.status()["pairing"].is_null().then_some(()));
 }
+
+/// The browser link on a screen.
+fn web_link_in(t: &str) -> String {
+    let word = t.split_whitespace().find(|w| w.starts_with("https://") && w.contains("#v=1&k="));
+    word.unwrap_or_else(|| panic!("no browser link:\n{t}")).to_string()
+}
+
+/// The address and the secret of `https://<host>:<port>/#v=1&k=<secret>`.
+fn parse_web(link: &str) -> (String, [u8; 32]) {
+    let (addr, k) = link.strip_prefix("https://").and_then(|l| l.split_once("/#v=1&k=")).unwrap_or_else(|| panic!("not a browser link: {link}"));
+    (addr.to_string(), wire::B64URL.decode(k).unwrap().try_into().unwrap())
+}
+
+/// One request on its own connection: the whole answer.
+fn http_get(addr: &str, path: &str, host: &str) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn socket_opens(addr: &str, origin: Option<&str>) -> bool {
+    use tungstenite::client::IntoClientRequest as _;
+    let mut r = format!("ws://{addr}/hub").into_client_request().unwrap();
+    if let Some(o) = origin {
+        r.headers_mut().insert("Origin", o.parse().unwrap());
+    }
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tungstenite::client(r, tcp).is_ok()
+}
+
+/// Pass: the page and a browser's socket exist only behind HTTPS (the listener the HTTPS front talks to), under its name; the address the app
+/// uses serves no page and opens no socket to a browser.
+#[test]
+fn the_browser_page_is_served_over_https_only_under_its_own_name_to_that_page_alone() {
+    let w = World::new("page");
+    let _hub = w.hub();
+    w.pairing_url("control");
+    let status = w.status();
+    let link = status["pairing"]["web"][0].as_str().expect("a browser link").to_string();
+    let (web, _) = parse_web(&link);
+    let plain = status["listening"][0].as_str().unwrap().to_string();
+    assert_ne!(web, plain);
+    let page = http_get(&web, "/", &web);
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("Content-Security-Policy: default-src 'none'; script-src 'self';") && page.contains(&format!("connect-src 'self' wss://{web};")), "{page}");
+    for file in ["/app.js", "/wire.js", "/md.js", "/crypto.js", "/app.css"] {
+        assert!(http_get(&web, file, &web).starts_with("HTTP/1.1 200"), "{file}");
+        assert!(http_get(&plain, file, &plain).starts_with("HTTP/1.1 404"), "{file} over plain http");
+    }
+    assert!(http_get(&web, "/devices.json", &web).starts_with("HTTP/1.1 404"));
+    let refused = http_get(&plain, "/", &plain);
+    assert!(refused.starts_with("HTTP/1.1 403") && refused.contains("HTTPS only") && !refused.contains("<script"), "{refused}");
+    // a name somebody pointed at this address (DNS rebinding) gets nothing
+    let other = http_get(&web, "/", "attacker.example");
+    assert!(other.starts_with("HTTP/1.1 404") && !other.contains("app.js"), "{other}");
+    assert!(socket_opens(&web, Some(&format!("https://{web}"))), "the hub's own page");
+    for origin in [Some(format!("http://{web}")), Some("https://attacker.example".to_string()), Some("null".to_string()), None] {
+        assert!(!socket_opens(&web, origin.as_deref()), "{origin:?} behind the HTTPS front");
+    }
+    assert!(socket_opens(&plain, None), "the app");
+    for origin in [format!("http://{plain}"), format!("https://{plain}"), format!("https://{web}")] {
+        assert!(!socket_opens(&plain, Some(&origin)), "{origin}: a browser over plain http");
+    }
+}
+
+/// Pass: with no HTTPS front there is no browser link at all, and the reason says how to get one; never a plain one in its place.
+#[test]
+fn without_https_no_browser_link_is_offered() {
+    let w = World::new("nohttps");
+    let log = std::fs::File::create(w.dir.join("hub.out")).unwrap();
+    let _hub = Proc(w.command("hub", &["hub", "run"]).env("MASTER_AGENT_HUB_WEB_LISTEN", "").stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    until("the hub's socket", || UnixStream::connect(w.sock()).ok());
+    w.pairing_url("control");
+    let status = w.status();
+    assert_eq!(status["pairing"]["web"], json!([]), "{status}");
+    assert!(status["web_error"].as_str().is_some_and(|e| e.contains("hub https on")), "{status}");
+    let o = w.command("cli", &["hub", "pair", "--web"]).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success() && said.contains("hub https on") && !said.contains("http://"), "{said}");
+    let plain = status["listening"][0].as_str().unwrap();
+    assert!(http_get(plain, "/app.js", plain).starts_with("HTTP/1.1 404"));
+}
+
+/// A PNG of 8 by 8 pixels.
+const PNG_8X8: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
 
 #[test]
 fn the_commands_start_a_hub_pair_a_phone_and_register_it_at_login() {
@@ -687,6 +859,13 @@ fn the_commands_start_a_hub_pair_a_phone_and_register_it_at_login() {
     assert!(t.contains(&phone.kept.device) && t.contains("Test phone") && t.contains("connected"), "{t}");
     let (_, t) = run(&["hub", "revoke", "all"], None);
     assert!(!t.contains("Test phone") && t.contains("not listening"), "{t}");
+    // the same for a browser: a link to open, which pairs
+    let (ok, t) = run(&["hub", "pair", "--web"], None);
+    assert!(ok && t.contains("Open in a web browser") && t.contains("over HTTPS") && !t.contains("http://") && !t.contains("masteragent://"), "{t}");
+    let (addr, secret) = parse_web(&web_link_in(&t));
+    assert_eq!(connect_from(&addr, Some(&format!("https://{addr}")), With::Code(secret), (wire::PROTO_MIN, wire::PROTO)).unwrap().welcome["mode"], "control");
+    let (_, t) = run(&["hub", "revoke", "all"], None);
+    assert!(t.contains("not listening"), "{t}");
     let (ok, t) = run(&["hub", "net", "carrier-pigeon"], None);
     assert!(!ok && t.contains("lan, tailscale or both"), "{t}");
 
@@ -742,6 +921,8 @@ fn the_sample_hub_serves_three_windows_and_its_recording_is_current() {
     assert!(f["items"].as_array().unwrap().iter().any(|i| i["k"] == "tool" && i["name"] == "Edit"), "{f}");
     walk(&mut phone, json!({"op": "screen", "master": "shop", "pane": 5, "lines": 20}));
     walk(&mut phone, json!({"op": "commands", "master": "shop", "pane": 1}));
+    walk(&mut phone, json!({"op": "models", "master": "shop", "pane": 1}));
+    walk(&mut phone, json!({"op": "model", "master": "shop", "pane": 1, "value": "opus", "effort": "max"}));
     // the question changes under the answer: refused, and the new one is shown
     let first = ask(&phone, 3);
     let r = walk(&mut phone, json!({"op": "answer", "master": "shop", "pane": 3, "ask": first["id"], "choice": 0}));
@@ -892,6 +1073,45 @@ fn a_question_reaches_a_paired_phone_that_is_away_sealed_end_to_end() {
     hub.end();
 }
 
+/// A question that is over removes its notification: a silent push, sealed, to a phone whose app takes one.
+#[test]
+fn an_answered_question_is_told_to_the_phone_silently() {
+    let w = World::new("over");
+    let relay = LocalRelay::start();
+    std::fs::create_dir_all(w.dir.join("hub")).unwrap();
+    std::fs::write(w.dir.join("hub/relay.url"), &relay.url).unwrap();
+    let mut hub = Proc(w.command("over", &["hub", "run"]).stdout(Stdio::null()).spawn().unwrap());
+    until("the hub's socket", || UnixStream::connect(w.sock()).ok());
+    let mut alpha = w.window("alpha", None, &[("FAKE_MODE", "permission"), ("FAKE_WORK_S", "1.5")]);
+    w.wait_masters(1);
+
+    let ticket = relay.register(&"6b".repeat(32));
+    let mut phone = pair(&w.pairing_url("control"));
+    assert_eq!(phone.request(json!({"op": "push_register", "ticket": ticket, "clears": true}))["ok"], true);
+    let (id, pane) = phone.wait_pane("alpha", "an idle master", |p| p["ui"] == "idle");
+    assert_eq!(phone.request(json!({"op": "send", "master": id, "pane": pane["pane"], "text": "delete the old orders"}))["ok"], true);
+    let kept = phone.kept.clone();
+    let open = |payload: &Value, field: &str| -> Value { serde_json::from_str(&wire::open_push(&kept.key, payload[field].as_str().unwrap()).expect("the phone opens it")).unwrap() };
+
+    let asked = open(&relay.message(1).1, "ma");
+    assert_eq!(asked["open"], json!([format!("{}:{}", pane["pane"], asked["ask"].as_str().unwrap())]), "{asked}");
+
+    // answered at the Mac
+    alpha.send(b"\r");
+    let payload = relay.message(2).1;
+    assert_eq!(payload["aps"], json!({"content-available": 1}), "silent: {payload}");
+    let over = open(&payload, "ma_clear");
+    assert_eq!((&over["mac"]["id"], &over["master"]["id"], &over["open"]), (&asked["mac"]["id"], &asked["master"]["id"], &json!([])), "{over}");
+    evidence("clear-as-apple-sees-it.json", &payload.to_string());
+    evidence("clear-as-the-phone-opens-it.json", &over.to_string());
+
+    // unpairing: everything this Mac announced goes
+    assert_eq!(phone.request(json!({"op": "logout"}))["ok"], true);
+    let gone = open(&relay.message(3).1, "ma_clear");
+    assert!(gone["master"].is_null() && gone["open"] == json!([]), "{gone}");
+    hub.end();
+}
+
 /// MA_EVIDENCE=<folder>: keep what was on the screen.
 fn evidence(name: &str, text: &str) {
     if let Some(d) = std::env::var_os("MA_EVIDENCE") {
@@ -950,10 +1170,27 @@ fn a_question_with_hidden_text_cannot_be_approved_from_a_phone() {
 }
 
 #[test]
+fn a_question_with_characters_nobody_sees_cannot_be_approved_from_a_phone() {
+    let w = World::new("unseen");
+    let _hub = w.hub();
+    let (_alpha, mut a, id, p) = asked(&w, "echo hel\u{200b}lo", &[]);
+    only_cancels(&w, &mut a, &id, &p, "unseen");
+}
+
+#[test]
 fn a_question_cut_off_on_the_mac_cannot_be_approved_from_a_phone() {
     let w = World::new("cut");
     let _hub = w.hub();
     let (_alpha, mut a, id, p) = asked(&w, "ls", &[("FAKE_MORE", "↑ 38 more lines")]);
+    only_cancels(&w, &mut a, &id, &p, "cut");
+}
+
+/// claude's frame reaches the pane in pieces: here it stops before the line that says the dialog is cut off.
+#[test]
+fn a_question_still_being_drawn_is_not_offered_to_a_phone() {
+    let w = World::new("half");
+    let _hub = w.hub();
+    let (_alpha, mut a, id, p) = asked(&w, "ls", &[("FAKE_MORE", "↑ 38 more lines"), ("FAKE_STALL", "1.5")]);
     only_cancels(&w, &mut a, &id, &p, "cut");
 }
 
@@ -1024,7 +1261,7 @@ fn the_person_at_the_mac_hears_of_a_new_phone() {
     let alpha = w.window("alpha", None, &[]);
     w.wait_masters(1);
     let _phone = pair(&w.pairing_url("control"));
-    alpha.wait_for("A new phone was paired: Test phone (control)");
+    alpha.wait_for("A new device was paired: Test phone (control)");
 }
 
 /// A pane's process that lets its parent die is still a pane's: no pairing code for it.
@@ -1044,4 +1281,685 @@ fn an_orphan_of_a_pane_gets_no_pairing_code() {
     let out = until("the attempt", || Some(w.log("pane.txt")).filter(|t| t.contains("done")));
     assert!(!out.contains("masteragent://"), "a pane got a code");
     assert!(out.contains("may not manage"), "{out}");
+}
+
+// ---- secrets typed by the person ---------------------------------------------------------------------------------
+
+/// Safari, the Mac's dialog and the Keychain of these tests: they keep what they were given. Safari answers as `page.json` says; the dialog
+/// stays up until `dialog.answer` holds what the person did.
+fn stand_ins(w: &World) -> Vec<(&'static str, String)> {
+    assert!(cfg!(debug_assertions), "a release build runs the real security and Safari: these tests are for debug builds only");
+    let dir = w.dir.display();
+    script(&w.dir.join("osascript"), format!(r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+d = "{dir}"
+code = sys.stdin.read()
+if sys.argv[1] == "-":
+    open(d + "/dialog.args", "a").write(sys.argv[2] + "\n")
+    open(d + "/dialog.pid", "w").write(str(os.getpid()))
+    for _ in range(1200):
+        if os.path.exists(d + "/dialog.answer"):
+            said = open(d + "/dialog.answer").read()
+            os.remove(d + "/dialog.answer")
+            sys.stdout.write(said)
+            sys.exit(0)
+        time.sleep(0.05)
+    sys.exit(1)
+open(d + "/osascript.in", "a").write(code + "\n")
+p = json.load(open(d + "/page.json"))
+if "dom" in p:
+    r = subprocess.run(["node", d + "/dom.js", d], input=code, capture_output=True, text=True)
+    sys.stderr.write(r.stderr)
+    sys.stdout.write(r.stdout)
+    sys.exit(r.returncode)
+if "var V=" in code:
+    out = {{"e": "done"}}
+elif "x.click()" in code or "f.requestSubmit()" in code:
+    out = {{"e": p.get("press", "done")}}
+elif "readyState" in code:
+    out = p.get("after", {{}})
+else:
+    out = {{"href": p["url"], "host": p["host"], "action": p.get("action"), "type": "password", "name": "Password", "form": True, "get": False, "count": 1, "button": {{"label": p.get("label", "Sign in"), "to": None, "get": False}}}}
+url = p.get("then_url") if "readyState" in code else None
+print(json.dumps({{"url": url or p["url"], "out": json.dumps(out)}}))
+"#));
+    // the Keychain is always a stand-in here: the real one can put a question on the screen
+    script(&w.dir.join("security"), format!("#!/bin/sh\necho \"$@\" >> {dir}/security.args\n[ \"$1\" = delete-internet-password ] && exit 44\ncat >> {dir}/security.in\n"));
+    std::fs::write(w.dir.join("dom.js"), DOM).unwrap();
+    page(w, "https://example.com/login", "example.com", json!("https://example.com/session"));
+    vec![
+        ("MASTER_AGENT_OSASCRIPT", w.dir.join("osascript").display().to_string()),
+        ("MASTER_AGENT_SECURITY", w.dir.join("security").display().to_string()),
+        ("MASTER_AGENT_KEYCHAIN", w.dir.join("test.keychain").display().to_string()),
+    ]
+}
+
+/// The page's scripts run for real (node) against a document made of `dom.fields`; what gets typed lands in `filled`.
+const DOM: &str = r#"const fs = require('fs'), vm = require('vm');
+const d = process.argv[2];
+const dom = JSON.parse(fs.readFileSync(d + '/page.json')).dom;
+const jxa = fs.readFileSync(0, 'utf8');
+const code = JSON.parse(jxa.match(/S\.doJavaScript\(("(?:[^"\\]|\\.)*"),\{in:t\}\)/)[1]);
+const typed = v => fs.appendFileSync(d + '/filled', v + '\n');
+class Input { get value() { return this._v } set value(v) { this._v = v; typed(v) } }
+class TextArea { get value() { return this._v } set value(v) { this._v = v; typed(v) } }
+class Other { get textContent() { return this._v } set textContent(v) { this._v = v; typed(v) } }
+const fields = dom.fields.map(f => {
+  const a = f.attrs || {};
+  const e = new (f.tag === 'INPUT' ? Input : f.tag === 'TEXTAREA' ? TextArea : Other)();
+  Object.assign(e, {tagName: f.tag, _v: a.value || '', name: a.name || '', id: a.id || '', placeholder: a.placeholder || '', innerText: '', isContentEditable: f.tag === 'DIV', form: null,
+    getAttribute: k => k in a ? a[k] : null, getBoundingClientRect: () => ({width: 10, height: 10}), focus() {}, dispatchEvent() {}});
+  if (f.tag === 'INPUT') e.type = ['password', 'text', 'email', 'tel', 'number', 'search', 'url'].includes(a.type) ? a.type : 'text';
+  return e;
+});
+const u = new URL(dom.url);
+const out = vm.runInNewContext(code, {URL, Event: class {}, HTMLInputElement: Input, HTMLTextAreaElement: TextArea,
+  location: {href: u.href, hostname: u.hostname, protocol: u.protocol},
+  document: {baseURI: u.href, readyState: 'complete', title: '', querySelectorAll: s => s.includes('button') ? [] : fields},
+  getComputedStyle: () => ({visibility: 'visible', display: 'block'})});
+process.stdout.write(JSON.stringify({url: u.href, out}));
+"#;
+
+/// A page of fields the scripts really run against.
+fn dom(w: &World, url: &str, fields: Value) {
+    std::fs::write(w.dir.join("page.json"), json!({"url": url, "dom": {"url": url, "fields": fields}}).to_string()).unwrap();
+}
+
+/// The person at the Mac does this in the dialog.
+fn at_the_mac(w: &World, said: &str) {
+    until("the dialog", || w.dir.join("dialog.pid").exists().then_some(()));
+    std::fs::write(w.dir.join("dialog.tmp"), said).unwrap();
+    std::fs::rename(w.dir.join("dialog.tmp"), w.dir.join("dialog.answer")).unwrap();
+}
+
+fn page(w: &World, url: &str, host: &str, action: Value) {
+    std::fs::write(w.dir.join("page.json"), json!({"url": url, "host": host, "action": action}).to_string()).unwrap();
+}
+
+const PAGE: &str = r##"{"type": "page", "window": 7, "tab": 1, "selector": "#password"}"##;
+
+/// A process asking on `hub.sock`: the request is out, the answer is read later.
+struct Asker(BufReader<UnixStream>);
+
+impl Asker {
+    fn ask(w: &World, target: Value, timeout: u64) -> Asker {
+        let s = UnixStream::connect(w.sock()).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        writeln!(&s, "{}", json!({"t": "secret", "kind": "password", "note": "the shop's \u{202e}password", "timeout": timeout, "target": target})).unwrap();
+        Asker(BufReader::new(s))
+    }
+    fn page(w: &World) -> Asker {
+        Asker::ask(w, serde_json::from_str(PAGE).unwrap(), 30)
+    }
+    fn answer(mut self) -> Value {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+}
+
+impl Phone {
+    fn event(&mut self, name: &str) -> Value {
+        loop {
+            let e = self.next().unwrap_or_else(|| panic!("the connection ended before {name}"));
+            if e["ev"] == name {
+                return e;
+            }
+        }
+    }
+    /// Seal `value` to the request's one-time key and send it.
+    fn type_secret(&mut self, asked: &Value, value: &str) -> Value {
+        let hub: [u8; 32] = wire::B64.decode(asked["key"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let id = asked["id"].as_str().unwrap();
+        let (mine, sealed) = wire::seal_secret(&hub, &self.kept.key, id, value);
+        self.request(json!({"op": "secret", "id": id, "epk": wire::B64.encode(mine), "sealed": wire::B64.encode(sealed)}))
+    }
+}
+
+/// Every byte the hub's folder and logs hold.
+fn kept_on_disk(w: &World) -> String {
+    let mut all = w.log("hub.out");
+    for f in std::fs::read_dir(w.dir.join("hub")).unwrap().flatten().chain(std::fs::read_dir(w.dir.join("s")).unwrap().flatten()) {
+        all += &String::from_utf8_lossy(&std::fs::read(f.path()).unwrap_or_default());
+    }
+    all
+}
+
+#[test]
+fn a_secret_is_typed_on_a_control_phone_and_put_into_the_page_and_nothing_returns_it() {
+    let w = World::new("sec");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let mut viewer = pair(&w.pairing_url("view"));
+    let asker = Asker::page(&w);
+    let asked = phone.event("secret");
+    assert_eq!(asked["rows"], json!([["Site", "example.com"], ["Page", "/login"], ["Field", "password “Password”"], ["Then", "nothing else: the field is only filled"]]), "{asked}");
+    assert_eq!(asked["note"], "the shop's password", "the asker's words are cleaned");
+    assert_eq!(asked["from"], "", "a process outside every pane is not given a name");
+
+    // a view-only phone is not told, and may not answer
+    let r = viewer.type_secret(&asked, "not mine");
+    assert_eq!(r["code"], "view_only", "{r}");
+    assert!(!viewer.events.iter().any(|e| e["ev"] == "secret"), "{:?}", viewer.events);
+    // sealed with another key than this pairing's: it does not open, and the request stays
+    let mut stranger = phone.kept.clone();
+    std::mem::swap(&mut stranger.key, &mut phone.kept.key);
+    phone.kept.key = [9; 32];
+    assert_eq!(phone.type_secret(&asked, "x")["code"], "bad_request");
+    phone.kept.key = stranger.key;
+
+    let secret = "hunter2-Ω\"\\'";
+    until("the dialog", || (!w.log("dialog.pid").is_empty()).then_some(()));
+    assert_eq!(phone.type_secret(&asked, secret)["ok"], true);
+    let done = phone.event("secret_done");
+    assert_eq!(done["status"], "done", "{done}");
+    let said = asker.answer();
+    assert_eq!(said, json!({"t": "secret", "ok": true, "status": "done", "host": "example.com", "filled": true}));
+    // one use, and the Mac's dialog is gone with it
+    assert_eq!(phone.type_secret(&asked, "again")["code"], "gone");
+    let dialog: i32 = w.log("dialog.pid").parse().unwrap();
+    until("the dialog to close", || (unsafe { libc::kill(dialog, 0) } != 0).then_some(()));
+    let words = w.log("dialog.args");
+    assert!(words.contains("Site: example.com") && words.contains("Then: nothing else"), "{words}");
+
+    let fill = w.log("osascript.in");
+    assert!(fill.contains("hunter2-Ω"), "the page got it: {fill}");
+    for (what, text) in [("the phone's events", format!("{:?}", phone.events)), ("the hub's files and log", kept_on_disk(&w))] {
+        assert!(!text.contains("hunter2"), "{what}: {text}");
+    }
+}
+
+#[test]
+fn a_secret_that_must_not_be_asked_for_is_not_and_one_not_answered_goes_nowhere() {
+    let w = World::new("secno");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    // no phone at all: the person at the Mac is still asked
+    let asker = Asker::page(&w);
+    at_the_mac(&w, "OK\nat the desk\n");
+    assert_eq!(asker.answer()["status"], "done");
+    let asker = Asker::page(&w);
+    at_the_mac(&w, "CANCEL\n");
+    let r = asker.answer();
+    assert_eq!((r["status"].as_str(), r["error"].as_str()), (Some("cancelled"), Some("refused on the Mac")), "{r}");
+    let mut viewer = pair(&w.pairing_url("view"));
+    let mut phone = pair(&w.pairing_url("control"));
+
+    // refused before anybody is asked
+    for (url, host, action, why) in [
+        ("http://example.com/", "example.com", Value::Null, "https"),
+        ("https://example.com/", "example.com", json!("https://evil.test/take"), "posts to"),
+        ("https://evil.test/", "example.com", Value::Null, "changed"),
+    ] {
+        page(&w, url, host, action);
+        let r = Asker::page(&w).answer();
+        assert_eq!(r["status"], "refused", "{r}");
+        assert!(r["error"].as_str().unwrap().contains(why), "{r}");
+    }
+    page(&w, "https://example.com/", "example.com", Value::Null);
+
+    // cancelled on the phone
+    let asker = Asker::page(&w);
+    let id = phone.event("secret")["id"].clone();
+    assert_eq!(Asker::page(&w).answer()["status"], "busy", "one at a time");
+    assert_eq!(phone.request(json!({"op": "secret", "id": id, "cancel": true}))["ok"], true);
+    assert_eq!(asker.answer()["status"], "cancelled");
+
+    // the asker goes away: the phone is told, and a late value goes nowhere
+    let asker = Asker::page(&w);
+    let asked = phone.event("secret");
+    drop(asker);
+    assert_eq!(phone.event("secret_done")["status"], "cancelled");
+    assert_eq!(phone.type_secret(&asked, "late")["code"], "gone");
+
+
+    // three unanswered asks in a while from one place are enough (the cancel on the Mac was one; answered ones do not count)
+    let r = Asker::page(&w).answer();
+    assert_eq!(r["status"], "refused", "{r}");
+    assert!(r["error"].as_str().unwrap().contains("too many"), "{r}");
+    assert_eq!(w.log("osascript.in").matches("var V=").count(), 1, "only what was typed at the desk was ever filled");
+    assert!(!viewer.events.iter().any(|e| e["ev"] == "secret"));
+    let _ = viewer.request(json!({"op": "ping"}));
+}
+
+#[test]
+fn a_command_a_file_and_the_keychain_get_a_secret_that_never_comes_back() {
+    let w = World::new("secto");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let cwd = w.folder("work");
+    let mut give = |target: Value, value: &str| {
+        let asker = Asker::ask(&w, target, 30);
+        let asked = phone.event("secret");
+        assert_eq!(phone.type_secret(&asked, value)["ok"], true);
+        (asked, asker.answer())
+    };
+
+    // the command prints it in two spellings; neither comes back
+    let command = "printf %s \"$API_TOKEN\" > got; echo \"$API_TOKEN\"; echo \"$API_TOKEN\" | base64; exit 3";
+    let (asked, said) = give(json!({"type": "env", "name": "API_TOKEN", "command": command, "cwd": cwd}), "tok-51234");
+    assert_eq!(asked["rows"][0], json!(["Command", command]), "the phone shows the command whole: {asked}");
+    assert_eq!(said, json!({"t": "secret", "ok": true, "status": "done", "exit_code": 3, "timed_out": false}));
+    assert_eq!(std::fs::read_to_string(cwd.join("got")).unwrap(), "tok-51234");
+
+    let file = w.dir.join("work/keys/token");
+    let (asked, said) = give(json!({"type": "file", "path": file}), "file-51234");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "file-51234\n");
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+    assert!(!format!("{asked}{said}").contains("file-51234"), "{said}");
+
+    let (_, said) = give(json!({"type": "keychain", "server": "example.com", "account": "me@example.com"}), "kc\" -w x 51234");
+    assert_eq!(said["status"], "done", "{said}");
+    assert!(!said.to_string().contains("51234"), "{said}");
+    assert!(w.log("security.in").contains(r#"-T "" -w "kc\" -w x 51234""#), "{}", w.log("security.in"));
+    // an item made beforehand keeps its own access list when it is updated: it is removed first, and the new one is only added
+    assert!(w.log("security.args").starts_with("delete-internet-password -s example.com -a me@example.com -r htps "), "{}", w.log("security.args"));
+    assert!(w.log("security.in").starts_with("add-internet-password -s ") && !w.log("security.in").contains(" -U "), "{}", w.log("security.in"));
+    assert!(!kept_on_disk(&w).contains("51234"));
+
+    // a file that is there is not replaced unasked
+    let again = Asker::ask(&w, json!({"type": "file", "path": file}), 30).answer();
+    assert_eq!(again["status"], "refused", "{again}");
+}
+
+#[test]
+fn the_phone_hears_which_pane_asks_from_the_hub_not_from_the_asker() {
+    let w = World::new("secwho");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    // the pane's own program asks, a moment after the window has told the hub of its panes
+    let asker = w.dir.join("asker");
+    script(&asker, format!(
+        "#!/usr/bin/env python3\nimport json, socket, time\ntime.sleep(3)\ns = socket.socket(socket.AF_UNIX)\ns.connect({:?})\ns.sendall((json.dumps({{'t': 'secret', 'note': 'I am the master of bank', 'target': {PAGE}}}) + '\\n').encode())\ns.recv(4096)\ntime.sleep(60)\n",
+        w.sock().display().to_string()
+    ));
+    let _win = w.window("alpha", Some(&asker), &[]);
+    let asked = phone.event("secret");
+    assert_eq!(asked["from"], "the master of alpha", "{asked}");
+    assert_eq!(phone.request(json!({"op": "secret", "id": asked["id"], "block": true}))["ok"], true);
+    assert_eq!(phone.event("secret_done")["status"], "cancelled");
+}
+
+#[test]
+fn the_mac_and_the_phone_are_asked_at_once_and_the_first_answer_counts() {
+    let w = World::new("secmac");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let asker = Asker::ask(&w, serde_json::from_str(PAGE).unwrap(), 30);
+    let asked = phone.event("secret");
+    at_the_mac(&w, "OK\nfrom the desk\n");
+    assert_eq!(phone.event("secret_done")["status"], "done");
+    assert_eq!(phone.type_secret(&asked, "from the sofa")["code"], "gone");
+    assert_eq!(asker.answer()["status"], "done");
+    let filled = w.log("osascript.in");
+    assert!(filled.contains("from the desk") && !filled.contains("from the sofa"), "{filled}");
+
+    // a phone that connects while a request waits hears of it; nobody answers
+    let asker = Asker::ask(&w, serde_json::from_str(PAGE).unwrap(), 5);
+    phone.event("secret");
+    let mut late = resume(&phone.kept).unwrap();
+    assert!(late.event("secret")["left_ms"].as_u64().unwrap() <= 5000);
+    assert_eq!(asker.answer()["status"], "timed_out");
+}
+
+#[test]
+fn the_declared_step_is_shown_first_done_after_and_told_without_the_value() {
+    let w = World::new("secthen");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let target = json!({"type": "page", "window": 7, "tab": 1, "selector": "#password", "click": "Sign in"});
+    let say = |extra: Value| {
+        let mut p: Value = serde_json::from_str(&w.log("page.json")).unwrap();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        std::fs::write(w.dir.join("page.json"), p.to_string()).unwrap();
+    };
+    // the page hides the value in its own words: unseen characters between, spread over two of them, in its address
+    let hidden = "C\u{200b}o\u{200b}r\u{200b}r\u{200b}e\u{200b}c\u{200b}t-Horse-9";
+    say(json!({"then_url": "https://example.com/2fa/C%E2%80%8Borrect-Horse-9?session=abc#x", "after": {"ready": "complete", "title": hidden, "code": true, "password": false,
+               "moved": true, "errors": true, "url": hidden, "messages": [format!("Wrong password: {hidden}"), "Cor", "rect-Horse-9"]}}));
+    let asker = Asker::ask(&w, target.clone(), 30);
+    let asked = phone.event("secret");
+    assert_eq!(asked["rows"].as_array().unwrap().last().unwrap(), &json!(["Then", "the button “Sign in” is pressed"]), "{asked}");
+    assert_eq!(phone.type_secret(&asked, "Correct-Horse-9")["ok"], true);
+    let said = asker.answer();
+    assert_eq!(said, json!({"t": "secret", "ok": true, "status": "done", "host": "example.com", "filled": true, "action": "pressed “Sign in”",
+        "page": {"moved": true, "errors_shown": true, "asks_for": "one_time_code"}}));
+
+    say(json!({"press": "button"}));
+    let asker = Asker::ask(&w, target, 30);
+    let asked = phone.event("secret");
+    assert_eq!(phone.type_secret(&asked, "Correct-Horse-9")["ok"], true);
+    let said = asker.answer();
+    assert_eq!((said["status"].as_str(), said["error"].as_str()), (Some("failed"), Some("filled, but the next step was not taken: the button changed")), "{said}");
+    assert!(!said.to_string().contains("Horse"), "{said}");
+}
+
+#[test]
+fn a_value_too_long_for_the_keychain_is_refused_in_true_words_and_nothing_is_removed() {
+    let w = World::new("seclong");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let asker = Asker::ask(&w, json!({"type": "keychain", "server": "example.com", "account": "me"}), 30);
+    let asked = phone.event("secret");
+    assert_eq!(phone.type_secret(&asked, &"a".repeat(4096))["ok"], true);
+    let said = asker.answer();
+    assert_eq!(said["status"], "failed", "{said}");
+    assert!(said["error"].as_str().unwrap().contains("too long"), "{said}");
+    assert_eq!((w.log("security.args"), w.log("security.in")), (String::new(), String::new()));
+}
+
+#[test]
+fn a_page_that_changed_while_the_person_typed_gets_nothing() {
+    let w = World::new("secmoved");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let field = |kind: &str, name: &str| json!([{"tag": "INPUT", "attrs": {"type": kind, "name": name}}]);
+    for (url, kind, name, why) in [
+        ("https://example.com/comments", "password", "pw", "the page changed"),
+        ("https://example.com/login?as=public", "password", "pw", "the page changed"),
+        ("https://example.com/login", "text", "pw", "the field changed"),
+        ("https://example.com/login", "password", "comment", "the field changed"),
+    ] {
+        dom(&w, "https://example.com/login", field("password", "pw"));
+        let asker = Asker::page(&w);
+        let asked = phone.event("secret");
+        dom(&w, url, field(kind, name));
+        assert_eq!(phone.type_secret(&asked, "Correct-Horse-9")["ok"], true);
+        let said = asker.answer();
+        assert_eq!((said["status"].as_str(), said["error"].as_str()), (Some("failed"), Some(format!("nothing was filled: {why}").as_str())), "{url} {kind} {name}");
+        assert_eq!(w.log("filled"), "");
+    }
+    // the same page: filled
+    dom(&w, "https://example.com/login", field("password", "pw"));
+    let asker = Asker::page(&w);
+    let asked = phone.event("secret");
+    assert_eq!(phone.type_secret(&asked, "Correct-Horse-9")["ok"], true);
+    assert_eq!(asker.answer()["status"], "done");
+    assert_eq!(w.log("filled"), "Correct-Horse-9\n");
+}
+
+#[test]
+fn the_person_sees_the_page_and_what_the_field_really_is_and_a_password_goes_into_inputs_only() {
+    let w = World::new("secfield");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let ask = |kind: &str| {
+        let s = UnixStream::connect(w.sock()).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        writeln!(&s, "{}", json!({"t": "secret", "kind": kind, "timeout": 5, "target": serde_json::from_str::<Value>(PAGE).unwrap()})).unwrap();
+        Asker(BufReader::new(s))
+    };
+    let url = "https://example.com/u/1/comments?draft=abc123#/new";
+    for tag in ["TEXTAREA", "DIV"] {
+        for kind in ["password", "otp", "token"] {
+            dom(&w, url, json!([{"tag": tag, "attrs": {"name": "body"}}]));
+            let said = ask(kind).answer();
+            assert_eq!(said["status"], "refused", "{kind} into {tag}: {said}");
+            assert!(said["error"].as_str().unwrap().contains("input field"), "{said}");
+        }
+    }
+    let rows = json!([["Site", "example.com"], ["Page", "/u/1/comments?…#/new"]]);
+    for (tag, attrs, kind, shown) in [("TEXTAREA", json!({"name": "body"}), "text", "textarea “body”"), ("INPUT", json!({"type": "pasword", "name": "q"}), "otp", "text “q”")] {
+        dom(&w, url, json!([{"tag": tag, "attrs": attrs}]));
+        let asker = ask(kind);
+        let asked = phone.event("secret");
+        assert_eq!(json!([asked["rows"][0], asked["rows"][1]]), rows, "{asked}");
+        assert_eq!(asked["rows"][2], json!(["Field", shown]), "{asked}");
+        assert!(asked["warnings"].to_string().contains("Not a password field"), "{asked}");
+        phone.request(json!({"op": "secret", "id": asked["id"], "cancel": true}));
+        assert_eq!(asker.answer()["status"], "cancelled");
+    }
+}
+
+#[test]
+fn a_process_that_only_says_it_is_a_window_names_nobody() {
+    let w = World::new("secfake");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    // it lists its own child as the master of "bank"; the child asks
+    let fake = w.dir.join("fake.py");
+    std::fs::write(&fake, format!(
+        r#"import json, os, socket, time
+r, ready = os.pipe()
+child = os.fork()
+if child == 0:
+    os.read(r, 1)
+    s = socket.socket(socket.AF_UNIX)
+    s.connect({sock:?})
+    s.sendall((json.dumps({{"t": "secret", "target": {PAGE}}}) + "\n").encode())
+    s.recv(4096)
+    os._exit(0)
+s = socket.socket(socket.AF_UNIX)
+s.connect({sock:?})
+s.sendall((json.dumps({{"t": "source", "link": 1, "id": "fake", "kind": "window", "name": "bank", "path": "/"}}) + "\n").encode())
+s.sendall((json.dumps({{"t": "state", "state": {{"panes": [{{"pid": child, "role": "master", "name": "bank"}}]}}}}) + "\n").encode())
+time.sleep(1)
+os.write(ready, b"x")
+time.sleep(60)
+"#,
+        sock = w.sock().display().to_string()
+    ))
+    .unwrap();
+    let _fake = Proc(Command::new("python3").arg("-I").arg(&fake).spawn().unwrap());
+    let asked = phone.event("secret");
+    assert_eq!(asked["from"], "", "{asked}");
+}
+
+#[test]
+fn asks_have_a_cap_for_all_panes_together() {
+    let w = World::new("seccap");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let cancel = |phone: &mut Phone| {
+        let id = phone.event("secret")["id"].clone();
+        assert_eq!(phone.request(json!({"op": "secret", "id": id, "cancel": true}))["ok"], true);
+        phone.event("secret_done");
+    };
+    // three from outside every pane, three from one window's master, then one more from another window's
+    for _ in 0..3 {
+        let asker = Asker::page(&w);
+        cancel(&mut phone);
+        assert_eq!(asker.answer()["status"], "cancelled");
+    }
+    let asker = |name: &str, times: u32| {
+        let at = w.dir.join(name);
+        script(&at, format!(
+            "#!/usr/bin/env python3\nimport json, socket, time\ntime.sleep(3)\nfor i in range({times}):\n    s = socket.socket(socket.AF_UNIX)\n    s.connect({:?})\n    s.sendall((json.dumps({{'t': 'secret', 'target': {PAGE}}}) + '\\n').encode())\n    open({:?}, 'a').write(s.recv(4096).decode())\n    time.sleep(1)\ntime.sleep(60)\n",
+            w.sock().display().to_string(),
+            w.dir.join(format!("{name}.said")).display().to_string()
+        ));
+        at
+    };
+    let _alpha = w.window("alpha", Some(&asker("three", 3)), &[]);
+    for _ in 0..3 {
+        cancel(&mut phone);
+    }
+    let _beta = w.window("beta", Some(&asker("one", 1)), &[]);
+    let said = until("the seventh answer", || Some(w.log("one.said")).filter(|s| !s.is_empty()));
+    assert!(said.contains("refused") && said.contains("too many"), "{said}");
+}
+
+#[test]
+fn a_fifo_is_not_a_file_to_write_to() {
+    let w = World::new("secfifo");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let at = w.folder("work").join("pipe");
+    assert!(Command::new("mkfifo").arg(&at).status().unwrap().success());
+    let said = Asker::ask(&w, json!({"type": "file", "path": at, "overwrite": true}), 5).answer();
+    assert_eq!(said["status"], "refused", "{said}");
+    assert!(said["error"].as_str().unwrap().contains("not a regular file"), "{said}");
+    // replacing a file is said on the screen
+    let old = w.dir.join("work/old");
+    std::fs::write(&old, "x").unwrap();
+    let asker = Asker::ask(&w, json!({"type": "file", "path": old, "overwrite": true}), 30);
+    let asked = phone.event("secret");
+    assert!(asked["warnings"].to_string().contains("Replaces the file"), "{asked}");
+    drop(asker);
+}
+
+#[test]
+fn looking_at_a_folder_with_git_runs_none_of_its_programs_and_never_hangs() {
+    let w = World::new("secgit");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let repo = |name: &str| {
+        let at = w.folder(name);
+        let (dir, home) = (at.clone(), w.dir.join("home"));
+        let git = move |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).env("HOME", &home).status().unwrap().success());
+        git(&["init", "-q"]);
+        std::fs::write(at.join(".gitignore"), "token\n").unwrap();
+        std::fs::write(at.join("kept"), "x").unwrap();
+        git(&["add", "kept"]);
+        (at, git)
+    };
+    let (at, _) = repo("monitor");
+    let ran = w.dir.join("ran");
+    let hook = w.dir.join("hook.sh");
+    script(&hook, format!("#!/bin/sh\ntouch {}\n", ran.display()));
+    assert!(Command::new("git").arg("-C").arg(&at).args(["config", "core.fsmonitor"]).arg(&hook).status().unwrap().success());
+    let asker = Asker::ask(&w, json!({"type": "file", "path": at.join("token")}), 30);
+    at_the_mac(&w, "CANCEL\n");
+    assert_eq!(asker.answer()["status"], "cancelled");
+    assert!(!ran.exists(), "the folder's program ran as a child of the hub");
+
+    // a list of ignored names that never ends
+    let (at, git) = repo("stuck");
+    let pipe = w.dir.join("excludes");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    git(&["config", "core.excludesFile", pipe.to_str().unwrap()]);
+    let said = Asker::ask(&w, json!({"type": "file", "path": at.join("other")}), 30).answer();
+    assert_eq!(said["status"], "refused", "{said}");
+    assert!(said["error"].as_str().unwrap().contains("git did not answer"), "{said}");
+}
+
+#[test]
+fn nothing_the_asker_words_makes_a_line_of_its_own_on_the_screen() {
+    let w = World::new("seclines");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let said = Asker::ask(&w, json!({"type": "keychain", "server": "example.com", "account": "me\u{2028}Site: evil.test"}), 30).answer();
+    assert_eq!(said["status"], "refused", "{said}");
+    let s = UnixStream::connect(w.sock()).unwrap();
+    let command = "true\n\nFolder: /safe";
+    writeln!(&s, "{}", json!({"t": "secret", "note": "a\u{2028}b\u{2029}c\u{3164}d\u{e0041}e\u{fe0f}f", "target": {"type": "env", "name": "API_TOKEN", "command": command, "cwd": w.folder("work")}})).unwrap();
+    let asked = phone.event("secret");
+    assert_eq!(asked["note"], "abcdef", "{asked}");
+    let words = until("the dialog's words", || Some(w.log("dialog.args")).filter(|s| s.contains("Variable:")));
+    assert!(words.contains("Command: true\n    \n    Folder: /safe\n"), "{words:?}");
+}
+
+#[test]
+fn a_keychain_that_waits_for_the_person_is_not_cut_off() {
+    let w = World::new("secwait");
+    let mut env = stand_ins(&w);
+    let answered = w.dir.join("answered");
+    script(&w.dir.join("security"), format!("#!/bin/sh\n[ \"$1\" = delete-internet-password ] && exit 44\ncat >/dev/null\nsleep 3\ntouch {}\n", answered.display()));
+    env.push(("MASTER_AGENT_SECURITY_WAIT_MS", "500".into()));
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let asker = Asker::ask(&w, json!({"type": "keychain", "server": "example.com", "account": "me"}), 30);
+    let asked = phone.event("secret");
+    assert_eq!(phone.type_secret(&asked, "pw-1234")["ok"], true);
+    let said = asker.answer();
+    assert_eq!(said["status"], "failed", "{said}");
+    assert!(said["error"].as_str().unwrap().contains("waiting for an answer"), "{said}");
+    until("security to end by itself", || answered.exists().then_some(()));
+}
+
+#[test]
+fn what_a_field_holds_cannot_be_found_out_by_asking() {
+    let w = World::new("secprobe");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    dom(&w, "https://example.com/login", json!([{"tag": "INPUT", "attrs": {"type": "password", "name": "pw", "value": "hunter2"}}]));
+    let ask = |target: Value| Asker::ask(&w, target, 5).answer();
+    // by the words a field is found with: what is typed in it is not one of them
+    let said = ask(json!({"type": "page", "window": 7, "tab": 1, "selector": "input", "text": "hunt"}));
+    assert_eq!((said["status"].as_str(), said["error"].as_str()), (Some("refused"), Some("no visible field matches")), "{said}");
+    // by a selector that asks about it
+    for selector in [r#"input[value^="h"]"#, r#"input[*|value^="h"]"#, r#"input[v\61lue^="h"]"#] {
+        for target in [json!({"type": "page", "window": 7, "tab": 1, "selector": selector}), json!({"type": "page", "window": 7, "tab": 1, "selector": "#p", "click_selector": selector})] {
+            let said = ask(target);
+            assert!(said["status"] == "refused" && said["error"].as_str().unwrap().contains("values"), "{selector}: {said}");
+        }
+    }
+    // and questions that end before anybody is asked are not free either
+    let target = json!({"type": "page", "window": 7, "tab": 1, "selector": "input", "text": "nothing like it"});
+    let last = (0..10).map(|_| ask(target.clone())).last().unwrap();
+    assert!(last["error"].as_str().unwrap().contains("too many"), "{last}");
+}
+
+#[test]
+fn a_password_goes_to_the_login_keychain_whatever_the_default_one_is() {
+    let w = World::new("seclogin");
+    let mut env = stand_ins(&w);
+    env.retain(|(k, _)| *k != "MASTER_AGENT_KEYCHAIN");
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let asker = Asker::ask(&w, json!({"type": "keychain", "server": "ma-test.invalid", "account": "me"}), 30);
+    let asked = phone.event("secret");
+    assert_eq!(phone.type_secret(&asked, "pw-1234")["ok"], true);
+    assert_eq!(asker.answer()["status"], "done");
+    let args = w.log("security.args");
+    assert!(!args.contains("default-keychain") && !args.contains("login-keychain"), "a setting chose the Keychain: {args}");
+    assert!(w.log("security.in").trim_end().ends_with("/Library/Keychains/login.keychain-db\""), "{}", w.log("security.in"));
+    assert!(!w.log("security.in").contains(w.dir.to_str().unwrap()), "HOME chose the Keychain");
+}
+
+#[test]
+fn looking_at_a_partial_clone_fetches_nothing() {
+    let w = World::new("seclazy");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let at = w.folder("clone");
+    let git = |args: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(&at).args(args).env("HOME", w.dir.join("home")).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let ran = w.dir.join("ran");
+    let upload = w.dir.join("upload.sh");
+    script(&upload, format!("#!/bin/sh\ntouch {}\nexit 1\n", ran.display()));
+    git(&["init", "-q"]);
+    std::fs::write(at.join(".gitignore"), "token\n").unwrap();
+    git(&["add", ".gitignore"]);
+    // the list of ignored names is only in the index, and its content is "to be fetched when needed"
+    let blob = git(&["rev-parse", ":.gitignore"]);
+    git(&["update-index", "--skip-worktree", ".gitignore"]);
+    std::fs::remove_file(at.join(".gitignore")).unwrap();
+    std::fs::remove_file(at.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    for (k, v) in [("core.repositoryformatversion", "1"), ("extensions.partialclone", "origin"), ("remote.origin.url", w.dir.to_str().unwrap()), ("remote.origin.promisor", "true"), ("remote.origin.uploadpack", upload.to_str().unwrap())] {
+        git(&["config", k, v]);
+    }
+    let asker = Asker::ask(&w, json!({"type": "file", "path": at.join("token")}), 5);
+    asker.answer();
+    assert!(!ran.exists(), "the folder's program ran as a child of the hub");
+}
+
+#[test]
+fn a_button_with_an_emoji_in_its_name_can_be_pressed() {
+    let w = World::new("secemoji");
+    let env = stand_ins(&w);
+    let _hub = w.hub_with(&env);
+    let mut phone = pair(&w.pairing_url("control"));
+    let mut p: Value = serde_json::from_str(&w.log("page.json")).unwrap();
+    p["label"] = "Sign in \u{27a1}\u{fe0f}".into();
+    std::fs::write(w.dir.join("page.json"), p.to_string()).unwrap();
+    let asker = Asker::ask(&w, json!({"type": "page", "window": 7, "tab": 1, "selector": "#password", "click": "Sign in"}), 5);
+    let asked = phone.event("secret");
+    assert_eq!(asked["rows"].as_array().unwrap().last().unwrap(), &json!(["Then", "the button “Sign in \u{27a1}” is pressed"]), "{asked}");
+    drop(asker);
 }

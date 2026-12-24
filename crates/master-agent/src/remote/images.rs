@@ -171,13 +171,6 @@ impl Store {
         }
     }
 
-    /// Remove everything this store saved and still has (remote stops).
-    pub fn clear_mine(&self) -> usize {
-        let all: Vec<PathBuf> = self.made.lock().unwrap().clone();
-        self.forget(&all);
-        all.len()
-    }
-
     /// Remove our files older than `ttl` (nothing else in the folder is touched); how many went.
     pub fn sweep(&self, ttl: Duration) -> usize {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return 0 };
@@ -316,16 +309,6 @@ mod tests {
         std::fs::write(&other, "x").unwrap();
         s.forget(std::slice::from_ref(&other));
         assert!(other.exists(), "never removes a file it did not make");
-    }
-
-    #[test]
-    fn stopping_removes_this_runs_images_and_not_another_windows() {
-        let t = tempfile::tempdir().unwrap();
-        let (mine, theirs) = (Store::new(t.path().join("i")), Store::new(t.path().join("i")));
-        let a = mine.save(Kind::Png, PNG).unwrap();
-        let b = theirs.save(Kind::Png, PNG).unwrap();
-        assert_eq!(mine.clear_mine(), 1);
-        assert!(!a.exists() && b.exists(), "the other window's image stays");
     }
 
     #[test]

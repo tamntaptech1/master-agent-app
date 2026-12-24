@@ -1,0 +1,24 @@
+⏺ Running 2 shell commands…
+  ⎿  $ sleep 45
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Run shell command
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ cd '/Volumes/work/shop/.claude/worktrees/inbox-actions-code'/apps/web && grep -rn "ENABLE_TEST_LOGIN\|Test
+ │  ${\|\"Test \"\|Dev ${\|sessionStorage\|localStorage" lib/app/*.ts lib/*.ts components/app/AuthProvider*
+ │  components/app/*Login* 2>/dev/null | cut -c1-220 | head -20; ls lib/app | grep -i "auth\|session"; ls
+ │  components/app | grep -i "auth\|login\|shell" | head
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous
+ │ removal. Read the command, and don't go ahead if you can't tell what it does.
+ ⚠ Claude Code will automatically block this request in 1:59, to avoid holding up an unattended session
+
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

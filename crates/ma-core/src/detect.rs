@@ -19,15 +19,15 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
-const TRUST_OPTION: &str = r"(?:No, exit|Yes, I trust this folder|Yes, I accept)";
+const TRUST_OPTION: &str = r"(?:No, exit|Yes, I trust this (?:folder|repository)|Yes, I accept)";
 
 fn dialog_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|Trust this folder\?|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode|Another Claude session sent a message)")
+    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|Trust this (?:folder|repository)\?|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode|Another Claude session sent a message)")
 }
 fn trust_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|Trust this folder\?)")
+    re(&R, r"(?i)^(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files|Trust this (?:folder|repository)\?)")
 }
 fn permission_titles() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -45,10 +45,10 @@ fn no_exit_cursor() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(&R, r"(?i)^[❯>]\s*No, exit$")
 }
-/// "No, exit" / "Yes, I trust this folder", with the cursor in front of it or not (capture 1) and the option text (capture 2)
+/// "No, exit" / "Yes, I trust this folder" (in a git worktree: "… this repository"), with the cursor in front of it or not (capture 1) and the option text (capture 2)
 fn trust_option_line() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^([❯>]\s*)?(No, exit|Yes, I trust this folder)$")
+    re(&R, r"(?i)^([❯>]\s*)?(No, exit|Yes, I trust this (?:folder|repository))$")
 }
 
 fn strip_box(l: &str) -> &str {
@@ -208,7 +208,7 @@ pub struct Ask {
 }
 
 /// Characters that are not seen, or that reorder what is: with one of them a screen need not say what the command does.
-fn unseen(c: char) -> bool {
+pub fn unseen(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
@@ -231,12 +231,44 @@ fn cut_mark() -> &'static Regex {
 }
 fn first_option() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)^(?:[❯>]\s*)?(?:1\.\s|No, exit$|Yes, I trust this folder$)")
+    re(&R, r"(?i)^(?:[❯>]\s*)?(?:1\.\s|No, exit$|Yes, I trust this (?:folder|repository)$)")
 }
 
 /// A rule of the full line: it opens a dialog's box (what the box shows is indented, so a command cannot draw one).
 fn is_rule(l: &str) -> bool {
     l.len() > 8 && l.trim_end().chars().all(|c| c == '─')
+}
+
+/// claude counts down inside a dialog of a session nobody sits at ("⚠ Claude Code will automatically block this request in 1:59, …",
+/// wrapped on a narrow pane; the question tool's "auto-continue in 19s · any key to stay"). The seconds are not part of the question: hashed
+/// as they run, they gave it a new id every second and no tap could name it. Only these sentences, whole and outside the box's border (what a
+/// command quotes stands behind it), lose their numbers, and only for the id: a device is shown the time.
+fn still(lines: &[String]) -> Vec<String> {
+    static COUNTDOWN: OnceLock<Regex> = OnceLock::new();
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    let countdown = re(&COUNTDOWN, r"^(?:⚠ Claude Code will automatically block this request in \d+:\d\d, to avoid holding up an unattended session|auto-continue in \d+s · any key to stay)$");
+    let number = re(&NUMBER, r"\d+");
+    let mut out = lines.to_vec();
+    for (i, line) in lines.iter().enumerate() {
+        let start = line.trim_start();
+        if !start.starts_with('⚠') && !start.starts_with("auto-continue") {
+            continue;
+        }
+        let mut said = String::new();
+        for (j, l) in lines.iter().enumerate().skip(i).take_while(|(_, l)| !l.trim().is_empty()) {
+            if !said.is_empty() {
+                said.push(' ');
+            }
+            said.push_str(l.trim());
+            if countdown.is_match(&said) {
+                for k in i..=j {
+                    out[k] = number.replace_all(&lines[k], "0").into_owned();
+                }
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn ask(rows: &[String], s1: &S1) -> Option<Ask> {
@@ -262,7 +294,7 @@ pub fn ask_as(rows: &[String], kind: Ui) -> Ask {
         true => lines.iter().position(|l| first_option().is_match(strip_box(l))).is_some_and(|i| lines[..i].iter().any(|l| is_rule(l))),
     };
     let mut h = Sha256::new();
-    for part in [format!("{kind:?}"), title.clone()].iter().chain(options.iter().map(|o| &o.text)).chain(&lines[top..]) {
+    for part in [format!("{kind:?}"), title.clone()].iter().chain(options.iter().map(|o| &o.text)).chain(&still(&lines[top..])) {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
@@ -318,6 +350,11 @@ fn prompt_row(rows: &[String]) -> Option<usize> {
     let end = rows.iter().rposition(|r| !r.trim().is_empty()).map_or(0, |i| i + 1);
     let from = end.saturating_sub(30);
     (from.max(1)..end).rev().find(|&r| rows[r].trim_start().starts_with(PROMPT) && rows[r - 1].trim_start().starts_with('─'))
+}
+
+/// What the first line of the input box holds, without the marker.
+pub fn box_line(rows: &[String]) -> Option<&str> {
+    prompt_row(rows).and_then(|p| rows[p].trim_start().strip_prefix(PROMPT)).map(str::trim)
 }
 
 /// claude's input box is on screen. A dialog or a question (AskUserQuestion) takes its place.
@@ -682,6 +719,54 @@ mod ask_tests {
         // a permission question whose opening rule scrolled away, with no mark at all
         let rows: Vec<String> = ["   && echo step-9", "   && echo done", "", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", "", " esc to cancel"].map(String::from).into();
         assert!(!ask(&rows, &S1::default()).unwrap().whole);
+    }
+
+    /// claude counts down inside a dialog of a session nobody sits at. The id a phone was shown must still be the id when it taps.
+    #[test]
+    fn a_countdown_inside_the_dialog_is_not_another_question() {
+        for name in ["bash_countdown", "bash_countdown_narrow"] {
+            let (first, later) = (real(name), real(&format!("{name}_later")));
+            let (a, b) = (ask(&first, &S1::default()).unwrap(), ask(&later, &S1::default()).unwrap());
+            assert!(a.whole && a.options.len() == 2, "{name}: {a:#?}");
+            assert_ne!(a.body, b.body, "{name}: the time a device is shown still runs");
+            assert_eq!(a.id, b.id, "{name}: the same question, a few seconds later");
+            // anything else in the dialog still names another question, a number in the command too
+            let other: Vec<String> = first.iter().map(|l| l.replace("-c1-220", "-c1-221")).collect();
+            assert_ne!(other, first, "{name}");
+            assert_ne!(ask(&other, &S1::default()).unwrap().id, a.id, "{name}");
+        }
+        // a command that prints the warning itself stands behind the box's border: its digits count
+        let quoting = |time: &str| {
+            let mut rows = real("bash_countdown");
+            let at = rows.iter().position(|l| l.contains("components/app | grep -i")).unwrap();
+            rows.insert(at, format!(" │ ⚠ Claude Code will automatically block this request in {time}, to avoid holding up an unattended session"));
+            ask(&rows, &S1::default()).unwrap().id
+        };
+        assert_ne!(quoting("1:00"), quoting("2:00"));
+        // and the question tool's own countdown, on a screen with no title line
+        let afk = |secs: u32| {
+            let mut rows = real("question");
+            rows.push(format!(" auto-continue in {secs}s \u{b7} any key to stay"));
+            ask_as(&rows, Ui::Dialog).id
+        };
+        assert_eq!(afk(19), afk(7));
+    }
+
+    /// claude 2.1.357 opened in a git worktree asks about the repository, not the folder.
+    #[test]
+    fn the_repository_trust_question_is_seen_and_can_be_answered() {
+        let rows = real("trust_repository");
+        let a = ask(&rows, &S1::default()).expect("a question");
+        assert_eq!((a.kind, a.title.as_str(), a.whole), (Ui::Trust, "Trust this repository?", true), "{a:#?}");
+        let options: Vec<(&str, bool)> = a.options.iter().map(|o| (o.text.as_str(), o.cursor)).collect();
+        assert_eq!(options, [("No, exit", true), ("Yes, I trust this repository", false)]);
+        for line in ["/Volumes/work/Projects/ios/shop-app", "Opened from /Volumes/work/Projects/ios/shop-app/.claude/worktrees/inbox-actions"] {
+            assert!(a.body.iter().any(|l| l.trim() == line), "{line}: {:?}", a.body);
+        }
+        // the input box is not there: nothing may take this for a prompt and type a message into it
+        assert!(!prompt_shown(&rows) && !input_box_shown(&rows));
+        let other: Vec<String> = rows.iter().map(|l| l.replace("ios/shop-app", "ios/other-app")).collect();
+        assert_ne!(ask(&other, &S1::default()).unwrap().id, a.id, "another repository");
     }
 
     /// What is asked stands under the title of a trust, held or other dialog: it is what would be approved.
