@@ -1,0 +1,44 @@
+---
+source: crates/ma-ui/src/dashboard.rs
+expression: "dump(&draw(w, h, &m, &Scroll::default(), Some(&sel), &theme).0)"
+---
+╭─────────────────╮ ╭───────────────────────────────────────────────╮ ╭─────────────────╮
+│ ● Open items  4 │ │ ● Workers                                  4  │ │ ● Done       3  │
+│                 │ │                                               │ │                 │
+│  i30      ask   │ │ NEEDS YOU · 1 ─────────────────────────────── │ │  ✓ sec-re… 12h  │
+│  Submit the     │ │╭─────────────────────────────────────────────╮│ │  Security       │
+│  mobile app t…  │ ││▎ ! publish-build                        1m  ││ │  review: all …  │
+│                 │ ││▎   Deploy the web build to hosting?         ││ │                 │
+│  i10     wait   │ ││▎   firebase deploy --only hosting           ││ │  ✓ cut-lag 12h  │
+│  Beta tester    │ ││▎  ↵ open and answer                         ││ │  Fixed START    │
+│  list for lau…  │ │╰─────────────────────────────────────────────╯│ │  and finish f…  │
+│                 │ │                                               │ │                 │
+│  i12     wait   │ │ WORKING · 2 ───────────────────────────────── │ │  ✓ releas… 13h  │
+│  Flaky restart  │ │╭─────────────────────────────────────────────╮│ │  PR #51         │
+│  test in mast…  │ ││▎ ● mobile-release                      12m  ││ │  merged, sign…  │
+│                 │ ││▎   Fix approvals in the browser remote      ││ │                 │
+│  i13 17:00      │ ││▎   ▸ cargo test -p master-agent             ││ │                 │
+│  Browser        │ ││▎ [master-agent] [⎇ fix/remote-approval]     ││ │                 │
+│  approval mat…  │ │╰─────────────────────────────────────────────╯│ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ ▎ ● render-fix                          12m   │ │                 │
+│                 │ │ ▎   Measure cut-mode frame rate on iPhone     │ │                 │
+│                 │ │ ▎   ▸ Edit src/cut.rs                         │ │                 │
+│                 │ │ ▎ [game-engine] [⎇ fix/cut-lag]               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ IDLE · 1 ──────────────────────────────────── │ │                 │
+│                 │ │ ▎ ○ copy-review  Done: 12 strings, 3 ne… 8m   │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+╰─────────────────╯ ╰───────────────────────────────────────────────╯ ╰─────────────────╯

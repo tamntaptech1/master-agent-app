@@ -3,20 +3,20 @@ source: crates/master-agent/tests/ui.rs
 expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) ---\\n{}\",\nsnap_popup(&o), dir_placeholder(&o, inside.join(\"\\n\")))"
 ---
  ○ master  ▦ board
-╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
-│● Open items  ╭─ ana  idle Ns ────────────────────────────────────────────── [ full ] [ x ] ─╮e            1│
-│╭─────────────│ ▐▛███▛█   Claude Code v2.1.348 (fake)                                        │─────────────╮│
-││? i3 you     │▝▜██████▀  Sonnet 5.5 with high effort                                        │n          Ns││
-││reply to Nort│ ▝▝   ▝▝   <dir>                                                              │d (status 0) ││
-│╰─────────────│                                                                              │─────────────╯│
-│╭─────────────│                                                                              │              │
-││? i1 you     │                                                                              │              │
-││ship 0.3 note│                                                                              │              │
-│╰─────────────│                                                                              │              │
-│╭─────────────│                                                                              │              │
-││~ i2 wait    │                                                                              │              │
-││CI fix on mai│                                                                              │              │
-│╰─────────────│                                                                              │              │
+╭────────────────────╮ ╭──────────────────────────────────────────────────────────────╮ ╭────────────────────╮
+│ ● Open items ╭─ ana  idle Ns ────────────────────────────────────────────── [ full ] [ x ] ─╮e          1  │
+│              │ ▐▛███▛█   Claude Code v2.1.348 (fake)                                        │              │
+│  i3 01-01    │▝▜██████▀  Sonnet 5.5 with high effort                                        │n         Ns  │
+│  reply to Nor│ ▝▝   ▝▝   <dir>                                                              │d (status 0)  │
+│              │                                                                              │              │
+│  i1 01-01    │                                                                              │              │
+│  ship 0.3 not│                                                                              │              │
+│              │                                                                              │              │
+│  i2 12-19   w│                                                                              │              │
+│  CI fix on ma│                                                                              │              │
+│              │                                                                              │              │
+│              │                                                                              │              │
+│              │                                                                              │              │
 │              │                                                                              │              │
 │              │                                                                              │              │
 │              │                                                                              │              │
@@ -28,13 +28,13 @@ expression: "format!(\"{}\\n--- styles inside the box (row col-col style text) -
 │              │  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents                │              │
 │              │                                                                              │              │
 │              ╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────╯              │
-│                    │ │                   │ │                   │ │                   │ │                   │
-╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
+│                    │ │                                                              │ │                    │
+╰────────────────────╯ ╰──────────────────────────────────────────────────────────────╯ ╰────────────────────╯
 prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update
 m phone  b bell  R restart  q quit  ? help                                                          l [ dash ]
 --- styles inside the box (row col-col style text) ---
- 2   1-1   fg=6                     "●"
- 2   3-12  bold                     "Open items"
+ 2   2-2   fg=6                     "●"
+ 2   4-13  bold                     "Open items"
  2  18-20  bold inverse             "ana"
  2  23-26  bold inverse             "idle"
  2  28-29  bold inverse             "Ns"
@@ -44,16 +44,16 @@ m phone  b bell  R restart  q quit  ? help                                      
  2  87-87  bold inverse             "["
  2  89-89  bold inverse             "x"
  2  91-91  bold inverse             "]"
- 2  95-95  dim                      "e"
- 2 108-109 dim                      "1│"
- 4   2-2   fg=6                     "?"
- 4  95-95  dim                      "n"
- 4 106-109 dim                      "Ns││"
- 5   2-14  dim                      "reply to Nort"
- 5  95-109 dim                      "d (status 0) ││"
- 8   2-2   fg=6                     "?"
- 9   2-14  dim                      "ship 0.3 note"
-12   2-2   fg=6                     "~"
-13   2-14  dim                      "CI fix on mai"
+ 2  95-95  bold                     "e"
+ 4   3-4   bold                     "i3"
+ 4   6-10  fg=1 bold                "01-01"
+ 4  95-95  bold                     "n"
+ 4 105-106 dim                      "Ns"
+ 5  95-106 dim                      "d (status 0)"
+ 7   3-4   bold                     "i1"
+ 7   6-10  dim                      "01-01"
+10   3-4   bold                     "i2"
+10   6-10  dim                      "12-19"
+10  14-14  fg=6                     "w"
 19  18-42  dim                      "Try \"edit <filepath> to…\""
 25  15-94  inverse                  "╰─ Ctrl-] x close · Ctrl-] z full screen ──────────────────────────────────────╯"

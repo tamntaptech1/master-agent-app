@@ -694,6 +694,7 @@ impl Pane {
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
+            "work": detect::Work { cwd: if st.s1.work.cwd.is_empty() { st.spec.cwd.clone() } else { st.s1.work.cwd.clone() }, ..st.s1.work.clone() },
             "mcp": self.mcp.load(Ordering::SeqCst),
             "signals": {"s1_busy": st.s1.busy, "s3_busy": v.s3_busy, "prompt": v.prompt, "healed": v.healed,
                         "quiet_ms": quiet_ms,

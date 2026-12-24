@@ -5,7 +5,9 @@ use crate::copymode::{self, Copy};
 use crate::keys;
 use crate::outertty;
 use crate::dashboard::{self, Cursor, Move, Moved};
-use crate::layout::{self, Arrange, Layout, Opts};
+use crate::project;
+use crate::theme::{Ink, Theme};
+use crate::layout::{self, Arrange, Layout, MasterAt, Opts};
 use crate::overlay::{self, Overlay};
 use crate::remote::{self, HubCtl, RemoteCtl};
 use crate::{board, cards, clipboard, dots, infobox, openurl, prefs, render};
@@ -217,11 +219,15 @@ struct Info {
     dialog_title: String,
     /// claude's session id ("" until its hook said): an open item names its worker `cli_<session id>`
     session_id: String,
+    /// claude's title for the session, without its state mark ("" when it names no work)
+    topic: String,
+    /// what the hooks say it works on (empty from a daemon older than this window)
+    work: ma_core::detect::Work,
 }
 
 impl Info {
     /// What the board knows about this worker.
-    fn worker(&self, id: u32) -> board::Worker {
+    fn worker(&self, id: u32, at: project::Project) -> board::Worker {
         board::Worker {
             id,
             name: self.name.clone(),
@@ -232,6 +238,13 @@ impl Info {
             quiet_ms: self.quiet_ms,
             ended_ms: self.ended_ms,
             title: self.dialog_title.clone(),
+            since_ms: self.since_ms,
+            task: if self.topic.is_empty() { self.work.task.clone() } else { self.topic.clone() },
+            action: self.work.action.clone(),
+            asking: self.work.asking.clone(),
+            answer: self.work.answer.clone(),
+            project: at.name,
+            branch: at.branch,
         }
     }
 }
@@ -298,6 +311,8 @@ struct App {
     arranged: Option<dashboard::Arranged>,
     /// the last output line of the worker cards on screen (Working, Idle), read at most every 150 ms
     last_lines: HashMap<u32, String>,
+    /// the project folder and branch of each working directory, and when they were read
+    projects: HashMap<String, (Instant, project::Project)>,
     lines_at: Instant,
     /// the open items as the board shows them: sorted, their cards, and what they were made from (items generation, minute)
     items: ma_proto::BoardItems,
@@ -367,6 +382,9 @@ fn bar_act_name(a: BarAct) -> String {
     };
     name.into()
 }
+
+/// One press of a resize key, in percent of the window.
+const SPLIT_STEP: u16 = 5;
 
 fn arrange_name(a: Arrange) -> &'static str {
     if a == Arrange::Dashboard { "dashboard" } else { "grid" }
@@ -1009,6 +1027,7 @@ impl App {
             "zoom": if self.lopts.zoom { name(self.focus) } else { None },
             "column": self.lopts.column,
             "master_pct": self.lopts.master_pct,
+            "rows_pct": self.lopts.rows_pct,
             "last_worker": if self.lopts.last_worker != 0 { name(self.lopts.last_worker) } else { None },
             "board": {
                 "focus": self.board_focus,
@@ -1127,6 +1146,8 @@ impl App {
                     ended_ms: s["ended_ms"].as_u64(),
                     dialog_title: s["dialog_title"].as_str().unwrap_or("").to_string(),
                     session_id: s["session_id"].as_str().unwrap_or("").to_string(),
+                    topic: cards::topic(s["title"].as_str().unwrap_or("")),
+                    work: serde_json::from_value(s["work"].clone()).unwrap_or_default(),
                 },
             );
         }
@@ -1171,7 +1192,8 @@ impl App {
         self.lopts.items = self.item_cards.len() + self.items.done.len(); // (the board also stays for workers that ended and have no pane any more)
         // a small window hides the master: when the window gets there (resize, start, switch to the dashboard) the board has the keyboard, so the
         // master pane that had it is not the focus of a pane nobody sees; the master one key away (prefix 1) is the user's, and stays until they leave
-        let small_dash = self.lopts.arrange == Arrange::Dashboard && area.width < layout::MASTER_HIDDEN_BELOW && !self.home && self.lopts.column;
+        let small_dash = self.lopts.arrange == Arrange::Dashboard && area.width < layout::MASTER_HIDDEN_BELOW && !self.home && self.lopts.column
+            && !layout::stacks(&self.lopts, area.width, area.height.saturating_sub(1));
         if small_dash && !self.small_dash {
             self.board_focus = true;
         }
@@ -1207,6 +1229,7 @@ impl App {
             "cols": area.width, "rows": area.height, "focus": self.focus, "zoom": self.lopts.zoom, "column": self.lopts.column,
             "tabbed": self.layout.tabbed, "master_hidden": self.layout.master_hidden(), "scroll": self.scroll.iter().map(|(k, v)| (k.to_string(), serde_json::json!(*v))).collect::<serde_json::Map<_, _>>(), "mode": match self.mode { Mode::Normal => "normal", Mode::Copy(..) => "copy", Mode::Transcript(..) => "transcript", Mode::Help => "help", Mode::Quit => "quit", Mode::Restart => "restart", Mode::Update => "update", Mode::RestartWait(_) => "restart_wait", Mode::Item(_) => "item", Mode::Ended(_) => "ended", Mode::Remote(_) => "remote", Mode::Notify => "notify" },
             "panes": self.layout.panes.iter().map(|p| serde_json::json!({"pane": p.id, "header": rect(p.header), "content": rect(p.content), "button": self.button_rect(p.header).map_or(serde_json::Value::Null, rect)})).collect::<Vec<_>>(),
+            "master_at": self.lopts.master_at.name(), "divider": self.layout.divider.map_or(serde_json::Value::Null, rect),
             "arrange": arrange_name(self.lopts.arrange), "grid": [self.layout.grid.0, self.layout.grid.1], "more": self.layout.more,
             "names": self.named_hits().into_iter().map(|(r, id)| serde_json::json!({"pane": id, "rect": rect(r)})).collect::<Vec<_>>(),
             "cards": self.layout.cards.iter().map(|c| serde_json::json!({"pane": c.id, "rect": rect(c.rect)})).collect::<Vec<_>>(),
@@ -1233,7 +1256,7 @@ impl App {
             "lanes": self.arranged.as_ref().map_or(vec![], |a| a.lanes.iter().map(|v| {
                 let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
                 serde_json::json!({
-                    "name": v.lane.name(), "count": v.total, "scroll": v.scroll, "above": v.above(), "below": v.below(), "rect": rect(v.rect),
+                    "name": v.lane.name(), "count": v.total, "scroll": v.above, "above": v.above, "below": v.below, "rect": rect(v.rect),
                     "cards": v.cards.iter().filter_map(|p| {
                         let c = self.model.lanes[li].get(p.row)?;
                         Some(match &c.key {
@@ -1300,7 +1323,20 @@ impl App {
 
     /// The cards and their placement for this frame; the cursor is kept on a card that exists. One model feeds the drawing, the keys and the mouse.
     fn build_board(&mut self, ws: &[u32]) {
-        let workers: Vec<board::Worker> = ws.iter().filter_map(|id| self.info.get(id).map(|i| i.worker(*id))).collect();
+        let workers: Vec<board::Worker> = ws
+            .iter()
+            .filter_map(|id| {
+                let i = self.info.get(id)?;
+                let cwd = i.work.cwd.clone();
+                let read = self.projects.get(&cwd).filter(|p| p.0.elapsed() < Duration::from_secs(2)).map(|p| p.1.clone());
+                let at = read.unwrap_or_else(|| {
+                    let at = project::of(&cwd);
+                    self.projects.insert(cwd, (Instant::now(), at.clone()));
+                    at
+                });
+                Some(i.worker(*id, at))
+            })
+            .collect();
         self.last_lines.retain(|id, _| ws.contains(id));
         let now = unix_ms();
         let ended: Vec<dashboard::EndedCard> =
@@ -1320,13 +1356,15 @@ impl App {
             self.cursor = None;
         }
         if self.cursor.is_none() && self.board_focus && self.layout.dashboard {
-            self.cursor = self.model.first();
+            self.cursor = self.start_card();
             self.reveal = true;
         }
         let Some(rect) = self.layout.board else {
             self.arranged = None;
             return;
         };
+        // a narrow board shows the cursor's column, the workers when there is none
+        self.dscroll.shown = self.cursor.as_ref().and_then(|c| self.model.column(c)).unwrap_or(dashboard::WORKERS);
         let mut a = dashboard::arrange(rect, &self.model, &self.dscroll);
         if self.reveal {
             if let Some(c) = self.cursor.clone() {
@@ -1335,11 +1373,8 @@ impl App {
             }
             self.reveal = false;
         }
-        // what is scrolled out of range is clamped for good (a lane that lost cards)
-        for v in &a.lanes {
-            let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
-            self.dscroll.0[li] = v.scroll;
-        }
+        // what is scrolled out of range is clamped for good (a column that lost cards)
+        self.dscroll = a.scroll;
         // the last output line of the worker cards on screen, at most every 150 ms (60 workers must not clone 60 screens per frame)
         let stale = self.lines_at.elapsed() >= Duration::from_millis(150);
         let mut changed = false;
@@ -1398,13 +1433,15 @@ impl App {
             self.card(buf, c.rect, c.id);
         }
         if let (Some(r), Some(a)) = (self.layout.board, &self.arranged) {
-            dashboard::render(buf, a, &self.model, self.cursor.as_ref(), self.board_keys());
-            self.paint_dots(buf, a);
+            let theme = Theme::new(self.caps.depth, self.caps.color, self.caps.unicode, &self.m.cfg.colors.read().unwrap());
+            dashboard::render(buf, a, &self.model, self.cursor.as_ref(), self.board_keys(), &theme);
+            self.paint_dots(buf, a, &theme);
+            theme.flatten(buf, r);
             if !self.caps.color {
                 // NO_COLOR / a mono terminal: the board's lane and glyph colours go, the glyphs, names and counts stay
                 for y in r.y..r.y + r.height {
                     for x in r.x..r.x + r.width {
-                        buf[(x, y)].set_fg(ratatui::style::Color::Reset);
+                        buf[(x, y)].set_fg(ratatui::style::Color::Reset).set_bg(ratatui::style::Color::Reset);
                     }
                 }
             }
@@ -1573,22 +1610,30 @@ impl App {
         self.pane_content(buf, pu.pane, g.content);
     }
 
-    /// The glyph of every worker card is the state dot of the status bar and the headers (same colours, same spinner and blink), on the card's own
-    /// row: reverse video shows the colour as the glyph's, a plain row has the default background.
-    fn paint_dots(&self, buf: &mut ratatui::buffer::Buffer, a: &dashboard::Arranged) {
+    /// The glyph of every worker card is the state dot of the status bar and the headers (same spinner and blink), over the
+    /// card's own background and in the board's colours.
+    fn paint_dots(&self, buf: &mut ratatui::buffer::Buffer, a: &dashboard::Arranged, theme: &Theme) {
         for v in &a.lanes {
             let li = board::Lane::ALL.iter().position(|l| *l == v.lane).unwrap_or(0);
             for p in &v.cards {
+                let Some((x, y)) = p.dot else { continue };
                 let Some(Cursor::Worker(id)) = self.model.lanes[li].get(p.row).map(|c| c.key.clone()) else { continue };
                 let Some(i) = self.info.get(&id) else { continue };
-                let (x, y) = match v.density {
-                    dashboard::Density::Bordered => (p.rect.x + 1, p.rect.y + 1),
-                    _ => (p.rect.x, p.rect.y),
+                let d = self.dot(i);
+                let color = match d.color {
+                    Some(c) if !theme.tinted() => Some(c),
+                    Some(_) => theme.fg(match d.glyph {
+                        '!' | '✗' => Ink::Red,
+                        '○' | '✓' => Ink::Green,
+                        '◌' => Ink::Grey,
+                        _ => Ink::Amber,
+                    }),
+                    None => theme.fg(Ink::Dim),
                 };
-                let rev = buf[(x, y)].modifier & Modifier::REVERSED;
-                buf[(x, y)].set_style(Style::reset());
-                let base = Style::default().add_modifier(rev);
-                dots::put(buf, x, y, x + 1, base, &self.dot(i));
+                let cell = &mut buf[(x, y)];
+                cell.set_char(d.glyph);
+                cell.fg = color.unwrap_or(ratatui::style::Color::Reset);
+                cell.modifier = d.mods;
             }
         }
     }
@@ -2262,14 +2307,25 @@ impl App {
         }
     }
 
+    /// Where the cursor starts: the first card in reading order; on a narrow board, which shows one column, the first worker.
+    fn start_card(&self) -> Option<Cursor> {
+        let narrow = self.layout.board.is_some_and(|b| b.width < dashboard::COLLAPSE_BELOW);
+        if narrow { self.model.first_worker() } else { self.model.first() }
+    }
+
     /// `prefix Tab` in the dashboard: the master, then the cards in reading order, then the master again.
     fn dash_cycle(&mut self, back: bool) {
         if self.board_focus {
             self.board_move(if back { Move::Prev } else { Move::Next });
             return;
         }
+        self.enter_board(back);
+    }
+
+    /// The keyboard to the board: on the card it was on, else the first (`back`: the last).
+    fn enter_board(&mut self, back: bool) {
         let on_board = self.cursor.as_ref().is_some_and(|c| self.model.locate(c).is_some());
-        let to = if on_board { self.cursor.clone() } else if back { self.model.last() } else { self.model.first() };
+        let to = if on_board { self.cursor.clone() } else if back { self.model.last() } else { self.start_card() };
         if let Some(c) = to {
             self.board_focus = true;
             self.set_cursor(c);
@@ -2290,7 +2346,7 @@ impl App {
                 KeyCode::Char('x') => return self.close_popup(),
                 KeyCode::Char('z') => return self.popup_fullscreen(),
                 // moving to another pane or card leaves it
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('o') | KeyCode::Char('n') | KeyCode::Char('1'..='9') => self.close_popup(),
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('o') | KeyCode::Char('n') | KeyCode::Char('1'..='9') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => self.close_popup(),
                 _ => {}
             }
         }
@@ -2308,6 +2364,21 @@ impl App {
             KeyCode::Char('z') if board && self.board_focus => self.open_cursor(true),
             KeyCode::Char('z') => self.toggle_zoom(None),
             KeyCode::Char('l') => self.toggle_arrange(),
+            KeyCode::Char('s') => self.move_master(),
+            // arrows: the keyboard goes that way on screen; with Shift the divider does
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
+                let way = match k.code {
+                    KeyCode::Left => Move::Left,
+                    KeyCode::Right => Move::Right,
+                    KeyCode::Up => Move::Up,
+                    _ => Move::Down,
+                };
+                if k.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.push_divider(way);
+                } else {
+                    self.focus_toward(way);
+                }
+            }
             KeyCode::Char('c') => {
                 self.lopts.column = !self.lopts.column;
                 self.column_visible.store(self.lopts.column, Ordering::SeqCst);
@@ -2358,6 +2429,118 @@ impl App {
             }
             KeyCode::Esc => {}
             _ => self.banner(format!("unknown prefix key (? for help)")),
+        }
+    }
+
+    /// The divider lies flat: the window is split top / bottom as drawn.
+    fn stacked_now(&self) -> bool {
+        self.layout.divider.is_some_and(|d| d.width > 1)
+    }
+
+    /// The side the master pane is on as drawn: the user's choice, the left where top / bottom does not fit.
+    fn master_side(&self) -> MasterAt {
+        let at = self.lopts.master_at;
+        if at.stacked() && !layout::stacks(&self.lopts, self.layout.status.width, self.layout.status.y) { MasterAt::Left } else { at }
+    }
+
+    /// `prefix s` or the menu: the master pane to its next side (left, right, top, bottom), and keep the choice.
+    fn move_master(&mut self) {
+        let at = self.lopts.master_at.next();
+        self.lopts.master_at = at;
+        if let Some(f) = &self.arrange_file {
+            let _ = prefs::save_master_at(f, at);
+        }
+        let fits = at == self.master_side();
+        let rows = if fits { String::new() } else { format!(" (applies at {}+ rows)", layout::stack_rows(self.lopts.arrange) + 1) };
+        self.banner(format!("master: {}{rows}", at.name()));
+    }
+
+    /// `prefix Shift+arrow`: the divider one step that way, inside the range a drag of it has.
+    fn push_divider(&mut self, way: Move) {
+        let Some(m) = self.layout.panes.iter().find(|p| p.id == self.master) else { return };
+        if self.layout.divider.is_none() {
+            return;
+        }
+        let stacked = self.stacked_now();
+        let grows = match (self.master_side(), way) {
+            (MasterAt::Left, Move::Right) | (MasterAt::Right, Move::Left) | (MasterAt::Top, Move::Down) | (MasterAt::Bottom, Move::Up) => true,
+            (MasterAt::Left, Move::Left) | (MasterAt::Right, Move::Right) | (MasterAt::Top, Move::Up) | (MasterAt::Bottom, Move::Down) => false,
+            _ => return, // along the divider
+        };
+        // from the size on screen: a share the window could not give is not stepped through first
+        let (size, total) = match stacked {
+            true => (m.header.height + m.content.height, self.layout.status.y),
+            false => (m.content.width, self.layout.status.width),
+        };
+        let now = (size as u32 * 100).div_ceil(total.max(1) as u32) as u16;
+        let to = if grows { now + SPLIT_STEP } else { now.saturating_sub(SPLIT_STEP) }.clamp(20, 80);
+        if stacked {
+            self.lopts.rows_pct = to;
+        } else {
+            self.lopts.master_pct = to;
+        }
+    }
+
+    /// `prefix arrow`: the keyboard to what is that way on screen (the master, the board, a worker's pane). Where one thing is
+    /// shown at a time, the way to the master's side brings the master and the way from it the workers.
+    fn focus_toward(&mut self, way: Move) {
+        let frame = |p: &layout::PaneRect| Rect { height: p.header.height + p.content.height, ..p.header };
+        let board = self.layout.dashboard && !self.lopts.zoom;
+        let from = match self.layout.board {
+            Some(b) if self.board_keys() => Some(b),
+            _ => self.layout.panes.iter().find(|p| p.id == self.focus).map(frame),
+        };
+        let alone = self.layout.tabbed || self.layout.master_hidden() || self.lopts.zoom || !self.lopts.column;
+        if alone {
+            let to_master = match self.master_side() {
+                MasterAt::Left => Move::Left,
+                MasterAt::Right => Move::Right,
+                MasterAt::Top => Move::Up,
+                MasterAt::Bottom => Move::Down,
+            };
+            let from_master = match to_master {
+                Move::Left => Move::Right,
+                Move::Right => Move::Left,
+                Move::Up => Move::Down,
+                _ => Move::Up,
+            };
+            let on_master = self.focus == self.master && !self.board_keys();
+            if way == to_master && !on_master {
+                if board { self.to_master() } else { self.focus_pane(self.master) }
+            } else if way == from_master && on_master {
+                if board {
+                    self.enter_board(false);
+                } else if let Some(w) = [self.lopts.last_worker].into_iter().chain(self.workers()).find(|w| self.workers().contains(w)) {
+                    self.focus_pane(w);
+                }
+            }
+            return;
+        }
+        let Some(from) = from else { return };
+        // how far a rectangle is that way, and how far off to the side; None: it is not that way
+        let reach = |r: Rect| {
+            let (gap, along) = match way {
+                Move::Left => (from.x.checked_sub(r.right()), true),
+                Move::Right => (r.x.checked_sub(from.right()), true),
+                Move::Up => (from.y.checked_sub(r.bottom()), false),
+                _ => (r.y.checked_sub(from.bottom()), false),
+            };
+            let (a, b) = if along { ((from.y, from.bottom()), (r.y, r.bottom())) } else { ((from.x, from.right()), (r.x, r.right())) };
+            let apart = a.0.max(b.0) >= a.1.min(b.1);
+            gap.map(|g| (apart, g, a.0.abs_diff(b.0)))
+        };
+        let mut to: Vec<((bool, u16, u16), Option<u32>)> =
+            self.layout.panes.iter().filter(|p| self.board_keys() || p.id != self.focus).filter_map(|p| Some((reach(frame(p))?, Some(p.id)))).collect();
+        if let (false, Some(b)) = (self.board_keys(), self.layout.board) {
+            to.extend(reach(b).map(|d| (d, None)));
+        }
+        match to.into_iter().min_by_key(|t| t.0) {
+            Some((_, Some(id))) => {
+                self.focus_pane(id);
+                self.board_focus = false;
+            }
+            Some((_, None)) => self.enter_board(false),
+            None => {}
         }
     }
 
@@ -2481,9 +2664,19 @@ impl App {
         // divider drag
         if let Some(Drag::Divider) = self.drag {
             match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) if self.stacked_now() => {
+                    // (the body is what is above the status bar; rounded up, so the divider lands under the pointer)
+                    let h = self.layout.status.y.max(1) as u32;
+                    let rows = if self.master_side() == MasterAt::Bottom { (h - 1).saturating_sub(m.row as u32) } else { m.row as u32 };
+                    self.lopts.rows_pct = (rows * 100).div_ceil(h).clamp(20, 80) as u16;
+                }
                 MouseEventKind::Drag(MouseButton::Left) => {
                     let w = self.layout.status.width.max(1) as u32;
-                    self.lopts.master_pct = (m.column as u32 * 100 / w).clamp(20, 80) as u16;
+                    let pct = match self.master_side() {
+                        MasterAt::Right => ((w - 1).saturating_sub(m.column as u32) * 100).div_ceil(w),
+                        _ => m.column as u32 * 100 / w,
+                    };
+                    self.lopts.master_pct = pct.clamp(20, 80) as u16;
                 }
                 _ => self.drag = None,
             }
@@ -2530,25 +2723,34 @@ impl App {
         }
         // the board: a card opens (worker: fullscreen, like [ full ]), the wheel scrolls the lane under it
         if let Some(b) = self.layout.board.filter(|b| self.popup.is_none() && m.column >= b.x && m.column < b.x + b.width && m.row >= b.y && m.row < b.y + b.height) {
-            let (hit, lane) = match &self.arranged {
-                Some(a) => (a.hit(&self.model, m.column, m.row), a.lanes.iter().find(|v| m.column >= v.rect.x && m.column < v.rect.x + v.rect.width).map(|v| v.lane)),
+            let (hit, column) = match &self.arranged {
+                Some(a) => (a.hit(&self.model, m.column, m.row), a.column_at(m.column, m.row)),
                 None => (dashboard::Hit::None, None),
             };
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.board_focus = true;
-                    if let dashboard::Hit::Card(c) = hit {
-                        self.set_cursor(c);
-                        self.open_cursor(false);
-                        if self.lopts.zoom || self.popup.is_some() {
-                            self.drag = Some(Drag::Swallow); // the release belongs to nobody: the window changed under the pointer
+                    match hit {
+                        dashboard::Hit::Card(c) => {
+                            self.set_cursor(c);
+                            self.open_cursor(false);
+                            if self.lopts.zoom || self.popup.is_some() {
+                                self.drag = Some(Drag::Swallow); // the release belongs to nobody: the window changed under the pointer
+                            }
                         }
+                        // the count of a collapsed column: it comes to the front
+                        dashboard::Hit::Count(column) => {
+                            if let Some(c) = self.model.start_of(column) {
+                                self.set_cursor(c);
+                            }
+                        }
+                        dashboard::Hit::None => {}
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    if let Some(l) = lane {
+                    if let Some(c) = column {
                         let d = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
-                        dashboard::wheel(b, &self.model, &mut self.dscroll, l, d);
+                        dashboard::wheel(b, &self.model, &mut self.dscroll, c, d);
                     }
                 }
                 _ => {}
@@ -2558,7 +2760,7 @@ impl App {
         let hit = self.pane_at(m.column, m.row);
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
             let under_popup = self.popup_geom().is_some_and(|g| m.column >= g.frame.x && m.column < g.frame.right() && m.row >= g.frame.y && m.row < g.frame.bottom());
-            if !under_popup && self.layout.divider.map_or(false, |d| d.x == m.column && m.row >= d.y && m.row < d.y + d.height) {
+            if !under_popup && self.layout.divider.is_some_and(|d| m.column >= d.x && m.column < d.x + d.width && m.row >= d.y && m.row < d.y + d.height) {
                 self.drag = Some(Drag::Divider);
                 return;
             }
@@ -2917,14 +3119,14 @@ const HELP: &[&str] = &[
     "prefix (default Ctrl-]) then:",
     "  Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)",
     "  z           fullscreen the focused pane / the card's worker / the quick look (again: back)",
-    "  l           layout: grid of panes / dashboard board (or click the chip)",
+    "  l / s       grid of panes / dashboard board (or click the chip) · master: left, right, top, bottom",
+    "  arrows      the keyboard that way on screen · with Shift: move the divider",
     "  dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master",
     "  c           show / hide the worker column     b  bell: notifications on this Mac (on / off, test)",
     "  [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q",
     "  t           transcript of the focused session (clean history)",
     "  ]           send the prefix key itself to the pane     p  paste the in-app register (last copy)",
-    "  r           restart the master pane when it has ended",
-    "  q           quit: ends the master and every worker (asks first)",
+    "  r           restart an ended master pane   q  quit: ends the master and every worker (asks first)",
     "  R           restart the app, asks first. y: new binary here, panes keep running; e: all resume",
     "  u           update: what is installed, check now, restart to apply, auto-update on / off",
     "  m           phone: the app's pairing code, or a browser page (QR, paired phones)",
@@ -3106,7 +3308,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         home: false,
         arrange_file: opts.arrange_file.clone(),
         focus: opts.master,
-        lopts: Opts { master_pct: opts.col_pct, arrange: prefs::load(opts.arrange_file.as_deref()), ..Opts::default() },
+        lopts: Opts { master_pct: opts.col_pct, arrange: prefs::load(opts.arrange_file.as_deref()), master_at: prefs::master_at(opts.arrange_file.as_deref()), ..Opts::default() },
         layout: Layout::default(),
         clock: dots::Clock::default(),
         mode: Mode::Normal,
@@ -3142,6 +3344,7 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         model: dashboard::Model::default(),
         arranged: None,
         last_lines: HashMap::new(),
+        projects: HashMap::new(),
         lines_at: Instant::now() - Duration::from_secs(10),
         items: ma_proto::BoardItems::default(),
         item_cards: vec![],
@@ -3161,6 +3364,9 @@ fn run_loop(terminal: &mut DefaultTerminal, m: Arc<Manager>, opts: UiOpts) -> an
         }
         if let Some(p) = st["master_pct"].as_u64() {
             app.lopts.master_pct = (p as u16).clamp(20, 80);
+        }
+        if let Some(p) = st["rows_pct"].as_u64() {
+            app.lopts.rows_pct = (p as u16).clamp(20, 80);
         }
         let s = |k: &str| st[k].as_str().map(String::from);
         // `rail` is what a manifest of an older version calls the last focused worker

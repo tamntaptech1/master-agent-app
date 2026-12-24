@@ -15,6 +15,8 @@ pub const NARROW: u16 = 100;
 /// Dashboard: below this width the board has the whole body and the master pane is hidden (one key shows it full width, one key brings the board back);
 /// from here up the master and the board split the window (from 120) or take turns behind a tab bar (100 to 119).
 pub const MASTER_HIDDEN_BELOW: u16 = 100;
+/// Top / bottom split: the dashboard's board below the master has at least this many rows (the grid below it, [`MIN_ROWS`]).
+pub const STACK_BOARD_ROWS: u16 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Arrange {
@@ -25,11 +27,51 @@ pub enum Arrange {
     Dashboard,
 }
 
+/// Where the master pane is: the worker side (grid or board) has the other side of the divider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MasterAt {
+    #[default]
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl MasterAt {
+    /// The position after this one, as the key walks them.
+    pub fn next(self) -> MasterAt {
+        match self {
+            MasterAt::Left => MasterAt::Right,
+            MasterAt::Right => MasterAt::Top,
+            MasterAt::Top => MasterAt::Bottom,
+            MasterAt::Bottom => MasterAt::Left,
+        }
+    }
+
+    /// The master is above or below the worker side.
+    pub fn stacked(self) -> bool {
+        matches!(self, MasterAt::Top | MasterAt::Bottom)
+    }
+
+    /// The word in ui.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            MasterAt::Left => "left",
+            MasterAt::Right => "right",
+            MasterAt::Top => "top",
+            MasterAt::Bottom => "bottom",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opts {
     pub zoom: bool,
     pub column: bool,
     pub master_pct: u16,
+    pub master_at: MasterAt,
+    /// the master's share of the rows when it is at the top or the bottom (`master_pct`: of the columns)
+    pub rows_pct: u16,
     pub arrange: Arrange,
     /// the last focused worker (0 = none): the grid keeps it as a pane while the master has the focus
     pub last_worker: u32,
@@ -45,7 +87,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { zoom: false, column: true, master_pct: 55, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false, home: false, bar_rows: 1 }
+        Opts { zoom: false, column: true, master_pct: 55, master_at: MasterAt::Left, rows_pct: 50, arrange: Arrange::Grid, last_worker: 0, items: 0, board_view: false, home: false, bar_rows: 1 }
     }
 }
 
@@ -101,10 +143,11 @@ impl Layout {
 pub fn rule_glyphs(l: &Layout) -> Vec<(u16, u16, char)> {
     // a vertical cell is joined up and down, a horizontal one left and right; a neighbouring rule cell adds its side
     let mut cells: HashMap<(u16, u16), bool> = HashMap::new(); // true = vertical
-    for r in l.divider.iter().chain(&l.rules) {
+    // the master's divider is upright side by side, and lies flat when the window is split top / bottom
+    for r in l.divider.iter().filter(|d| d.width == 1).chain(&l.rules) {
         cells.extend((r.y..r.y + r.height).flat_map(|y| (r.x..r.x + r.width).map(move |x| ((x, y), true))));
     }
-    for r in &l.hrules {
+    for r in l.divider.iter().filter(|d| d.width > 1).chain(&l.hrules) {
         cells.extend((r.y..r.y + r.height).flat_map(|y| (r.x..r.x + r.width).map(move |x| ((x, y), false))));
     }
     let has = |x: Option<u16>, y: Option<u16>| matches!((x, y), (Some(x), Some(y)) if cells.contains_key(&(x, y)));
@@ -265,6 +308,31 @@ fn grid(l: &mut Layout, col: Rect, workers: &[u32], eff: Option<u32>) {
     place_cards(l, Rect { y: area.y + area.height, height: s.h, ..col }, &rest, &s);
 }
 
+/// The rows a body needs to be split top / bottom: the master, the rule, the worker side.
+pub fn stack_rows(arrange: Arrange) -> u16 {
+    MIN_ROWS + 1 + if arrange == Arrange::Dashboard { STACK_BOARD_ROWS } else { MIN_ROWS }
+}
+
+/// The window is split top / bottom: the user asked for it and the body (the window above the status bar) is tall and wide
+/// enough. Else the window is what it is with the master at the left.
+pub fn stacks(o: &Opts, width: u16, body_rows: u16) -> bool {
+    o.master_at.stacked() && width >= MIN_COLS && body_rows >= stack_rows(o.arrange)
+}
+
+/// The master's rectangle, the divider and the worker side of a body split with `master` cells for the master.
+fn split_body(body: Rect, at: MasterAt, master: u16) -> (Rect, Rect, Rect) {
+    let total = if at.stacked() { body.height } else { body.width };
+    let rest = total - master - 1;
+    let piece = |from: u16, len: u16| match at.stacked() {
+        true => Rect { y: body.y + from, height: len, ..body },
+        false => Rect { x: body.x + from, width: len, ..body },
+    };
+    match at {
+        MasterAt::Left | MasterAt::Top => (piece(0, master), piece(master, 1), piece(master + 1, rest)),
+        MasterAt::Right | MasterAt::Bottom => (piece(rest + 1, master), piece(rest, 1), piece(0, rest)),
+    }
+}
+
 pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -> Layout {
     if area.height < 2 || area.width < 4 {
         return Layout { status: area, ..Layout::default() };
@@ -285,14 +353,32 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
         l.panes.push(pane(id, body));
         return l;
     }
+    // the worker that stays a pane in the grid: the focused one, or the last focused while the master has the focus
+    let eff = [focus, o.last_worker].into_iter().find(|id| workers.contains(id));
+    if stacks(o, body.width, body.height) {
+        let below = stack_rows(o.arrange) - MIN_ROWS - 1;
+        let rows = (body.height as u32 * o.rows_pct as u32 / 100) as u16;
+        let (m, d, rest) = split_body(body, o.master_at, rows.clamp(MIN_ROWS, body.height - 1 - below));
+        l.panes.push(pane(master, m));
+        l.divider = Some(d);
+        if dash {
+            l.dashboard = true;
+            l.board = Some(rest);
+        } else {
+            grid(&mut l, rest, workers, eff);
+        }
+        return l;
+    }
+    let beside = if o.master_at == MasterAt::Right { MasterAt::Right } else { MasterAt::Left };
     if dash {
         // the dashboard never shows a live worker pane (zoom, above, is the one way to see one): a card is not a pane
         l.dashboard = true;
         match dashboard::split(area.width, o.master_pct) {
             Some(s) => {
-                l.panes.push(pane(master, Rect { width: s.master, ..body }));
-                l.divider = Some(Rect { x: body.x + s.master, width: 1, ..body });
-                l.board = Some(Rect { x: body.x + s.master + 1, width: body.width - s.master - 1, ..body });
+                let (m, d, rest) = split_body(body, beside, s.master);
+                l.panes.push(pane(master, m));
+                l.divider = Some(d);
+                l.board = Some(rest);
             }
             // a small window: the board has it (a hint row on top says where the master is); the master's one key away, full width behind a tab bar
             None if o.board_view && area.width < MASTER_HIDDEN_BELOW => {
@@ -319,11 +405,9 @@ pub fn compute(area: Rect, master: u32, workers: &[u32], focus: u32, o: &Opts) -
     }
     let lw = (area.width as u32 * o.master_pct as u32 / 100) as u16;
     let lw = lw.clamp(40.min(area.width - 2), area.width.saturating_sub(30).max(1));
-    l.panes.push(pane(master, Rect { width: lw, ..body }));
-    l.divider = Some(Rect { x: body.x + lw, width: 1, ..body });
-    let col = Rect { x: body.x + lw + 1, width: body.width - lw - 1, ..body };
-    // the worker that stays a pane: the focused one, or the last focused while the master has the focus
-    let eff = [focus, o.last_worker].into_iter().find(|id| workers.contains(id));
+    let (m, d, col) = split_body(body, beside, lw);
+    l.panes.push(pane(master, m));
+    l.divider = Some(d);
     grid(&mut l, col, workers, eff);
     l
 }
@@ -347,6 +431,50 @@ mod tests {
 
     fn rect_ids(l: &Layout) -> (Vec<u32>, Vec<u32>) {
         (l.panes[1..].iter().map(|p| p.id).collect(), l.cards.iter().map(|c| c.id).collect())
+    }
+
+    #[test]
+    fn the_master_sits_on_any_of_the_four_sides() {
+        let ws = [2, 3, 4];
+        let at = |w: u16, h: u16, arrange, master_at, rows_pct| compute(Rect::new(0, 0, w, h), 1, &ws, 1, &Opts { master_at, rows_pct, arrange, ..Opts::default() });
+        use MasterAt::*;
+        // the dashboard: right mirrors left
+        let (l, r) = (at(200, 40, Arrange::Dashboard, Left, 50), at(200, 40, Arrange::Dashboard, Right, 50));
+        assert_eq!((r.panes[0].header.width, r.board.unwrap().width), (l.panes[0].header.width, l.board.unwrap().width));
+        assert_eq!((r.board.unwrap().x, r.divider.unwrap().x + 1, r.panes[0].header.right()), (0, r.panes[0].header.x, 200));
+        // top and bottom: the whole width each, at widths that could not be split side by side too
+        for width in [80, 200] {
+            let l = at(width, 40, Arrange::Dashboard, Top, 50);
+            assert_eq!((l.panes[0].header, l.panes[0].content.height, l.divider.unwrap()), (Rect::new(0, 0, width, 1), 18, Rect::new(0, 19, width, 1)));
+            assert_eq!((l.board.unwrap(), l.tabbed, l.master_hidden()), (Rect::new(0, 20, width, 19), false, false));
+            let b = at(width, 40, Arrange::Dashboard, Bottom, 50);
+            assert_eq!((b.board.unwrap(), b.divider.unwrap(), b.panes[0].header), (Rect::new(0, 0, width, 19), Rect::new(0, 19, width, 1), Rect::new(0, 20, width, 1)));
+            for l in [&l, &b] {
+                assert!(rule_glyphs(l).iter().all(|g| g.2 == '─' && g.1 == 19));
+            }
+        }
+        // the grid: workers side by side under or over the master, their rules joined to the flat divider
+        for (side, joint, first_row) in [(Top, '┬', 20), (Bottom, '┴', 0)] {
+            let l = at(200, 40, Arrange::Grid, side, 50);
+            assert_eq!((l.panes.len(), l.grid, l.divider.unwrap().y), (4, (3, 1), 19), "{side:?}");
+            assert!(l.panes[1..].iter().all(|p| p.header.y == first_row && p.header.height + p.content.height == 19), "{side:?}");
+            assert_eq!(rule_glyphs(&l).iter().filter(|g| g.2 == joint).count(), 2, "{side:?}");
+        }
+        let l = at(200, 40, Arrange::Grid, Right, 50);
+        assert!(l.panes[1..].iter().all(|p| p.header.right() <= l.divider.unwrap().x) && l.panes[0].header.right() == 200);
+        // the share is kept inside what both sides need
+        for pct in [0, 20, 80, 100] {
+            let l = at(120, 30, Arrange::Dashboard, Top, pct);
+            assert!(l.panes[0].content.height + 1 >= MIN_ROWS && l.board.unwrap().height >= STACK_BOARD_ROWS, "{pct}");
+        }
+        // too low for top / bottom: what the window is with the master at the left
+        for arrange in [Arrange::Grid, Arrange::Dashboard] {
+            for side in [Top, Bottom] {
+                let l = at(200, stack_rows(arrange), arrange, side, 50);
+                let left = at(200, stack_rows(arrange), arrange, Left, 50);
+                assert_eq!((l.panes, l.divider), (left.panes, left.divider));
+            }
+        }
     }
 
     #[test]

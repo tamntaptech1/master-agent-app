@@ -1,0 +1,44 @@
+---
+source: crates/ma-ui/src/dashboard.rs
+expression: "dump(&draw(89, 40, &crowd(12), &Scroll::default(), None, &theme).0)"
+---
+╭─────────────────╮ ╭───────────────────────────────────────────────╮ ╭─────────────────╮
+│ ● Open items  4 │ │ ● Workers                                 12  ┃ │ ● Done       0  │
+│                 │ │                                               ┃ │                 │
+│  i30      ask   │ │ NEEDS YOU · 4 ─────────────────────────────── ┃ │ nothing yet     │
+│  Submit the     │ │ ▎ ! w02                                  1s   ┃ │                 │
+│  mobile app t…  │ │ ▎   Proceed?                                  ┃ │                 │
+│                 │ │ ▎   rm -rf build                              ┃ │                 │
+│  i10     wait   │ │                                               ┃ │                 │
+│  Beta tester    │ │ ▎ ! w05                                  1s   ┃ │                 │
+│  list for lau…  │ │ ▎   Proceed?                                  ┃ │                 │
+│                 │ │ ▎   rm -rf build                              ┃ │                 │
+│  i12     wait   │ │                                               ┃ │                 │
+│  Flaky restart  │ │ ▎ ! w08                                  1s   ┃ │                 │
+│  test in mast…  │ │ ▎   Proceed?                                  ┃ │                 │
+│                 │ │ ▎   rm -rf build                              ┃ │                 │
+│  i13 17:00      │ │                                               ┃ │                 │
+│  Browser        │ │ ▎ ! w11                                  1s   ┃ │                 │
+│  approval mat…  │ │ ▎   Proceed?                                  ┃ │                 │
+│                 │ │ ▎   rm -rf build                              ┃ │                 │
+│                 │ │                                               ┃ │                 │
+│                 │ │ WORKING · 4 ───────────────────────────────── ┃ │                 │
+│                 │ │ ▎ ● w00                                 12m   ┃ │                 │
+│                 │ │ ▎   a task                                    ┃ │                 │
+│                 │ │ ▎   ▸ a command                               ┃ │                 │
+│                 │ │                                               ┃ │                 │
+│                 │ │ ▎ ● w03                                 12m   ┃ │                 │
+│                 │ │ ▎   a task                                    ┃ │                 │
+│                 │ │ ▎   ▸ a command                               ┃ │                 │
+│                 │ │                                               ┃ │                 │
+│                 │ │ ▎ ● w06                                 12m   │ │                 │
+│                 │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ ▎ ● w09                                 12m   │ │                 │
+│                 │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ IDLE · 4 ──────────────────────────────────── │ │                 │
+│                 │ │ ▎ ○ w01                                  1s   │ │                 │
+╰─────────────────╯ ╰───────────────────────────────────── ▼ 3 more ╯ ╰─────────────────╯

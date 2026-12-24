@@ -121,7 +121,12 @@ fn chat(window: &str, pane: u64, name: &str) -> Vec<Value> {
             user("Where does each worker stand?"),
             said("Here is where they stand:\n\n| Worker | State | What it is doing | Tests |\n|---|:---:|---|---:|\n| `checkout-tests` | **busy** | Fixing the rounding in `cart.rs` before the tax step | 47/48 |\n| `publish-build` | waiting | Ready to deploy the web build, needs your yes | 112/112 |\n| `schema-migrate` | waiting | Editing `0042_orders.sql` | 9/9 |\n| `price-api` | **busy** | Running `cargo test -p price` | — |\n\nAnswer the two that wait and the rest goes on by itself."),
         ],
-        ("api", 1) => vec![user("Merge every reviewed PR in this round"), said("PR #218 passed review but QA is not done. Asking to be sure.")],
+        ("api", 1) => vec![user("Merge every reviewed PR in this round"), {
+            // an answer that names a file: the Mac sends its picture along, with the path as written
+            let mut linked = shot();
+            linked["p"] = "qa/checkout-preview.png".into();
+            json!({"k": "assistant", "text": "PR #218 passed review but QA is not done. The page as it looks now: [checkout-preview.png](qa/checkout-preview.png), details in [notes.md](qa/notes.md). Asking to be sure.", "pics": [linked]})
+        }],
         _ => vec![user("How is it going?"), said(&format!("{name}: working on it, I will report when it is done."))],
     }
 }

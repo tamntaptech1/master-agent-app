@@ -15,9 +15,11 @@ pub mod openurl;
 pub mod outertty;
 pub mod overlay;
 pub mod prefs;
+pub mod project;
 pub mod remote;
 pub mod render;
 pub mod table;
 pub mod termprobe;
+pub mod theme;
 
 pub use app::{run, Exit, UiOpts};

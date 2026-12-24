@@ -3,33 +3,33 @@ source: crates/master-agent/tests/ui.rs
 expression: "format!(\"{text}\\n--- styles (row col-col style text) ---\\n{}\",\ndir_placeholder(&o, mask_ended(&mask_age_runs(&styles))))"
 ---
  ○ master  ▦ board
-╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
-│● Open items       0│ │● Working         0│ │● Needs you       0│ │● Idle            1│ │● Done            3│
-│none open           │ │                   │ │                   │ │╭─────────────────╮│ │╭─────────────────╮│
-│                    │ │                   │ │                   │ ││○ ana          Ns││ ││✓ web          Ns││
-│                    │ │                   │ │                   │ ││▝▝   ▝▝   /priva…││ ││Shipped 0.5 to t…││
-│                    │ │                   │ │                   │ │╰─────────────────╯│ │╰─────────────────╯│
-│                    │ │                   │ │                   │ │                   │ │┏━━━━━━━━━━━━━━━━━┓│
-│                    │ │                   │ │                   │ │                   │ │┃✓ api          Ns┃│
-│                    │ │               ╭─ api ────────────────────────╮                │ │┃Fixed the parser.┃│
-│                    │ │               │ [ x ]   Esc closes           │                │ │┗━━━━━━━━━━━━━━━━━┛│
-│                    │ │               │                              │                │ │╭─────────────────╮│
-│                    │ │               │ ended: NN:NN (N ago)         │                │ ││✓ fin          Ns││
-│                    │ │               │ how:   stopped by the master │                │ ││ended (status 0) ││
-│                    │ │               │                              │                │ │╰─────────────────╯│
-│                    │ │               │ Fixed the parser.            │                │ │                   │
-│                    │ │               │ All 12 tests pass.           │                │ │                   │
-│                    │ │               ╰──────────────────────────────╯                │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
+╭────────────────────╮ ╭──────────────────────────────────────────────────────────────╮ ╭────────────────────╮
+│ ● Open items    0  │ │ ● Workers                                                 1  │ │ ● Done          3  │
+│                    │ │                                                              │ │                    │
+│ none open          │ │ IDLE · 1 ─────────────────────────────────────────────────── │ │  ✓ web         Ns  │
+│                    │ │ ▎ ○ ana  hello ana                                      Ns   │ │  Shipped 0.5 to    │
+│                    │ │                                                              │ │  the beta channe…  │
+│                    │ │                                                              │ │╭──────────────────╮│
+│                    │ │                                                              │ ││ ✓ api         Ns ││
+│                    │ │               ╭─ api ────────────────────────╮               │ ││ Fixed the        ││
+│                    │ │               │ [ x ]   Esc closes           │               │ ││ parser.          ││
+│                    │ │               │                              │               │ │╰──────────────────╯│
+│                    │ │               │ ended: NN:NN (N ago)         │               │ │  ✓ fin         Ns  │
+│                    │ │               │ how:   stopped by the master │               │ │  ended (status 0)  │
+│                    │ │               │                              │               │ │                    │
+│                    │ │               │ Fixed the parser.            │               │ │                    │
+│                    │ │               │ All 12 tests pass.           │               │ │                    │
+│                    │ │               ╰──────────────────────────────╯               │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+╰────────────────────╯ ╰──────────────────────────────────────────────────────────────╯ ╰────────────────────╯
 prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update
 m phone  b bell  R restart  q quit  ? help                                                          l [ dash ]
 --- styles (row col-col style text) ---
@@ -37,38 +37,35 @@ m phone  b bell  R restart  q quit  ? help                                      
  0   3-8   dim inverse              "master"
  0  11-11  bold inverse             "▦"
  0  13-17  bold inverse             "board"
- 2   1-1   fg=6                     "●"
- 2   3-12  bold                     "Open items"
- 2  24-24  fg=3                     "●"
- 2  26-32  bold                     "Working"
- 2  46-46  fg=1                     "●"
- 2  48-56  bold                     "Needs you"
- 2  68-68  fg=2                     "●"
- 2  70-73  bold                     "Idle"
- 2  90-90  fg=8                     "●"
- 2  92-95  dim                      "Done"
- 2 108-109 dim                      "3│"
- 3   1-9   dim                      "none open"
- 4  69-69  bold                     "○"
- 4  91-91  fg=2 dim                 "✓"
- 4  93-95  dim                      "web"
- 4 106-109 dim                      "Ns││"
- 5  69-70  dim                      "▝▝"
- 5  74-75  dim                      "▝▝"
- 5  79-85  dim                      "/priva…"
- 5  89-109 dim                      "││Shipped 0.5 to t…││"
- 8  91-91  fg=2 dim inverse         "✓"
- 8  93-95  dim inverse              "api"
- 8 106-107 dim inverse              "Ns"
+ 2   2-2   fg=6                     "●"
+ 2   4-13  bold                     "Open items"
+ 2  25-25  fg=5                     "●"
+ 2  27-33  bold                     "Workers"
+ 2  90-90  fg=8 dim                 "●"
+ 2  92-95  bold                     "Done"
+ 4   2-10  dim                      "none open"
+ 4  25-32  fg=2 bold                "IDLE · 1"
+ 4  91-91  fg=2 bold                "✓"
+ 4  93-95  bold                     "web"
+ 4 105-106 dim                      "Ns"
+ 5  25-25  fg=2                     "▎"
+ 5  27-31  bold                     "○ ana"
+ 5  34-42  dim                      "hello ana"
+ 5  81-82  dim                      "Ns"
+ 5  91-104 dim                      "Shipped 0.5 to"
+ 6  91-106 dim                      "the beta channe…"
+ 8  89-91  fg=2 bold                "│ ✓"
+ 8  93-95  bold                     "api"
+ 8 105-106 dim                      "Ns"
  9  42-44  bold inverse             "api"
- 9  89-109 dim                      "│┃Fixed the parser.┃│"
+ 9  91-99  dim                      "Fixed the"
 10  39-70  inverse                  "│ [ x ]   Esc closes           │"
+10  91-97  dim                      "parser."
 12  39-70  inverse                  "│ ended: NN:NN (N ago)         │"
-12  91-91  bold                     "✓"
-12  93-95  dim                      "fin"
-12 106-109 dim                      "Ns││"
+12  91-95  bold                     "✓ fin"
+12 105-106 dim                      "Ns"
 13  39-70  inverse                  "│ how:   stopped by the master │"
-13  89-109 dim                      "││ended (status 0) ││"
+13  91-106 dim                      "ended (status 0)"
 15  39-70  inverse                  "│ Fixed the parser.            │"
 16  39-70  inverse                  "│ All 12 tests pass.           │"
 28   0-15  inverse                  "prefix: Ctrl-]"
