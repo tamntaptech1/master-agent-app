@@ -826,6 +826,44 @@ mod tests {
         }
     }
 
+    /// Something on the pane that a page cannot be shown: the command with a character nobody sees, or claude's mark that part is scrolled away.
+    fn hide_part(m: &Arc<Manager>, pane: u32, why: &str) {
+        let p = m.pane(pane).unwrap();
+        if why == "cut" {
+            p.feed("\x1b[39;2H\u{2193} 2 more".as_bytes());
+        } else {
+            let fixture = std::fs::read(format!("{}/../../fixtures/screens/permission.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let other = String::from_utf8(fixture).unwrap().replace("echo\x1b[Chello", "echo\x1b[Chel\u{200b}lo");
+            p.feed(b"\x1b[2J\x1b[H");
+            p.feed(other.as_bytes());
+        }
+    }
+
+    /// Pass: the exact id of a question the page cannot show whole approves nothing by any road; it can still be cancelled.
+    #[test]
+    fn a_question_the_page_cannot_show_whole_can_only_be_cancelled() {
+        for why in ["cut", "unseen"] {
+            let (_r, m, pane, mut p, _) = phone_at_a_dialog();
+            hide_part(&m, pane, why);
+            let ask = m.pane(pane).unwrap().state()["ask"].clone();
+            for msg in [
+                json!({"t": "answer", "pane": pane, "ask": ask["id"], "choice": 0}),
+                json!({"t": "keys", "pane": pane, "ask": ask["id"], "keys": ["Enter"]}),
+                json!({"t": "keys", "pane": pane, "ask": ask["id"], "keys": ["1"]}),
+                json!({"t": "input", "pane": pane, "ask": ask["id"], "b64": B64.encode(b"\r")}),
+            ] {
+                p.send(msg.clone());
+                let all = said(&mut p);
+                assert!(all.iter().any(|v| v["ev"] == "answered" && v["ok"] == false && v["code"] == "blind"), "{why}, accepted: {msg} {all:?}");
+            }
+            p.send(json!({"t": "keys", "pane": pane, "ask": ask["id"], "keys": ["Esc"]}));
+            let all = said(&mut p);
+            assert!(!all.iter().any(|v| v["ev"] == "answered" && v["ok"] == false), "{why}: Esc refused {all:?}");
+            // and the page is told why, with no choices to draw
+            assert_eq!((ask["blind"].as_str(), ask["options"].as_array().map(Vec::len)), (Some(why), Some(0)), "{ask}");
+        }
+    }
+
     #[test]
     fn a_forced_send_from_a_phone_does_not_answer_a_dialog() {
         let (_r, _m, pane, mut p, _) = phone_at_a_dialog();

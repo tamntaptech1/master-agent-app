@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Security
+- The browser remote no longer approves a question it cannot show whole (part of it cut off or scrolled away, its choices unreadable, characters that are not seen): no choices are drawn and only Esc or Ctrl-C are taken, as in the phone app. The card's title and choices now come from the very question its buttons answer. (That a yes for one command cannot approve the command that replaced it was fixed in 0.9.3.)
+
 ## [0.10.0] - 2026-12-23
 
 ### Added
