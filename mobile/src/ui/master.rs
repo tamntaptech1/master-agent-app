@@ -36,9 +36,10 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, mac_id: &str, master_id: &str, tab
         return super::chat::locked(p, r, &session);
     }
     let slash = tablet.is_none().then(|| super::chat::slash_height(app, &session, r.h - top)).flatten();
-    // the master working: Stop over its message box, where the "/" list goes while one is typed
-    let working = tablet.is_none() && slash.is_none() && master.pane(master.master_pane).is_some_and(|m| m.busy());
-    let composer = if tablet.is_none() { super::chat::composer_height(app, p, &session, r.w) + 20.0 + p.ui.insets.bottom + slash.map_or(if working { 44.0 } else { 0.0 }, |h| h + 8.0) } else { 0.0 };
+    // the master's model pill and Stop over its message box, where the "/" list goes while one is typed
+    let tools = master.pane(master.master_pane).filter(|_| tablet.is_none() && slash.is_none()).map_or(0.0, |m| super::chat::tool_height(m) - 2.0);
+    let tools = if tools > 10.0 { tools } else { 0.0 };
+    let composer = if tablet.is_none() { super::chat::composer_height(app, p, &session, r.w) + 20.0 + p.ui.insets.bottom + slash.map_or(tools, |h| h + 8.0) } else { 0.0 };
     let area = Rect::new(r.x, r.y + top, r.w, r.h - top - composer);
     let (x, w) = (r.x + 16.0, r.w - 32.0);
     let body = |p: &mut P, mut y: f32| -> f32 {
@@ -83,11 +84,13 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, mac_id: &str, master_id: &str, tab
             for d in &master.done {
                 p.boxed(x, y, w, 64.0, 14.0, c.surface, c.line);
                 p.avatar(&d.name, x + 13.0, y + 12.0, 40.0, c.raised, c.surface, "done");
+                let m = p.ui.snapshot();
                 p.t(&d.name, x + 66.0, y + 11.0, w - 130.0, 15.0, true, c.dim, L);
                 p.t(&d.summary, x + 66.0, y + 34.0, w - 80.0, 13.0, false, c.faint, L);
                 if d.ended_ms > 0 {
                     p.t(&age(now_ms().saturating_sub(d.ended_ms)), x + w - 66.0, y + 12.5, 52.0, 12.0, false, c.faint, R);
                 }
+                p.ui.selectable_since(m, &format!("done:{}", d.name), Rect::new(x, y, w, 64.0), "");
                 y += 72.0;
             }
         }
@@ -105,9 +108,9 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, mac_id: &str, master_id: &str, tab
         p.fill(r.x, y, r.w, composer, 0.0, c.bg);
         p.fill(r.x, y, r.w, 1.0, 0.0, c.line);
         let mut cy = y + 10.0;
-        if working {
-            super::chat::stop_row(app, p, &key, r.x + 12.0, cy, r.w - 24.0);
-            cy += 44.0;
+        if tools > 0.0 {
+            super::chat::tool_row(app, p, &key, r.x + 12.0, cy, r.w - 24.0);
+            cy += tools;
         }
         if let Some(h) = slash {
             super::chat::slash_list(app, p, r.x + 12.0, cy, r.w - 24.0, h);
@@ -148,8 +151,10 @@ pub fn offline(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) -> f32 {
     let h = 36.0 + lines * 18.2 + 46.0;
     p.boxed(x, y, w, h, 14.0, mix(c.busy, c.surface, 0.08), mix(c.busy, c.line, 0.4));
     p.ic("nowifi", x + 14.0, y + 14.0, 22.0, c.busy_t);
+    let m = p.ui.snapshot();
     p.t(&title, x + 46.0, y + 13.0, w - 60.0, 15.0, true, c.fg, L);
     p.para(&text, x + 46.0, y + 36.0, w - 62.0, 13.0, false, c.dim, 4, L);
+    p.ui.selectable_since(m, &format!("offline:{}", mac.saved.id), Rect::new(x, y, w, h - 46.0), &text);
     let by = y + h - 42.0;
     if !unpaired {
         let wait = match mac.net {
@@ -185,6 +190,7 @@ fn card(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, mac: &Mac, master: &Mast
     let tile = if is_master && !off { mix(c.accent, c.raised, 0.22) } else { c.raised };
     let name = if is_master { "Master" } else { &pane.name };
     p.avatar(name, x + 13.0, y + 12.0, 40.0, tile, bg, if off { "off" } else { pane_state(pane) });
+    let m = p.ui.snapshot();
     let (fg, dim) = if off { (c.dim, c.faint) } else { (c.fg, if needs { c.fg } else { c.dim }) };
     p.t(name, x + 66.0, y + 11.0, w - 130.0, 15.0, true, fg, L);
     p.t(&age(master.age(pane, now_ms())), x + w - 66.0, y + 12.5, 52.0, 12.0, false, c.faint, R);
@@ -201,6 +207,7 @@ fn card(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, mac: &Mac, master: &Mast
     }
     let label = if needs { format!("{name} needs you: {line_text}") } else { format!("{name}: {line_text}") };
     p.hit(x, y, w, h, &label, Action::OpenChat(crate::Key::new(&mac.saved.id, &master.id, pane.pane)));
+    p.ui.selectable_since(m, &format!("pane:{}/{}", master.id, pane.pane), Rect::new(x, y, w, h), "");
     let _ = app;
     h
 }

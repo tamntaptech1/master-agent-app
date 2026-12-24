@@ -35,8 +35,24 @@ pub struct Done {
 }
 
 fn pane(n: u64, name: &str, ui: &str, since_ms: u64, line: &str) -> Value {
+    let model = if n == 1 { json!({"id": "claude-opus-5-6", "name": "Opus 5.6", "effort": "high"}) } else { json!({"id": "claude-sonnet-5-6", "name": "Sonnet 5.6", "effort": "high"}) };
     json!({"pane": n, "name": name, "role": if n == 1 { "master" } else { "worker" }, "proc": "alive", "ui": ui, "since_ms": since_ms,
-           "line": line, "title": name, "chat": true, "ask": null})
+           "line": line, "title": name, "chat": true, "ask": null, "model": model})
+}
+
+/// The made-up model list of the demo, as a Mac would send it.
+fn models() -> Vec<Value> {
+    let all = json!(["low", "medium", "high", "xhigh", "max"]);
+    [
+        ("opus", "claude-opus-5-6", "Opus 5.6", "For complex work and everyday tasks", true, false),
+        ("sonnet", "claude-sonnet-5-6", "Sonnet 5.6", "Most efficient for simpler tasks", true, false),
+        ("fable", "claude-fable-5-2", "Fable 5.2", "For your toughest challenges", true, false),
+        ("haiku", "claude-haiku-5-5", "Haiku 5.5", "Fastest for quick answers", true, false),
+        ("claude-haiku-4-5", "claude-haiku-4-5", "Haiku 4.5", "Fastest for quick answers", false, true),
+    ]
+    .into_iter()
+    .map(|(value, id, name, desc, effort, more)| json!({"value": value, "id": id, "name": name, "desc": desc, "efforts": if effort { all.clone() } else { json!([]) }, "more": more}))
+    .collect()
 }
 
 fn permission(id: &str, body: &[&str], second: &str) -> Value {
@@ -145,7 +161,12 @@ impl Window {
         Window { mac, id, name, panes: panes.into_iter().map(|p| asking(p, id)).collect(), items, done, feeds }
     }
     fn state(&self, now: u64) -> Value {
-        json!({"id": self.id, "kind": "window", "name": self.name, "path": format!("~/Projects/{}", self.name), "at": now, "master_pane": 1,
+        // one folder deeper than a card is wide, to show how it is cut
+        let path = match self.id {
+            "docs" => "~/Projects/open-source/documentation-platform.worktrees/api-reference-redesign/docs-site".to_string(),
+            _ => format!("~/Projects/{}", self.name),
+        };
+        json!({"id": self.id, "kind": "window", "name": self.name, "path": path, "at": now, "master_pane": 1,
                "panes": self.panes, "items": self.items, "done": self.done})
     }
     fn pane(&mut self, n: u64) -> Option<&mut Value> {
@@ -252,6 +273,19 @@ impl Sample {
             }
             "screen" => done(json!({"rows": ["$ cargo test -p price", "running 48 tests", p["line"].clone()]}), None, None),
             "commands" => done(json!({"items": commands()}), None, None),
+            "models" => done(json!({"models": models()}), None, None),
+            "model" => {
+                let Some(m) = models().into_iter().find(|m| m["value"] == req["value"]) else { return no("bad_request", "no such model") };
+                let mut chosen = json!({"id": m["id"], "name": m["name"]});
+                if req["effort"].is_string() {
+                    chosen["effort"] = req["effort"].clone();
+                }
+                if let Some(p) = w.pane(n) {
+                    p["model"] = chosen.clone();
+                }
+                let changed = w.state(now);
+                done(json!({"model": chosen}), Some(changed), None)
+            }
             "send" => {
                 if p["ask"].is_object() {
                     return no("dialog", "a question is open");

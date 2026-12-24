@@ -1,6 +1,7 @@
 //! A pane's chat: what was said and done, then either the answer card or the composer.
 use super::*;
 use crate::model::{Entry, Master, Pane};
+use crate::outbox::{Outgoing, Sent};
 use crate::{now_ms, Chat, Key, Mac, Net};
 
 pub fn scroll_id(key: &Key) -> String {
@@ -49,7 +50,7 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
         answer_block(app, &mut P { ui: p.ui, c, draw: false }, r, 0.0, key, mac, master, pane, chat)
     } else {
         // the "/" list takes the key row's place over the message box, and its room from the chat: a swipe on it moves only it
-        let above = slash_height(app, key, r.h - top).map_or(stop_height(pane), |h| h + 8.0);
+        let above = slash_height(app, key, r.h - top).map_or(tool_height(pane), |h| h + 8.0);
         composer_height(app, p, key, r.w) + above + 12.0 + bottom_inset + sample
     };
     let area = Rect::new(r.x, r.y + top, r.w, r.h - top - height);
@@ -64,11 +65,11 @@ pub fn panel(app: &Phone, p: &mut P, r: Rect, key: &Key, tablet: bool) {
                 h + 8.0
             }
             None => {
-                stop_row(app, p, key, r.x + 12.0, y + 4.0, r.w - 24.0);
-                stop_height(pane)
+                tool_row(app, p, key, r.x + 12.0, y + 4.0, r.w - 24.0);
+                tool_height(pane)
             }
         };
-        composer(app, p, key, r.x + 12.0, y + above, r.w - 24.0, if pane.busy() { "Message (waits for the turn)" } else { "Message" });
+        composer(app, p, key, r.x + 12.0, y + above, r.w - 24.0, "Message");
     }
 }
 
@@ -140,6 +141,10 @@ pub fn slash_list(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, h: f32) {
 enum Block<'a> {
     Older,
     User(&'a Entry),
+    /// the window's events: a card each
+    Events(&'a Entry),
+    /// a message on its way, not in the transcript yet
+    Outgoing(&'a Outgoing),
     Text(&'a Entry),
     Tools(Vec<(&'a Entry, Option<&'a Entry>)>),
     Diff(&'a Entry, serde_json::Value),
@@ -149,7 +154,10 @@ enum Block<'a> {
     Pics(&'a Entry, bool),
 }
 
-fn blocks(chat: &Chat) -> Vec<Block<'_>> {
+/// `working`: what is on its way waits under all that happens meanwhile; else it stands where it was sent.
+fn blocks<'a>(chat: &'a Chat, sent: &[&'a Outgoing], working: bool) -> Vec<Block<'a>> {
+    let pinned = |o: &Outgoing| working && !o.settled;
+    let here = |o: &Outgoing, e: &Entry| !pinned(o) && o.after == Some((e.o, e.i));
     let results: std::collections::HashMap<&str, &Entry> = chat.items.iter().filter(|e| e.k == "result").map(|e| (e.id.as_str(), e)).collect();
     let last_plan = chat.items.iter().rev().find(|e| e.k == "tool" && e.cat == "todo").map(|e| (e.o, e.i));
     let mut out = Vec::new();
@@ -186,7 +194,7 @@ fn blocks(chat: &Chat) -> Vec<Block<'_>> {
             }
             "user" => {
                 flush(&mut out, &mut run);
-                out.push(Block::User(e));
+                out.push(if crate::events::is_events(e.from.as_str(), &e.text) { Block::Events(e) } else { Block::User(e) });
             }
             "assistant" => {
                 flush(&mut out, &mut run);
@@ -207,10 +215,15 @@ fn blocks(chat: &Chat) -> Vec<Block<'_>> {
             }
             _ => {}
         }
+        if sent.iter().any(|o| here(o, e)) {
+            flush(&mut out, &mut run);
+            out.extend(sent.iter().copied().filter(|o| here(o, e)).map(Block::Outgoing));
+        }
     }
     if !run.is_empty() {
         out.push(Block::Tools(run));
     }
+    out.extend(sent.iter().copied().filter(|o| !chat.items.iter().any(|e| here(o, e))).map(Block::Outgoing));
     out
 }
 
@@ -218,8 +231,9 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
     let c = p.c;
     let id = scroll_id(key);
     let (x, w) = (area.x + 16.0, area.w - 32.0);
+    let sent: Vec<&Outgoing> = app.outbox.iter().filter(|o| o.key == *key).collect();
     let empty: &str = match chat {
-        _ if !pane.chat => "",
+        _ if !pane.chat || !sent.is_empty() => "",
         Some(ch) if !ch.items.is_empty() => "",
         Some(ch) if ch.error.is_some() => ch.error.as_deref().unwrap_or(""),
         Some(ch) if ch.loading => "Loading…",
@@ -227,7 +241,9 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
         _ => "No messages yet.",
     };
     if !empty.is_empty() {
-        p.para(empty, x, area.y + 40.0, w, 15.0, false, c.faint, 4, C);
+        let m = p.ui.snapshot();
+        let h = p.para(empty, x, area.y + 40.0, w, 15.0, false, c.faint, 4, C);
+        p.ui.selectable_since(m, "empty", Rect::new(x, area.y + 40.0, w, h), empty);
         return;
     }
     let Some(chat) = chat else { return };
@@ -239,16 +255,18 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
         p.ui.scroll_dismisses_keyboard(&id);
         p.ui.scroll_area(&id, area, content, |ui, rect| {
             let mut p = P { ui, c, draw: true };
+            let m = p.ui.snapshot();
             for (i, row) in chat.rows.iter().enumerate() {
                 let y = rect.y + 12.0 + i as f32 * lh;
                 if y + lh >= area.y && y <= area.bottom() {
                     p.mono_line(row, x, y, w, 11.5, c.dim);
                 }
             }
+            p.ui.selectable_since(m, "screen", area, "");
         });
         return;
     }
-    let blocks = blocks(chat);
+    let blocks = blocks(chat, &sent, pane.busy());
     let measure_p = &mut P { ui: p.ui, c, draw: false };
     let heights: Vec<f32> = blocks.iter().map(|b| block(app, measure_p, b, x, 0.0, w)).collect();
     let content = heights.iter().map(|h| h + 12.0).sum::<f32>() + 12.0;
@@ -256,7 +274,7 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
     if let Some((k, entry)) = &app.anchor {
         if k == key {
             let has = |b: &Block| match b {
-                Block::User(e) => (e.o, e.i) == *entry,
+                Block::User(e) | Block::Events(e) => (e.o, e.i) == *entry,
                 Block::Tools(run) => run.iter().any(|(e, _)| (e.o, e.i) == *entry),
                 Block::Diff(e, _) | Block::Plan(e) | Block::Pics(e, _) => (e.o, e.i) == *entry,
                 Block::Text(e) => (e.o, e.i) == *entry,
@@ -274,9 +292,17 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
     p.ui.scroll_area(&id, area, content, |ui, rect| {
         let mut p = P { ui, c, draw: true };
         let mut y = rect.y + 12.0;
-        for (b, h) in blocks.iter().zip(&heights) {
+        for (n, (b, h)) in blocks.iter().zip(&heights).enumerate() {
             if y + h >= area.y && y <= area.bottom() {
+                let m = p.ui.snapshot();
                 block(app, &mut p, b, x, y, w);
+                if !matches!(b, Block::Older) {
+                    let (id, source) = match b {
+                        Block::User(e) | Block::Text(e) => (format!("said:{}-{}", e.o, e.i), e.text.as_str()),
+                        _ => (format!("block:{n}"), ""),
+                    };
+                    p.ui.selectable_since(m, &id, Rect::new(x, y, w, *h), source);
+                }
             }
             y += h + 12.0;
         }
@@ -293,23 +319,35 @@ fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
             p.hit(x + w / 2.0 - 110.0, y, 220.0, 36.0, "Load earlier messages", Action::LoadOlder);
             36.0
         }
-        Block::User(e) => {
-            let bw = w * 0.86;
-            let lines: Vec<String> = wrap(&e.text, bw - 26.0, 16.0, false).into_iter().take(40).collect();
-            let tw = lines.iter().map(|l| measure(l, 16.0, false)).fold(0.0, f32::max) + 28.0;
-            // from another session: say whom
-            let from = e.from.as_str().filter(|f| !f.is_empty() && *f != "you");
-            let head = if from.is_some() { 18.0 } else { 0.0 };
-            let bh = lines.len() as f32 * 22.4 + 18.0;
-            if let Some(f) = from {
-                p.t(&format!("from {f}"), x, y, w, 12.0, false, c.faint, R);
+        // from another session: say whom
+        Block::User(e) => bubble(p, &e.text, e.from.as_str().filter(|f| !f.is_empty() && *f != "you"), x, y, w),
+        Block::Outgoing(o) => {
+            let photos = match o.images.len() {
+                0 => String::new(),
+                1 => "1 photo".to_string(),
+                n => format!("{n} photos"),
+            };
+            let text = match (o.text.is_empty(), photos.is_empty()) {
+                (true, _) => photos.clone(),
+                (false, true) => o.text.clone(),
+                (false, false) => format!("{}\n+ {photos}", o.text),
+            };
+            let h = bubble(p, &text, None, x, y, w);
+            let working = app.pane(&o.key).is_some_and(|(_, _, pane)| pane.busy());
+            let note = match o.state {
+                Sent::Sending => "Sending…",
+                Sent::Delivered if working && !o.settled => "Sent. Claude reads it at its next step",
+                Sent::Delivered => return h,
+                Sent::Unsure => "Not confirmed. Tap to put it back",
+            };
+            let unsure = o.state == Sent::Unsure;
+            p.t(note, x, y + h + 3.0, w, 12.0, false, if unsure { c.busy_t } else { c.faint }, R);
+            if unsure {
+                p.hit(x, y, w, h + 22.0, note, Action::Recall(o.rid));
             }
-            p.boxed(x + w - tw, y + head, tw, bh, 16.0, c.bubble, mix(c.fg, c.bubble, 0.05));
-            for (i, l) in lines.iter().enumerate() {
-                p.text_raw(l.clone(), Rect::new(x + w - tw + 13.0, y + head + 9.0 + i as f32 * 22.4, bw - 26.0, 22.4), 16.0, false, c.fg, L);
-            }
-            head + bh
+            h + 20.0
         }
+        Block::Events(e) => super::events::draw(app, p, e, x, y, w),
         Block::Text(e) => {
             let pictures = crate::pictures::links(e);
             markdown(p, &crate::links::prune(&e.text, |to| pictures.iter().any(|(path, _)| path == to)), x, y, w)
@@ -323,6 +361,25 @@ fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
             p.para(text, x, y, w, 13.0, false, col, 6, C)
         }
     }
+}
+
+/// What the person, or another session, said: a bubble on the right. Returns the height.
+fn bubble(p: &mut P, text: &str, from: Option<&str>, x: f32, y: f32, w: f32) -> f32 {
+    let c = p.c;
+    let bw = w * 0.86;
+    // a tab is measured narrower than it is drawn
+    let lines: Vec<String> = wrap(&text.replace('\t', "    "), bw - 26.0, 16.0, false).into_iter().take(40).collect();
+    let tw = lines.iter().map(|l| measure(l, 16.0, false)).fold(0.0, f32::max) + 28.0;
+    let head = if from.is_some() { 18.0 } else { 0.0 };
+    let bh = lines.len() as f32 * 22.4 + 18.0;
+    if let Some(f) = from {
+        p.t(&format!("from {f}"), x, y, w, 12.0, false, c.faint, R);
+    }
+    p.boxed(x + w - tw, y + head, tw, bh, 16.0, c.bubble, mix(c.fg, c.bubble, 0.05));
+    for (i, l) in lines.iter().enumerate() {
+        p.text_raw(l.clone(), Rect::new(x + w - tw + 13.0, y + head + 9.0 + i as f32 * 22.4, bw - 26.0, 22.4), 16.0, false, c.fg, L);
+    }
+    head + bh
 }
 
 /// The pictures of an entry, small: a tap opens one full screen. Returns the height.
@@ -362,7 +419,7 @@ fn pictures(app: &Phone, p: &mut P, e: &Entry, mine: bool, x: f32, y: f32, w: f3
     at - y - 8.0
 }
 
-fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
+pub(super) fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
     let c = p.c;
     let mut at = y;
     let mut para: Vec<&str> = Vec::new();
@@ -625,6 +682,8 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
 
     // the question's parts
     let head = ask.body.first().map(String::as_str).filter(|_| ask.kind == "permission").unwrap_or(match ask.kind.as_str() {
+        // in a git worktree claude asks about the repository
+        "trust" if ask.title.contains("this repository") => "Trust this repository?",
         "trust" => "Trust this folder?",
         "held" => "A message waits",
         _ => "Question",
@@ -678,6 +737,7 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
         p.ui.scroll_area(&format!("ask:{}", ask.id), area, content, |ui, rect| {
             let mut p = P { ui, c, draw: true };
             let mut ly = rect.y + 2.0;
+            let m = p.ui.snapshot();
             for l in &body_lines {
                 if mono {
                     p.mono(l, x + 26.0, ly + 2.0, 13.0, false, c.fg);
@@ -686,9 +746,12 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
                 }
                 ly += 20.0;
             }
+            p.ui.selectable_since(m, &format!("command:{}", ask.id), Rect::new(x + 14.0, rect.y, w - 28.0, body_full - 16.0), &lines.join("\n"));
         });
         at += body_h;
     }
+    // the question and its choices: a long press on a choice selects, it never answers
+    let (asked, asked_at) = (p.ui.snapshot(), at);
     let th = p.para(&ask.title, x + 16.0, at + 6.0, w - 32.0, 15.0, true, c.fg, usize::MAX, L);
     at += th + 16.0;
     if !can {
@@ -723,7 +786,9 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
             } else {
                 p.fill(x + 12.0, at, w - 24.0, *h, 12.0, c.row);
             }
-            p.t(&o.n.to_string(), x + 24.0, at + h / 2.0 - 10.0, 14.0, 15.0, true, c.dim, L);
+            if let Some(n) = o.n {
+                p.t(&n.to_string(), x + 24.0, at + h / 2.0 - 10.0, 14.0, 15.0, true, c.dim, L);
+            }
             let n = wrap(&o.text, w - 78.0, 15.0, false).len().max(1) as f32;
             p.para(&o.text, x + 48.0, at + (h - n * 21.0) / 2.0, w - 78.0, 15.0, first, if can { c.fg } else { c.faint }, usize::MAX, L);
             if can {
@@ -732,6 +797,7 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
             at += h + 8.0;
         }
     }
+    p.ui.selectable_since(asked, &format!("ask:{}", ask.id), Rect::new(x, asked_at, w, y + card - asked_at), &ask.title);
     let ny = y + card + 8.0;
     if asks.len() > 1 {
         let n = asks.iter().position(|a| a.0 == *key).unwrap_or(0);
@@ -752,23 +818,43 @@ fn answer_block(app: &Phone, p: &mut P, r: Rect, y: f32, key: &Key, mac: &Mac, m
 
 const LINE_H: f32 = 21.0;
 
-/// The room over the message box: Stop while the agent works, else only a gap.
-fn stop_height(pane: &Pane) -> f32 {
+/// The room over the message box: the model pill and Stop, else only a gap.
+pub fn tool_height(pane: &Pane) -> f32 {
     if pane.busy() {
         46.0
+    } else if pane.alive() && pane.model.is_some() {
+        42.0
     } else {
         8.0
     }
 }
 
-/// Stop, right above the message box: there only while this agent is working.
-pub fn stop_row(app: &Phone, p: &mut P, key: &Key, x: f32, y: f32, w: f32) {
+/// Right above the message box: what the session runs on at the left, and Stop while this agent is working.
+pub fn tool_row(app: &Phone, p: &mut P, key: &Key, x: f32, y: f32, w: f32) {
     let Some((mac, _, pane)) = app.pane(key) else { return };
+    let c = p.c;
+    let on = mac.can_control() && mac.net == Net::Online;
+    if let Some(m) = pane.model.as_ref().filter(|_| pane.alive()) {
+        let switching = app.switching.as_ref() == Some(key);
+        let name = if switching { "Switching…" } else { m.name.as_str() };
+        let effort = m.effort.as_deref().filter(|_| !switching).map(crate::model::effort_name).unwrap_or("");
+        let nw = measure(name, 14.0, true);
+        let ew = if effort.is_empty() { 0.0 } else { measure(effort, 14.0, false) + 6.0 };
+        let pw = (nw + ew + 30.0).min(w - 130.0);
+        p.boxed(x, y, pw, 36.0, 18.0, c.surface, c.line2);
+        p.t(name, x + 15.0, y + 9.0, nw + 2.0, 14.0, true, if on && !switching { c.fg } else { c.faint }, L);
+        if ew > 0.0 {
+            p.t(effort, x + 15.0 + nw + 6.0, y + 9.0, ew, 14.0, false, c.dim, L);
+        }
+        // a phone that only views reads it
+        if on && !switching {
+            let spoken = format!("Model: {name} {effort}");
+            p.hit(x, y - 4.0, pw, 44.0, spoken.trim_end(), Action::Models(key.clone()));
+        }
+    }
     if !pane.busy() {
         return;
     }
-    let c = p.c;
-    let on = mac.can_control() && mac.net == Net::Online;
     let word = if app.stopping(key) { "Stopping…" } else { "Stop" };
     let bw = measure(word, 14.0, true) + 48.0;
     let bx = x + w - bw;
@@ -799,7 +885,7 @@ fn blocked(app: &Phone, key: &Key) -> Option<&'static str> {
 }
 
 fn draft_lines(app: &Phone, key: &Key, w: f32) -> usize {
-    app.drafts.get(key).map_or(1, |d| if d.is_empty() { 1 } else { wrap(d, w - 108.0, 16.0, false).len() + usize::from(d.ends_with('\n')) }).clamp(1, 5)
+    app.drafts.get(key).map_or(1, |d| if d.is_empty() { 1 } else { wrap(d, w - 108.0, 16.0, false).len() }).clamp(1, 5)
 }
 
 pub fn composer_height(app: &Phone, p: &P, key: &Key, w: f32) -> f32 {
@@ -836,8 +922,9 @@ pub fn composer(app: &Phone, p: &mut P, key: &Key, x: f32, y: f32, w: f32, hint:
     p.ic("plus", x + 15.0, y + h - 35.0, 20.0, c.fg);
     p.hit(x + 3.0, y + h - 46.0, 44.0, 44.0, "Add", Action::Attach);
     let draft = app.drafts.get(key).map(String::as_str).unwrap_or("");
-    let area = Rect::new(x + 50.0, y + (h - lines as f32 * LINE_H) / 2.0 - 4.0, w - 100.0, lines as f32 * LINE_H + 8.0);
-    p.ui.text_area(&field_id(key), area, draft, hint, AreaStyle { size: 16.0, line_h: LINE_H, pad_x: 4.0, pad_y: 4.0, max_lines: lines, color: c.fg, placeholder: c.faint });
+    // the field is as tall as the box, so a long press or a cursor drag anywhere beside the text is the field's
+    let area = Rect::new(x + 50.0, y, w - 100.0, h);
+    p.ui.text_area(&field_id(key), area, draft, hint, AreaStyle { size: 16.0, line_h: LINE_H, pad_x: 4.0, pad_y: (h - lines as f32 * LINE_H) / 2.0, max_lines: lines, color: c.fg, placeholder: c.faint });
     let on = !draft.trim().is_empty() || !app.photos.is_empty();
     p.dot(x + w - 43.0, y + h - 43.0, 36.0, if on { c.primary } else { c.raised });
     p.ic("up", x + w - 34.5, y + h - 34.5, 19.0, if on { c.on_primary } else { c.faint });

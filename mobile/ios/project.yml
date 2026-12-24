@@ -11,7 +11,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "4"
 packages:
   RustCanvasPluginKit:
     path: ../vendor/rustcanvas/hosts/ios/RustCanvasPluginKit
@@ -42,6 +42,7 @@ targets:
     platform: iOS
     sources:
       - App
+      - Shared
       # the same font files Rust measures with (src/lib.rs `fonts`)
       - path: ../assets/fonts
         buildPhase: resources
@@ -60,6 +61,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
+        # the silent push that removes notifications of questions that are over
+        UIBackgroundModes: [remote-notification]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSCameraUsageDescription: Scan the QR code shown on your Mac to pair with it
@@ -88,7 +91,7 @@ targets:
   NotificationService:
     type: app-extension
     platform: iOS
-    sources: [NotificationService]
+    sources: [NotificationService, Shared]
     dependencies:
       - package: RustCanvasPush
         product: RustCanvasPushSealed

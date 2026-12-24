@@ -5,7 +5,8 @@ use serde_json::Value;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Opt {
-    pub n: u64,
+    /// null for a choice the Mac's screen does not number (a trust dialog's).
+    pub n: Option<u64>,
     pub text: String,
     pub cursor: bool,
 }
@@ -41,6 +42,41 @@ pub struct Pane {
     pub held: Value,
     pub chat: bool,
     pub ask: Option<Ask>,
+    /// What the session runs on, as claude's status line says it; None from an older Mac, or before claude has said.
+    pub model: Option<ModelUse>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelUse {
+    pub id: String,
+    pub name: String,
+    pub effort: Option<String>,
+}
+
+/// One model the account offers, as the Mac lists it for a pane.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelChoice {
+    pub value: String,
+    pub id: String,
+    pub name: String,
+    pub desc: String,
+    pub efforts: Vec<String>,
+    /// listed under "More models"
+    pub more: bool,
+}
+
+/// An effort level as claude writes it.
+pub fn effort_name(e: &str) -> &str {
+    match e {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "xHigh",
+        "max" => "Max",
+        other => other,
+    }
 }
 
 impl Pane {
@@ -125,4 +161,8 @@ pub struct Entry {
     pub pic: Value,
     pub pics: Value,
     pub err: bool,
+    /// the text is only its beginning
+    pub cut: bool,
+    /// an answer that closed its turn
+    pub end: bool,
 }
