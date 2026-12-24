@@ -3,26 +3,26 @@ source: crates/master-agent/tests/ui.rs
 expression: t
 ---
  ▦ board  master hidden: prefix 1
-╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
-│● Open items 0│ │● Working   0│ │● Needs you 0│ │● Idle      1│ │● Done      3│
-│none open     │ │             │ │             │ │╭───────────╮│ │┏━━━━━━━━━━━┓│
-│              │ │             │ │             │ ││○ ana    Ns││ │┃✓ web    Ns┃│
-│              │ │             │ │             │ ││▝▝   ▝▝   …││ │┃Shipped 0.…┃│
-│     ╭─ web ───────────────────────────────────────────────────────────╮━━━━━┛│
-│     │ [ x ]   Esc closes                                              │─────╮│
-│     │                                                                 │   Ns││
-│     │ ended: NN:NN (N ago)                                            │the …││
-│     │ how:   stopped by the master                                    │─────╯│
-│     │                                                                 │─────╮│
-│     │ Shipped 0.5 to the beta channel after the smoke run: login,     │   Ns││
-│     │ upload and share all work; the upload retry still needs a look. │(sta…││
-│     ╰─────────────────────────────────────────────────────────────────╯─────╯│
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
+╭─────────────────╮ ╭──────────────────────────────────────╮ ╭─────────────────╮
+│ ● Open items  0 │ │ ● Workers                         1  │ │ ● Done       3  │
+│                 │ │                                      │ │╭───────────────╮│
+│ none open       │ │ IDLE · 1 ─────────────────────────── │ ││ ✓ web      Ns ││
+│                 │ │ ▎ ○ ana  hello ana              Ns   │ ││ Shipped 0.5   ││
+│     ╭─ web ───────────────────────────────────────────────────────────╮ta … ││
+│     │ [ x ]   Esc closes                                              │─────╯│
+│     │                                                                 │  Ns  │
+│     │ ended: NN:NN (N ago)                                            │      │
+│     │ how:   stopped by the master                                    │      │
+│     │                                                                 │      │
+│     │ Shipped 0.5 to the beta channel after the smoke run: login,     │  Ns  │
+│     │ upload and share all work; the upload retry still needs a look. │atus  │
+│     ╰─────────────────────────────────────────────────────────────────╯      │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+╰─────────────────╯ ╰──────────────────────────────────────╯ ╰─────────────────╯
 prefix: Ctrl-]  1[○master]  Tab next  z full  c col  [ copy  t log  p paste
 ] key  r revive  u update  m phone  b bell  R restart  q quit  ? help l [ dash ]

@@ -1,28 +1,28 @@
 ---
 source: crates/ma-ui/src/dashboard.rs
-expression: dump(&buf)
+expression: "dump(&draw(w, h, &m, &Scroll::default(), Some(&sel), &theme).0)"
 ---
- master | board
-╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
-│● Open items 3│ │● Working   3│ │● Needs you 2│ │● Idle      2│ │● Done      1│
-│╭────────────╮│ │┏━━━━━━━━━━━┓│ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│
-││? i3   17:00││ │┃● r01   12s┃│ ││! dlg    2m││ ││○ ana    5m││ ││✓ fin    1h││
-││ship 0.3 no…││ │┃Edited mai…┃│ ││Is this a …││ ││done: 3 fi…││ ││ended (sta…││
-│╰────────────╯│ │┗━━━━━━━━━━━┛│ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│
-│╭────────────╮│ │╭───────────╮│ │╭───────────╮│ │╭───────────╮│ │             │
-││? i5        ││ ││● api    3m││ ││✗ bad    9m││ ││○ bob   20m││ │             │
-││reply North…││ ││running te…││ ││ended (sta…││ ││all green  ││ │             │
-│╰────────────╯│ │╰───────────╯│ │╰───────────╯│ │╰───────────╯│ │             │
-│╭────────────╮│ │╭───────────╮│ │             │ │             │ │             │
-││~ i8   12-19││ ││● docs  40s││ │             │ │             │ │             │
-││CI fix on pr││ ││Read CHANG…││ │             │ │             │ │             │
-│╰────────────╯│ │╰───────────╯│ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-status bar
+╭─────────────────╮ ╭──────────────────────────────────────╮ ╭─────────────────╮
+│ ● Open items  4 │ │ ● Workers                         4  │ │ ● Done       3  │
+│                 │ │                                      │ │                 │
+│  i30      ask   │ │ NEEDS YOU · 1 ────────────────────── │ │  ✓ sec-re… 12h  │
+│  Submit the     │ │ ▎ ! publish-build               1m   │ │  Security       │
+│  mobile app t…  │ │ ▎   Deploy the web build to hosti…   │ │  review: all …  │
+│                 │ │ ▎   firebase deploy --only hosting   │ │                 │
+│  i10     wait   │ │                                      │ │  ✓ cut-lag 12h  │
+│  Beta tester    │ │ WORKING · 2 ──────────────────────── │ │  Fixed START    │
+│  list for lau…  │ ││▎ ● mobile-release  ▸ cargo t… 12m  ││ │  and finish f…  │
+│                 │ ││▎   Fix approvals in the browser …  ││ │                 │
+│  i12     wait   │ │                                      │ │  ✓ releas… 13h  │
+│  Flaky restart  │ │ ▎ ● render-fix  ▸ Edit src/cu… 12m   │ │  PR #51         │
+│  test in mast…  │ │ ▎   Measure cut-mode frame rate o…   │ │  merged, sign…  │
+│                 │ │                                      │ │                 │
+│  i13 17:00      │ │ IDLE · 1 ─────────────────────────── │ │                 │
+│  Browser        │ │ ▎ ○ copy-review  Done: 12 stri… 8m   │ │                 │
+│  approval mat…  │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+│                 │ │                                      │ │                 │
+╰─────────────────╯ ╰──────────────────────────────────────╯ ╰─────────────────╯
