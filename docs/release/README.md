@@ -107,4 +107,4 @@ the one named here before, is one of them). A FLAKY line in a run names the next
 `scripts/ship-check.sh` is optional: it needs a logged-in `claude` and a quiet machine. When it fails under load (many claude sessions, a busy CPU),
 rerun it on a quiet machine before suspecting the code. Run from a master-agent window, put the real claude first on PATH (the window's shim is a claude that does not run outside it). After a pass with a new claude, change the line below in the next commit.
 
-Ship-check last passed with claude: 2.1.357
+Ship-check last passed with claude: 2.1.358
