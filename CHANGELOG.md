@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- Events of a window are no longer typed into the home screen. When the master's claude ended while a worker's result was waiting, the window could type it into the home screen, whose Enter runs the highlighted command: a claude started that nobody asked for. The events now wait for the next claude, and a message sent to a pane on the home screen is refused.
+
 ### Added
 - The master pane can sit on any side: left (as before), right, top or bottom. `Ctrl-]` then `s` takes the next one, `ui.toml` keeps it (`master = "top"`). The arrows after `Ctrl-]` move the keyboard that way on screen, with Shift they move the divider; dragging it works on every side. A window too low for top / bottom draws the master at the left.
 

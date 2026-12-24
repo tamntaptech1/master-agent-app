@@ -534,6 +534,8 @@ while :; do
   fi
   printf '\033]2;master-agent\007'
   "$1" -ic "$4$cmd"
+  # said at once: until it is, the window takes what is left on the screen for the program that ran
+  printf '\033]2;master-agent: home\007'
   "$2" hook SessionEnd </dev/null
 done"#;
 

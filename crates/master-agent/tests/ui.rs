@@ -5241,6 +5241,52 @@ fn ui_restart_from_the_home_screen_still_resumes_the_workers() {
     assert_eq!(names, ["master", "ana", "bob", "cy"]);
 }
 
+/// Pass: a worker's result that arrives while the master pane shows the home screen is not typed there (it used to be, and its Enter started
+/// the selected command: a claude nobody asked for); it waits and reaches the next claude.
+#[test]
+fn ui_events_are_not_typed_into_the_home_screen() {
+    let fx = Fx::new("hev");
+    stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {d}/runs.txt\n[ \"$1\" = -ic ] && exec /bin/sh -c \"$2\"\n", d = fx.dir.display()));
+    stub(fx.dir.join("bin/claude"), format!("#!/bin/sh\nexec python3 -I {} \"$@\"\n", fake_path().display()));
+    let path = format!("{}/bin:{}", fx.dir.display(), std::env::var("PATH").unwrap());
+    let (shell, cfg) = (fx.dir.join("myshell").display().to_string(), fx.cfg().display().to_string());
+    // events are typed: what a window does when no hook of the master waits for them (its claude has ended)
+    std::fs::write(fx.cfg().with_file_name("ui.toml"), "wake_events = false\n").unwrap();
+    let d = format!("/tmp/ma-ui-{}-hev-a", std::process::id());
+    let (sock, argv, sess, cfgd, home, bridge) = (format!("{d}/ma"), format!("{d}/argv.log"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"), fx.dir.join("bin/claude").display().to_string());
+    let mut o = Outer::launch_with("hev-a", 160, 40, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock), ("FAKE_ARGV", &argv), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfgd), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("BRIDGE_CLAUDE", &bridge)], false);
+    std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    o.wait_for(HOME);
+    o.send(b"\r");
+    o.wait_for("Claude Code");
+    let mut c = o.ctl();
+    wait_master_sid(&mut c);
+    tool_call(&mut c, "master_start", json!({"title": "home events"}));
+    // the worker's turn ends well after the master's claude has
+    worker_cfg(&o, "ana", "idle", 3);
+    start_worker(&mut c, &o, "ana", "hello ana");
+    until("the brief was typed", 60, || typed(&o).iter().any(|t| t.1.contains("hello ana")));
+    // the master's claude ends right after the worker's turn does: the result is still waiting to be delivered
+    let ana = |c: &mut Ctl| c.call(json!({"op": "list"}))["panes"].as_array().unwrap().iter().find(|p| p["name"] == "ana").map(|p| p["pane"].clone()).unwrap();
+    let id = ana(&mut c);
+    until("ana works", 60, || c.call(json!({"op": "state", "pane": id}))["ui"] == "busy");
+    until("ana's turn is over", 60, || c.call(json!({"op": "state", "pane": id}))["ui"] == "idle");
+    // the window waits 1.5 s for more events, and a pane that was idle still reads idle while its output is under 1 s old: at 0.8 s the
+    // home screen has just been drawn when the result is delivered
+    std::thread::sleep(Duration::from_millis(800));
+    o.send(b"/exit\r");
+    o.wait_for(HOME);
+    // past the time a delivery waits for more events and for a settled screen
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(argv_starts(&o).len(), 2, "no claude was started by the window: {:?}", argv_starts(&o));
+    assert!(o.text().contains(HOME), "{}", o.text());
+    assert!(!typed(&o).iter().any(|t| t.1.contains("master-agent events")), "{:?}", typed(&o));
+    // the next claude hears it
+    o.send(b"\r");
+    until("the result reaches the new master", 60, || typed(&o).iter().any(|t| t.1.contains("master-agent events") && t.1.contains("ana")));
+}
+
 /// Pass: the master's session cannot resume (its conversation is gone): the workers are not held up behind it and still come back; the report
 /// says the master did not.
 #[test]
