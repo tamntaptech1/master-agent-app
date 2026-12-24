@@ -26,6 +26,12 @@ pub const SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub const SOURCE_PIXELS: u64 = 40_000_000;
 /// Pictures taken from one tool result.
 pub const PER_RESULT: usize = 2;
+/// Pictures taken from one answer of claude.
+pub const PER_ANSWER: usize = 3;
+/// A file an answer names is looked at full screen (a mockup sheet), so it is kept sharper than a tool's screenshot. The page takes less than 400 000 of base64.
+pub const LINKED_SIDE: u32 = 1600;
+pub const LINKED_BYTES: usize = 280_000;
+const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 #[derive(Clone)]
 pub struct Pic {
@@ -42,6 +48,10 @@ impl Pic {
 /// The JPEG of a source: None for anything that is not a PNG, JPEG, WebP or GIF by its own first bytes, a truncated or corrupt one, one too big or too wide, and one
 /// that does not fit `ITEM_BYTES` even smaller.
 pub fn shrink(bytes: &[u8]) -> Option<Pic> {
+    shrink_to(bytes, SIDE, ITEM_BYTES)
+}
+
+fn shrink_to(bytes: &[u8], side: u32, most: usize) -> Option<Pic> {
     if bytes.len() > SOURCE_BYTES || !matches!(images::sniff(bytes), Ok(Kind::Png | Kind::Jpeg | Kind::Gif | Kind::Webp)) {
         return None;
     }
@@ -55,8 +65,8 @@ pub fn shrink(bytes: &[u8]) -> Option<Pic> {
     limits.max_alloc = Some(512 << 20);
     rd.limits(limits);
     let mut img = rd.decode().ok()?;
-    if img.width().max(img.height()) > SIDE {
-        img = img.resize(SIDE, SIDE, image::imageops::FilterType::Triangle);
+    if img.width().max(img.height()) > side {
+        img = img.resize(side, side, image::imageops::FilterType::Triangle);
     }
     // a picture with a see-through part is laid on white
     let rgba = img.to_rgba8();
@@ -73,7 +83,7 @@ pub fn shrink(bytes: &[u8]) -> Option<Pic> {
             if cur.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)).is_err() {
                 return None;
             }
-            if out.len() <= ITEM_BYTES {
+            if out.len() <= most {
                 return Some(Pic { w: cur.width(), h: cur.height(), d: B64.encode(&out) });
             }
         }
@@ -127,7 +137,7 @@ fn from_block(b: &Value) -> Option<Pic> {
 fn from_path(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
     let p = Path::new(path);
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
-    if !p.is_absolute() || !["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) || p.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
+    if !p.is_absolute() || !IMAGE_EXT.contains(&ext.as_str()) || p.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
         return None;
     }
     let real = std::fs::canonicalize(p).ok()?;
@@ -141,14 +151,140 @@ fn from_path(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
             return None;
         }
     }
-    let md = std::fs::symlink_metadata(&real).ok()?;
+    let bytes = read_file(&real)?;
+    cached(key_of(&[path.as_bytes(), &bytes]), || shrink(&bytes))
+}
+
+/// The bytes of a regular file of at most `SOURCE_BYTES`, never through a link.
+fn read_file(real: &Path) -> Option<Vec<u8>> {
+    let md = std::fs::symlink_metadata(real).ok()?;
     if !md.is_file() || md.len() > SOURCE_BYTES as u64 {
         return None;
     }
-    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&real).ok()?;
+    let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(real).ok()?;
     let mut bytes = Vec::with_capacity(md.len() as usize);
     f.by_ref().take(SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
-    cached(key_of(&[path.as_bytes(), &bytes]), || shrink(&bytes))
+    Some(bytes)
+}
+
+fn image_name(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXT.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A link target as a file name: `%20` and its like are bytes.
+fn unescape(s: &str) -> Option<String> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
+}
+
+/// The image files an answer names, as (what is written, the path it means): the targets of markdown links and images, a code span that is one path, and a bare word with a slash.
+fn linked_in(text: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = vec![];
+    let add = |found: &mut Vec<(String, String)>, written: &str, path: Option<String>| {
+        let Some(path) = path else { return };
+        let path = match path.strip_prefix("file://") {
+            Some(p) => p.to_string(),
+            None if path.contains("://") => return,
+            None => path,
+        };
+        if written.len() < 1024 && found.len() < 8 && image_name(Path::new(&path)) && !found.iter().any(|(w, _)| w == written) {
+            found.push((written.to_string(), path));
+        }
+    };
+    // markdown first: what is inside a target is not read again as words of its own
+    let mut rest = String::new();
+    let mut s = text;
+    while let Some(at) = s.find("](") {
+        let (before, after) = (&s[..at], &s[at + 2..]);
+        rest.push_str(before);
+        rest.push(' ');
+        let mut depth = 0;
+        let end = after.char_indices().find(|&(_, c)| match c {
+            '\n' => true,
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' if depth == 0 => true,
+            ')' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        });
+        let Some((end, ')')) = end else {
+            s = after;
+            continue;
+        };
+        let target = after[..end].trim();
+        let target = match target.strip_prefix('<').and_then(|t| t.split_once('>')) {
+            Some((t, _)) => t,
+            // a title after the address: (path "title")
+            None => target.split_once(" \"").map_or(target, |(t, _)| t).trim(),
+        };
+        add(&mut found, target, unescape(target));
+        s = &after[end + 1..];
+    }
+    rest.push_str(s);
+    let mut words = String::new();
+    for (n, part) in rest.split('`').enumerate() {
+        if n % 2 == 1 && !part.contains('\n') {
+            add(&mut found, part, Some(part.trim().to_string()));
+            words.push(' ');
+        } else {
+            words.push_str(part);
+            words.push(' ');
+        }
+    }
+    for w in words.split(|c: char| c.is_whitespace() || "\"'()[]<>,;*|".contains(c)) {
+        let w = w.trim_end_matches(['.', ':']);
+        if w.contains('/') {
+            add(&mut found, w, Some(w.to_string()));
+        }
+    }
+    found
+}
+
+/// A file an answer names, if the rule lets it be read. An answer of claude is what the person is reading, so the file may lie anywhere (a worktree, another disk),
+/// but: what the file system says it is (links followed) must be an image by name and by its bytes; a relative path stays inside the worker's folder; in the home
+/// folder nothing under Library, a dot folder or a photo library, unless it is inside the worker's own folder.
+fn from_link(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
+    let p = match path.strip_prefix("~/") {
+        Some(r) => home.join(r),
+        None => PathBuf::from(path),
+    };
+    let cwd = cwd.and_then(|c| std::fs::canonicalize(c).ok()).filter(|c| c.components().count() > 1);
+    let real = if p.is_absolute() {
+        std::fs::canonicalize(&p).ok()?
+    } else {
+        let cwd = cwd.as_deref()?;
+        std::fs::canonicalize(cwd.join(&p)).ok().filter(|r| r.starts_with(cwd))?
+    };
+    if !image_name(&p) || !image_name(&real) {
+        return None;
+    }
+    let own = cwd.as_deref().is_some_and(|c| c != home && !home.starts_with(c) && real.starts_with(c));
+    if let Some(rel) = real.strip_prefix(home).ok().filter(|_| !own) {
+        let mut parts = rel.components().map(|c| c.as_os_str().to_str());
+        if parts.clone().next().is_none_or(|first| first.is_none_or(|f| f == "Library" || f.starts_with('.'))) || parts.any(|c| c.is_none_or(|c| c.ends_with(".photoslibrary"))) {
+            return None;
+        }
+    }
+    let bytes = read_file(&real)?;
+    cached(key_of(&[b"linked", &bytes]), || shrink_to(&bytes, LINKED_SIDE, LINKED_BYTES))
 }
 
 /// The paths a text names: whole words that start with a slash and end in an image extension (a path with a space in it is not read).
@@ -196,6 +332,24 @@ impl Pics {
     pub fn block(&mut self, b: &Value) -> Option<Value> {
         let p = from_block(b)?;
         self.take(p)
+    }
+
+    /// The pictures of the files an answer of claude names, each with `p`: the path as the answer writes it.
+    pub fn of_answer(&mut self, text: &str, cwd: Option<&str>) -> Vec<Value> {
+        let mut out = vec![];
+        if self.home.as_os_str().is_empty() {
+            return out;
+        }
+        for (written, path) in linked_in(text) {
+            if out.len() >= PER_ANSWER {
+                break;
+            }
+            if let Some(mut v) = from_link(&path, &self.home, cwd.map(Path::new)).and_then(|p| self.take(p)) {
+                v["p"] = written.into();
+                out.push(v);
+            }
+        }
+        out
     }
 
     /// The pictures of a tool result: its image blocks, then the files its text names.
@@ -360,6 +514,80 @@ mod tests {
         assert!(get(&shots.join("fake.png"), None).is_none() && get(&shots.join("dir.png"), None).is_none());
         std::fs::write(shots.join("note.txt"), png(10, 10)).unwrap();
         assert!(get(&shots.join("note.txt"), None).is_none(), "not an image extension");
+    }
+
+    #[test]
+    fn an_answer_names_files_by_link_code_span_or_bare_path() {
+        let text = "xem [mockup-sheet.png](/v/a b/mockup-sheet.png) va ![x](<rel/c d.png> \"t\"), [y](/p/e%20f.jpg), `out/g h.png`, /q/i.webp. [web](https://x.test/j.png) http://x.test/k.png [doc](/a/n.md) m.png [u](file:///z/l.gif)";
+        let got: Vec<String> = linked_in(text).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(got, ["/v/a b/mockup-sheet.png", "rel/c d.png", "/p/e f.jpg", "/z/l.gif", "out/g h.png", "/q/i.webp"]);
+        assert_eq!(linked_in("[a](/x%20y.png)")[0].0, "/x%20y.png", "what the phone matches is what is written");
+        assert!(linked_in("```\nls\n/r/s.png\n```").iter().any(|(_, p)| p == "/r/s.png"), "a path in a code block");
+    }
+
+    #[test]
+    fn a_linked_file_is_read_from_anywhere_but_the_private_places_and_only_if_it_is_a_picture() {
+        let (t, h) = home();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        // another disk, a worktree under a dot folder: the real case
+        let (outside, work) = (root.join("disk/.claude/worktrees/x/qa"), root.join("disk/manager"));
+        for d in [&outside, &work, &h.join("Desktop"), &h.join(".ssh"), &h.join("Library/Messages"), &h.join("Pictures/A.photoslibrary"), &h.join("proj/.local")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in [outside.join("sheet.png"), work.join("in.png"), h.join("Desktop/a.png"), h.join(".ssh/b.png"), h.join("Library/Messages/c.png"), h.join("Pictures/A.photoslibrary/d.png"), h.join("proj/.local/e.png"), h.join("top.png")] {
+            std::fs::write(f, png(50, 50)).unwrap();
+        }
+        let get = |p: &Path, cwd: Option<&Path>| from_link(p.to_str().unwrap(), &h, cwd);
+        assert!(get(&outside.join("sheet.png"), Some(&work)).is_some(), "outside home and outside the folder");
+        assert!(get(&h.join("Desktop/a.png"), None).is_some() && get(&h.join("top.png"), None).is_some());
+        assert!(from_link("~/Desktop/a.png", &h, None).is_some());
+        // private places of the home folder
+        for f in [".ssh/b.png", "Library/Messages/c.png", "Pictures/A.photoslibrary/d.png"] {
+            assert!(get(&h.join(f), None).is_none() && get(&h.join(f), Some(&h)).is_none(), "{f}: home itself is no folder of the worker's");
+        }
+        assert!(get(&h.join(".ssh/b.png"), Some(Path::new("/"))).is_none(), "nor is /");
+        assert!(get(&h.join("proj/.local/e.png"), Some(&h.join("proj"))).is_some(), "the worker's own folder, dots and all");
+        // relative: inside the worker's folder, never out of it
+        assert!(from_link("in.png", &h, Some(&work)).is_some() && from_link("./in.png", &h, Some(&work)).is_some());
+        assert!(from_link("in.png", &h, None).is_none(), "no folder, no relative path");
+        assert!(from_link("../.claude/worktrees/x/qa/sheet.png", &h, Some(&work)).is_none(), "a way out");
+        symlink(&outside, work.join("way")).unwrap();
+        assert!(from_link("way/sheet.png", &h, Some(&work)).is_none(), "a way out through a link");
+        // a link is followed, and the rule is that of where it leads
+        symlink(h.join(".ssh/b.png"), outside.join("sly.png")).unwrap();
+        symlink(h.join("Desktop/a.png"), outside.join("ok.png")).unwrap();
+        std::fs::write(h.join("Desktop/key"), png(10, 10)).unwrap();
+        symlink(h.join("Desktop/key"), outside.join("key.png")).unwrap();
+        assert!(get(&outside.join("sly.png"), None).is_none(), "into a private place");
+        assert!(get(&outside.join("ok.png"), None).is_some());
+        assert!(get(&outside.join("key.png"), None).is_none(), "what it leads to is no image by name");
+        // real pictures only
+        std::fs::write(outside.join("fake.png"), b"-----BEGIN PRIVATE KEY-----").unwrap();
+        std::fs::write(outside.join("note.txt"), png(10, 10)).unwrap();
+        std::fs::create_dir(outside.join("dir.png")).unwrap();
+        let mut big = png(10, 10);
+        big.resize(SOURCE_BYTES + 1, 0);
+        std::fs::write(outside.join("big.png"), big).unwrap();
+        for f in ["fake.png", "note.txt", "dir.png", "big.png", "none.png"] {
+            assert!(get(&outside.join(f), None).is_none(), "{f}");
+        }
+        std::fs::write(outside.join("wide.png"), png(3200, 1000)).unwrap();
+        assert_eq!(get(&outside.join("wide.png"), None).map(|p| p.w), Some(LINKED_SIDE), "cut to size");
+    }
+
+    #[test]
+    fn an_answer_carries_its_files_up_to_three_and_within_the_budget() {
+        let (_t, h) = home();
+        std::fs::create_dir_all(h.join("Desktop")).unwrap();
+        for n in ["a", "b", "c", "d"] {
+            std::fs::write(h.join(format!("Desktop/{n}.png")), png(80, 80)).unwrap();
+        }
+        let d = h.join("Desktop").display().to_string();
+        let text = format!("[a]({d}/a.png) [b]({d}/b.png) [c]({d}/c.png) [d]({d}/d.png)");
+        let got = Pics::with(&h, FEED_BYTES).of_answer(&text, None);
+        assert_eq!(got.len(), PER_ANSWER);
+        assert_eq!(got[0]["p"], format!("{d}/a.png"));
+        assert!(Pics::with(&h, 10).of_answer(&text, None).is_empty(), "no budget, no picture");
     }
 
     #[test]

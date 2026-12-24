@@ -83,7 +83,12 @@ pub struct Run {
     sty: Sty,
     /// after a space inside one code span: its background runs through
     glue: bool,
+    /// the word of a link: where it leads
+    link: Option<std::rc::Rc<str>>,
 }
+
+/// A word of rich text: its letters, style, the space before it, whether that space is inside a code span, and where its link leads.
+type Word = (String, Sty, bool, bool, Option<std::rc::Rc<str>>);
 
 /// The words of `s`, with **bold** and `code` runs, wrapped into lines no wider than `w`.
 pub fn rich_lines(s: &str, w: f32, size: f32, bold: bool) -> Vec<Vec<Run>> {
@@ -94,13 +99,26 @@ pub fn rich_lines(s: &str, w: f32, size: f32, bold: bool) -> Vec<Vec<Run>> {
     // where the words of the open code span begin
     let mut open = 0;
     let mut glue = false;
-    let flush = |words: &mut Vec<(String, Sty, bool, bool)>, cur: &mut String, sp: &mut bool, glue: &mut bool, sty: Sty| {
+    let flush = |words: &mut Vec<Word>, cur: &mut String, sp: &mut bool, glue: &mut bool, sty: Sty| {
         if !cur.is_empty() {
-            words.push((std::mem::take(cur), sty, *sp, std::mem::take(glue)));
+            words.push((std::mem::take(cur), sty, *sp, std::mem::take(glue), None));
             *sp = false;
         }
     };
     while i < ch.len() {
+        if let Some((label, target, end)) = (sty != Sty::Code && (ch[i] == '[' || ch[i] == '!')).then(|| crate::links::at(&ch, i)).flatten() {
+            flush(&mut words, &mut cur, &mut sp, &mut glue, sty);
+            let target: std::rc::Rc<str> = target.into();
+            for (n, word) in label.split(' ').enumerate() {
+                sp |= n > 0;
+                if !word.is_empty() {
+                    words.push((word.to_string(), sty, sp, false, Some(target.clone())));
+                    sp = false;
+                }
+            }
+            i = end;
+            continue;
+        }
         if sty != Sty::Code && ch[i] == '*' && ch.get(i + 1) == Some(&'*') {
             flush(&mut words, &mut cur, &mut sp, &mut glue, sty);
             sty = if sty == Sty::B { Sty::N } else { Sty::B };
@@ -130,7 +148,7 @@ pub fn rich_lines(s: &str, w: f32, size: f32, bold: bool) -> Vec<Vec<Run>> {
     let width = |t: &str, st: Sty| if st == Sty::Code { measure_code(t, cs, false) + 6.0 } else { measure(t, size, st == Sty::B) };
     let mut lines: Vec<Vec<Run>> = vec![Vec::new()];
     let mut px = 0.0;
-    for (t, st, sp, glue) in words {
+    for (t, st, sp, glue, link) in words {
         // a word wider than the line is cut into pieces that fit
         let mut parts = vec![String::new()];
         if width(&t, st) <= w {
@@ -154,7 +172,7 @@ pub fn rich_lines(s: &str, w: f32, size: f32, bold: bool) -> Vec<Vec<Run>> {
                 px = 0.0;
                 lines.push(Vec::new());
             }
-            lines.last_mut().expect("one line").push(Run { x: px, w: ww, text, sty: st, glue: glue && n == 0 });
+            lines.last_mut().expect("one line").push(Run { x: px, w: ww, text, sty: st, glue: glue && n == 0, link: link.clone() });
             px += ww;
         }
     }
@@ -238,6 +256,11 @@ impl P<'_> {
                 end = r.x + r.w;
                 self.fill(x + r.x, y + 2.0, r.w, lh - 4.0, 4.0, bg);
                 self.mono(&r.text, x + r.x + 3.0, y + (lh - 1.32 * cs) / 2.0, cs, false, c);
+            } else if let Some(to) = &r.link {
+                let ink = self.c.cyan;
+                self.text_raw(r.text.clone(), Rect::new(x + r.x, y, r.w + 4.0, lh), size, r.sty == Sty::B, ink, L);
+                self.fill(x + r.x, y + lh - 3.0, r.w, 1.0, 0.0, ink);
+                self.hit(x + r.x - 2.0, y - 4.0, r.w + 4.0, lh + 8.0, "Open the link", Action::OpenLink(to.to_string()));
             } else {
                 self.text_raw(r.text.clone(), Rect::new(x + r.x, y, r.w + 4.0, lh), size, r.sty == Sty::B, c, L);
             }
