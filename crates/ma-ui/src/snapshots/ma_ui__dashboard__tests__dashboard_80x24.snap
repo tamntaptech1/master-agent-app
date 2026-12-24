@@ -11,16 +11,16 @@ expression: "dump(&draw(w, h, &m, &Scroll::default(), Some(&sel), &theme).0)"
 │                 │ │ ▎   firebase deploy --only hosting   │ │                 │
 │  i10     wait   │ │                                      │ │  ✓ cut-lag 12h  │
 │  Beta tester    │ │ WORKING · 2 ──────────────────────── │ │  Fixed START    │
-│  list for lau…  │ ││▎ ● mobile-release  ▸ cargo t… 12m  ││ │  and finish f…  │
+│  list for lau…  │ ││▎ ● mobile-release             12m  ││ │  and finish f…  │
 │                 │ ││▎   Fix approvals in the browser …  ││ │                 │
-│  i12     wait   │ │                                      │ │  ✓ releas… 13h  │
-│  Flaky restart  │ │ ▎ ● render-fix  ▸ Edit src/cu… 12m   │ │  PR #51         │
-│  test in mast…  │ │ ▎   Measure cut-mode frame rate o…   │ │  merged, sign…  │
-│                 │ │                                      │ │                 │
-│  i13 17:00      │ │ IDLE · 1 ─────────────────────────── │ │                 │
-│  Browser        │ │ ▎ ○ copy-review  Done: 12 stri… 8m   │ │                 │
-│  approval mat…  │ │                                      │ │                 │
-│                 │ │                                      │ │                 │
+│  i12     wait   │ ││▎   ▸ cargo test -p master-agent    ││ │  ✓ releas… 13h  │
+│  Flaky restart  │ │                                      │ │  PR #51         │
+│  test in mast…  │ │ ▎ ● render-fix                 12m   │ │  merged, sign…  │
+│                 │ │ ▎   Measure cut-mode frame rate o…   │ │                 │
+│  i13 17:00      │ │ ▎   ▸ Edit src/cut.rs                │ │                 │
+│  Browser        │ │                                      │ │                 │
+│  approval mat…  │ │ IDLE · 1 ─────────────────────────── │ │                 │
+│                 │ │ ▎ ○ copy-review  Done: 12 stri… 8m   │ │                 │
 │                 │ │                                      │ │                 │
 │                 │ │                                      │ │                 │
 │                 │ │                                      │ │                 │

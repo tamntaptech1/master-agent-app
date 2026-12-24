@@ -45,7 +45,7 @@ The info box is the open item's box (a reverse-video pop-up, centred, wrapped to
 | 79 cells or more | three columns |
 | under 79 | the workers alone; the side columns are counts at the bottom, a click brings one up |
 
-Cards shrink (boxed, padded, flat, one row); when one row each is still too many the column scrolls, with exact `▲ N` / `▼ N` counts. No paging.
+Every worker is a card of its own. Cards shrink (boxed, padded, compact: name, task, action); when the compact ones do not fit, the column scrolls by whole cards (wheel, arrows; the selected card stays on screen), with the section heading kept on top, a thumb on the right border and `▲ N more` / `▼ N more`. No paging.
 
 The board is beside the master or above / below it (`prefix s`: left, right, top, bottom; `master` in `ui.toml`; side by side is the default). `prefix` arrows move the keyboard that way on screen, `prefix Shift`+arrows or a drag move the divider.
 

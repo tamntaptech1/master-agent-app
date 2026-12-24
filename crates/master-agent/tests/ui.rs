@@ -2853,7 +2853,7 @@ fn ui_restart_resumes_the_workers_and_leaves_no_stale_events() {
     let bridge = format!("/tmp/ma-ui-{}-rwork/claude", std::process::id());
     let mut o = restartable("rwork", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
     o.wait_for("○ master");
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
     let mut c = o.ctl();
     let sid1 = wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "restart test"}));
@@ -2970,7 +2970,7 @@ fn real_claude_master_starts_by_itself_from_the_home_screen() {
     // USER / LOGNAME: claude reads its login from the keychain under the user's name
     let (user, logname) = (std::env::var("USER").unwrap_or_default(), std::env::var("LOGNAME").unwrap_or_default());
     let mut o = Outer::launch_with("rself", 140, 40, &[("CLAUDE_CONFIG_DIR", &cfg_dir), ("USER", &user), ("LOGNAME", &logname), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir)], false);
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
     o.wait_for(HOME);
     o.send(b"\r");
     let mut c = o.ctl();
@@ -3834,7 +3834,7 @@ fn ui_dashboard_overflow_scrolls_inside_the_lane() {
         assert!(idle["cards"].as_array().unwrap().len() < 60 && idle["below"].as_u64().unwrap() > 0, "{cols}x{rows}: the lane scrolls: {idle}");
         let t = o.settle();
         assert!(!t.to_lowercase().contains("page"), "no page indicator: {t}");
-        assert!(t.contains(&format!("▼ {}", idle["below"])), "the hidden count is drawn on the border: {t}");
+        assert!(t.contains(&format!("▼ {} more", idle["below"])), "the hidden count is drawn on the border: {t}");
         // every name is reached by the keys, and the cursor never leaves the screen
         o.send(b"\x1b[H");
         wait_info(&mut c, "Home", |i| i["cursor"]["id"] == json!(pane[0]));
@@ -3855,7 +3855,7 @@ fn ui_dashboard_overflow_scrolls_inside_the_lane() {
         let l = &end["lanes"][3];
         assert!(lane_cards(&end, "Idle").contains(&"v60".to_string()) && l["above"].as_u64().unwrap() > 0 && l["below"] == json!(0), "{l}");
         assert!(!seen.is_empty());
-        // the wheel over the lane scrolls that lane by 3 rows
+        // the wheel over the lane scrolls that lane by a card
         let r = &end["lanes"][3]["rect"];
         let (x, y) = (r["x"].as_u64().unwrap() as u16 + 3, r["y"].as_u64().unwrap() as u16 + 3);
         let before = end["lanes"][3]["scroll"].as_u64().unwrap();
@@ -4830,7 +4830,7 @@ fn restorable(name: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer
     env.extend_from_slice(extra);
     let o = Outer::launch(name, cols, rows, &env);
     std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
     o
 }
 
@@ -5211,7 +5211,7 @@ fn ui_restart_from_the_home_screen_still_resumes_the_workers() {
     let d = format!("/tmp/ma-ui-{}-rhs-a", std::process::id());
     let (sock, argv, sess, cfgd, home, bridge) = (format!("{d}/ma"), format!("{d}/argv.log"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"), fx.dir.join("bin/claude").display().to_string());
     let mut o = Outer::launch_with("rhs-a", 160, 40, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock), ("FAKE_ARGV", &argv), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfgd), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("BRIDGE_CLAUDE", &bridge)], false);
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     o.wait_for(HOME);
     o.send(b"\r");
     o.wait_for("Claude Code");
@@ -5490,7 +5490,7 @@ fn ui_update_then_restart_resumes_every_session_with_the_new_binary() {
     let (bridge, sess, cfg, home) = (format!("{d}/claude"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"));
     let mut o = uw.launch_with("updn", 200, 50, &[("BRIDGE_CLAUDE", &bridge), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfg), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home)]);
     std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     o.wait_for("○ master");
     let mut c = o.ctl();
     let msid = wait_master_sid(&mut c);
@@ -5762,7 +5762,8 @@ fn dots_before(o: &Outer, name: &str, glyph: impl Fn(&str) -> bool) -> Vec<(bool
     let want: Vec<String> = format!(" {name} ").chars().map(String::from).collect();
     let mut out = vec![];
     for r in 0..rows - 1 {
-        let cells: Vec<String> = (0..cols).map(|c| s.cell(r, c).map_or(String::new(), |c| c.contents().to_string())).collect();
+        // (a blank cell the window never had to write reads as "": the same blank)
+        let cells: Vec<String> = (0..cols).map(|c| s.cell(r, c).map_or("", |c| c.contents())).map(|t| if t.is_empty() { " ".into() } else { t.into() }).collect();
         for i in 1..cols as usize {
             if cells[i..].starts_with(&want) && glyph(&cells[i - 1]) {
                 let c = s.cell(r, i as u16 - 1).unwrap();
@@ -6273,7 +6274,7 @@ impl Rx {
         let fx = Fx::new(&format!("rx-{name}"));
         let proj = fx.dir.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
-        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&proj).status().unwrap().success()); // the notes live in the project's repository
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&proj).status().unwrap().success()); // the notes live in the project's repository
         let run = if exec { "[ \"$1\" = -ic ] && exec sh -c \"$2\"\n" } else { "" };
         stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n{run}", fx.dir.display()));
         std::fs::create_dir_all(fx.dir.join("cfg")).unwrap();
@@ -6494,7 +6495,7 @@ fn ui_two_folders_never_mix_their_saved_work() {
     let rx = Rx::new("two", true);
     let b = rx.fx.dir.join("proj-b");
     std::fs::create_dir_all(&b).unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&b).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&b).status().unwrap().success());
     let b = std::fs::canonicalize(&b).unwrap();
     let now = now_s();
     let fa = rx.plant(&rx.proj, now - 600, Some("SA"), Some("claude"), &["ana"], None);
@@ -7353,7 +7354,7 @@ fn standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running() {
     let mut o = restartable("hand1", 180, 40, &[("BRIDGE_CLAUDE", &bridge)]); // (wide: the status bar keeps one row when attach adds "d detach")
     let _left = Leftovers(PathBuf::from(&d), vec![]);
     o.wait_for("○ master");
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     let mut c = o.ctl();
     wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "handoff"}));
@@ -7463,7 +7464,7 @@ fn a_handoff_that_fails_falls_back_to_the_restart_and_says_why() {
         let mut o = restartable(name, 160, 40, &[("BRIDGE_CLAUDE", &bridge), ("MASTER_AGENT_HANDOFF_WAIT_S", "2"), env]);
         let _left = Leftovers(PathBuf::from(&d), vec![]);
         o.wait_for("○ master");
-        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
         let mut c = o.ctl();
         let sid = wait_master_sid(&mut c);
         tool_call(&mut c, "master_start", json!({"title": "fallback"}));
@@ -7726,7 +7727,7 @@ fn after_a_handoff_e_restarts_everything_and_the_sessions_resume() {
     let mut o = restartable("hande", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
     let _left = Leftovers(PathBuf::from(&d), vec![]);
     o.wait_for("○ master");
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     let mut c = o.ctl();
     let sid = wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "handoff then e"}));
@@ -8313,7 +8314,7 @@ fn real_claude_master_that_is_stuck_or_killed_is_notified_and_one_that_is_not_is
     let (user, logname) = (std::env::var("USER").unwrap_or_default(), std::env::var("LOGNAME").unwrap_or_default());
     let env = [("HOME", home.as_str()), ("CLAUDE_CONFIG_DIR", &cfg_dir), ("USER", &user), ("LOGNAME", &logname), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("MASTER_AGENT_NO_NOTIFY", ""), ("MASTER_AGENT_OSASCRIPT", &osa)];
     let mut o = Outer::launch_with("rstuck", 140, 40, &env, false);
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     o.wait_for(HOME);
     o.send(b"\r");
     let mut c = o.ctl();

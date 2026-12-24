@@ -5,7 +5,8 @@
 //! * [`split`]: where the board sits next to the master pane.
 //! * [`arrange`]: the columns; under [`COLLAPSE_BELOW`] cells only the cursor's column is shown, the others are counts at
 //!   the bottom. The Workers column has the sections Needs you, Working, Idle (an empty one is hidden); its cards shrink
-//!   until they all fit, down to one line, and then the column scrolls. There are no pages.
+//!   until they all fit, and when even the compact ones do not, the column scrolls by whole cards. Every worker stays a
+//!   card of its own (a blank or half-block row between two). There are no pages.
 //! * [`Model::step`], [`reveal`], [`wheel`]: cursor moves and scroll; the offsets live in the caller ([`Scroll`]).
 //! * [`render`]: draw an [`Arranged`] board with a [`Theme`]; the selected card has a border.
 use crate::board::{self, Lane, Worker};
@@ -417,10 +418,8 @@ pub enum Level {
     Full,
     /// padded, without them
     Padded,
-    /// no padding, one blank row between cards
-    Flat,
-    /// one row
-    Line,
+    /// no padding: name, task and action, a blank row between cards
+    Compact,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -531,7 +530,7 @@ impl Entry {
 
 fn worker_rows(c: &Card, lane: usize, level: Level) -> u16 {
     let some = |s: &str| u16::from(!s.is_empty());
-    if lane == ix(Lane::Idle) || level == Level::Line {
+    if lane == ix(Lane::Idle) {
         return 1;
     }
     let body = some(&c.line2) + some(&c.detail);
@@ -539,13 +538,13 @@ fn worker_rows(c: &Card, lane: usize, level: Level) -> u16 {
         match level {
             Level::Full => 4 + body,
             Level::Padded => 3 + body,
-            _ => 1 + body,
+            Level::Compact => 1 + body,
         }
     } else {
         match level {
             Level::Full => 3 + body + u16::from(!c.project.is_empty()),
             Level::Padded => 3 + body,
-            _ => 1 + body.min(1),
+            Level::Compact => 1 + body,
         }
     }
 }
@@ -556,12 +555,11 @@ fn entries(model: &Model, level: Level) -> Vec<Entry> {
         if model.lanes[l].is_empty() {
             continue;
         }
-        if level != Level::Line {
-            out.push(Entry::Gap);
-        }
+        out.push(Entry::Gap);
         out.push(Entry::Heading(l));
         for (row, c) in model.lanes[l].iter().enumerate() {
-            if level == Level::Flat && row > 0 && l != ix(Lane::Idle) {
+            // never a solid block: padded cards bring their half rows, the others get a blank one
+            if row > 0 && (level == Level::Compact || l == ix(Lane::Idle)) {
                 out.push(Entry::Gap);
             }
             out.push(Entry::Card(l, row, worker_rows(c, l, level)));
@@ -570,53 +568,80 @@ fn entries(model: &Model, level: Level) -> Vec<Entry> {
     out
 }
 
-/// The roomiest level at which every worker fits in `rows`; else one-line cards, which scroll.
+/// The roomiest level at which every worker fits in `rows`; else compact cards, which scroll.
 fn fit_level(model: &Model, rows: u16) -> (Level, Vec<Entry>) {
-    for level in [Level::Full, Level::Padded, Level::Flat] {
+    for level in [Level::Full, Level::Padded] {
         let e = entries(model, level);
         if e.iter().map(|e| e.rows() as usize).sum::<usize>() <= rows as usize {
             return (level, e);
         }
     }
-    (Level::Line, entries(model, Level::Line))
+    (Level::Compact, entries(model, Level::Compact))
+}
+
+/// What of `all` is on screen when card `first` (counted over the sections) is the top one, each with its row below the
+/// top. Its section's heading stays above it. Only whole cards; the top one is clipped when the column is lower than it.
+fn window(all: &[Entry], first: usize, rows: u16) -> Vec<(Entry, u16)> {
+    let cards = all.iter().enumerate().filter(|(_, e)| matches!(e, Entry::Card(..)));
+    let Some((from, lane)) = cards.map(|(k, e)| (k, if let Entry::Card(l, ..) = *e { l } else { 0 })).nth(first) else { return vec![] };
+    let top = [Entry::Gap, Entry::Heading(lane)];
+    let (mut y, mut heading, mut out) = (0u16, None, vec![]);
+    for &e in top.iter().chain(&all[from..]) {
+        match e {
+            Entry::Gap => y += 1,
+            Entry::Heading(_) => {
+                heading = Some((e, y));
+                y += 1;
+            }
+            Entry::Card(l, row, h) => {
+                let h = if out.is_empty() { h.min(rows.saturating_sub(y)) } else { h };
+                if h == 0 || y + h > rows {
+                    break;
+                }
+                // (a heading is drawn only with a card under it)
+                out.extend(heading.take());
+                out.push((Entry::Card(l, row, h), y));
+                y += h;
+            }
+        }
+    }
+    out
 }
 
 fn place_workers(model: &Model, body: Rect, scroll: usize, a: &mut Arranged) {
     let (level, all) = fit_level(model, body.height);
-    let total: usize = all.iter().map(|e| e.rows() as usize).sum();
-    let first = if level == Level::Line { scroll.min(total.saturating_sub(body.height as usize)) } else { 0 };
+    let total = model.count(WORKERS);
+    let shown = |first| window(&all, first, body.height).iter().filter(|(e, _)| matches!(e, Entry::Card(..))).count();
+    // scrolled no further than the first position that reaches the last card
+    let max = (0..total).find(|&s| s + shown(s) >= total).unwrap_or(total.saturating_sub(1));
+    let first = scroll.min(max);
     a.level = level;
     a.scroll.at[WORKERS] = first;
-    let mut y = body.y;
-    for (k, e) in all.iter().enumerate() {
-        // (level Line: one entry is one row, so the offset in rows is the offset in entries)
-        let shown = k >= first && y + e.rows() <= body.y + body.height;
-        match *e {
+    for (e, y) in window(&all, first, body.height) {
+        match e {
             Entry::Card(l, row, h) => {
-                if shown {
-                    let rect = Rect::new(body.x, y, body.width, h);
-                    let pad = u16::from(h > 1 && level <= Level::Padded);
-                    let dot = Some((rect.x + 3, rect.y + pad));
-                    a.lanes[l].cards.push(PlacedCard { row, rect, dot });
-                    grow(&mut a.lanes[l].rect, rect);
-                } else if k < first {
-                    a.lanes[l].above += 1;
-                    a.hidden[WORKERS].0 += 1;
-                } else {
-                    a.lanes[l].below += 1;
-                    a.hidden[WORKERS].1 += 1;
-                }
+                let rect = Rect::new(body.x, body.y + y, body.width, h);
+                let pad = u16::from(h > 2 && level <= Level::Padded);
+                let dot = Some((rect.x + 3, rect.y + pad));
+                a.lanes[l].cards.push(PlacedCard { row, rect, dot });
+                grow(&mut a.lanes[l].rect, rect);
             }
-            Entry::Heading(l) if shown => {
-                let rect = Rect::new(body.x, y, body.width, 1);
+            Entry::Heading(l) => {
+                let rect = Rect::new(body.x, body.y + y, body.width, 1);
                 a.headings.push((Lane::ALL[l], rect));
                 grow(&mut a.lanes[l].rect, rect);
             }
-            _ => {}
+            Entry::Gap => {}
         }
-        if k >= first {
-            y = y.saturating_add(e.rows());
-        }
+    }
+    let last = first + a.lanes.iter().filter(|v| column_of_lane(ix(v.lane)) == WORKERS).map(|v| v.cards.len()).sum::<usize>();
+    a.hidden[WORKERS] = (first, total - last);
+    let mut start = 0;
+    for &l in lanes_of(WORKERS) {
+        let n = model.lanes[l].len();
+        a.lanes[l].above = first.saturating_sub(start).min(n);
+        a.lanes[l].below = (start + n).saturating_sub(last).min(n);
+        start += n;
     }
 }
 
@@ -759,33 +784,23 @@ pub fn reveal(area: Rect, model: &Model, scroll: &mut Scroll, cur: &Cursor) {
         return;
     }
     scroll.at[column] = a.scroll.at[column];
+    // the card's place among the column's cards: the offsets count cards
+    let at = match column {
+        WORKERS => lanes_of(WORKERS).iter().take_while(|&&x| x != l).map(|&x| model.lanes[x].len()).sum::<usize>() + row,
+        _ => row,
+    };
     let on = |s: &Scroll| arrange(area, model, s).lanes[l].cards.iter().any(|p| p.row == row);
-    if column == WORKERS {
-        if a.level != Level::Line {
-            return;
-        }
-        let height = a.columns[WORKERS].body.height as usize;
-        let e = entries(model, Level::Line);
-        let Some(at) = e.iter().position(|e| *e == Entry::Card(l, row, 1)) else { return };
-        // the first card of a section brings its heading along
-        let top = if row == 0 { at.saturating_sub(1) } else { at };
-        if top < scroll.at[column] {
-            scroll.at[column] = top;
-        } else if at >= scroll.at[column] + height {
-            scroll.at[column] = at + 1 - height;
-        }
-        return;
+    if at < scroll.at[column] {
+        scroll.at[column] = at;
     }
-    if row < scroll.at[column] {
-        scroll.at[column] = row;
-    }
-    while scroll.at[column] < row && !on(scroll) {
+    while scroll.at[column] < at && !on(scroll) {
         scroll.at[column] += 1;
     }
 }
 
-/// The wheel: scroll a column by `delta` (rows of the workers, cards of a side column), kept inside its range.
+/// The wheel: scroll a column by `delta` cards, kept inside its range. A worker card is tall: one a notch.
 pub fn wheel(area: Rect, model: &Model, scroll: &mut Scroll, column: usize, delta: isize) {
+    let delta = if column == WORKERS { delta.signum() } else { delta };
     scroll.at[column] = (scroll.at[column] as isize + delta).max(0) as usize;
     scroll.at[column] = arrange(area, model, scroll).scroll.at[column];
 }
@@ -1022,17 +1037,6 @@ fn draw_worker(p: &mut Paint, c: &Card, lane: Lane, r: Rect, l: &Look) {
     let mut y = top + 1;
     let last = top + rows;
     let (text, dim) = (p.theme.ink(Ink::Text), p.theme.ink(Ink::Dim));
-    // no padding: the action moves up beside the name, so the task keeps the second row
-    if l.level == Level::Flat && !need {
-        let from = x + used + 2;
-        let to = end.saturating_sub(c.right.width() as u16 + 1);
-        if !c.detail.is_empty() && to > from + 6 {
-            p.text(from, top, 1, "▸", p.theme.ink(Ink::Blue));
-            p.text(from + 2, top, to - from - 2, &c.detail, dim);
-        }
-        p.text(tx, y, tw, &c.line2, text);
-        return;
-    }
     if !c.line2.is_empty() && y < last {
         p.text(tx, y, tw, &c.line2, text);
         y += 1;
@@ -1174,10 +1178,19 @@ fn draw_column(p: &mut Paint, a: &Arranged, v: &ColumnView, model: &Model) {
         ns = ns.bg(bg);
     }
     p.text(end - nw, y, nw, &n, ns);
-    // hidden counts, on the top and bottom borders
+    // not everything fits: a thumb on the right border, and how many cards are above and below on the top and bottom ones
     let (above, below) = a.hidden[col];
+    if above + below > 0 && r.height > 2 {
+        let total = a.lanes.iter().filter(|v| column_of_lane(ix(v.lane)) == col).map(|v| v.total).sum::<usize>();
+        let track = (r.height - 2) as usize;
+        let len = (track * (total - above - below) / total).clamp(1, track);
+        let at = (track - len) * above / (above + below);
+        for y in 0..len {
+            p.buf[(r.x + r.width - 1, r.y + 1 + (at + y) as u16)].set_char('┃').set_style(p.theme.ink(Ink::Bright));
+        }
+    }
     for (hidden, y, mark) in [(above, r.y, '▲'), (below, r.y + r.height - 1, '▼')] {
-        let t = format!(" {mark} {hidden} ");
+        let t = format!(" {mark} {hidden} more ");
         let w = t.width() as u16;
         if hidden > 0 && r.width > w + 2 {
             p.text(r.x + r.width - 1 - w, y, w, &t, p.theme.ink(Ink::Dim));
@@ -1398,23 +1411,67 @@ mod tests {
         assert!(t.contains("IDLE · 1") && !t.contains("NEEDS YOU") && !t.contains("WORKING"), "{t}");
     }
 
+    /// The workers column's cards, top to bottom.
+    fn stack(a: &Arranged) -> Vec<(Lane, Rect)> {
+        let mut out: Vec<(Lane, Rect)> = a.lanes.iter().filter(|v| column_of_lane(ix(v.lane)) == WORKERS).flat_map(|v| v.cards.iter().map(|c| (v.lane, c.rect))).collect();
+        out.sort_by_key(|(_, r)| r.y);
+        out
+    }
+
     #[test]
-    fn cards_shrink_to_one_line_before_the_column_scrolls() {
+    fn cards_shrink_then_the_column_scrolls_and_stay_apart() {
         let area = Rect::new(0, 0, 89, 40);
         let level = |n| arrange(area, &crowd(n), &Scroll::default()).level;
         let ladder: Vec<Level> = (1..=40).map(level).collect();
         assert!(ladder.windows(2).all(|w| w[0] <= w[1]), "{ladder:?}");
-        for l in [Level::Full, Level::Padded, Level::Flat, Level::Line] {
+        for l in [Level::Full, Level::Padded, Level::Compact] {
             assert!(ladder.contains(&l), "{l:?} is never used: {ladder:?}");
         }
-        // it scrolls only when even one line each is too many
         for n in 1..=60 {
             let a = arrange(area, &crowd(n), &Scroll::default());
             if a.hidden[WORKERS] != (0, 0) {
-                assert_eq!(a.level, Level::Line, "{n}");
-                assert!(n as usize + 3 > a.columns[WORKERS].body.height as usize, "{n}: scrolls though all lines fit");
+                assert_eq!(a.level, Level::Compact, "{n}: it scrolls only when the compact cards do not fit");
+            }
+            // every card is one of its own: a row between two of them, or the half rows of padded cards
+            for w in stack(&a).windows(2) {
+                let ((la, above), (lb, below)) = (w[0], w[1]);
+                let padded = a.level <= Level::Padded && la != Lane::Idle && lb != Lane::Idle;
+                assert!(below.y >= above.bottom() + u16::from(!padded), "{n} {:?}: {above:?} touches {below:?}", a.level);
+            }
+            // and none is squashed: name, task and action however many there are
+            for (lane, r) in stack(&a) {
+                assert_eq!(r.height == 1, lane == Lane::Idle, "{n} {lane:?}: {r:?}");
+                assert!(lane == Lane::Idle || r.height >= 3, "{n} {lane:?}: {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_scrolled_column_keeps_the_section_heading_and_shows_where_it_is() {
+        let area = Rect::new(0, 0, 89, 20);
+        let m = crowd(60);
+        let col = arrange(area, &m, &Scroll::default()).columns[WORKERS].rect;
+        let thumb = |s: &Scroll| {
+            let (buf, a) = draw(89, 20, &m, s, None, &Theme::default());
+            let rows: Vec<u16> = (col.y + 1..col.bottom() - 1).filter(|&y| buf[(col.right() - 1, y)].symbol() == "┃").collect();
+            (rows, a, dump(&buf))
+        };
+        let (top, a, t) = thumb(&Scroll::default());
+        assert_eq!(top.first(), Some(&(col.y + 1)), "{t}");
+        assert!(t.contains(&format!("▼ {} more", a.hidden[WORKERS].1)) && !t.contains('▲'), "{t}");
+        let mut s = Scroll::default();
+        s.at[WORKERS] = 5;
+        let (mid, a, t) = thumb(&s);
+        assert!(mid.first() > top.first(), "{t}");
+        assert!(t.contains("▲ 5 more"), "{t}");
+        // the first card on screen has its section's heading over it
+        assert_eq!(a.headings.first().map(|(l, _)| *l), stack(&a).first().map(|(l, _)| *l), "{t}");
+        s.at[WORKERS] = 999;
+        let (end, _, t) = thumb(&s);
+        assert_eq!(end.last(), Some(&(col.bottom() - 2)), "{t}");
+        // nothing hidden: no thumb
+        let (buf, _) = draw(89, 40, &scene_model(), &Scroll::default(), None, &Theme::default());
+        assert!(!dump(&buf).contains('┃'));
     }
 
     #[test]
@@ -1458,19 +1515,22 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_three_rows_and_stops_at_both_ends() {
+    fn the_wheel_scrolls_one_card_and_stops_at_both_ends() {
         let area = Rect::new(0, 0, 89, 20);
         let m = crowd(60);
         let mut s = Scroll::default();
         wheel(area, &m, &mut s, WORKERS, 3);
-        assert_eq!(s.at[WORKERS], 3);
-        wheel(area, &m, &mut s, WORKERS, -9);
+        assert_eq!(s.at[WORKERS], 1);
+        wheel(area, &m, &mut s, WORKERS, -3);
+        wheel(area, &m, &mut s, WORKERS, -3);
         assert_eq!(s.at[WORKERS], 0);
-        wheel(area, &m, &mut s, WORKERS, 999);
+        for _ in 0..99 {
+            wheel(area, &m, &mut s, WORKERS, 3);
+        }
         let end = arrange(area, &m, &s);
-        assert!(end.hidden[WORKERS].0 > 0 && end.hidden[WORKERS].1 == 0);
+        assert!(end.hidden[WORKERS].0 > 0 && end.hidden[WORKERS].1 == 0 && s.at[WORKERS] == end.hidden[WORKERS].0);
         let t = dump(&draw(89, 20, &m, &s, None, &Theme::default()).0);
-        assert!(t.contains(&format!("▲ {}", end.hidden[WORKERS].0)) && !t.to_lowercase().contains("page"), "{t}");
+        assert!(t.contains(&format!("▲ {} more", end.hidden[WORKERS].0)) && !t.to_lowercase().contains("page"), "{t}");
     }
 
     // ---- cursor ---------------------------------------------------------------------------------------------------
@@ -1583,7 +1643,9 @@ mod tests {
             for c in a.columns.iter().filter(|c| c.rect.width > 0) {
                 for y in c.rect.y + 1..c.rect.bottom() - 1 {
                     for x in [c.rect.x, c.rect.right() - 1] {
-                        assert_eq!(buf[(x, y)].symbol(), "│", "{w}x{h}: border broken at ({x},{y})\n{}", dump(&buf));
+                        // (the right one may carry the scrollbar's thumb)
+                        let s = buf[(x, y)].symbol();
+                        assert!(s == "│" || (s == "┃" && x > c.rect.x && a.hidden[c.column] != (0, 0)), "{w}x{h}: border broken at ({x},{y})\n{}", dump(&buf));
                     }
                 }
             }

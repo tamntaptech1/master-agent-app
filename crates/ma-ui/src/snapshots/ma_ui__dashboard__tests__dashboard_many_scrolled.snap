@@ -2,27 +2,27 @@
 source: crates/ma-ui/src/dashboard.rs
 expression: "dump(&draw(89, 24, &many, &s, Some(&Cursor::Worker(30)), &theme).0)"
 ---
-╭─────────────────╮ ╭────────────────────────────────────────── ▲ 4 ╮ ╭─────────────────╮
+╭─────────────────╮ ╭──────────────────────────────────── ▲ 19 more ╮ ╭─────────────────╮
 │ ● Open items  4 │ │ ● Workers                                 40  │ │ ● Done       0  │
-│                 │ │ ▎ ! w14  rm -rf build                    1s   │ │                 │
-│  i30      ask   │ │ ▎ ! w17  rm -rf build                    1s   │ │ nothing yet     │
-│  Submit the     │ │ ▎ ! w20  rm -rf build                    1s   │ │                 │
-│  mobile app t…  │ │ ▎ ! w23  rm -rf build                    1s   │ │                 │
-│                 │ │ ▎ ! w26  rm -rf build                    1s   │ │                 │
-│  i10     wait   │ │ ▎ ! w29  rm -rf build                    1s   │ │                 │
-│  Beta tester    │ │ ▎ ! w32  rm -rf build                    1s   │ │                 │
-│  list for lau…  │ │ ▎ ! w35  rm -rf build                    1s   │ │                 │
-│                 │ │ ▎ ! w38  rm -rf build                    1s   │ │                 │
-│  i12     wait   │ │ WORKING · 14 ──────────────────────────────── │ │                 │
-│  Flaky restart  │ │ ▎ ● w00  a task                         12m   │ │                 │
-│  test in mast…  │ │ ▎ ● w03  a task                         12m   │ │                 │
-│                 │ │ ▎ ● w06  a task                         12m   │ │                 │
-│  i13 17:00      │ │ ▎ ● w09  a task                         12m   │ │                 │
-│  Browser        │ │ ▎ ● w12  a task                         12m   │ │                 │
-│  approval mat…  │ │ ▎ ● w15  a task                         12m   │ │                 │
-│                 │ │ ▎ ● w18  a task                         12m   │ │                 │
-│                 │ │ ▎ ● w21  a task                         12m   │ │                 │
-│                 │ │ ▎ ● w24  a task                         12m   │ │                 │
-│                 │ │ ▎ ● w27  a task                         12m   │ │                 │
-│                 │ ││▎ ● w30  a task                         12m  ││ │                 │
-╰─────────────────╯ ╰───────────────────────────────────────── ▼ 16 ╯ ╰─────────────────╯
+│                 │ │                                               │ │                 │
+│  i30      ask   │ │ WORKING · 14 ──────────────────────────────── │ │ nothing yet     │
+│  Submit the     │ │ ▎ ● w18                                 12m   │ │                 │
+│  mobile app t…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│  i10     wait   │ │                                               │ │                 │
+│  Beta tester    │ │ ▎ ● w21                                 12m   │ │                 │
+│  list for lau…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│  i12     wait   │ │                                               ┃ │                 │
+│  Flaky restart  │ │ ▎ ● w24                                 12m   ┃ │                 │
+│  test in mast…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│  i13 17:00      │ │                                               │ │                 │
+│  Browser        │ │ ▎ ● w27                                 12m   │ │                 │
+│  approval mat…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ ││▎ ● w30                                 12m  ││ │                 │
+│                 │ ││▎   a task                                   ││ │                 │
+│                 │ ││▎   ▸ a command                              ││ │                 │
+╰─────────────────╯ ╰──────────────────────────────────── ▼ 16 more ╯ ╰─────────────────╯

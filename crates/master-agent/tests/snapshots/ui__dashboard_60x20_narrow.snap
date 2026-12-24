@@ -4,20 +4,20 @@ expression: t
 ---
  ▦ board  master hidden: prefix 1
 ╭──────────────────────────────────────────────────────────╮
-│ ● Workers                                             4  │
-│ NEEDS YOU · 2 ────────────────────────────────────────── │
-│ ▎ ! dlg  trust this folder?                         Ns   │
-│┃▎ ✗ bad  ended (status 1)                           Ns  ┃│
+│ ● Workers                                             4  ┃
+│                                                          ┃
+│ NEEDS YOU · 2 ────────────────────────────────────────── ┃
+│ ▎ ! dlg                                             Ns   ┃
+│ ▎   trust this folder?                                   ┃
+│                                                          ┃
+│┃▎ ✗ bad                                             Ns  ┃┃
+│┃▎   ended (status 1)                                    ┃┃
+│                                                          ┃
 │ WORKING · 1 ──────────────────────────────────────────── │
-│ ▎ ● api  work                                       Ns   │
-│ IDLE · 1 ─────────────────────────────────────────────── │
-│ ▎ ○ ana                                             Ns   │
+│ ▎ ● api                                             Ns   │
+│ ▎   work                                                 │
 │                                                          │
-│                                                          │
-│                                                          │
-│                                                          │
-│                                                          │
-╰──────────────────────────────────────────────────────────╯
+╰──────────────────────────────────────────────── ▼ 1 more ╯
  ● Open items 3   ● Done 1
 prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy
 t log  p paste  ] key  r revive  u update  m phone  b bell
