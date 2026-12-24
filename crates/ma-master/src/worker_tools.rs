@@ -1036,6 +1036,9 @@ impl Inner {
         let Ok(meta) = update_meta(&d, &[("job_done", json!(true))]) else { return };
         self.events.job_report(name, &redact(&result.0), result.1);
         if !truthy(&meta["job_keep"]) {
+            self.events.job_closed(name, meta["session_id"].as_str().unwrap_or("-"));
+        }
+        if !truthy(&meta["job_keep"]) {
             let ctx = CallCtx { role: ma_proto::tool::Role::Master, pane: self.m.master.load(std::sync::atomic::Ordering::SeqCst) };
             // nobody calls worker_stop for a job: its report is what the board's Done column shows for it
             let report = clean_summary(&redact(&clean_summary(&result.0)));

@@ -1,4 +1,4 @@
-//! The page server: one request head, the Host and Origin checks, the static assets and their headers. A WebSocket upgrade is handed on with the head's bytes.
+//! The browser page: one request head, the Host and Origin checks, the static assets and their headers. A WebSocket upgrade is handed on with the head's bytes.
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 const INDEX: &str = include_str!("../../web/index.html");
 const APP_JS: &str = include_str!("../../web/app.js");
 const MD_JS: &str = include_str!("../../web/md.js");
-const XTERM_JS: &str = include_str!("../../web/xterm.js");
-const XTERM_CSS: &str = include_str!("../../web/xterm.css");
-const NACL_JS: &str = include_str!("../../web/nacl.js");
+const WIRE_JS: &str = include_str!("../../web/wire.js");
+const CRYPTO_JS: &str = include_str!("../../web/crypto.js");
 const APP_CSS: &str = include_str!("../../web/app.css");
 
 pub fn asset(path: &str) -> Option<(&'static str, &'static str)> {
@@ -17,9 +16,8 @@ pub fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/app.css" => ("text/css; charset=utf-8", APP_CSS),
         "/app.js" => ("application/javascript; charset=utf-8", APP_JS),
         "/md.js" => ("application/javascript; charset=utf-8", MD_JS),
-        "/xterm.js" => ("application/javascript; charset=utf-8", XTERM_JS),
-        "/xterm.css" => ("text/css; charset=utf-8", XTERM_CSS),
-        "/nacl.js" => ("application/javascript; charset=utf-8", NACL_JS),
+        "/wire.js" => ("application/javascript; charset=utf-8", WIRE_JS),
+        "/crypto.js" => ("application/javascript; charset=utf-8", CRYPTO_JS),
         _ => return None,
     })
 }
@@ -71,19 +69,23 @@ pub fn read_head(tcp: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Head> {
     }
 }
 
-/// The only Host this server answers to: the address it is bound to (and localhost when that is the loopback). A DNS name an attacker points at
-/// this address (rebinding) carries another Host. The page's Origin must be the same place.
+/// The only Host the page answers to: the name it is served under. A DNS name an attacker points at this Mac (rebinding) carries another Host.
 pub fn host_ok(hosts: &[String], host: &str) -> bool {
     hosts.iter().any(|h| h == host)
 }
-pub fn origin_ok(hosts: &[String], origin: Option<&str>) -> bool {
-    // a browser always sends Origin on a WebSocket; a client that is not a browser has no ambient authority to abuse (the token is what gates)
-    origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(|h| host_ok(hosts, h)))
+
+/// Who may open the socket. `web`: the Host of the HTTPS page, on the listener behind it, where only that page may. None, on a plain address:
+/// only what is not a browser (the app sends no Origin; a browser always does), so no page works over plain HTTP.
+pub fn socket_ok(web: Option<&str>, origin: Option<&str>) -> bool {
+    match web {
+        Some(host) => origin.and_then(|o| o.strip_prefix("https://")) == Some(host),
+        None => origin.is_none(),
+    }
 }
 
 pub fn respond(tcp: &mut TcpStream, status: &str, ctype: &str, body: &[u8], host: &str) {
-    // the page and its socket only ever talk to this one origin; xterm.js sets styles on its own elements, hence the inline style source
-    let csp = format!("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://{host}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    // the page and its socket only ever talk to this one origin
+    let csp = format!("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://{host}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
     let _ = write!(
         tcp,
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: {csp}\r\nConnection: close\r\n\r\n",
@@ -110,12 +112,15 @@ mod tests {
     }
 
     #[test]
-    fn a_websocket_origin_must_be_the_page_itself() {
-        let h = hosts();
-        assert!(origin_ok(&h, Some("http://192.168.1.10:7788")));
-        assert!(origin_ok(&h, None), "not a browser");
-        for bad in ["http://evil.example.com", "https://192.168.1.10:7788", "http://192.168.1.10:7788.evil.com", "null", "http://192.168.1.10:7789"] {
-            assert!(!origin_ok(&h, Some(bad)), "{bad}");
+    fn a_websocket_origin_is_the_https_page_or_no_browser_at_all() {
+        let web = Some("mac.t.ts.net:8443");
+        assert!(socket_ok(web, Some("https://mac.t.ts.net:8443")));
+        for bad in [None, Some("http://mac.t.ts.net:8443"), Some("https://mac.t.ts.net"), Some("https://mac.t.ts.net:8443.evil.com"), Some("https://evil.example.com"), Some("null")] {
+            assert!(!socket_ok(web, bad), "{bad:?}");
+        }
+        assert!(socket_ok(None, None), "the app, on the plain address");
+        for bad in ["http://192.168.1.10:7788", "https://192.168.1.10:7788", "null"] {
+            assert!(!socket_ok(None, Some(bad)), "no browser page on a plain address: {bad}");
         }
     }
 
@@ -133,7 +138,7 @@ mod tests {
     #[test]
     fn the_csp_allows_no_script_but_our_own() {
         // built by respond(); the assets it serves must not need more
-        for (_, body) in ["/", "/app.js", "/md.js"].iter().filter_map(|p| asset(p)) {
+        for (_, body) in ["/", "/app.js", "/md.js", "/wire.js", "/crypto.js"].iter().filter_map(|p| asset(p)) {
             assert!(!body.contains("eval("), "no eval");
         }
         let (_, index) = asset("/").unwrap();
@@ -160,7 +165,7 @@ mod tests {
             assert!(asset(&r).is_some(), "{r} is not embedded");
         }
         assert_eq!(asset("/app.css").unwrap().0, "text/css; charset=utf-8");
-        for (_, body) in ["/app.js", "/md.js", "/app.css"].iter().filter_map(|p| asset(p)) {
+        for (_, body) in ["/app.js", "/md.js", "/wire.js", "/app.css"].iter().filter_map(|p| asset(p)) {
             assert!(!body.contains("https://"), "nothing is fetched from the internet");
         }
     }

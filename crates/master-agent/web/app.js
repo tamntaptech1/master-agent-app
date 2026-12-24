@@ -1,957 +1,999 @@
-// master-agent remote: the phone page. Pairs with the one-time token in the URL fragment, then shows the workers, their items and terminals.
-// Everything the page shows comes from the window over one sealed WebSocket; nothing is fetched from anywhere else.
+// The browser page of the hub: the phone app's screens, navigation and wording (mobile/src/ui), for one Mac, the one that served the page.
+// The protocol is wire.js; markdown is md.js. Everything on the page is built with createElement and text nodes: nothing from the Mac is HTML.
 (() => {
   'use strict';
-  const $ = (s, r = document) => r.querySelector(s);
-  const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-  const S = {
-    ws: null, authed: false, everAuthed: false, cipher: null, mode: 'control', device: 0, final: false,
-    panes: new Map(), master: null, items: { items: [], done: [] }, devices: [], you: 0,
-    net: { attempt: 0, lostAt: 0, nextAt: 0, latency: null, timer: 0, ping: 0, lastRx: 0 },
-    feed: new Map(), feedGen: 0, follow: new Map(), unseen: new Map(), cmds: new Map(), att: new Map(), attBusy: 0, imgErr: '', sending: null, tools: new Set(), pair: { state: 'none' }, answered: null, guard: null, kind: 'all', open: new Set(), fontSize: 11,
+  const W = globalThis.maWire;
+  const STORE = 'ma-hub';
+  const RETRY_MS = 8000, FORGOTTEN_MS = 7 * 86400000, POLL_MS = 2000;
+  const MAX_PICS = 4, MAX_PIC_BYTES = 5 * 1024 * 1024, MAX_PICS_TOTAL = 8 * 1024 * 1024, MAX_EDGE = 2048; // remote/images.rs
+  const WIDE = 900;
+
+  // ---- what is kept -------------------------------------------------------------------------------------------------------------
+  const load = () => { try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) { return {}; } };
+  let K = load(); // {device, key, mac:{id,name}, mode, version, masters:[], seen, theme}
+  let saveTimer = 0;
+  const save = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { try { localStorage.setItem(STORE, JSON.stringify({ ...K, masters: [...S.masters.values()] })); } catch (e) { /* full or private: kept while the page is open */ } }, 200);
   };
-  window.__ma = S; // test hook: the headless browser reads this (and S.render() after it sets state the window could not make in a test)
 
-  // --- bytes <-> base64 ---
-  const b2s = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
-  const s2b = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-  const urlb = (s) => s2b(s.replace(/-/g, '+').replace(/_/g, '/'));
+  const S = {
+    masters: new Map((K.masters || []).map((m) => [m.id, m])), // the last the Mac said, each with the time it arrived (`received`)
+    net: K.device ? 'connecting' : 'unpaired', // connecting | online | offline | refused | forgotten | unpaired
+    revoked: false, rtt: null, upgrade: null, retryAt: 0,
+    pairing: null, // {state: 'going'|'done'|'code'|'notours'|'unreachable', code}
+    chats: new Map(), drafts: new Map(), photos: [], commands: new Map(),
+    open: new Set(), stale: new Set(), filter: 'all', toast: null, confirm: null, sheet: false, viewer: null, link: '',
+    auto: null, // wide screen: the question opened without being picked stays until another is picked, so a card never changes under a click
+    answering: null, sending: false, stopped: 0, follow: new Map(), scroll: new Map(),
+  };
 
-  // --- credentials: the fragment once, then storage; the token is never left in the address bar or the history ---
-  const frag = new URLSearchParams(location.hash.slice(1));
-  let token = frag.get('t');
-  let keyB64 = frag.get('k');
-  if (token || keyB64) history.replaceState(null, '', location.pathname);
-  if (!token) {
-    try { const j = JSON.parse(localStorage.getItem('ma-remote') || '{}'); keyB64 = j.k || null; S.session = j.session || null; } catch (e) { /* none */ }
+  // ---- the connection ------------------------------------------------------------------------------------------------------------
+  let conn = null, retry = 0, rid = 0;
+  const pending = new Map();
+
+  const deviceName = () => {
+    const u = navigator.userAgent;
+    const os = /iPad/.test(u) ? 'iPad' : /iPhone/.test(u) ? 'iPhone' : /Android/.test(u) ? 'Android' : /Mac OS X/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows' : /Linux/.test(u) ? 'Linux' : '';
+    const br = /Edg\//.test(u) ? 'Edge' : /Firefox\//.test(u) ? 'Firefox' : /Chrome\//.test(u) ? 'Chrome' : /Safari\//.test(u) ? 'Safari' : 'Browser';
+    return os ? br + ' on ' + os : br;
+  };
+
+  function hangUp() {
+    clearTimeout(retry);
+    if (conn) { conn.close(); conn = null; dropped(); }
   }
-
-  // --- E2E: NaCl secretbox, nonce = dir(1) | salt(15) | counter(8) ---
-  function mkCipher(key) {
-    const salt = crypto.getRandomValues(new Uint8Array(15));
-    let ctr = 0, peerSalt = null, peerCtr = -1;
-    return {
-      seal(text) {
-        const n = new Uint8Array(24); n[0] = 2; n.set(salt, 1);
-        new DataView(n.buffer).setUint32(16, Math.floor(ctr / 2 ** 32)); new DataView(n.buffer).setUint32(20, ctr >>> 0); ctr++;
-        const ct = nacl.secretbox(new TextEncoder().encode(text), n, key);
-        const out = new Uint8Array(24 + ct.length); out.set(n); out.set(ct, 24); return b2s(out);
+  function start() {
+    hangUp();
+    const pairing = S.pairing && S.pairing.state === 'going';
+    if (!pairing && !K.device) { S.net = 'unpaired'; return render(); }
+    if (S.net !== 'refused') S.net = S.net === 'online' ? 'online' : 'connecting';
+    const mine = W.connect({
+      url: 'wss://' + location.host + '/hub', // the page is only ever served over HTTPS: no plain socket to fall back to
+      name: deviceName(),
+      paired: pairing ? null : { device: K.device, key: K.key },
+      code: pairing ? S.pairing.code : null,
+      on: {
+        welcome(msg, fresh) {
+          if (conn !== mine) return;
+          if (fresh) {
+            K = { ...fresh, theme: K.theme };
+            S.masters.clear(); S.chats.clear(); S.commands.clear(); S.revoked = false;
+            S.pairing = { state: 'done' };
+          }
+          Object.assign(K, { mac: msg.mac, mode: msg.mode, version: msg.version, seen: Date.now() });
+          S.upgrade = msg.upgrade; S.net = 'online';
+          for (const m of S.masters.values()) m.old = true;
+          save(); render();
+        },
+        event: (m) => { if (conn === mine) onEvent(m); },
+        rtt: (ms) => { if (conn === mine) { S.rtt = ms; K.seen = Date.now(); save(); render(); } },
+        down(why, reason) {
+          if (conn !== mine) return;
+          conn = null;
+          dropped();
+          if (why === 'revoked') {
+            K = { theme: K.theme }; S.masters.clear(); S.chats.clear(); S.net = 'unpaired'; S.revoked = true; save(); return render();
+          }
+          if (S.pairing && S.pairing.state === 'going') {
+            S.pairing = { state: why === 'refused' && reason === 'code' ? 'code' : 'unreachable' };
+            if (K.device) start(); // the pairing this browser had goes on
+            return render();
+          }
+          // a plain "denied" never deletes the key: another computer at this address could say it
+          S.net = K.seen && Date.now() - K.seen > FORGOTTEN_MS ? 'forgotten' : why === 'refused' ? 'refused' : 'offline';
+          S.rtt = null; S.retryAt = Date.now() + RETRY_MS;
+          retry = setTimeout(start, RETRY_MS);
+          render();
+        },
       },
-      open(b64) {
-        const b = s2b(b64); const n = b.subarray(0, 24);
-        const c = new DataView(n.buffer, n.byteOffset).getUint32(16) * 2 ** 32 + new DataView(n.buffer, n.byteOffset).getUint32(20);
-        if (n[0] !== 1) throw new Error('direction');
-        const s = Array.from(n.subarray(1, 16)).join(',');
-        if ((peerSalt && peerSalt !== s) || c <= peerCtr) throw new Error('replay');
-        const p = nacl.secretbox.open(b.subarray(24), n, key);
-        if (!p) throw new Error('bad key');
-        peerSalt = s; peerCtr = c; return new TextDecoder().decode(p);
-      },
-    };
-  }
-
-  // --- the connection ---
-  function tx(obj) {
-    if (!S.ws || S.ws.readyState !== 1 || !S.cipher) return false;
-    S.ws.send(S.cipher.seal(JSON.stringify(obj)));
-    return true;
-  }
-  function connect() {
-    clearTimeout(S.net.timer);
-    if (S.final || !keyB64) return;
-    if (S.ws) { S.ws.onclose = null; S.ws.onmessage = null; try { S.ws.close(); } catch (e) { /* closed */ } }
-    S.authed = false;
-    try { S.cipher = mkCipher(urlb(keyB64)); } catch (e) { return signedOut('This link is broken. Show a new QR in the master-agent window.'); }
-    const ws = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws');
-    S.ws = ws; S.gotChallenge = false;
-    ws.onopen = () => { if (S.pair.state === 'connecting') { S.pair.found = true; render(); } };
-    ws.onmessage = (e) => {
-      let m;
-      try { m = JSON.parse(S.cipher.open(e.data)); } catch (err) {
-        // the first message is the server's challenge: if it does not open, the key is not the Mac's (it started again, or revoked everything)
-        if (!S.gotChallenge) { ws.onclose = null; ws.close(); return signedOut('The Mac has a new key since this phone paired.'); }
-        ws.close(); return;
-      }
-      S.gotChallenge = true; S.net.lastRx = Date.now();
-      onMsg(m);
-    };
-    ws.onclose = () => { if (ws === S.ws) lost(); };
-  }
-  function lost() {
-    S.authed = false; clearInterval(S.net.ping);
-    if (S.final) return;
-    S.net.attempt++;
-    if (!S.net.lostAt) S.net.lostAt = Date.now();
-    const wait = Math.min(1000 * 2 ** (S.net.attempt - 1), 15000);
-    S.net.nextAt = Date.now() + wait;
-    S.net.timer = setTimeout(connect, wait);
+    });
+    conn = mine;
     render();
   }
-  function onMsg(m) {
-    if (m.t === 'challenge') {
-      const hello = { t: 'hello', c: m.c, label: guessName() };
-      if (token) hello.token = token; else if (S.session) hello.session = S.session;
-      S.pair.hello = true; tx(hello); render();
-    } else if (m.t === 'hello_ok') {
-      const fresh = !!m.session;
-      S.authed = true; S.everAuthed = true; S.mode = m.mode; S.device = m.device; token = null;
-      S.net.attempt = 0; S.net.lostAt = 0; S.feedGen++;
-      if (m.session) { S.session = m.session; localStorage.setItem('ma-remote', JSON.stringify({ session: m.session, k: keyB64 })); }
-      S.net.ping = setInterval(ping, 5000); ping();
-      S.pair = fresh ? { state: 'choose', grant: m.mode } : { state: 'done' };
-      render();
-    } else if (m.t === 'denied') {
-      if (/^locked/.test(m.reason || '')) { S.pair = { state: 'locked', until: Date.now() + 60000 }; clearTimeout(S.net.timer); return render(); }
-      if (token) { S.final = true; S.pair = { state: 'refused' }; return render(); }
-      signedOut('The Mac no longer knows this phone: it was revoked on the Mac, or its seven days ran out.');
-    } else if (m.t === 'init') {
-      for (const p of S.panes.values()) { p.term.dispose(); p.el?.remove(); }
-      S.panes.clear();
-      for (const info of m.panes) addPane(info);
-      S.master = m.master; S.items = m.items || { items: [], done: [] };
-      render();
-    } else if (m.ev) onEvent(m);
-  }
-  function ping() { tx({ t: 'ping', ts: performance.now() }); }
-  setInterval(() => { // a connection that has been silent too long is gone (a phone that slept, a Wi-Fi that changed)
-    if (S.authed && Date.now() - S.net.lastRx > 18000) { S.ws.close(); }
-    if (S.pair.state === 'locked' && Date.now() >= S.pair.until) { S.pair = { state: 'connecting' }; connect(); }
-    if (!S.authed && S.net.lostAt) renderOff();
-    if (S.pair.state === 'locked') render();
-  }, 1000);
 
-  function guessName() {
-    const ua = navigator.userAgent;
-    return /iPad/.test(ua) ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android phone' : 'Phone';
+  // the connection went: what was on its way did not arrive
+  function dropped() {
+    let lost = false;
+    for (const p of pending.values()) { if (p.writes) lost = true; p.done({ ok: false, code: 'offline' }); }
+    pending.clear();
+    if (lost) toast('The connection dropped. Nothing was sent.');
+    S.sending = false; S.answering = null;
   }
 
-  // --- panes: one terminal each (not opened until its terminal screen is shown), fed with the pane's own bytes ---
-  function addPane(info) {
-    const term = new Terminal({ rows: info.rows, cols: info.cols, scrollback: 1000, fontSize: S.fontSize, cursorBlink: false, allowProposedApi: true, disableStdin: true,
-      fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace', theme: { background: '#000000', foreground: '#e6e6e6' } });
-    if (info.snap) term.write(s2b(info.snap));
-    const p = { id: info.pane, name: info.name, rows: info.rows, cols: info.cols, state: info.state || {}, at: performance.now(), term, el: null, exited: false };
-    S.panes.set(info.pane, p);
+  function request(op, writes) {
+    return new Promise((done) => {
+      const id = ++rid;
+      if (!conn || !conn.send({ ...op, rid: id })) {
+        if (writes) toast('Your Mac is not answering. Nothing was sent.');
+        return done({ ok: false, code: 'offline' });
+      }
+      pending.set(id, { done, writes });
+    });
   }
+
   function onEvent(m) {
-    const p = S.panes.get(m.pane);
-    switch (m.ev) {
-      case 'out': if (p) { p.term.write(s2b(m.b64)); dirty(); feedSoon(p.id); } break;
-      case 'added': addPane(m); render(); break;
-      case 'removed': if (p) { p.term.dispose(); p.el?.remove(); S.panes.delete(m.pane); render(); } break;
-      case 'exit': if (p) { p.exited = true; render(); } break;
-      case 'reset': if (p) { p.term.reset(); p.term.resize(m.cols, m.rows); p.rows = m.rows; p.cols = m.cols; p.exited = false; dirty(); } break;
-      case 'state': for (const st of m.panes) { const q = S.panes.get(st.pane); if (q) {
-        const id = st.ask?.id;
-        if (id && id !== q.state.ask?.id) q.askAt = performance.now();
-        // answered one question and another one stands there: show that one at once
-        if (id && S.answered && S.answered.pane === q.id && S.answered.ask !== id) S.answered = null;
-        q.state = st; q.at = performance.now(); feedSoon(q.id); } } dirty(); break;
-      case 'items': S.items = m; render(); break;
-      case 'feed': gotFeed(m); break;
-      case 'mode': S.mode = m.mode; render(); break;
-      case 'pong': S.net.latency = Math.max(1, Math.round(performance.now() - m.ts)); renderConn(); break;
-      case 'commands': S.cmds.set(m.pane, m.items); renderCmds(); break;
-      case 'devices': S.devices = m.devices; S.you = m.you; render(); break;
-      case 'bye':
-        S.final = true; clearInterval(S.net.ping);
-        if (/revoked/.test(m.reason || '')) { signedOut('The Mac ended this session.'); } else { S.final = false; S.ws.close(); }
-        break;
-      case 'sent':
-        S.sending = null;
-        if (m.ok) { S.guard = null; S.att.delete(m.pane); S.imgErr = ''; const t = $('#w-msg'); if (t && S.sentText != null && t.value === S.sentText) { t.value = ''; t.style.height = 'auto'; } toast(m.images ? 'Sent with ' + m.images + (m.images === 1 ? ' picture' : ' pictures') : 'Sent');
-          // a command that opens a menu in the terminal is answered there, with the keys
-          if (opensMenu(m.pane, S.sentText)) location.hash = '#t/' + m.pane; } else { S.guard = { pane: m.pane, text: m.error || 'The Mac refused it.' }; }
-        render(); break;
-      case 'answered':
-        if (!m.ok) { S.answered = null; S.dlgErr = m.code === 'dialog' ? 'The dialog changed while you tapped. Nothing was sent: look at the options again.' : (m.error || 'The Mac refused it.');
-          if (S.route.v !== 'd') toast(m.code === 'dialog' ? 'The question changed. Nothing was sent' : S.dlgErr); }
-        render(); break;
-      case 'error': S.sending = null; S.guard = { pane: S.route.id, text: (m.for || '') + ': ' + (m.error || 'refused') }; render(); break;
-      case 'quit': S.final = true; signedOut('The master-agent window was closed.'); break;
-    }
-  }
-  function signedOut(why) {
-    S.final = true; S.authed = false; clearInterval(S.net.ping); clearTimeout(S.net.timer);
-    if (S.ws) { S.ws.onclose = null; try { S.ws.close(); } catch (e) { /* closed */ } }
-    localStorage.removeItem('ma-remote'); S.session = null;
-    S.revoked = why; render();
-  }
-
-  // --- what the panes tell: state, last line, plain screen ---
-  const kindOf = (p) => {
-    const st = p.state || {};
-    if (p.exited || (st.proc && st.proc !== 'alive')) return st.exit_status === 0 ? 'done' : 'dead';
-    return ['busy', 'idle', 'trust', 'dialog', 'permission', 'held'].includes(st.ui) ? st.ui : 'starting';
-  };
-  const isDialog = (k) => ['trust', 'dialog', 'permission', 'held'].includes(k);
-  const lane = (p) => { const k = kindOf(p); return isDialog(k) || k === 'dead' ? 'needs' : k === 'busy' || k === 'starting' ? 'working' : k === 'idle' ? 'idle' : 'done'; };
-  const DOT = { busy: ['busy', '<span class="spin">⠹</span>'], starting: ['other', '◌'], idle: ['idle', '○'], trust: ['dialog', '!'], dialog: ['dialog', '!'], permission: ['dialog', '!'], held: ['dialog', '!'], dead: ['dead', '✗'], done: ['done', '✓'] };
-  const dot = (k) => '<span class="dot ' + DOT[k][0] + '" aria-hidden="true">' + DOT[k][1] + '</span>';
-  // icons: plain strokes drawn for this page (the colour is the text colour around them)
-  const SV = (d, cls = 'ic') => '<svg class="' + cls + '" viewBox="0 0 24 24" aria-hidden="true">' + d + '</svg>';
-  const PATH = {
-    workers: '<rect x="3.5" y="4" width="17" height="6.5" rx="2"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="2"/>',
-    items: '<path d="M4 7l1.8 1.8L9 5.5M4 16.5l1.8 1.8L9 15M13 7.5h7M13 17h7"/>',
-    settings: '<path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/>',
-    qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2h-2zM19 14h1M14 19h1M17 18h3v2"/>',
-    mac: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',
-    no: '<path d="M6 6l12 12M18 6L6 18"/>',
-    bang: '<path d="M12 6v8M12 18h.01"/>',
-    lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
-    list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
-  };
-  const WORD = { busy: 'working', starting: 'starting', idle: 'idle', trust: 'needs you', dialog: 'needs you', permission: 'needs you', held: 'needs you', dead: 'ended with an error', done: 'done' };
-  // the tile letter of a worker: its first character as a person reads it (a Vietnamese name keeps its marks)
-  const initial = (s) => { s = String(s || '').trim(); try { return [...new Intl.Segmenter().segment(s)][0]?.segment || '·'; } catch (e) { return Array.from(s)[0] || '·'; } };
-  const age = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : s < 86400 ? Math.floor(s / 3600) + 'h' : Math.floor(s / 86400) + 'd'; };
-  const sinceOf = (p) => (p.state.ended_ms != null && kindOf(p) !== 'busy' && (kindOf(p) === 'dead' || kindOf(p) === 'done') ? p.state.ended_ms : (p.state.since_ms || 0)) + (performance.now() - p.at);
-  function rows(p, n) {
-    const b = p.term.buffer.active, out = [];
-    for (let y = Math.max(0, b.length - n); y < b.length; y++) out.push((b.getLine(y)?.translateToString(true) || '').replace(/\s+$/, ''));
-    while (out.length && !out[out.length - 1]) out.pop();
-    return out;
-  }
-  const chrome = /^[\s─│╭╮╰╯┌┐└┘├┤┬┴┼═║╔╗╚╝▌▐█▀▄·•⏵]*$|\? for shortcuts|esc to interrupt|^\s*[>❯]\s|⏵⏵|shift\+tab|ctrl\+/i;
-  function lastLine(p) {
-    const k = kindOf(p), st = p.state;
-    if (isDialog(k) && st.dialog_title) return st.dialog_title;
-    if (k === 'dead' || k === 'done') return 'ended' + (st.exit_status != null ? ' (status ' + st.exit_status + ')' : '');
-    const r = rows(p, 60);
-    for (let i = r.length - 1; i >= 0; i--) if (!chrome.test(r[i]) && (r[i].match(/[\p{L}\p{N}]/gu) || []).length >= 3) return r[i].trim();
-    return k === 'starting' ? 'starting…' : '';
-  }
-  // the screen as text, without the rules between its parts and with the empty stretches folded
-  function plain(p, n = 40) {
-    const out = [];
-    for (const l of rows(p, 400)) {
-      if (/^[─╌━\s]+$/.test(l) && l.trim()) continue;
-      if (!l.trim() && (!out.length || !out[out.length - 1])) continue;
-      out.push(l.trim() ? l : '');
-    }
-    return out.slice(-n).join('\n');
-  }
-  const itemsOf = (p) => (S.items.items || []).filter((i) => i.worker === p.name);
-
-  // --- routes: #home #w/<pane> #d/<pane> #t/<pane> #items #settings ---
-  function parseRoute() {
-    const [v, id] = location.hash.slice(1).split('/');
-    return { v: ['home', 'w', 'd', 't', 'items', 'settings'].includes(v) ? v : 'home', id: id ? +id : null };
-  }
-  function show(id) { $$('.screen').forEach((s) => s.classList.toggle('on', s.id === id)); document.body.dataset.screen = id.slice(2); }
-
-  // --- drawing ---
-  let pending = 0;
-  function dirty() { if (!pending) pending = setTimeout(() => { pending = 0; render(); }, 250); }
-  function render() {
-    clearTimeout(pending); pending = 0;
-    S.route = parseRoute();
-    const r = S.route;
-    document.body.classList.toggle('offline', !S.authed && S.everAuthed && !S.revoked);
-    renderOff();
-    if (S.revoked) { show('s-revoked'); return renderRevoked(); }
-    if (!S.authed && !S.everAuthed) { show('s-pair'); return renderPair(); }
-    if (S.pair.state === 'choose') { show('s-pair'); return renderPair(); }
-    if ((r.v === 'w' || r.v === 'd' || r.v === 't') && !S.panes.has(r.id)) { location.hash = '#home'; return; }
-    if (r.v === 'w') { const k = kindOf(S.panes.get(r.id)); if (isDialog(k) && !S.answered) { location.hash = '#d/' + r.id; return; } }
-    if (r.v === 'd') { const k = kindOf(S.panes.get(r.id)); if (!isDialog(k) && !(S.answered && S.answered.pane === r.id)) { location.hash = '#w/' + r.id; return; } }
-    const screen = { home: 's-home', w: 's-worker', d: 's-dialog', t: 's-terminal', items: 's-items', settings: 's-settings' }[r.v];
-    show(screen);
-    const rk = r.v + '/' + r.id; S.fresh = rk !== S.rk; S.rk = rk;
-    if (S.fresh) { S.dlgErr = null; if (r.v === 'w') { S.follow.set(r.id, true); S.unseen.set(r.id, 0); } }
-    renderTabs(); renderConn();
-    ({ home: renderHome, w: renderWorker, d: renderDialog, t: renderTerminal, items: renderItems, settings: renderSettings })[r.v]();
-    S.fresh = false;
-  }
-  // a chat opens on its newest line and follows the end until the reader scrolls up on purpose (then new items leave the place alone and "jump to latest"
-  // shows); a send always goes back to the end. Any other list keeps the place the user scrolled to.
-  const gap = (el) => el.scrollHeight - el.scrollTop - el.clientHeight;
-  const following = (el) => (el.id === 'chat' && S.route?.v === 'w' ? S.follow.get(S.route.id) !== false : gap(el) < 40);
-  // `grew`: older turns were put in front, so the place is kept from the END of the list
-  const keep = (el, f, grew) => {
-    const y = el.scrollTop, chat = el.classList.contains('chat'), stick = chat && (S.fresh || following(el));
-    const h0 = el.scrollHeight; f();
-    // touch the scroll position only when it has to move: setting it ends an iOS momentum scroll that is still running
-    if (stick) el.scrollTop = el.scrollHeight; else if (grew) el.scrollTop = y + el.scrollHeight - h0; else if (el.scrollHeight !== h0 || el.scrollTop !== y) el.scrollTop = y;
-    if (el.id === 'chat') renderJump();
-  };
-  const toEnd = (id) => { S.follow.set(id, true); S.unseen.set(id, 0); const c = $('#chat'); c.scrollTop = c.scrollHeight; renderJump(); };
-  function renderJump() {
-    const b = $('#w-jump'), id = S.route?.id, c = $('#chat');
-    const off = S.route?.v === 'w' && S.follow.get(id) === false && gap(c) > 60, n = S.unseen.get(id) || 0;
-    b.hidden = !off; if (off) b.textContent = n ? '↓ ' + n + ' new' : '↓ Latest';
-  }
-
-  function renderOff() {
-    const o = $('#offbar');
-    if (!S.everAuthed || S.authed || S.revoked) { o.hidden = true; return; }
-    const lost = Math.round((Date.now() - S.net.lostAt) / 1000), next = Math.max(0, Math.round((S.net.nextAt - Date.now()) / 1000));
-    o.hidden = false;
-    o.innerHTML = '<span class="dot busy"></span><div class="grow"><b>Reconnecting…</b>Lost the connection ' + lost + ' s ago. Attempt ' + Math.max(1, S.net.attempt) + ', next try in ' + next + ' s. Is the Mac awake and reachable from this phone, with the window open?</div><button class="btn sm quiet" data-retry>Retry now</button>';
-  }
-  function renderConn() {
-    const live = S.authed;
-    const h = live ? '<span class="pill live"><i class="dot idle"></i>Live<span class="ms">' + (S.net.latency ?? '—') + ' ms</span></span>' : '<span class="pill warn"><i class="dot busy"></i>Reconnecting</span>';
-    $$('[data-conn]').forEach((n) => { n.innerHTML = h; });
-  }
-  function renderTabs() {
-    const needs = [...S.panes.values()].filter((p) => lane(p) === 'needs').length;
-    const cur = S.route.v === 'items' ? 'items' : S.route.v === 'settings' ? 'settings' : 'home';
-    const t = [['home', '#home', SV(PATH.workers, ''), 'Workers', needs ? '<span class="badge">' + needs + '</span>' : ''], ['items', '#items', SV(PATH.items, ''), 'Items', ''], ['settings', '#settings', SV(PATH.settings, ''), 'Settings', '']];
-    const h = t.map(([id, href, g, name, badge]) => '<a class="tab' + (id === cur ? ' on' : '') + '" href="' + href + '"' + (id === cur ? ' aria-current="page"' : '') + '><span class="g">' + g + '</span>' + name + badge + '</a>').join('');
-    $$('[data-tabs]').forEach((n) => { n.innerHTML = h; });
-  }
-
-  // pairing
-  function renderPair() {
-    const p = S.pair, el = $('#pair');
-    let h;
-    if (p.state === 'none' || (!keyB64 && !S.session)) {
-      h = '<div class="head"><div class="hero">' + SV(PATH.qr, '') + '</div><h2>Scan the QR in the Mac</h2><p>Pair this phone with the master-agent window. What passes between them is encrypted end to end.</p></div>' +
-        '<ol class="how"><li><div><b>Open the remote panel</b><span>In the master-agent window press <b>Ctrl-]</b> then <b>m</b>.</span></div></li><li><div><b>Start remote control</b><span>A QR appears. It works once, for two minutes.</span></div></li><li><div><b>Scan it with this phone\'s camera</b><span>This page opens and pairs by itself.</span></div></li></ol>';
-    } else if (p.state === 'connecting' || p.state === undefined) {
-      const failing = S.net.attempt >= 2;
-      const step = (done, busy, t, sm) => '<li>' + (done ? '<span class="stp done" aria-hidden="true">✓</span>' : busy ? '<span class="stp busy" aria-hidden="true"><span class="spin">⠹</span></span>' : '<span class="stp" aria-hidden="true"></span>') + '<div>' + t + '<small>' + sm + '</small></div></li>';
-      h = '<div class="head"><div class="hero busy" aria-hidden="true">' + SV(PATH.mac, '') + '</div><h2>Pairing with ' + esc(location.hostname) + '</h2><p>You scanned the QR in the master-agent window. This takes a few seconds.</p></div><ul class="steps">' +
-        step(p.found, !p.found && !failing, 'Found the Mac', esc(location.host) + ' · direct') +
-        step(S.gotChallenge, false, 'Encrypted channel (e2e)', 'the key came in the QR, it is never sent over the network') +
-        step(S.authed, S.gotChallenge && !S.authed, 'Waiting for the Mac to accept this phone', 'one-time code, used once') +
-        step(false, false, 'Load workers', '') + '</ul>' +
-        (failing ? '<div class="note alert">Cannot reach the Mac. Can this phone’s network reach the Mac, and is remote control still on in the window?</div>' : '');
-    } else if (p.state === 'choose') {
-      const ctl = p.grant === 'control';
-      h = '<h2>Paired with ' + esc(location.hostname) + '</h2><p>The QR on the Mac allowed <b>' + (ctl ? 'control' : 'view only') + '</b>. Pick what this phone may do. You can only go down later, not up.</p>' +
-        '<div role="radiogroup" aria-label="What this phone may do">' +
-        '<button class="choice" role="radio" aria-checked="' + (ctl && !p.pick) + '" data-pick="control"' + (ctl ? '' : ' disabled') + '><i class="rd"></i><div><b>Control</b><span class="d">Read, type, answer dialogs, press keys.</span></div></button>' +
-        '<button class="choice" role="radio" aria-checked="' + (!ctl || p.pick === 'view') + '" data-pick="view"><i class="rd"></i><div><b>View only</b><span class="d">Read workers, items and terminals. No input at all: the Mac refuses it, not just this page.</span></div></button></div>' +
-        '<label class="field"><span>Name of this phone (shown on the Mac)</span><input class="input" id="pair-name" value="' + esc(p.name ?? guessName()) + '" maxlength="40" autocapitalize="words" autocomplete="off"></label>' +
-        '<div class="note">Whoever holds this phone sees what the panes show, secrets that a terminal prints included. Choose View only when someone else may pick it up.</div><div class="grow"></div><button class="btn primary" data-done-pair>Open workers</button>';
-    } else if (p.state === 'refused') {
-      h = '<div class="head"><div class="hero bad" aria-hidden="true">' + SV(PATH.no, '') + '</div><h2>This QR does not work</h2><p>A QR works once, for one phone, for two minutes. It was already used, or it expired. Someone else may have scanned it first.</p></div><div class="note alert">If it was not you: revoke every phone in the Mac\'s phone panel (Ctrl-] m, then d) before you show a new QR.</div><div class="grow"></div><p>Show a new QR in the master-agent window and scan it again.</p>';
-    } else if (p.state === 'locked') {
-      const left = Math.max(0, Math.ceil((p.until - Date.now()) / 1000));
-      h = '<div class="head"><div class="hero bad" aria-hidden="true">' + SV(PATH.bang, '') + '</div><h2>Too many wrong tries</h2><p>The Mac stopped answering new pairings for a minute.</p></div><div class="countdown">0:' + String(left).padStart(2, '0') + '</div><div class="grow"></div><button class="btn quiet" disabled>Trying again in ' + left + ' s</button>';
-    }
-    if (el.dataset.h !== h) { el.dataset.h = h; el.innerHTML = h; }
-  }
-  function renderRevoked() {
-    $('#revoked').innerHTML = '<div class="head"><div class="hero bad" aria-hidden="true">' + SV(PATH.no, '') + '</div><h2>This phone was signed out</h2><p>' + esc(S.revoked) + ' No data stays on the phone except this page.</p></div><div class="grow"></div><p>Show a QR in the master-agent window (Ctrl-] m) and scan it to pair again.</p>';
-  }
-
-  // home
-  function card(p, extra = []) {
-    const k = kindOf(p), st = p.state, its = itemsOf(p);
-    const tags = [];
-    if (isDialog(k)) tags.push('<span class="chip red">' + esc(k) + '</span>');
-    if (st.draft) tags.push('<span class="chip">✎ unsent text</span>');
-    if (its.length) tags.push('<span class="chip ask">' + its.length + (its.length === 1 ? ' item' : ' items') + '</span>');
-    tags.push(...extra);
-    const href = isDialog(k) ? '#d/' + p.id : '#w/' + p.id;
-    return '<a class="card ' + (lane(p) === 'needs' ? 'needs ' : '') + (p.id === S.master ? 'master ' : '') + (k === 'done' ? 'dimmed ' : '') + (S.authed ? '' : 'stale') + '" href="' + href + '"><span class="av" aria-hidden="true">' + esc(initial(p.name)) + '<i class="ring ' + DOT[k][0] + '"></i></span><div class="cb"><div class="r1"><span class="name">' + esc(p.name) + '</span><span class="age">' + age(sinceOf(p)) + '</span><span class="sr">, ' + WORD[k] + '</span></div><div class="r2">' + esc(lastLine(p)) + '</div>' + (tags.length ? '<div class="tags">' + tags.join('') + '</div>' : '') + '</div><i class="chev" aria-hidden="true"></i></a>';
-  }
-  function renderHome() {
-    $('#home-view').hidden = S.mode !== 'view';
-    const all = [...S.panes.values()], master = all.find((p) => p.id === S.master);
-    const by = { needs: [], working: [], idle: [], done: [] };
-    for (const p of all) if (p !== master) by[lane(p)].push(p);
-    const names = { needs: 'Needs you', working: 'Working', idle: 'Idle', done: 'Done' };
-    let h = '';
-    if (master) {
-      const open = (S.items.items || []).length, over = (S.items.items || []).filter((i) => dueOf(i).over).length;
-      h += card(master, open ? ['<span class="chip ask">' + open + ' open items</span>'].concat(over ? ['<span class="chip red">' + over + ' overdue</span>'] : []) : []);
-    }
-    for (const l of ['needs', 'working', 'idle', 'done']) {
-      const ended = l === 'done' ? (S.items.done || []) : [];
-      if (!by[l].length && !ended.length) continue;
-      h += '<div class="lane ' + l + '"><span>' + names[l] + '</span><span class="n">' + (by[l].length + ended.length) + '</span></div>' + by[l].map((p) => card(p)).join('');
-      for (const e of ended) h += '<div class="card dimmed"><span class="av" aria-hidden="true">' + esc(initial(e.name)) + '<i class="ring done"></i></span><div class="cb"><div class="r1"><span class="name">' + esc(e.name) + '</span><span class="age">' + (e.ended_ms ? age(Date.now() - e.ended_ms) : '') + '</span><span class="sr">, done</span></div><div class="r2">' + esc(e.how || 'stopped') + ': ' + esc(e.summary) + '</div></div></div>';
-    }
-    if (all.length) {
-      // the summary strip: what needs you, what is working, what is open (Orca's stat cards)
-      const nq = all.filter((p) => lane(p) === 'needs').length, nw = all.filter((p) => lane(p) === 'working').length, ni = (S.items.items || []).length;
-      h = '<div class="stats"><div class="stat' + (nq ? ' q' : '') + '"><b>' + nq + '</b><span>Needs you</span></div><div class="stat"><b>' + nw + '</b><span>Working</span></div><div class="stat"><b>' + ni + '</b><span>Open items</span></div></div>' + h;
-    } else h = '<div class="empty"><div class="hero" aria-hidden="true">' + SV(PATH.workers, '') + '</div><b>No workers yet</b>They show up here when the master starts them.</div>';
-    keep($('#home-list'), () => { $('#home-list').innerHTML = h; });
-  }
-
-  // worker detail
-  const KEYS = [['Esc', ['Esc'], 'Escape'], ['Tab', ['Tab'], 'Tab'], ['⇧⏎', 'shift-enter', 'Shift Enter, new line'], ['⌫', ['Backspace'], 'Backspace'], ['^C', ['C-c'], 'Control C', 1], ['^D', ['C-d'], 'Control D', 1],
-    ['←', ['Left'], 'Left'], ['↑', ['Up'], 'Up'], ['↓', ['Down'], 'Down'], ['→', ['Right'], 'Right'], ['⏎', ['Enter'], 'Enter']];
-  const keyBtn = (l, a, hold) => '<button class="key' + (hold ? ' hold' : '') + '" data-key="' + esc(l) + '" aria-label="' + esc(a) + (hold ? ' (hold)' : '') + '">' + esc(l) + '</button>';
-  // The question a tap is for. The Mac takes an answer only for the question that stands on its screen; a tap that was already on its way when
-  // a new question appeared here was not made for it either.
-  function justChanged(p) {
-    if (!p || p.askAt == null || performance.now() - p.askAt > 700) return false;
-    toast('The question just changed: read it first');
-    return true;
-  }
-  // keys from the terminal screen carry the question that screen shows; the chat shows none, so its keys cannot answer one
-  function sendKey(pane, spec) {
-    const p = S.panes.get(pane), shown = S.route.v === 't';
-    if (shown && justChanged(p)) return;
-    const ask = (shown && p?.state.ask?.id) || undefined;
-    if (spec === 'shift-enter') tx({ t: 'input', pane, ask, b64: b2s(new Uint8Array([0x1b, 0x0d])) });
-    else tx({ t: 'keys', pane, ask, keys: spec });
-  }
-  function renderWorker() {
-    const p = S.panes.get(S.route.id), k = kindOf(p), view = S.mode === 'view', ended = k === 'dead' || k === 'done';
-    $('#w-title').innerHTML = dot(k) + esc(p.name) + '<small' + (k === 'busy' ? ' class="busy"' : '') + '>' + (ended ? esc(lastLine(p)) : k + ' · ' + age(sinceOf(p))) + '</small>';
-    $('#w-term').href = '#t/' + p.id; $('#w-lock-term').href = '#t/' + p.id;
-    $('#w-view').hidden = !view; $('#w-dock').hidden = view; $('#w-lock').hidden = !view;
-    const e = $('#w-ended'); e.hidden = !ended; e.innerHTML = ended ? '<span class="dim mono">' + esc(lastLine(p)) + ' · the pane is closed: nothing can be sent</span>' : '';
-    const g = S.guard && S.guard.pane === p.id ? S.guard.text : '';
-    $('#w-guard').hidden = !g; $('#w-guard-t').innerHTML = g ? '<b>Not sent.</b> ' + esc(g) : '';
-    $('#w-held').hidden = !(p.state.draft && !ended);
-    const ta = $('#w-msg'), busy = k === 'busy';
-    ta.disabled = busy || ended; ta.placeholder = busy ? 'Busy: wait' : ended ? 'Ended' : 'Message'; ta.setAttribute('aria-label', 'Message ' + p.name);   // one short line: a long worker name would be cut (the name is in the header)
-    $('#w-send').disabled = busy || ended || S.sending === p.id;
-    $('#w-slash').disabled = busy || ended;
-    $('#w-attach').disabled = busy || ended || (S.att.get(p.id) || []).length >= MAX_PICS;
-    renderThumbs(p.id);
-    const keys = $('#w-keys'); if (!keys.dataset.on) { keys.dataset.on = 1; keys.innerHTML = KEYS.map(([l, , a, h]) => keyBtn(l, a, h)).join('') + '<button class="key x" aria-label="Fewer keys" data-collapse>▾</button>'; }
-    $$('.key', keys).forEach((b) => { b.disabled = ended; b.classList.toggle('hot', busy && b.dataset.key === 'Esc'); });
-    // the conversation from the worker's transcript; the pane's own screen as text when there is none (or nothing in it yet)
-    const f = S.feed.get(p.id);
-    if (!f || f.gen !== S.feedGen) askFeed(p.id);
-    const chat = f && f.items.length ? chatHtml(p, f) : plainHtml(p, f);
-    const grew = f && f.grew; if (f) f.grew = false;
-    keep($('#chat'), () => { if (S.chatHtml !== chat) { $('#chat').innerHTML = chat; S.chatHtml = chat; hydrate($('#chat')); } }, grew);
-  }
-  function plainHtml(p, f) {
-    const txt = plain(p), why = !f || f.state === 'loading' ? 'Loading the conversation…' : 'No transcript for this worker (yet): the pane’s screen';
-    return '<div class="plain-h"><span>' + why + '</span><a href="#t/' + p.id + '">Open terminal</a></div><pre class="plain">' + (esc(txt) || '<span class="dim">(nothing on the screen yet)</span>') + '</pre>';
-  }
-  // --- the chat: turns from the transcript feed; a tool call is one collapsed line with its result inside ---
-  const feedAt = new Map();
-  function askFeed(id) {
-    const f = S.feed.get(id) || { items: [], offset: null, state: 'loading', gen: -1, more: false };
-    // another session file (a /clear, a resume, a restart): its records are not a continuation of what the phone has
-    const src = S.panes.get(id)?.state.transcript || '';
-    if (f.src !== undefined && f.src !== src) { f.items = []; f.offset = null; f.more = false; }
-    if (f.gen !== S.feedGen || f.offset == null) f.loading = 0; // an older page asked for on a lost connection never comes
-    f.src = src; f.gen = S.feedGen; f.asked = performance.now(); S.feed.set(id, f);
-    tx(f.offset == null ? { t: 'feed', pane: id } : { t: 'feed', pane: id, after: f.offset });
-  }
-  // the pane printed or changed state: ask what the transcript has added, at most about once a second (a worker with no transcript, every 3 s)
-  function feedSoon(id) {
-    if (S.route?.v !== 'w' || S.route.id !== id || !S.authed || feedAt.get(id)) return;
-    const f = S.feed.get(id); if (f && f.state === 'none' && performance.now() - f.asked < 3000) return;
-    feedAt.set(id, setTimeout(() => { feedAt.delete(id); if (S.route?.v === 'w' && S.route.id === id && S.authed) askFeed(id); }, 800));
-  }
-  // the page of turns before the ones the phone has; one at a time (asked again if no answer came)
-  function askOlder(id) {
-    const f = S.feed.get(id);
-    if (!f || !f.more || !S.authed || (f.loading && performance.now() - f.loading < 8000)) return;
-    if (f.src !== (S.panes.get(id)?.state.transcript || '')) return askFeed(id);
-    f.loading = performance.now(); tx({ t: 'feed', pane: id, before: f.start }); render();
-  }
-  function gotFeed(m) {
-    const f = S.feed.get(m.pane) || { items: [], offset: null, state: 'loading', gen: S.feedGen, more: false };
-    S.feed.set(m.pane, f);
-    if (m.older) {
-      if (m.before !== f.start) return; // an answer for what the phone no longer holds
-      const have = new Set(f.items.map((i) => i.o + '.' + i.i));
-      f.items = m.items.filter((i) => !have.has(i.o + '.' + i.i)).concat(f.items); f.start = m.start; f.more = !!m.more; f.loading = 0; f.grew = true;
-    } else if (m.none) { f.state = 'none'; f.items = []; f.offset = null; f.more = false; } else {
-      f.state = 'ok'; f.offset = m.offset;
-      if (m.reset) { f.items = m.items; f.more = !!m.more; f.start = m.start; f.loading = 0; } else {
-        // two asks with the same offset can be in flight together (an answer with pictures takes longer): an item the phone holds is not added twice
-        const have = new Set(f.items.map((i) => i.o + '.' + i.i)), add = m.items.filter((i) => !have.has(i.o + '.' + i.i));
-        f.items = f.items.concat(add);
-        // a reader at the end holds at most about 400 items: whole records leave from the front and can be loaded again
-        let n = f.items.length - 400;
-        if (n > 0 && S.follow.get(m.pane) !== false) {
-          while (n < f.items.length && f.items[n].o === f.items[n - 1].o) n++;
-          f.start = f.items[n - 1].o; f.more = true; f.loading = 0; f.items = f.items.slice(n);
-        }
-        const fresh = add.filter((i) => i.k !== 'result').length;
-        if (fresh && S.follow.get(m.pane) === false) S.unseen.set(m.pane, (S.unseen.get(m.pane) || 0) + fresh);
-      }
-    }
-    if (S.route?.v === 'w' && S.route.id === m.pane) render();
-  }
-  // claude's words are markdown: each one is built as DOM nodes by md.js from the text kept in data-md (the string above is only what tells a change)
-  const hydrate = (root) => {
-    for (const n of $$('.md-src', root)) n.replaceWith(window.mdRender(n.dataset.md));
-    for (const n of $$('.pic-src', root)) { const el = picEl(PICS.get(n.dataset.pic)); if (el) n.replaceWith(el); else n.remove(); }
-  };
-  // a picture the Mac made (a small JPEG in the feed, for a phone that may control): an <img> made with createElement and a data: src, only when the two fields are what
-  // the Mac sends (a JPEG and plain base64); tap opens it in an overlay. The text "[image]" of the item stays for a page that cannot draw it.
-  const PICS = new Map();
-  const picOk = (p) => p && p.t === 'image/jpeg' && typeof p.d === 'string' && p.d.length > 0 && p.d.length < 400000 && /^[A-Za-z0-9+/]+={0,2}$/.test(p.d);
-  const picKey = (i, n) => i.o + '.' + i.i + '.' + n;
-  const picHtml = (list, i) => (list || []).map((p, n) => { if (!picOk(p)) return ''; PICS.set(picKey(i, n), p); return '<span class="pic-src" data-pic="' + picKey(i, n) + '"></span>'; }).join('');
-  function picEl(p) {
-    if (!picOk(p)) return null;
-    const src = 'data:image/jpeg;base64,' + p.d, b = document.createElement('button'), im = document.createElement('img');
-    b.type = 'button'; b.className = 'pic'; b.setAttribute('aria-label', 'Open the picture');
-    im.alt = 'image'; im.src = src; im.decoding = 'async';
-    if (Number.isFinite(p.w) && Number.isFinite(p.h) && p.w > 0 && p.h > 0) { im.width = Math.min(p.w, 4096); im.height = Math.min(p.h, 4096); }
-    b.appendChild(im); b.addEventListener('click', () => openPic(src));
-    return b;
-  }
-  function openPic(src) {
-    closePic();
-    const o = document.createElement('div'), im = document.createElement('img'), x = document.createElement('button');
-    o.id = 'pic-overlay'; o.setAttribute('role', 'dialog'); o.setAttribute('aria-label', 'Picture');
-    im.alt = 'image'; im.src = src; x.type = 'button'; x.className = 'pic-close'; x.setAttribute('aria-label', 'Close'); x.textContent = '×';
-    o.append(im, x); o.addEventListener('click', closePic); document.body.appendChild(o); x.focus();
-  }
-  function closePic() { const o = document.getElementById('pic-overlay'); if (o) o.remove(); }
-  const IMG_PATH = /\S*remote-images\/[0-9a-f]{32}\.(?:png|jpg|gif|webp)/g;
-  const para = (t) => t.split(/\n{2,}/).map((x) => '<p>' + esc(x).replace(IMG_PATH, '<span class="imgchip">📷 picture</span>').replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\n/g, '<br>') + '</p>').join('');
-  // a tool call is one line: a drawn icon, a verb in the tense of its state, what it acted on and a mark; consecutive calls fold into a run with a
-  // one-sentence header. The verbs, the grouping and the sentence follow the tool lines of Orca's chat (MIT, see THIRD_PARTY_NOTICES); the icons are drawn here.
-  const TOOL_ICON = {
-    read: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 13h5M10 17h5"/>',
-    edit: '<path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/>',
-    search: '<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>',
-    list: '<path d="M3 7h6l2 2h10v10H3z"/>',
-    run: '<path d="M4 6h16v12H4z"/><path d="M8 10l3 2-3 2M13 14h3"/>',
-    fetch: '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
-    web: '<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/>',
-    mcp: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
-    agent: '<rect x="5" y="8" width="14" height="10" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/>',
-    todo: '<path d="M4 7l2 2 3-3M4 16l2 2 3-3M12 8h8M12 17h8"/>',
-    ask: '<circle cx="12" cy="12" r="8"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/>',
-    other: '<circle cx="12" cy="12" r="3"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/>',
-  };
-  // [while it runs, done, did not work]
-  const TOOL_VERB = {
-    read: ['Reading', 'Read', 'Tried to read'], edit: ['Editing', 'Edited', 'Tried to edit'], search: ['Searching', 'Searched', 'Tried to search'],
-    list: ['Listing', 'Listed', 'Tried to list'], run: ['Running', 'Ran', 'Ran'], fetch: ['Fetching', 'Fetched', 'Tried to fetch'],
-    web: ['Searching the web for', 'Searched the web for', 'Tried to search the web for'], mcp: ['Using', 'Used', 'Tried to use'],
-    agent: ['Running agent', 'Ran agent', 'Tried to run agent'], ask: ['Asking', 'Asked', 'Tried to ask'], todo: ['Updating the plan', 'Updated the plan', 'Tried to update the plan'],
-  };
-  // [one, many] for a run header, [running, done]
-  const RUN_WORDS = {
-    read: [['Reading 1 file', 'Reading N files'], ['Read 1 file', 'Read N files']], edit: [['Editing 1 file', 'Editing N files'], ['Edited 1 file', 'Edited N files']],
-    search: [['Searching 1 time', 'Searching N times'], ['Searched 1 time', 'Searched N times']], list: [['Listing 1 directory', 'Listing N directories'], ['Listed 1 directory', 'Listed N directories']],
-    run: [['Running 1 command', 'Running N commands'], ['Ran 1 command', 'Ran N commands']], fetch: [['Fetching 1 page', 'Fetching N pages'], ['Fetched 1 page', 'Fetched N pages']],
-    web: [['Searching the web', 'Searching the web N times'], ['Searched the web', 'Searched the web N times']], mcp: [['Using 1 integration', 'Using N integrations'], ['Used 1 integration', 'Used N integrations']],
-    ask: [['Asking 1 question', 'Asking N questions'], ['Asked 1 question', 'Asked N questions']], agent: [['Running 1 agent', 'Running N agents'], ['Ran 1 agent', 'Ran N agents']], todo: [['Updating the plan', 'Updating the plan N times'], ['Updated the plan', 'Updated the plan N times']],
-    other: [['Using 1 tool', 'Using N tools'], ['Used 1 tool', 'Used N tools']],
-  };
-  const toolCat = (i) => (TOOL_ICON[i.cat] ? i.cat : 'other');
-  const runSentence = (calls, res) => {
-    const n = new Map(), live = new Set();
-    for (const c of calls) { const k = toolCat(c); n.set(k, (n.get(k) || 0) + 1); if (!res.get(c.id)) live.add(k); }
-    const parts = [...n].map(([k, c]) => RUN_WORDS[k][live.has(k) ? 0 : 1][c === 1 ? 0 : 1].replace('N', c));
-    return parts.length < 3 ? parts.join(' and ') : parts.slice(0, -1).join(', ') + ', and ' + parts[parts.length - 1];
-  };
-  // a diff card: the path, +added -removed, the rows (a gutter only when the file positions are known); the rows after the first 14 fold
-  const DIFF_OPEN = 14;
-  const diffOf = (i, res) => { const r = res.get(i.id); return i.cat === 'edit' && r && !r.err ? (r.diff || i.diff || null) : null; };
-  function diffCard(d) {
-    const known = d.rows.some((r) => r[1] != null), w = known ? String(Math.max(...d.rows.map((r) => r[1] || 0))).length : 0;
-    const row = (r) => r[0] === 'g' ? '<div class="dgap">⋯</div>' : '<div class="dr ' + (r[0] === '+' ? 'add' : r[0] === '-' ? 'del' : 'ctx') + '">' + (known ? '<span class="gn w' + Math.min(w, 7) + '">' + (r[1] == null ? '' : r[1]) + '</span>' : '') + '<span class="op">' + (r[0] === ' ' || r[0] === 'g' ? '' : r[0]) + '</span><span class="dt">' + esc(r[2]) + '</span></div>';
-    const head = d.rows.slice(0, DIFF_OPEN).map(row).join(''), rest = d.rows.slice(DIFF_OPEN);
-    return '<div class="dcard"><div class="dh"><span class="dp">' + esc(d.path) + '</span>' + (d.add ? '<span class="da">+' + d.add + '</span>' : '') + (d.del ? '<span class="dd">−' + d.del + '</span>' : '') + '</div><div class="drows">' + head + (rest.length ? '<details class="dmore"><summary>' + rest.length + ' more lines</summary>' + rest.map(row).join('') + '</details>' : '') + (d.cut ? '<div class="dgap">cut — the rest is in the file</div>' : '') + '</div></div>';
-  }
-  // the plan: the last TodoWrite of the chat is a checklist card; earlier ones stay as one-line tool calls. The questions of AskUserQuestion are a read-only card
-  // (the answer is given in the dialog). Their shape follows Orca's task list; the marks are drawn here.
-  const TODO_MARK = { completed: '<path d="M5 12l4 4 10-10"/>', in_progress: '<circle cx="12" cy="12" r="5"/>', pending: '<circle cx="12" cy="12" r="7"/>' };
-  function planCard(i) {
-    const done = i.todos.filter((t) => t.status === 'completed').length;
-    return '<div class="plan"><div class="ph">' + SV(TOOL_ICON.todo, 'ic ti') + '<span class="tn">Plan</span><span class="ta">' + done + ' of ' + i.todos.length + ' done</span></div><ul>' +
-      i.todos.map((t) => '<li class="' + t.status + '">' + SV(TODO_MARK[t.status] || TODO_MARK.pending, 'ic tm') + '<span>' + esc(t.text) + '</span></li>').join('') + '</ul></div>';
-  }
-  const ASK_ICON = '<circle cx="12" cy="12" r="8"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/>';
-  // the result of AskUserQuestion reads: User has answered your questions: "q"="a", "q2"="b". ...  only the answers are shown
-  const answers = (r) => (r && !r.err && r.text ? [...r.text.matchAll(/"="([^"]*)"|"\s*=\s*"([^"]*)"/g)].map((m) => m[1] ?? m[2]).join(', ') : '');
-  function askCard(i, res) {
-    const r = res.get(i.id);
-    return '<div class="ask"><div class="ph">' + SV(ASK_ICON, 'ic ti') + '<span class="tn">Asked</span><span class="ta">' + (r ? (r.err ? 'no answer' : 'answered') : 'waiting for an answer') + '</span></div>' +
-      i.ask.map((q) => '<div class="aq">' + (q.h ? '<span class="ah">' + esc(q.h) + '</span>' : '') + '<p>' + esc(q.q) + '</p><ul>' +
-        q.opts.map((o) => '<li><b>' + esc(o.l) + '</b>' + (o.d ? '<span>' + esc(o.d) + '</span>' : '') + '</li>').join('') + '</ul>' + (q.multi ? '<span class="dim">more than one can be chosen</span>' : '') + '</div>').join('') +
-      (answers(r) ? '<div class="aa"><span>Answer</span>' + esc(answers(r)) + '</div>' : '') + '<div class="dim an">Answer it from the dialog</div></div>';
-  }
-  const picsOf = (i, res) => { const r = res.get(i.id); return r && !r.err && r.pics && r.pics.some(picOk) ? r.pics : null; };
-  function toolLine(i, res) {
-    const r = res.get(i.id), key = i.o + '.' + i.i, cat = toolCat(i), v = TOOL_VERB[cat];
-    const st = !r ? '<span class="ts">…</span>' : r.err ? '<span class="ts bad">✗ error</span>' : '<span class="ts">✓</span>';
-    const word = v ? v[!r ? 0 : r.err ? 2 : 1] : i.name, what = i.target != null ? i.target : i.input;
-    const full = i.input && i.input !== what ? '<div class="tfull">' + esc(i.input) + '</div>' : '';
-    return '<details class="tool' + (r && r.err ? ' failed' : '') + (diffOf(i, res) ? ' hasdiff' : '') + '" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[cat], 'ic ti') + '<span class="tn">' + esc(word) + '</span><span class="ta">' + esc(what) + '</span>' + st + '</summary>' + full + '<pre>' + (r ? esc(r.text || '(no output)') + (r.cut ? '\n…' : '') : 'running…') + '</pre></details>' + (r && !r.err ? picHtml(r.pics, r) : '') + (diffOf(i, res) ? diffCard(diffOf(i, res)) : '');
-  }
-  function toolRun(calls, res) {
-    if (calls.length === 1) return toolLine(calls[0], res);
-    const key = 'r' + calls[0].o + '.' + calls[0].i, bad = calls.filter((c) => res.get(c.id)?.err).length;
-    return '<details class="run" data-k="' + key + '"' + (S.tools.has(key) ? ' open' : '') + '><summary>' + SV(TOOL_ICON[toolCat(calls[0])], 'ic ti') + '<span class="rs">' + esc(runSentence(calls, res)) + '</span>' + (bad ? '<span class="ts bad">' + bad + ' failed</span>' : '') + '</summary>' + calls.map((c) => toolLine(c, res)).join('') + '</details>';
-  }
-  function chatHtml(p, f) {
-    const res = new Map(); for (const i of f.items) if (i.k === 'result') res.set(i.id, i);
-    PICS.clear();
-    const turns = []; let cur = null;
-    for (const i of f.items) {
-      if (i.k === 'result') continue;
-      if (i.k === 'user') { turns.push({ user: true, items: [i] }); cur = null; continue; }
-      if (i.k === 'note' && picOk(i.pic)) {
-        const last = turns[turns.length - 1];
-        if (cur) cur.items.push(i); else if (last && last.user) last.items.push(i); else { cur = { items: [i] }; turns.push(cur); }
-        continue;
-      }
-      if (i.k === 'note') { turns.push({ note: i.text, err: i.err, items: [] }); cur = null; continue; }
-      if (!cur) { cur = { items: [] }; turns.push(cur); }
-      cur.items.push(i);
-    }
-    let h = f.more ? '<div class="turn-note top"><button type="button" class="older" data-older="' + p.id + '">' + (f.loading ? 'Loading earlier turns…' : 'Load earlier turns') + '</button></div>' : '<div class="turn-note top">Start of the conversation</div>';
-    const lastPlan = f.items.reduce((a, i, n) => (i.k === 'tool' && i.todos ? n : a), -1);
-    for (const t of turns) {
-      if (t.note) { h += '<div class="turn-note' + (t.err ? ' err' : '') + '">' + esc(t.note) + '</div>'; continue; }
-      h += '<div class="turn' + (t.user ? ' user' : '') + '"><div class="who">' + (t.user ? (t.items[0].from ? 'from ' + esc(t.items[0].from) : 'you') : 'claude') + '</div>';
-      let calls = [];
-      const flush = () => { if (calls.length) h += toolRun(calls, res); calls = []; };
-      for (const i of t.items) {
-        const plan = i.k === 'tool' && i.todos && f.items.indexOf(i) === lastPlan, ask = i.k === 'tool' && i.ask;
-        if (i.k === 'tool' && !diffOf(i, res) && !plan && !ask && !picsOf(i, res)) { calls.push(i); continue; }
-        flush();
-        if (plan) { h += planCard(i); continue; }
-        if (ask) { h += askCard(i, res); continue; }
-        if (i.k === 'tool') { h += toolLine(i, res); continue; }
-        if (i.k === 'note') h += '<div class="msg">' + picHtml([i.pic], i) + '</div>';
-        else if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + picHtml(i.pics, i) + '</div>';
-        else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
-      }
-      flush();
-      h += '</div>';
-    }
-    if (kindOf(p) === 'busy') h += '<div class="working-line"><span class="dot busy"><span class="spin">⠹</span></span>working…</div>';
-    return h;
-  }
-  document.addEventListener('toggle', (e) => { const d = e.target; if (d.matches && d.matches('details.tool[data-k], details.run[data-k]')) { if (d.open) S.tools.add(d.dataset.k); else S.tools.delete(d.dataset.k); } }, true);
-  function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), 1400); }
-
-  // dialog
-  function renderDialog() {
-    const p = S.panes.get(S.route.id), k = kindOf(p), view = S.mode === 'view', a = S.answered && S.answered.pane === p.id ? S.answered : null;
-    $('#d-title').innerHTML = (a && !isDialog(k) ? '<span class="dot idle">✓</span>' : dot(k === 'busy' || !isDialog(k) ? 'dialog' : k)) + esc(p.name) + '<small>' + (a && !isDialog(k) ? 'answered' : 'needs you') + '</small>';
-    $('#d-term').href = '#t/' + p.id; $('#d-view').hidden = !view;
-    keep($('#d-chat'), () => { $('#d-chat').innerHTML = '<div class="plain-h"><span>What the pane shows now</span><a href="#t/' + p.id + '">See it in the terminal</a></div><pre class="plain">' + esc(plain(p, 24)) + '</pre>'; });
-    const el = $('#answer');
-    if (a && !isDialog(k)) {
-      el.style.borderTopColor = ''; el.innerHTML = '<div class="q"><span class="dot idle">✓</span><span>Answered “' + esc(a.key) + '” from this phone</span></div><p class="dim hint">The dialog closed on the Mac too. If both of you answered, the first one counts.</p><a class="btn primary" href="#home">Back to workers</a>';
+    if (m.ev === 'reply') {
+      const p = pending.get(m.rid);
+      if (p) { pending.delete(m.rid); p.done(m); }
       return;
     }
-    // the card is drawn from the question its buttons answer: title, choices and lines come with the one id
-    const q = p.state.ask;
-    const title = q?.title || p.state.dialog_title || 'The session waits for you';
-    const opts = q?.options || [];
-    const off = view ? ' disabled' : '';
-    // every button carries the question it was drawn with: a state that arrived since does not lend it another one
-    const ask = ' data-ask="' + esc(p.state.ask?.id || '') + '"';
-    const key = (k, label, cls) => '<button class="' + (cls || 'opt') + '" data-answer="' + esc(k) + '"' + ask + off + '>' + label + '</button>';
-    const ctx = dialogContext(p);
-    let h = '<div class="q"><span class="dot dialog" aria-hidden="true">!</span><span>' + esc(title) + '</span></div>' + (ctx ? '<pre class="cmd">' + esc(ctx) + '</pre>' : '') +
-      (view ? '<div class="lock">' + SV(PATH.lock) + '<span>View only: buttons are off.</span></div>' : '') + (S.dlgErr ? '<div class="guard"><span class="dot dialog">!</span><div class="grow">' + esc(S.dlgErr) + '</div></div>' : '');
-    if (a) { // answered, and the dialog is still there: claude has not moved on yet
-      h += '<div class="working-line"><span class="dot busy"><span class="spin">⠹</span></span>sent “' + esc(a.key) + '”: waiting for claude…</div>';
-    } else if (q?.blind) {
-      h += '<div class="guard"><span class="dot dialog">!</span><div class="grow">This phone cannot show all that would be approved (' + (q.blind === 'cut' ? 'part of it is cut off' : 'it has characters nobody sees') + '). Answer it on the Mac; from here you can only cancel it.</div></div>';
-    } else if (!q) {
-      h += '<p class="dim hint">The question cannot be read here: look at it in the terminal.</p>';
-    } else if (opts.length) {
-      // the choices as the screen shows them: the one with the highlight is the dialog's own default
-      h += '<div class="opts-land">' + opts.map((o, i) => '<button class="opt' + (o.cursor ? ' sel' : '') + '" data-choice="' + i + '"' + ask + off + '><span class="num">' + esc(o.n ?? i + 1) + '</span><span>' + esc(o.text) + '</span></button>').join('') + '</div>';
-    }
-    h += '<div class="alt"><a class="btn quiet sm" href="#t/' + p.id + '">See it in the terminal</a>' + key('Esc', 'Esc', 'btn quiet sm') + '</div>';
-    el.innerHTML = h;
-  }
-  // what the question asks about (the command, the file): the lines of it that the Mac named with the question's id
-  function dialogContext(p) {
-    const l = (p.state.ask?.lines || []).map((x) => x.replace(/^\s*[│|]|[│|]\s*$/g, ''));
-    const pad = Math.min(...l.filter((x) => x.trim()).map((x) => x.length - x.trimStart().length));
-    return l.map((x) => x.slice(pad)).join('\n').replace(/^\n+|\n+$/g, '');
-  }
-  function choose(i, ask) {
-    const p = S.panes.get(S.route.id), o = p && (p.state.ask?.options || [])[i];
-    if (!o || S.mode !== 'control' || justChanged(p)) return;
-    // drawn with a question that is gone: draw the one that stands now
-    if (ask !== (p.state.ask?.id || '')) return render();
-    S.dlgErr = null; S.answered = { pane: p.id, key: o.text, ask };
-    tx({ t: 'answer', pane: p.id, ask, choice: i, text: o.text });
-    const id = p.id;
-    setTimeout(() => { if (S.answered && S.answered.pane === id) { S.answered = null; render(); } }, 8000);
-    render();
-  }
-  function answer(key, ask) {
-    const id = S.route.id;
-    if (S.mode !== 'control' || justChanged(S.panes.get(id))) return;
-    tx({ t: 'keys', pane: id, ask: ask || undefined, keys: [key] });
-    if (key === 'Up' || key === 'Down') return; // moving the highlight answers nothing
-    S.answered = { pane: id, key, ask };
-    setTimeout(() => { if (S.answered && S.answered.pane === id) { S.answered = null; render(); } }, 8000);
+    if (m.ev === 'master') { S.masters.set(m.master.id, { ...m.master, received: Date.now() }); save(); }
+    else if (m.ev === 'gone') { S.masters.delete(m.master); save(); }
+    else if (m.ev === 'ready') { for (const [id, w] of S.masters) if (w.old) S.masters.delete(id); save(); fetchChat(); }
+    else if (m.ev === 'mode') { K.mode = m.mode; save(); }
+    else return;
     render();
   }
 
-  // terminal
-  function renderTerminal() {
-    const p = S.panes.get(S.route.id);
-    $('#t-title').innerHTML = esc(p.name) + '<small>' + p.cols + '×' + p.rows + '</small>';
-    const back = isDialog(kindOf(p)) ? '#d/' + p.id : '#w/' + p.id;
-    $('#t-back').href = back; $('#t-back2').href = back;
-    const sc = $('#term-scroll');
-    if (!p.el) { p.el = document.createElement('div'); p.term.open(p.el); if (p.term.textarea) { p.term.textarea.readOnly = true; p.term.textarea.setAttribute('inputmode', 'none'); p.term.textarea.tabIndex = -1; } }
-    if (p.el.parentNode !== sc) { sc.textContent = ''; sc.appendChild(p.el); }
-    p.term.options.fontSize = S.fontSize;
-    const keys = $('#term-keys');
-    if (!keys.dataset.on) { keys.dataset.on = 1; keys.innerHTML = ['Esc', 'Tab', '⇧⏎', '↑', '↓', '←', '→', '⏎', '^C', '^D'].map((l) => { const e = KEYS.find((x) => x[0] === l); return keyBtn(l, e[2], e[3]); }).join(''); }
-    $$('.key', keys).forEach((b) => { b.disabled = S.mode !== 'control'; });
-  }
-  function zoom(d) {
-    if (d === 0) { // fit the pane's width to the screen: the page scales, the pane keeps its size
-      const p = S.panes.get(S.route.id), sc = $('#term-scroll'); if (!p) return;
-      const scr = p.el.querySelector('.xterm-screen'); if (!scr) return;
-      S.fontSize = Math.max(5, Math.min(20, Math.floor(S.fontSize * (sc.clientWidth - 16) / scr.offsetWidth)));
-    } else S.fontSize = Math.min(20, Math.max(5, S.fontSize + d));
-    for (const p of S.panes.values()) p.term.options.fontSize = S.fontSize;
-  }
+  // ---- the model, as the app reads it -----------------------------------------------------------------------------------------------
+  const macName = () => (K.mac && K.mac.name) || 'your Mac';
+  const alive = (p) => p.proc !== 'dead' && p.proc !== 'gone';
+  const busy = (p) => alive(p) && !p.ask && (p.ui === 'busy' || p.ui === 'starting');
+  const paneState = (p) => (!alive(p) ? 'dead' : p.ask ? 'ask' : busy(p) ? 'busy' : 'idle');
+  const age = (ms) => { const s = Math.floor(ms / 1000); return s < 10 ? 'now' : s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : s < 86400 ? Math.floor(s / 3600) + 'h' : Math.floor(s / 86400) + 'd'; };
+  const paneAge = (w, p) => (p.since_ms ?? p.ended_ms ?? 0) + Math.max(0, Date.now() - w.received);
+  const paneOf = (w, n) => w && w.panes.find((p) => p.pane === n);
+  const paneName = (w, p) => (p.pane === w.master_pane ? 'Master' : p.name);
+  const workers = (w) => w.panes.filter((p) => p.pane !== w.master_pane);
+  const masters = () => [...S.masters.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  const asks = () => masters().flatMap((w) => w.panes.filter((p) => p.ask).map((p) => ({ w, p }))).sort((a, b) => paneAge(a.w, a.p) - paneAge(b.w, b.p));
+  const summary = (w) => {
+    const live = workers(w).filter(alive), n = live.length, b = live.filter(busy).length, a = live.filter((p) => p.ask).length, idle = n - b - a;
+    const count = n + ' worker' + (n === 1 ? '' : 's');
+    if (n > 1 && idle === n) return count + ' · all idle';
+    return [count, b ? b + ' working' : '', idle ? idle + ' idle' : ''].filter(Boolean).join(' · ');
+  };
+  const question = (ask) => {
+    const b = ask.body || [];
+    if (ask.kind === 'permission' && b[1]) return b[0] === 'Bash command' ? b[1] : ['Edit file', 'Write file', 'Create file'].includes(b[0]) ? 'Edit ' + b[1] + '?' : b[0] + ': ' + b[1];
+    return ask.title || b[0] || '';
+  };
+  // the folder as a person says it: the home folder is ~
+  const homely = (path) => String(path || '').replace(/^\/(Users|home)\/[^/]+(?=\/|$)/, '~');
+  const online = () => S.net === 'online';
+  const canAct = () => online() && K.mode === 'control' && !S.upgrade;
+  const netText = () => {
+    if (S.net === 'online') return S.rtt == null ? 'online' : 'online · ' + S.rtt + ' ms';
+    if (S.net === 'connecting') return 'connecting';
+    if (S.net === 'forgotten' || S.net === 'unpaired') return 'pair again';
+    return 'offline · seen ' + (K.seen && Date.now() - K.seen >= 10000 ? age(Date.now() - K.seen) + ' ago' : 'just now');
+  };
 
-  // items
-  function dueOf(i) {
-    const m = /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d))?/.exec(i.due || '');
-    if (!m) return { grp: 'none', label: 'no due', over: false };
-    const d = new Date(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 23, m[5] ? +m[5] : 59), now = new Date();
-    const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()), dd = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    const over = d < now, today = +dd === +day0;
-    return { grp: over ? 'over' : today ? 'today' : 'later', label: m[4] ? (today ? m[4] + ':' + m[5] : m[2] + '-' + m[3] + ' ' + m[4] + ':' + m[5]) : (today ? 'today' : m[2] + '-' + m[3]), over, t: +d };
+  // ---- where the page is ---------------------------------------------------------------------------------------------------------
+  const route = () => {
+    const [a, b, c] = location.hash.replace(/^#\/?/, '').split('/').map((s) => { try { return decodeURIComponent(s); } catch (e) { return s; } });
+    if (a === 'm' && b) return { at: 'master', win: b };
+    if (a === 'c' && b && c) return { at: 'chat', win: b, pane: Number(c) };
+    if (a === 'i' && b && c) return { at: 'item', win: b, item: c };
+    return { at: a === 'items' || a === 'settings' || a === 'mac' ? a : 'home' };
+  };
+  const link = (...parts) => '#/' + parts.map(encodeURIComponent).join('/');
+  const depth = () => (history.state && history.state.d) || 0;
+  function go(hash, replace) {
+    if (location.hash === hash) return;
+    if (replace) history.replaceState({ d: depth() }, '', hash);
+    else history.pushState({ d: depth() + 1 }, '', hash);
+    moved();
   }
-  function renderItems() {
-    const all = S.items.items || [], kinds = [...new Set(all.map((i) => i.kind))];
-    if (S.kind !== 'all' && !kinds.includes(S.kind)) S.kind = 'all';
-    $('#i-n').textContent = all.length || '';
-    $('#i-filters').hidden = !all.length;
-    $('#i-filters').innerHTML = ['all', ...kinds].map((k) => '<button aria-pressed="' + (S.kind === k) + '" data-kind="' + esc(k) + '">' + esc(k === 'all' ? 'All' : k) + ' ' + (k === 'all' ? all.length : all.filter((i) => i.kind === k).length) + '</button>').join('');
-    const shown = all.filter((i) => S.kind === 'all' || i.kind === S.kind).map((i) => ({ i, d: dueOf(i) })).sort((a, b) => (a.d.t ?? Infinity) - (b.d.t ?? Infinity));
-    let h = '';
-    for (const [g, name, cls] of [['over', 'Overdue', 'needs'], ['today', 'Today', 'items'], ['later', 'Upcoming', 'done'], ['none', 'No due date', 'done']]) {
-      const l = shown.filter((x) => x.d.grp === g); if (!l.length) continue;
-      h += '<div class="lane ' + cls + '"><span>' + name + '</span><span class="n">' + l.length + '</span></div>' + l.map(({ i, d }) => {
-        const w = [...S.panes.values()].find((p) => p.name === i.worker);
-        return '<button class="item' + (S.open.has(i.id) ? ' open' : '') + '" data-item="' + esc(i.id) + '"><div class="r1"><span>' + esc(i.id) + '</span><span class="chip ' + (i.kind === 'ask' ? 'ask' : i.kind === 'wait' ? 'wait' : 'later') + '">' + esc(i.kind) + '</span><span class="grow"></span><span class="due' + (d.over ? ' over' : '') + '">' + esc(d.label) + '</span></div><p class="t">' + esc(i.text) + '</p>' + (w ? '<div class="ft"><a class="btn sm quiet" href="#w/' + w.id + '">Open ' + esc(w.name) + '</a></div>' : '') + '</button>';
-      }).join('');
-    }
-    if (!all.length) h = '<div class="empty"><div class="hero" aria-hidden="true">' + SV(PATH.list, '') + '</div><b>No open items</b>The master adds one when it waits for you or for something outside.</div>';
-    keep($('#i-list'), () => { $('#i-list').innerHTML = h; });
-  }
-
-  // settings
-  const ago = (ms) => age(Date.now() - ms) + ' ago';
-  let fp = '';
-  function fingerprint() { if (!fp && keyB64) { try { fp = Array.from(nacl.hash(urlb(keyB64)).subarray(0, 2)).map((b) => b.toString(16).padStart(2, '0')).join(''); } catch (e) { fp = '----'; } } return fp; }
-  function renderSettings() {
-    if (S.fresh) tx({ t: 'devices' }); // the list is the window's: ask again each time the page is opened
-    const me = S.devices.find((d) => d.id === S.you) || { label: guessName(), mode: S.mode };
-    const view = S.mode === 'view';
-    let h = '<div class="sec">This phone</div><div class="group"><div class="row"><div class="tx"><b>' + esc(me.label) + '<span class="this">THIS</span></b><span>' + (view ? 'View only' : 'Control') + (me.expires_in_s ? ' · stays signed in ' + age(me.expires_in_s * 1000) + ' from the last visit' : '') + '</span></div></div>' +
-      '<div class="row"><div class="tx"><b>Read-only</b><span>Turn the phone into a viewer. Going back to control needs a new QR from the Mac.</span></div><button class="sw" role="switch" aria-checked="' + view + '" aria-label="Read-only" data-readonly' + (view ? ' disabled' : '') + '></button></div></div>';
-    h += '<div class="sec">Paired phones</div><div class="group devs">' + (S.devices.length ? S.devices.map((d) => {
-      const mine = d.id === S.you;
-      return '<div class="row"><div class="tx"><b>' + esc(d.label) + (mine ? '<span class="this">THIS</span>' : '') + '</b><span>' + (d.mode === 'view' ? 'View only' : 'Control') + ' · LAN · ' + (d.connected ? 'now' : ago(d.last_seen_ms)) + '</span></div>' +
-        (mine ? '<button class="revoke" data-signout>Sign out</button>' : (view ? '' : '<button class="revoke" data-revoke="' + d.id + '" data-label="' + esc(d.label) + '">Revoke</button>')) + '</div>';
-    }).join('') : '<div class="row"><div class="tx"><span>Loading…</span></div></div>') + '</div><div class="note">Revoking ends the session on that phone within a second. A revoked phone needs a new QR.' + (view ? ' A view only phone cannot revoke others.' : '') + '</div>';
-    h += '<div class="sec">Connection</div><div class="kv"><div><span>Route</span><span>LAN direct · ' + esc(location.host) + '</span></div><div><span>Latency</span><span>' + (S.net.latency ?? '—') + ' ms</span></div><div><span>Encryption</span><span>e2e · key ' + esc(fingerprint()) + '</span></div></div>' +
-      '<button class="btn danger" data-signout>Sign out of this phone</button><div class="settings-end"></div>';
-    const sc = $('#set'); if (sc.dataset.h !== h) { sc.dataset.h = h; keep(sc, () => { sc.innerHTML = h; }); }
-    renderSheet();
-  }
-  function renderSheet() {
-    const sh = $('#sheet'), r = S.sheet;
-    sh.hidden = !r;
-    if (r) sh.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-label="Revoke ' + esc(r.label) + '"><div class="grab"></div><h3>Revoke “' + esc(r.label) + '”?</h3><p>It loses access to the workers right away and needs a new QR to come back. Panes and items are not touched.</p><button class="btn danger" data-revoke-yes>Revoke ' + esc(r.label) + '</button><button class="btn quiet" data-sheet-no>Keep it</button></div>';
-  }
-
-  // --- interactions ---
-  document.addEventListener('click', (e) => {
-    if (e.target.id === 'sheet' && S.sheet) { S.sheet = null; renderSheet(); return; }   // the dimmed area around a sheet closes it, nothing is done
-    const t = e.target.closest('button, a');
-    if (!t) return;
-    if (t.dataset.older) askOlder(+t.dataset.older);
-    else if (t.hasAttribute('data-retry')) { S.net.attempt = 0; connect(); }
-    else if (t.dataset.pick) { S.pair.pick = t.dataset.pick; S.pair.name = $('#pair-name')?.value; renderPair(); }
-    else if (t.hasAttribute('data-done-pair')) {
-      const name = ($('#pair-name').value || '').trim(), pick = S.pair.pick || (S.pair.grant === 'control' ? 'control' : 'view');
-      tx({ t: 'me', label: name || guessName(), mode: pick === 'view' ? 'view' : undefined });
-      S.pair = { state: 'done' }; if (!/^#(home|w|d|t|items|settings)/.test(location.hash)) location.hash = '#home'; render();
-    }
-    else if (t.dataset.kind) { S.kind = t.dataset.kind; renderItems(); }
-    else if (t.dataset.item) { if (e.target.closest('a')) return; const id = t.dataset.item; S.open.has(id) ? S.open.delete(id) : S.open.add(id); renderItems(); }
-    else if (t.hasAttribute('data-readonly') && !t.disabled) { tx({ t: 'me', mode: 'view' }); }
-    else if (t.hasAttribute('data-signout')) { tx({ t: 'logout' }); signedOut('You signed out on this phone.'); }
-    else if (t.dataset.revoke) { S.sheet = { id: +t.dataset.revoke, label: t.dataset.label }; renderSheet(); }
-    else if (t.hasAttribute('data-revoke-yes')) { tx({ t: 'revoke', device: S.sheet.id }); S.sheet = null; renderSheet(); }
-    else if (t.hasAttribute('data-sheet-no')) { S.sheet = null; renderSheet(); }
-    else if (t.dataset.choice !== undefined && !t.disabled) choose(+t.dataset.choice, t.dataset.ask);
-    else if (t.dataset.answer && !t.disabled) answer(t.dataset.answer, t.dataset.ask);
-    else if (t.hasAttribute('data-send')) { /* the send button has its own id */ }
-    else if (t.id === 'w-send') sendText();
-    else if (t.dataset.rm) { const l = S.att.get(S.route.id) || []; S.att.set(S.route.id, l.filter((x) => String(x.id) !== t.dataset.rm)); S.imgErr = ''; render(); }
-    else if (t.hasAttribute('data-collapse')) $('#w-keys').classList.toggle('compact');
-    else if (t.dataset.key && !t.classList.contains('hold') && !t.disabled) { const k = KEYS.find((x) => x[0] === t.dataset.key); if (k && S.route.id != null) { t.classList.add('hot'); setTimeout(() => t.classList.remove('hot'), 160); sendKey(S.route.id, k[1]); } }
-    else if (t.dataset.zoom !== undefined) { zoom(+t.dataset.zoom); }
-  });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.getElementById('pic-overlay')) closePic(); else if (e.key === 'Escape' && S.sheet) { S.sheet = null; renderSheet(); } });
-  // --- the slash picker: what the pane's claude can run; a choice goes into the composer as "/name " so arguments can follow ---
-  const opensMenu = (pane, text) => (S.cmds.get(pane) || []).some((c) => c.menu && (text || '').trim() === '/' + c.n);
-  function openCmds() {
-    const id = S.route.id; if (id == null || S.mode === 'view') return;
-    tx({ t: 'commands', pane: id }); $('#w-cmds-q').value = ''; $('#w-cmds').hidden = false; renderCmds(); $('#w-msg').blur();
-  }
-  function renderCmds() {
-    if ($('#w-cmds').hidden) return;
-    const all = S.cmds.get(S.route.id), q = $('#w-cmds-q').value.trim().toLowerCase().replace(/^\//, '');
-    const hit = (all || []).filter((c) => (c.n + ' ' + c.d).toLowerCase().includes(q)).sort((a, b) => b.n.toLowerCase().startsWith(q) - a.n.toLowerCase().startsWith(q));
-    $('#w-cmds-list').innerHTML = !all ? '<p class="dim">Loading…</p>' : !hit.length ? '<p class="dim">Nothing matches.</p>' : hit.map((c) =>
-      '<button type="button" class="cmd" data-cmd="' + esc(c.n) + '"><b>/' + esc(c.n) + '</b><i>' + esc(c.k) + (c.menu ? ' · opens a menu in the terminal' : '') + '</i><span>' + esc(c.d) + '</span></button>').join('');
-  }
-  function pickCmd(name) {
-    const ta = $('#w-msg'), rest = ta.value.replace(/^\/\S*\s*/, '');
-    $('#w-cmds').hidden = true; ta.value = '/' + name + ' ' + rest; ta.dispatchEvent(new Event('input')); ta.focus();
-  }
-  $('#w-slash').addEventListener('click', openCmds);
-  $('#w-cmds-q').addEventListener('input', renderCmds);
-  $('#w-cmds').addEventListener('click', (e) => { const c = e.target.closest('[data-cmd]'); if (c) pickCmd(c.dataset.cmd); else if (e.target.id === 'w-cmds' || e.target.id === 'w-cmds-x') $('#w-cmds').hidden = true; });
-  // "/" typed into an empty composer asks for the list
-  $('#w-msg').addEventListener('input', (e) => { if (e.data === '/' && e.target.value === '/') openCmds(); });
-  addEventListener('hashchange', () => { $('#w-cmds').hidden = true; });
-
-  function sendText() {
-    const ta = $('#w-msg'), v = ta.value, id = S.route.id, pics = (id != null && S.att.get(id)) || [];
-    if ((!v.trim() && !pics.length) || id == null) return toast('Nothing to send');
-    if (S.attBusy) return toast('Still preparing the pictures');
-    S.sentText = v; S.guard = null; S.imgErr = '';
-    const m = { t: 'send', pane: id, text: v };
-    if (pics.length) { m.images = pics.map((x) => x.b64); S.sending = id; clearTimeout(S.sendT); S.sendT = setTimeout(() => { if (S.sending === id) { S.sending = null; render(); } }, 40000); }
-    if (!tx(m)) { S.sending = null; return toast('Not connected'); }
-    toEnd(id); // whatever the reader was looking at, a send goes back to the end and follows the answer
+  function back(parent) { if (depth() > 0) history.back(); else go(parent || '#/', true); }
+  // one chat on the way back: another one takes its place
+  const openChat = (win, pane) => go(link('c', win, pane), route().at === 'chat');
+  let chatShown = '';
+  const chatKey = (win, pane) => win + '/' + pane;
+  function moved() {
+    S.sheet = false; S.confirm = null; S.viewer = null;
     render();
   }
 
-  // --- pictures: picked, pasted or dropped; shrunk and re-encoded here (a photo is a few MB, and a re-encode drops its EXIF: place, camera), sent sealed with the message ---
-  const MAX_PICS = 4, MAX_PIC_BYTES = 5 * 1024 * 1024, MAX_PICS_TOTAL = 8 * 1024 * 1024, MAX_EDGE = 2048;
-  function sniffPic(h) {
-    const at = (i, s) => [...s].every((c, k) => h[i + k] === c.charCodeAt(0));
-    if (h[0] === 0x89 && at(1, 'PNG')) return 'png';
-    if (h[0] === 0xff && h[1] === 0xd8 && h[2] === 0xff) return 'jpeg';
-    if (at(0, 'GIF8')) return 'gif';
-    if (at(0, 'RIFF') && at(8, 'WEBP')) return 'webp';
-    if (at(4, 'ftyp') && ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'].some((b) => at(8, b))) return 'heic';
-    return null;
+  // the chat on screen: the one picked, and on a wide screen else the question that waits longest in the window shown
+  function shownWindow() {
+    const r = route();
+    if (r.at === 'master' || r.at === 'chat') return r.win;
+    if (S.auto && S.masters.has(S.auto.win)) return S.auto.win;
+    const first = asks().pop();
+    return first ? first.w.id : masters()[0] && masters()[0].id;
   }
-  const canvasBlob = (cv, type, q) => new Promise((res) => cv.toBlob(res, type, q));
-  async function prepPic(file) {
-    const nm = (file.name || 'picture').slice(0, 40);
-    if (file.size > 60 * 1024 * 1024) throw new Error(nm + ' is too big to use (' + Math.round(file.size / 1048576) + ' MB)');
-    const kind = sniffPic(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
-    if (!kind) throw new Error(nm + ' is not a picture the Mac takes (PNG, JPEG, WebP, GIF, or a photo)');
-    let bmp;
-    try { bmp = await createImageBitmap(file); } catch (e) {
-      throw new Error(kind === 'heic' ? nm + ' is a HEIC photo this browser cannot open. Choose it as JPEG (Photos: Share, Options, Most Compatible).' : nm + ' could not be opened as a picture');
+  function shownChat() {
+    const r = route();
+    if (r.at === 'chat') return { win: r.win, pane: r.pane };
+    if (innerWidth < WIDE) return null;
+    const win = shownWindow();
+    if (S.auto && S.auto.win === win && paneOf(S.masters.get(win), S.auto.pane)) return S.auto;
+    const waiting = asks().filter((x) => x.w.id === win).pop();
+    return waiting ? (S.auto = { win, pane: waiting.p.pane }) : null;
+  }
+
+  // ---- the chat ---------------------------------------------------------------------------------------------------------------------
+  const chatOf = (key) => { let c = S.chats.get(key); if (!c) S.chats.set(key, (c = { items: [], offset: null, start: null, more: false, loaded: false, rows: null, error: '', busy: false })); return c; };
+  async function fetchChat(older) {
+    const at = shownChat();
+    if (!at || !online()) return;
+    const w = S.masters.get(at.win), p = paneOf(w, at.pane);
+    if (!p) return;
+    const key = chatKey(at.win, at.pane), c = chatOf(key);
+    if (c.busy) return;
+    c.busy = true;
+    const base = { master: at.win, pane: at.pane };
+    let r;
+    if (!p.chat || c.none) {
+      r = await request({ op: 'screen', ...base, lines: 100 });
+      if (r.ok) { c.rows = r.rows || []; c.loaded = true; }
+      c.none = false; // a transcript may come
+    } else {
+      const q = older ? { before: c.start } : c.offset != null ? { after: c.offset } : {};
+      r = await request({ op: 'feed', ...base, ...q });
+      if (r.ok) merge(c, r, older);
     }
-    if (bmp.width * bmp.height > 120e6) { bmp.close(); throw new Error(nm + ' has too many pixels (' + bmp.width + ' x ' + bmp.height + ')'); }
-    const draw = (edge) => { const k = Math.min(1, edge / Math.max(bmp.width, bmp.height)), cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(bmp.width * k)); cv.height = Math.max(1, Math.round(bmp.height * k)); return cv; };
-    let bytes, mime;
-    if ((kind === 'gif' || kind === 'png') && file.size <= MAX_PIC_BYTES && Math.max(bmp.width, bmp.height) <= MAX_EDGE) { bytes = new Uint8Array(await file.arrayBuffer()); mime = 'image/' + kind; } // as it is: an animation stays one, a screenshot stays sharp
+    if (!r.ok && r.code !== 'offline') c.error = r.error || 'The Mac refused.';
+    c.busy = false;
+    render();
+  }
+  function merge(c, r, older) {
+    c.error = '';
+    if (r.none) { c.none = true; c.loaded = true; c.items = []; c.offset = null; return; }
+    const items = r.items || [], id = (e) => e.o + ':' + e.i;
+    if (r.reset) { c.items = items; c.more = r.more; c.start = r.start; }
+    else if (older || r.older) { const have = new Set(c.items.map(id)); c.items = items.filter((e) => !have.has(id(e))).concat(c.items); c.more = r.more; c.start = r.start; }
+    else { const have = new Set(c.items.map(id)); c.items = c.items.concat(items.filter((e) => !have.has(id(e)))); }
+    if (r.offset != null && !r.older) c.offset = r.offset;
+    c.rows = null; c.loaded = true;
+  }
+
+  const refusal = (code, error) => ({
+    view_only: 'This browser can only view. Change it on the Mac.', version: "This Mac's master-agent is too old to take that.", dialog: 'A question is open there. Answer it first.',
+    busy: 'It is busy. Try again when the turn ends.', draft: 'Text is typed on the Mac and could not be set aside.', dead: 'That pane has ended.', no_pane: 'That window is gone.',
+    gone: 'That window is gone.', not_submitted: 'Typed on the Mac, but the turn did not start.', image: 'That picture could not be sent.', empty: 'Nothing to send.',
+  })[code] || error || 'The Mac refused.';
+
+  async function send(win, pane) {
+    const key = chatKey(win, pane), w = S.masters.get(win), p = paneOf(w, pane), text = (S.drafts.get(key) || '').trim();
+    if (!p || S.sending || (!text && !S.photos.length) || blocked(p)) return;
+    S.sending = true; render();
+    const r = await request({ op: 'send', master: win, pane, text, images: S.photos.map((x) => x.data), queue: busy(p) }, true);
+    S.sending = false;
+    if (r.ok) {
+      S.drafts.delete(key); S.photos = []; S.follow.set('chat:' + key, true);
+      const at = shownChat();
+      if (!at || chatKey(at.win, at.pane) !== key) toast('Sent.');
+      fetchChat();
+    } else if (r.code !== 'offline') toast(refusal(r.code, r.error));
+    render();
+  }
+
+  async function answer(win, p, choice) {
+    if (S.answering === p.ask.id) return;
+    S.answering = p.ask.id; S.stale.delete(chatKey(win, p.pane)); render();
+    const r = await request({ op: 'answer', master: win, pane: p.pane, ask: p.ask.id, choice }, true);
+    if (r.ok) fetchChat();
     else {
-      if (kind === 'gif') { bmp.close(); throw new Error(nm + ' is a GIF over ' + (MAX_PIC_BYTES >> 20) + ' MB'); }
-      for (const [edge, type, q] of kind === 'png' ? [[MAX_EDGE, 'image/png'], [MAX_EDGE, 'image/jpeg', .85], [1280, 'image/jpeg', .8]] : [[MAX_EDGE, 'image/jpeg', .85], [1280, 'image/jpeg', .8], [800, 'image/jpeg', .7]]) {
-        const cv = draw(edge), cx = cv.getContext('2d');
-        if (type === 'image/jpeg') { cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); }
-        cx.drawImage(bmp, 0, 0, cv.width, cv.height);
-        const b = await canvasBlob(cv, type, q);
-        if (b && b.size <= MAX_PIC_BYTES) { bytes = new Uint8Array(await b.arrayBuffer()); mime = type; break; }
-      }
-      if (!bytes) { bmp.close(); throw new Error(nm + ' is too big even after shrinking it'); }
-    }
-    const t = document.createElement('canvas'), k = Math.min(1, 96 / Math.max(bmp.width, bmp.height)); t.width = Math.max(1, Math.round(bmp.width * k)); t.height = Math.max(1, Math.round(bmp.height * k));
-    const tx2 = t.getContext('2d'); tx2.fillStyle = '#fff'; tx2.fillRect(0, 0, t.width, t.height); tx2.drawImage(bmp, 0, 0, t.width, t.height); bmp.close();
-    return { id: ++prepPic.n, name: nm, bytes: bytes.length, mime, thumb: t.toDataURL('image/jpeg', 0.7), b64: b2s(bytes) };
-  }
-  prepPic.n = 0;
-  async function addPics(files) {
-    const id = S.route?.id; if (S.route?.v !== 'w' || id == null || S.mode === 'view') return;
-    const list = S.att.get(id) || []; S.att.set(id, list); S.imgErr = '';
-    const room = MAX_PICS - list.length - S.attBusy, picked = [...files].filter((f) => f.type.startsWith('image/') || !f.type || /.(png|jpe?g|gif|webp|heic|heif)$/i.test(f.name || ''));
-    if (!picked.length && files.length) S.imgErr = 'That is not a picture the Mac takes (PNG, JPEG, WebP, GIF, or a photo).';
-    if (picked.length > room) S.imgErr = 'At most ' + MAX_PICS + ' pictures in one message.';
-    for (const f of picked.slice(0, Math.max(0, room))) {
-      S.attBusy++; render();
-      try {
-        const p = await prepPic(f);
-        if (list.reduce((n, x) => n + x.bytes, 0) + p.bytes > MAX_PICS_TOTAL) S.imgErr = 'The pictures are over ' + (MAX_PICS_TOTAL >> 20) + ' MB together; remove one first.';
-        else list.push(p);
-      } catch (e) { S.imgErr = String(e.message || e); }
-      S.attBusy--;
+      S.answering = null;
+      if (r.code === 'dialog') S.stale.add(chatKey(win, p.pane));
+      else if (r.code !== 'offline') toast(refusal(r.code, r.error));
     }
     render();
   }
-  function renderThumbs(id) {
-    const list = S.att.get(id) || [], box = $('#w-thumbs'), err = $('#w-imgerr');
-    box.hidden = !list.length && !S.attBusy;
-    const h = list.map((p, i) => '<div class="th"><img src="' + esc(p.thumb) + '" alt="Picture ' + (i + 1) + ': ' + esc(p.name) + '"><button class="x" data-rm="' + p.id + '" aria-label="Remove picture ' + (i + 1) + '">✕</button></div>').join('') + (S.attBusy ? '<div class="th"><div class="ph"><span class="spin">⠹</span></div></div>' : '');
-    if (box.dataset.h !== h) { box.dataset.h = h; box.innerHTML = h; }
-    err.hidden = !S.imgErr; err.textContent = S.imgErr;
+
+  async function keys(win, p, key) {
+    const r = await request({ op: 'keys', master: win, pane: p.pane, keys: [key], ...(p.ask ? { ask: p.ask.id } : {}) }, true);
+    if (!r.ok && r.code !== 'offline') { if (r.code === 'dialog') S.stale.add(chatKey(win, p.pane)); else toast(refusal(r.code, r.error)); }
+    else fetchChat();
+    render();
   }
-  $('#w-attach').addEventListener('click', () => { $('#w-file').value = ''; $('#w-file').click(); });
-  $('#w-file').addEventListener('change', (e) => addPics(e.target.files));
-  $('#w-msg').addEventListener('paste', (e) => { const fs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/')); if (fs.length) { e.preventDefault(); addPics(fs); } });
-  document.addEventListener('dragover', (e) => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
-  document.addEventListener('drop', (e) => { if (e.dataTransfer?.files?.length) { e.preventDefault(); addPics(e.dataTransfer.files); } });
-  // ^C and ^D are one tap from ending or interrupting a claude session: they only fire after a 0.5 s hold
-  let hold;
-  document.addEventListener('pointerdown', (e) => {
-    const k = e.target.closest('.key.hold'); if (!k || k.disabled) return;
-    k.classList.add('holding');
-    hold = setTimeout(() => { k.classList.remove('holding'); const spec = KEYS.find((x) => x[0] === k.dataset.key); if (spec && S.route.id != null) { sendKey(S.route.id, spec[1]); toast('Sent ' + k.dataset.key); } hold = null; }, 500);
+
+  function stop(win, p) {
+    if (Date.now() - S.stopped < 15000) return;
+    S.stopped = Date.now();
+    keys(win, { ...p, ask: null }, 'Esc');
+    render();
+  }
+
+  // ---- the "/" list --------------------------------------------------------------------------------------------------------------
+  const slashQuery = (draft) => (/^\/[^\s]*$/.test(draft || '') ? draft.slice(1) : null);
+  async function loadCommands(win, pane) {
+    const key = chatKey(win, pane);
+    if (S.commands.has(key)) return;
+    S.commands.set(key, null);
+    const r = await request({ op: 'commands', master: win, pane });
+    if (r.ok) S.commands.set(key, r.items || []); else S.commands.delete(key);
+    render();
+  }
+  // mobile/src/fuzzy.rs: the letters in order; a word's start and letters in a row count, gaps cost
+  function score(name, q) {
+    const n = name.toLowerCase(), s = q.toLowerCase();
+    let at = 0, last = -2, sum = 0;
+    for (const c of s) {
+      const i = n.indexOf(c, at);
+      if (i < 0) return null;
+      if (i === 0) sum += 8; else if ('-_:.'.includes(n[i - 1])) sum += 8;
+      if (last < 0) sum -= i; else if (i === last + 1) sum += 10; else sum -= 2 * (i - last - 1);
+      last = i; at = i + 1;
+    }
+    return sum;
+  }
+  const rank = (items, q) => (!q ? items : items.map((c) => ({ c, s: score(c.n.slice(1), q) })).filter((x) => x.s !== null)
+    .sort((a, b) => b.s - a.s || a.c.n.length - b.c.n.length || a.c.n.localeCompare(b.c.n)).map((x) => x.c));
+
+  // ---- pictures: picked, pasted or dropped; shrunk and encoded again here (a re-encode drops EXIF: place, camera) -------------------
+  async function addPics(files) {
+    const list = [...files].filter((f) => f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|heic|heif)$/i.test(f.name || ''));
+    for (const f of list) {
+      if (S.photos.length >= MAX_PICS) { toast('At most ' + MAX_PICS + ' pictures in one message.'); break; }
+      try {
+        const bmp = await createImageBitmap(f);
+        const k = Math.min(1, MAX_EDGE / Math.max(bmp.width, bmp.height));
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(bmp.width * k)); cv.height = Math.max(1, Math.round(bmp.height * k));
+        const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(bmp, 0, 0, cv.width, cv.height);
+        bmp.close();
+        let data = '';
+        for (const q of [0.85, 0.7, 0.5]) { data = cv.toDataURL('image/jpeg', q).split(',')[1] || ''; if (data.length * 0.75 <= MAX_PIC_BYTES) break; }
+        if (!data || data.length * 0.75 > MAX_PIC_BYTES) throw new Error('too big');
+        if (S.photos.reduce((n, x) => n + x.data.length, data.length) * 0.75 > MAX_PICS_TOTAL) { toast('The pictures are too big together; remove one first.'); break; }
+        S.photos.push({ data });
+      } catch (e) { toast('That picture could not be read.'); }
+    }
+    render();
+  }
+
+  // ---- pairing -----------------------------------------------------------------------------------------------------------------
+  function pair(text) {
+    const l = W.parseLink(text);
+    if (!l || l.newer) { S.pairing = { state: l ? 'newer' : 'notours' }; return render(); }
+    S.pairing = { state: 'going', code: l.code };
+    start();
+  }
+  // a pairing link opened: the secret leaves the address bar (and the history) at once
+  function takeLink() {
+    if (!/^#v=/.test(location.hash)) return false;
+    const text = location.href;
+    history.replaceState({ d: 0 }, '', '#/');
+    pair(text);
+    return true;
+  }
+  function forget() {
+    request({ op: 'logout' });
+    hangUp();
+    K = { theme: K.theme }; S.masters.clear(); S.chats.clear(); S.net = 'unpaired'; S.confirm = null;
+    save(); go('#/', true); render();
+  }
+
+  // ---- drawing ------------------------------------------------------------------------------------------------------------------
+  function h(tag, props, ...kids) {
+    const [name, ...cls] = tag.split('.');
+    const e = document.createElement(name || 'div');
+    if (cls.length) e.className = cls.join(' ');
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'click') e._act = v;
+      else if (k === 'input') e._in = v;
+      else if (k === 'key') e.dataset.key = v;
+      else if (k === 'value') e.value = v;
+      else if (k === 'cls') e.className += ' ' + v;
+      else e.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of kids.flat(3)) if (c != null && c !== false && c !== '') e.append(c.nodeType ? c : String(c));
+    return e;
+  }
+
+  // the page changes where it differs, so scrolling, focus and the caret stay
+  function morph(a, b) {
+    const keyed = new Map([...a.children].filter((n) => n.dataset.key).map((n) => [n.dataset.key, n]));
+    let cur = a.firstChild;
+    for (const nb of [...b.childNodes]) {
+      const k = nb.dataset && nb.dataset.key;
+      let na = k ? keyed.get(k) : cur && !(cur.dataset && cur.dataset.key) && cur.nodeName === nb.nodeName ? cur : null;
+      if (na && na.nodeName !== nb.nodeName) na = null;
+      if (!na) { a.insertBefore(nb, cur); continue; }
+      if (k) keyed.delete(k);
+      if (na !== cur) a.insertBefore(na, cur); else cur = cur.nextSibling;
+      update(na, nb);
+    }
+    while (cur) { const next = cur.nextSibling; cur.remove(); cur = next; }
+  }
+  function update(a, b) {
+    if (a.nodeType !== 1) { if (a.data !== b.data) a.data = b.data; return; }
+    for (const at of [...a.attributes]) if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+    for (const at of b.attributes) if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+    a._act = b._act; a._in = b._in;
+    // a path is cut to fit (fitPath): left alone while it is the same one, so that a selection of it survives a redraw
+    if (a.dataset && a.dataset.path !== undefined && a.dataset.path === b.dataset.path) return;
+    if (a.nodeName === 'TEXTAREA' || a.nodeName === 'INPUT') { if (a.value !== b.value) a.value = b.value; return; }
+    morph(a, b);
+  }
+
+  // ---- icons: the app's (mobile/src/ui/kit.rs) ------------------------------------------------------------------------------------
+  const ICONS = {
+    right: ['M9 5l7 7-7 7'], left: ['M15 4l-8 8 8 8'], down: ['M5 9l7 7 7-7'], plus: ['M12 5v14M5 12h14'], x: ['M6 6l12 12M18 6L6 18'],
+    check: ['M5 12.5l5 5L19 7'], up: ['M12 20V4.5M5.5 11L12 4.5l6.5 6.5'],
+    layers: ['M12 3.5l9 5-9 5-9-5z', 'M3 12.5l9 5 9-5', 'M3 16.5l9 5 9-5'],
+    items: ['M4 6.5l1.5 1.5L8 5.5M11 6.5h9M4 12l1.5 1.5L8 11M11 12h9M4 17.5L5.5 19 8 16.5M11 17.5h9'],
+    gear: ['M3 7h9.5M17.5 7H21M3 12h3M11 12h10M3 17h11M19 17h2', 'M15 4.8a2.2 2.2 0 100 4.4 2.2 2.2 0 000-4.4zM8.5 9.8a2.2 2.2 0 100 4.4 2.2 2.2 0 000-4.4zM16.5 14.8a2.2 2.2 0 100 4.4 2.2 2.2 0 000-4.4z'],
+    mac: ['M6.8 5h10.4c1 0 1.8.8 1.8 1.8V15H5V6.8C5 5.8 5.8 5 6.8 5z', 'M2.5 18.5h19'],
+    lock: ['M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 017 0v3'],
+    warn: ['M12 4l9 16H3zM12 10v4.5M12 17.5v.01'], bell: ['M6 16V11a6 6 0 0112 0v5l1.5 2h-15zM10 20.5h4'], edit: ['M4 20l1-4.5L16 4.5l3.5 3.5L8.5 19z'],
+    term: ['M3.5 5h17v14h-17zM7 9.5l3 2.5-3 2.5M12.5 15h4.5'], clock: ['M12 3.5a8.5 8.5 0 100 17 8.5 8.5 0 000-17zM12 7.5V12l3 2'],
+  };
+  function icon(name, cls) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'ic' + (cls ? ' ' + cls : ''));
+    for (const d of ICONS[name]) { const p = document.createElementNS(ns, 'path'); p.setAttribute('d', d); s.append(p); }
+    return s;
+  }
+  const dot = (state) => h('i.dot.' + state);
+  const avatar = (name, state) => h('span.avatar', null, (Array.from(name || '?')[0] || '?').toUpperCase(), state ? dot(state) : null);
+  const btn = (cls, click, ...kids) => h('button.' + cls, { type: 'button', click }, ...kids);
+  const laneTitle = (text, n, cls) => h('h2.lane' + (cls ? '.' + cls : ''), null, text, ' ', h('span', null, n));
+  const nav = (title, sub, parent, right, subCls) => h('header.nav', null,
+    parent != null ? btn('back', () => back(parent), icon('left')) : null,
+    h('div.titles', null, h('b', null, title), sub ? h('small', subCls ? { cls: subCls } : null, sub) : null), right || null);
+
+  // ---- home, items, settings -------------------------------------------------------------------------------------------------------
+  const pageHead = (title, sub, right) => h('header.page', null, h('div.titles', null, h('h1', null, title), h('p', null, sub)), right || null);
+  const wideHead = () => (innerWidth < WIDE ? null : h('div.tools', null, btn('square', () => go('#/items'), icon('items')), btn('square', () => go('#/settings'), icon('gear'))));
+  const doneHead = () => (innerWidth < WIDE ? null : btn('textlink', () => go('#/'), 'Done'));
+
+  // under the master cards: who waits for you, the longest first
+  function askList() {
+    const list = asks().reverse();
+    if (!list.length) return null;
+    // two masters of one name are told apart by their folders
+    const twin = (w) => w.path && masters().filter((o) => o.name === w.name).length > 1;
+    return [laneTitle('NEEDS YOU', list.length, 'alert'), h('div.group.asks', null, list.map(({ w, p }) =>
+      h('button.row.askrow', { key: 'ask:' + w.id + '/' + p.pane, type: 'button', click: () => openChat(w.id, p.pane) }, dot('ask'),
+        h('span.main', null, h('b', null, question(p.ask)), h('small', null, h('strong', null, paneName(w, p)), ' · ' + w.name + ' · ' + macName()),
+          twin(w) ? h('small.path', { 'data-path': homely(w.path) }, homely(w.path)) : null),
+        h('span.meta', null, h('small', null, age(paneAge(w, p))), icon('right')))))];
+  }
+
+  function macHead() {
+    return h('button.machead', { type: 'button', click: () => go('#/mac') }, icon('mac'), h('b', null, macName()), h('span.net.' + S.net, null, h('i'), netText()));
+  }
+  function masterRows(selected) {
+    const list = masters();
+    if (!list.length) {
+      const why = S.net === 'refused' ? 'Refused, still trying. Removed on the Mac? Tap to pair.' : S.net === 'online' ? 'No master-agent window is open on this Mac.'
+        : S.net === 'forgotten' ? 'This Mac forgot this browser. Tap to pair again.' : S.net === 'connecting' ? 'Connecting…' : 'Mac not answering, trying again.';
+      return h('button.group.note', { type: 'button', click: () => { if (S.net === 'refused' || S.net === 'forgotten') { S.pairing = { state: 'paste' }; render(); } else go('#/mac'); } }, why);
+    }
+    return h('div.group', null, list.map((w) => {
+      const panes = w.panes.filter(alive), n = w.panes.filter((p) => p.ask).length;
+      const state = !online() ? 'off' : n ? 'ask' : panes.some(busy) ? 'busy' : 'idle';
+      const ages = panes.map((p) => paneAge(w, p));
+      return h('button.row.master' + (selected === w.id ? '.sel' : '') + (online() ? '' : '.stale'), { key: 'w:' + w.id, type: 'button', click: () => go(link('m', w.id)) },
+        avatar(w.name, state),
+        h('span.main', null, h('b', null, w.name), w.path ? h('small.path', { 'data-path': homely(w.path) }, homely(w.path)) : null, h('small', null, online() ? summary(w) : 'Last known: ' + summary(w))),
+        h('span.meta', null, h('small', null, ages.length ? age(Math.min(...ages)) : ''), n ? h('em.count', null, n) : null));
+    }));
+  }
+  function homeView(selected) {
+    const list = masters(), working = list.reduce((n, w) => n + workers(w).filter(busy).length, 0);
+    return [pageHead('Masters', list.length + ' master' + (list.length === 1 ? '' : 's') + ' on 1 Mac · ' + working + ' worker' + (working === 1 ? '' : 's') + ' working', wideHead()),
+      h('div.scroll', { key: 'scroll:home', 'data-scroll': 'home' }, macHead(), masterRows(selected), askList())];
+  }
+
+  const KINDS = [['all', 'All'], ['ask', 'Asks you'], ['wait', 'Waiting'], ['later', 'Later']];
+  const kindName = (k) => (k === 'ask' ? 'Asks you' : k === 'wait' ? 'Waiting' : k === 'later' ? 'Later' : k);
+  function itemsView() {
+    const list = masters(), all = list.flatMap((w) => (w.items || []).map((i) => ({ w, i })));
+    const withItems = list.filter((w) => (w.items || []).length);
+    const groups = withItems.map((w) => [w, w.items.filter((i) => S.filter === 'all' || i.kind === S.filter)]).filter(([, l]) => l.length);
+    return [pageHead('Open items', all.length + ' across ' + withItems.length + ' master' + (withItems.length === 1 ? '' : 's'), doneHead()),
+      h('div.scroll', { key: 'scroll:items', 'data-scroll': 'items' },
+        h('div.chips', null, KINDS.map(([k, name]) => btn('chip' + (S.filter === k ? '.on' : ''), () => { S.filter = k; render(); }, name + ' ' + (k === 'all' ? all.length : all.filter((x) => x.i.kind === k).length)))),
+        groups.length ? groups.map(([w, l]) => [h('h2.group-name', null, h('b', null, w.name), ' ' + macName()), h('div.group', null, l.map((i) =>
+          h('button.row.item', { key: 'i:' + w.id + '/' + i.id, type: 'button', click: () => go(link('i', w.id, i.id)) },
+            h('b', null, i.text),
+            h('span.facts', null, h('small', i.kind === 'ask' ? { cls: 'alert' } : null, i.kind === 'ask' ? 'asks you' : i.kind === 'wait' ? 'waiting' : i.kind),
+              i.due ? h('small', i.due === 'today' ? { cls: 'busy' } : null, i.due) : null))))]) : h('p.empty', null, 'Nothing open here.'))];
+  }
+
+  function itemView(r) {
+    const w = S.masters.get(r.win), i = w && (w.items || []).find((x) => x.id === r.item);
+    if (!i) return [nav(r.item, 'Open item', '#/items'), h('p.empty', null, 'This item is done or no longer listed.')];
+    const fact = (k, v) => (v ? h('div.fact', null, h('span', null, k), h('b', null, String(v))) : null);
+    return [nav('Open item', w.name + ' · ' + macName(), '#/items'),
+      h('div.scroll', { key: 'scroll:item' }, h('div.group.text', null, i.text),
+        h('div.group', null, fact('Item', i.id), fact('Kind', kindName(i.kind)), fact('Due', i.due), fact('Since', i.since), fact('Worker', i.worker), fact('Master', w.name), fact('Mac', macName()))),
+      h('div.dock', null, btn('primary', () => {
+        const key = chatKey(w.id, w.master_pane);
+        S.drafts.set(key, ((S.drafts.get(key) || '') + ' ' + i.id + ' ').trimStart());
+        openChat(w.id, w.master_pane);
+        const box = document.querySelector('.composer textarea'); if (box) box.focus();
+      }, 'Send to master'))];
+  }
+
+  const THEMES = [['', 'Like the system'], ['dark', 'Dark'], ['light', 'Light']];
+  function settingsView() {
+    const theme = THEMES.findIndex((t) => t[0] === (K.theme || ''));
+    const net = online() ? (K.mode === 'control' ? 'Control' : 'View only') + ' · ' + S.masters.size + ' master' + (S.masters.size === 1 ? '' : 's') : '· ' + netText();
+    return [pageHead('Settings', 'This browser', doneHead()),
+      h('div.scroll', { key: 'scroll:settings', 'data-scroll': 'settings' },
+        h('h2.lane', null, 'MAC'),
+        h('div.group', null, h('button.row', { type: 'button', click: () => go('#/mac') }, h('span.tile', null, icon('mac'), dot(online() ? 'idle' : 'off')), h('span.main', null, h('b', null, macName()), h('small', null, net)), icon('right'))),
+        h('h2.lane', null, 'APP'),
+        h('div.group', null, h('button.row.setting', { type: 'button', click: () => { K.theme = THEMES[(theme + 1) % THEMES.length][0]; save(); render(); } }, h('b', null, 'Appearance'), h('small', null, THEMES[Math.max(0, theme)][1]))),
+        h('p.foot', null, K.version ? 'Version ' + K.version : ''),
+        h('p.foot', null, 'An independent companion for master-agent. Not made by or affiliated with Anthropic.'))];
+  }
+
+  function macView() {
+    const row = (k, v) => h('div.fact', null, h('span', null, k), h('b', null, v));
+    return [nav(macName(), netText(), '#/settings'),
+      h('div.scroll', { key: 'scroll:mac' },
+        h('div.group', null, row('This browser', K.mode === 'control' ? 'Control' : 'View only'), row('master-agent', K.version || '—'), row('Masters', String(S.masters.size))),
+        K.mode === 'control' ? btn('wide', () => { S.confirm = { title: 'Drop to view only?', text: 'This browser will only read. Only the Mac can give control back.', yes: 'View only', go: async () => { const r = await request({ op: 'view_only' }, true); if (r.ok) { K.mode = 'view'; save(); } render(); } }; render(); }, 'Drop to view only') : null,
+        btn('wide.danger', () => { S.confirm = { title: 'Forget ' + macName() + '?', text: 'This browser stops being paired with it. To come back, open a new link from the Mac.', yes: 'Forget this Mac', go: forget }; render(); }, 'Forget this Mac'),
+        h('p.hint', null, 'Lost this computer or phone? Revoke it on the Mac: Ctrl-] then m, d.'))];
+  }
+
+  // ---- the master screen ----------------------------------------------------------------------------------------------------------
+  function connPill() {
+    const [text, cls] = online() ? ['Live', 'idle'] : S.net === 'connecting' ? ['Connecting', 'busy'] : S.net === 'forgotten' || S.net === 'unpaired' ? ['Not paired', 'bad'] : ['Offline', 'off'];
+    return h('span.pill', null, dot(cls), h('b', null, text), online() && S.rtt != null ? h('small', null, S.rtt + ' ms') : null);
+  }
+  function offlineCard() {
+    if (online()) return null;
+    const forgot = S.net === 'forgotten', refused = S.net === 'refused';
+    const title = macName() + (forgot ? ' forgot this browser' : refused ? ' did not accept this browser' : ' is not answering');
+    const seen = K.seen && Date.now() - K.seen >= 10000 ? age(Date.now() - K.seen) + ' ago' : 'just now';
+    const text = forgot ? 'It was revoked or not used for a week. Pair again to go on.'
+      : refused ? 'Removed there? Pair again. Another computer at its address says the same, so the pairing is kept and tried again.'
+        : 'Showing what it said ' + seen + '. It may be asleep, or this computer is on another network.';
+    const left = Math.max(0, Math.ceil((S.retryAt - Date.now()) / 1000));
+    return h('div.group.offline', null, h('b', null, title), h('p', null, text),
+      forgot ? null : h('small', null, S.net === 'connecting' || !left ? 'Trying now' : 'Trying again in ' + left + ' s'),
+      btn('wide', () => { if (forgot || refused) { S.pairing = { state: 'paste' }; render(); } else start(); }, forgot || refused ? 'Pair again' : 'Try now'));
+  }
+
+  function workerCard(w, p, selected) {
+    const state = paneState(p), master = p.pane === w.master_pane;
+    const open = master ? 0 : (w.items || []).filter((i) => i.worker === p.name).length;
+    const line = p.ask ? question(p.ask) : state === 'dead' ? 'Ended' : p.line || '';
+    return h('button.card' + (p.ask ? '.needs' : '') + (master ? '.ismaster' : '') + (selected === p.pane ? '.sel' : ''), { key: 'p:' + p.pane, type: 'button', click: () => openChat(w.id, p.pane) },
+      avatar(paneName(w, p), online() ? state : 'off'),
+      h('span.main', null, h('b', null, paneName(w, p)), h('small', null, line), open ? h('em.items', null, open + ' open item' + (open === 1 ? '' : 's')) : null),
+      h('span.meta', null, h('small', null, age(paneAge(w, p))), icon('right')));
+  }
+  function masterPanel(win, phone, selected) {
+    const w = S.masters.get(win);
+    if (!w) return [nav('Gone', 'This window is closed', phone ? '#/' : null), h('p.empty', null, 'The master-agent window you were reading is closed on the Mac.')];
+    const master = paneOf(w, w.master_pane), rest = workers(w), live = rest.filter(alive);
+    const lane = (title, list, cls) => (list.length ? [laneTitle(title, list.length, cls), list.map((p) => workerCard(w, p, selected))] : null);
+    const ended = rest.filter((p) => !alive(p)), done = w.done || [];
+    return [nav(w.name, macName() + ' · ' + homely(w.path), phone ? '#/' : null, connPill()),
+      h('div.scroll', { key: 'scroll:m:' + w.id, 'data-scroll': 'm:' + w.id },
+        offlineCard(),
+        master ? workerCard(w, master, selected) : null,
+        lane('NEEDS YOU', live.filter((p) => p.ask), 'alert'), lane('WORKING', live.filter(busy)), lane('IDLE', live.filter((p) => !p.ask && !busy(p))),
+        !rest.length && !done.length ? h('p.empty', null, 'No workers yet. Ask the master to start one.') : null,
+        ended.length || done.length ? [laneTitle('DONE', ended.length + done.length), ended.map((p) => workerCard(w, p, selected)),
+          done.map((d, n) => h('div.card.done', { key: 'done:' + n + ':' + d.name }, avatar(d.name, 'idle'), h('span.main', null, h('b', null, d.name), h('small', null, d.summary)),
+            h('span.meta', null, h('small', null, age(Math.max(0, Date.now() - w.received) + Math.max(0, (w.at || 0) - (d.ended_ms || 0)))))))] : null),
+      phone && master ? h('div.dock', null, composer(w, master, 'Message the master of ' + w.name)) : null];
+  }
+
+  // ---- the composer ------------------------------------------------------------------------------------------------------------------
+  function blocked(p) {
+    if (!online()) return 'Sending is off until the Mac is back';
+    if (S.upgrade) return 'Reload the page to send';
+    if (K.mode !== 'control') return 'View only: set on the Mac';
+    if (!alive(p)) return 'This pane has ended';
+    if (p.ask) return 'Answer the question first';
+    return '';
+  }
+  function composer(w, p, placeholder) {
+    const key = chatKey(w.id, p.pane), draft = S.drafts.get(key) || '', why = blocked(p), q = why ? null : slashQuery(draft);
+    let above = null;
+    if (q !== null) {
+      const all = S.commands.get(key), found = all ? rank(all, q).slice(0, 5) : [];
+      above = h('div.slash', null, found.length ? found.map((c) => h('button', { key: 'cmd:' + c.n, type: 'button', click: () => { S.drafts.set(key, c.n + ' '); render(); const b = document.querySelector('.composer textarea'); if (b) b.focus(); } },
+        h('b', null, c.n), h('small', null, c.d || ''))) : h('p', null, all ? 'No command matches' : 'Asking the Mac…'));
+    } else if (busy(p) && online() && K.mode === 'control') {
+      const stopping = Date.now() - S.stopped < 15000;
+      above = h('div.stoprow', null, h('button.stop', { type: 'button', click: () => stop(w.id, p), disabled: stopping }, h('i'), stopping ? 'Stopping…' : 'Stop'));
+    }
+    if (why) return [above, h('div.composer.blocked', null, why)];
+    return [above,
+      S.photos.length ? h('div.photos', null, S.photos.map((x, n) => h('span.chip', null, 'Photo ' + (n + 1), btn('x', () => { S.photos.splice(n, 1); render(); }, icon('x'))))) : null,
+      h('div.composer', { key: 'composer:' + key },
+        btn('round', () => { S.sheet = true; render(); }, icon('plus')),
+        h('textarea', { rows: 1, placeholder, value: draft, 'aria-label': placeholder, autocapitalize: 'sentences', input: (e) => {
+          const v = e.target.value;
+          if (v) S.drafts.set(key, v); else S.drafts.delete(key);
+          if (slashQuery(v) !== null) loadCommands(w.id, p.pane);
+          render();
+        }, 'data-send': key }),
+        btn('round.send' + (draft.trim() || S.photos.length ? '.on' : ''), () => send(w.id, p.pane), icon('up')))];
+  }
+
+  // ---- the answer card -------------------------------------------------------------------------------------------------------------
+  function answerCard(w, p) {
+    const ask = p.ask, key = chatKey(w.id, p.pane), sending = S.answering === ask.id, can = canAct() && !sending;
+    const perm = ask.kind === 'permission', body = (ask.body || []).slice(perm ? 1 : 0);
+    while (body.length && body[0] === ask.title) body.shift();
+    const head = perm ? (ask.body || [])[0] : ask.kind === 'trust' ? 'Trust this folder?' : ask.kind === 'held' ? 'A message waits' : 'Question';
+    const asked = paneAge(w, p);
+    const reason = !online() ? 'Offline: answer when the Mac is back.' : S.upgrade ? 'Reload the page to answer.' : sending ? 'Sending to the Mac…' : K.mode !== 'control' ? 'View only: answer on the Mac.' : '';
+    const BLIND = {
+      cut: "Not all of this fits on the Mac's screen, so it cannot be approved here. Answer on the Mac.",
+      redacted: 'Something that looks like a secret is hidden, so this cannot be approved here. Answer on the Mac.',
+      unseen: 'This holds characters nobody can see, so it cannot be approved here. Answer on the Mac.',
+    };
+    let choices;
+    if (ask.blind) choices = [h('p.blind', null, BLIND[ask.blind] || BLIND.unseen), can ? btn('wide', () => keys(w.id, p, 'Esc'), 'Cancel the question (Esc)') : null];
+    else if (!(ask.options || []).length) choices = [h('div.keys', null, [['↑', 'Up'], ['↓', 'Down'], ['Enter', 'Enter'], ['Esc', 'Esc']].map(([t, k]) => h('button', { type: 'button', disabled: !can, click: () => keys(w.id, p, k) }, t)))];
+    else choices = ask.options.map((o, n) => h('button.choice' + (n === 0 && can ? '.first' : ''), { key: 'o:' + ask.id + ':' + n, type: 'button', disabled: !can, click: () => answer(w.id, p, n) }, h('span', null, o.n), h('b', null, o.text)));
+    const waiting = asks(), at = waiting.findIndex((x) => x.w.id === w.id && x.p.pane === p.pane), next = waiting[(at + 1) % waiting.length];
+    return h('div.answerdock', null,
+      h('div.answer', { key: 'answer:' + ask.id },
+        h('div.head', null, dot('ask'), h('b', null, head), h('small', null, 'asked ' + (asked < 10000 ? 'just now' : age(asked) + ' ago'))),
+        S.stale.has(key) ? h('p.changed', null, 'The question changed while you tapped. Nothing was sent: read it again.') : null,
+        body.length ? h('div.inset' + (perm ? '.mono' : ''), null, body.join('\n')) : null,
+        h('h3', null, ask.title), reason ? h('p.reason', null, reason) : null, choices),
+      waiting.length > 1 ? h('div.more', null, h('span', null, (at + 1) + ' of ' + waiting.length + ' waiting'),
+        btn('next', () => openChat(next.w.id, next.p.pane), 'Next: ' + (next.p.pane === next.w.master_pane ? next.w.name + ' master' : next.p.name), icon('right'))) : null);
+  }
+
+  // ---- the chat's blocks ----------------------------------------------------------------------------------------------------------
+  const picOk = (x) => x && typeof x.d === 'string' && x.d.length && x.d.length <= 2000000 && /^[A-Za-z0-9+/=]+$/.test(x.d);
+  const picSrc = (x) => 'data:' + (x.t && /^image\/(jpeg|png)$/.test(x.t) ? x.t : 'image/jpeg') + ';base64,' + x.d;
+  const picsOf = (e) => (e.pics || (e.pic ? [e.pic] : []));
+  const view = (x) => { S.viewer = { src: picSrc(x), zoom: false }; render(); };
+  const pictures = (list, key, mine) => h('div.pics' + (mine ? '.mine' : ''), { key }, list.map((x) => (picOk(x)
+    ? h('button.pic', { type: 'button', click: () => view(x) }, h('img', { src: picSrc(x), width: x.w || null, height: x.h || null, alt: 'Picture' }))
+    : h('p.nopic', null, 'Picture not sent to this browser'))));
+
+  const VERBS = { read: ['Read', 'Reading', 'read', 'file'], edit: ['Edited', 'Editing', 'edit', 'file'], search: ['Searched', 'Searching', 'search', 'time'], list: ['Listed', 'Listing', 'list', 'folder'],
+    run: ['Ran', 'Running', 'run', 'command'], fetch: ['Fetched', 'Fetching', 'fetch', 'page'], web: ['Searched the web', 'Searching the web', 'search the web', 'time'],
+    agent: ['Ran agent', 'Running agent', 'run agent', 'time'], ask: ['Asked you', 'Asking you', 'ask you', 'time'] };
+  const verb = (cat) => VERBS[cat] || ['Used tool', 'Using tool', 'use tool', 'time'];
+  function toolTitle(run) {
+    const results = run.map((x) => x.res), running = results.some((r) => !r), failed = !running && results.every((r) => r.err);
+    const groups = [];
+    for (const x of run) { let g = groups.find((g) => g.cat === (x.e.cat || '')); if (!g) groups.push((g = { cat: x.e.cat || '', list: [] })); g.list.push(x.e); }
+    const phrases = groups.map(({ cat, list }) => {
+      const [done, doing, base, noun] = verb(cat), word = running ? doing : failed ? 'Tried to ' + base : done;
+      if (list.length === 1) return (word + ' ' + (list[0].target || list[0].name || '')).trim();
+      return word + ' ' + list.length + ' ' + noun + 's';
+    });
+    const rest = phrases.slice(1).map((s) => s[0].toLowerCase() + s.slice(1));
+    return [phrases[0], rest.length === 1 ? 'and ' + rest[0] : rest.length ? ', ' + rest.join(', ') : ''];
+  }
+  function tools(run, key) {
+    const open = S.open.has(key), running = run.some((x) => !x.res), bad = !running && run.some((x) => x.res.err);
+    const [first, rest] = toolTitle(run);
+    return h('div.toolrun', { key }, h('button.line', { type: 'button', click: () => { if (open) S.open.delete(key); else S.open.add(key); render(); }, 'aria-expanded': String(open) },
+      icon(open ? 'down' : 'right'), h('span', null, h('b', null, first), rest ? ' ' + rest : ''), running ? dot('busy') : bad ? dot('bad') : icon('check', 'ok')),
+      open ? run.map((x) => h('div.call', null, h('b', null, (x.e.name || '') + ' ' + (x.e.target || (typeof x.e.input === 'string' ? x.e.input : ''))),
+        x.res && x.res.text ? h('pre', null, String(x.res.text).split('\n').slice(0, 8).join('\n')) : null)) : null);
+  }
+  // ---- the window's events: one card each, read as the app reads them (mobile/src/events.rs) ---------------------------------------------
+  const isTag = (l) => { const m = /^([A-Z][A-Z_]+)(?=$|\t| {2})/.exec(l); return m ? m[1] : null; };
+  // a line without what is not for the reader: the header, the "do …" lines for claude, the receipt, claude's wrapper ('' : nothing is left)
+  function eventLine(line) {
+    let l = line.trim();
+    if (l.startsWith('Stop hook ') && l.includes('": ')) l = l.slice(l.indexOf('": ') + 3);
+    l = l.replace(/<\/system-reminder>$/, '').trimEnd();
+    const hidden = /^<\/?(task-notification|summary>|system-reminder|pasted_content)/.test(l) || /^do [A-Z][A-Z_]+: /.test(l)
+      || /^\(message ev-.*\)$/.test(l) || l.startsWith('[master-agent events') || isTag(l) === 'CURSOR';
+    return hidden ? '' : l;
+  }
+  // at most n fields, split at a tab (typed into the pane it is spaces); the last keeps what is left
+  function fields(rest, n) {
+    const out = [];
+    let m;
+    while (out.length + 1 < n && (m = /\t| {2}/.exec(rest))) { out.push(rest.slice(0, m.index).trim()); rest = rest.slice(m.index).replace(/^[ \t]+/, ''); }
+    out.push(rest.trim());
+    return out;
+  }
+  function eventCard(tag, rest) {
+    const count = { STOPPED: 4, USER_MSG: 4, RESULT: 3, NEEDS_USER: 3, MEMORY: 3, SESSION: 1, RESTARTED: 1 }[tag] || 2;
+    const f = fields(rest, count), first = f[0] || '', last = f.length > 1 ? f[f.length - 1] : '', text = f[count - 1] || '';
+    const lines = (s) => s.split('\\n').join('\n'), both = lines([first, last].filter(Boolean).join('\n'));
+    const who = (verb) => (first + ' ' + verb).trim(), card = (tone, icon, title, body) => ({ tone, icon, title, body, plain: tag === 'NEEDS_USER' });
+    switch (tag) {
+      case 'RESULT': {
+        const [tone, ic, verb] = f.length > 2 && f[1] === 'true' ? ['bad', 'x', 'failed'] : text.startsWith('[interrupted]') ? ['bad', 'warn', 'interrupted'] : ['done', 'check', 'finished'];
+        // the PRs a result starts with, one a line
+        let s = text, prs = '', at;
+        while (/^(PR #|MR !)/.test(s) && (at = s.indexOf(' | ')) >= 0) { prs += s.slice(0, at) + '\n'; s = s.slice(at + 3); }
+        return card(tone, ic, who(verb), lines(prs + s));
+      }
+      case 'STOPPED': return text.startsWith('[pane ended') ? card('bad', 'x', who('ended'), lines(text)) : card('done', 'check', who('stopped'), lines(text));
+      case 'QUESTION': return card('ask', 'bell', who('asks'), lines(last.startsWith(first + ': ') ? last.slice(first.length + 2) : last));
+      case 'NEEDS_USER': return card('ask', 'warn', who('needs you'), lines(f.length > 2 ? f[1] + ': ' + last : last));
+      case 'PANE_GONE': return card('bad', 'x', who('is gone'), last);
+      case 'WORKER_STOPPED': return card('info', 'check', who('closed'), '');
+      case 'USER_MSG': return card('info', 'edit', ('You wrote to ' + first).trim(), lines(text));
+      case 'MEMORY': return card('info', 'items', 'Shared notes changed', lines(last || first));
+      case 'SESSION': return card('info', 'term', 'New session', first);
+      case 'RESTARTED': return card('info', 'clock', 'Window restarted', lines(first));
+      case 'MERGED': return card('done', 'check', 'PR merged', both);
+      case 'CI_RED': return card('bad', 'x', 'Check failed', both);
+      case 'CONFLICT': return card('bad', 'warn', 'Merge conflict', both);
+      case 'ROUTE': return card('ask', 'bell', 'Review result', both);
+      case 'DIRTY': return card('ask', 'warn', 'Uncommitted files', both);
+      case 'DUE': return card('ask', 'clock', ('Due: ' + first).trim(), lines(last));
+      default: { const words = tag.replace(/_/g, ' ').toLowerCase(); return card('info', 'items', words[0].toUpperCase() + words.slice(1), both); }
+    }
+  }
+  function eventCards(text) {
+    const out = [];
+    let unread = false;
+    for (const raw of text.split('\n')) {
+      const line = eventLine(raw);
+      if (!line) continue;
+      const tag = isTag(line);
+      if (tag) { out.push(eventCard(tag, line.slice(tag.length).replace(/^[ \t]+/, ''))); unread = false; }
+      // a line that cannot be read is still shown
+      else if (unread) out[out.length - 1].body += '\n' + line;
+      else { out.push({ tone: 'info', icon: 'items', title: 'Window message', body: line, plain: false }); unread = true; }
+    }
+    return out;
+  }
+  // closed: the title and two lines; open: the whole text, and only the title closes it (its links are tapped themselves)
+  function events(text, key) {
+    return h('div.events', { key }, eventCards(text).map((c, n) => {
+      const id = key + ':' + n, open = S.open.has(id);
+      const short = c.body.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim();
+      return h('div.event.' + c.tone, { key: id }, h('button.top', { type: 'button', click: () => { if (open) S.open.delete(id); else S.open.add(id); render(); }, 'aria-expanded': String(open) },
+        icon(c.icon), h('span', null, h('b', null, c.title), !open && short ? h('small', null, short) : null), icon(open ? 'down' : 'right')),
+        open ? (c.plain ? h('div.text.plain', null, c.body) : h('div.text', null, globalThis.mdRender(c.body))) : null);
+    }));
+  }
+  function diffCard(d, key) {
+    const rows = d.rows || [], open = S.open.has(key), shown = open ? rows : rows.slice(0, 14);
+    return h('div.diff', { key }, h('div.head', null, h('b', null, String(d.path || '').split('/').slice(-2).join('/')), h('span.add', null, '+' + (d.add || 0)), h('span.del', null, '−' + (d.del || 0))),
+      h('div.rows', null, shown.map(([op, no, text]) => h('div.' + (op === '+' ? 'a' : op === '-' ? 'd' : 'c'), null, h('i', null, no == null ? '' : no), h('s', null, op === '+' || op === '-' ? op : ' '), h('code', null, text)))),
+      rows.length > 14 ? btn('more', () => { if (open) S.open.delete(key); else S.open.add(key); render(); }, open ? 'Show less' : 'Show all ' + rows.length + ' lines') : null);
+  }
+  function plan(todos, key) {
+    const done = todos.filter((t) => t.status === 'completed').length;
+    return h('div.plan', { key }, h('div.head', null, h('b', null, 'Plan'), h('span', null, done + ' of ' + todos.length)),
+      todos.map((t) => h('div.' + t.status, null, t.status === 'completed' ? icon('check', 'ok') : h('i'), h('span', null, t.text))));
+  }
+  // a link of an answer that no browser can follow is only its label, unless it names a picture that came with the answer: then it opens it
+  const follow = (e) => (target) => { const x = picsOf(e).find((p) => p.p === target && picOk(p)); return x ? () => view(x) : null; };
+
+  function blocks(c) {
+    const results = new Map(c.items.filter((e) => e.k === 'result').map((e) => [e.id, e]));
+    const plans = c.items.filter((e) => e.k === 'tool' && e.cat === 'todo' && Array.isArray(e.todos));
+    const lastPlan = plans[plans.length - 1];
+    const out = [];
+    let run = [];
+    const flush = () => {
+      if (!run.length) return;
+      const key = 'run:' + run[0].e.o + ':' + run[0].e.i;
+      out.push(tools(run, key));
+      const pics = run.flatMap((x) => (x.res && (picsOf(x.res).length ? picsOf(x.res) : String(x.res.text || '').includes('[image]') ? [null] : [])) || []);
+      if (pics.length) out.push(pictures(pics, key + ':pics'));
+      run = [];
+    };
+    for (const e of c.items) {
+      const key = e.k + ':' + e.o + ':' + e.i;
+      if (e.k === 'tool') {
+        const res = results.get(e.id);
+        if (e.cat === 'todo') { if (e === lastPlan) { flush(); out.push(plan(e.todos, key)); } continue; }
+        const d = (res && res.diff) || e.diff;
+        if (e.cat === 'edit' && d && !(res && res.err)) { flush(); out.push(diffCard(d, key)); continue; }
+        run.push({ e, res });
+        continue;
+      }
+      if (e.k === 'result') continue;
+      flush();
+      if (e.k === 'user' && e.from === 'the window' && String(e.text).includes('[master-agent events')) {
+        out.push(events(String(e.text), key));
+      } else if (e.k === 'user') {
+        const from = typeof e.from === 'string' && e.from && e.from !== 'you' ? e.from : '';
+        out.push(h('div.user', { key }, from ? h('small', null, 'from ' + from) : null, h('p', null, String(e.text).split('\n').slice(0, 40).join('\n'))));
+      } else if (e.k === 'assistant') {
+        out.push(h('div.say', { key }, globalThis.mdRender(e.text, follow(e))));
+        if (picsOf(e).length) out.push(pictures(picsOf(e), key + ':pics'));
+      } else if (e.k === 'note') {
+        // "[image]" stands for a picture: shown, or said to be withheld; the person's own sit on their side
+        if (e.pic || e.text === '[image]') out.push(pictures([e.pic], key + ':pic', c.items.some((u) => u.k === 'user' && u.o === e.o)));
+        else out.push(h('div.sysnote' + (e.err ? '.bad' : ''), { key }, e.text));
+      }
+    }
+    flush();
+    return out;
+  }
+
+  function chatPanel(at, phone) {
+    const w = S.masters.get(at.win), p = paneOf(w, at.pane);
+    if (!p) return [nav('Gone', 'This pane is closed', phone ? link('m', at.win) : null)];
+    const key = chatKey(at.win, at.pane), c = chatOf(key);
+    const [state, cls] = !online() ? ['Offline', 'busy'] : p.ask ? ['Needs you', 'alert'] : !alive(p) ? ['Ended', 'faint'] : busy(p) ? ['Working', 'busy'] : ['Idle', 'idle'];
+    let body;
+    if (c.rows) body = h('pre.pane-text', null, c.rows.join('\n'));
+    else if (c.items.length) body = [c.more ? btn('older', () => fetchChat(true), 'Load earlier messages') : null, blocks(c)];
+    else body = h('p.empty', null, c.error || (!online() ? 'Its messages are not on this browser. They load when the Mac answers.' : c.loaded ? 'No messages yet.' : 'Loading…'));
+    return [nav(paneName(w, p), state + ' · ' + w.name + ' · ' + macName(), phone ? link('m', w.id) : null, null, cls),
+      h('div.scroll.history', { key: 'chat:' + key, 'data-scroll': 'chat:' + key, 'data-stick': true }, body),
+      h('div.dock', { key: 'dock:' + key }, p.ask ? answerCard(w, p) : composer(w, p, 'Message'))];
+  }
+
+  // ---- not paired, pairing ------------------------------------------------------------------------------------------------------------
+  const pairTyped = () => { const v = S.link; S.link = ''; pair(v); };
+  function pasteView() {
+    const box = h('input', { key: 'link', type: 'text', placeholder: 'http://…/#v=1&k=…', 'aria-label': 'Pairing link', autocomplete: 'off', spellcheck: 'false', input: (e) => (S.link = e.target.value), value: S.link });
+    return h('div.welcome', { key: 'welcome' },
+      h('span.hero', null, icon('layers')), h('h1', null, 'All your masters, here'),
+      h('p', null, S.revoked ? 'This Mac forgot this browser. Pair it again to go on.' : 'Pair this browser once. Every master-agent window on the Mac shows up by itself, and the ones that need you come first.'),
+      h('p', null, 'On the Mac press Ctrl-] then m, s, w, and open the link it shows. Or paste it here.'),
+      box, btn('primary', pairTyped, 'Pair'),
+      K.device ? btn('textlink', () => { S.pairing = null; render(); }, 'Cancel') : null,
+      h('p.lock', null, icon('lock'), 'Your browser talks straight to your Mac. No account.'));
+  }
+  const FAIL = {
+    code: ['This code no longer works', 'A code works once and for 2 minutes. This one was used or ran out. Nothing was paired.'],
+    notours: ['Not a pairing link', 'That is not a link from master-agent. Nothing was paired.'],
+    newer: ['This page is out of date', 'Reload it, then open the link again. Nothing was paired.'],
+    unreachable: ['Your Mac did not answer', 'Check that this computer and the Mac are on the same network, and that the Mac is awake. Nothing was paired.'],
+  };
+  function pairingView() {
+    const st = S.pairing.state;
+    if (st === 'paste') return pasteView();
+    if (st === 'going') return h('div.welcome', { key: 'going' }, btn('close', () => { S.pairing = null; start(); render(); }, icon('x')),
+      h('span.spin'), h('h1', null, 'Pairing…'), h('p', null, 'Reaching your Mac. The computer and the Mac need to be on the same network.'));
+    if (st === 'done') return h('div.welcome', { key: 'done' }, h('span.hero.ok', null, icon('check')), h('h1', null, macName() + ' is paired'), h('p', null, 'New masters on this Mac show up by themselves.'),
+      h('div.group', null, masters().map((w) => h('div.row', null, avatar(w.name), h('span.main', null, h('b', null, w.name), h('small', null, summary(w)))))),
+      h('div.group.can', null, h('b', null, K.mode === 'control' ? 'This browser can control' : 'This browser can only view'), h('small', null, 'Set on the Mac when it showed the code')),
+      btn('primary', () => { S.pairing = null; render(); }, 'Open'));
+    return h('div.welcome', { key: 'fail' }, h('h1', null, FAIL[st][0]), h('p', null, FAIL[st][1]),
+      h('div.group.can', null, h('b', null, 'Get a new one on the Mac'), h('small', null, 'Press Ctrl-] then m, s, w')),
+      btn('primary', () => { S.pairing = { state: 'paste' }; render(); }, 'Try another link'),
+      K.device ? btn('textlink', () => { S.pairing = null; render(); }, 'Cancel') : null);
+  }
+
+  // ---- the whole page ------------------------------------------------------------------------------------------------------------------
+  function tabs(at) {
+    const n = asks().length;
+    const tab = (name, label, ic, hash, badge) => h('button' + (at === name ? '.on' : ''), { type: 'button', click: () => go(hash, true) }, h('span', null, icon(ic), badge ? h('em', null, badge) : null), label);
+    return h('nav.tabs', { key: 'tabs' }, tab('home', 'Masters', 'layers', '#/', n), tab('items', 'Open items', 'items', '#/items'), tab('settings', 'Settings', 'gear', '#/settings'));
+  }
+  function page() {
+    if (S.pairing) return [pairingView()];
+    if (!K.device) return [pasteView()];
+    const r = route();
+    if (innerWidth >= WIDE) {
+      const win = shownWindow(), chat = shownChat();
+      const left = r.at === 'items' ? itemsView() : r.at === 'item' ? itemView(r) : r.at === 'settings' ? settingsView() : r.at === 'mac' ? macView() : homeView(win);
+      return [h('div.cols', { key: 'cols' },
+        h('section.col.left', { key: 'left:' + r.at }, left),
+        h('section.col.mid', { key: 'mid:' + win }, win ? masterPanel(win, false, chat && chat.pane) : null),
+        h('section.col.right', { key: 'right' }, chat ? chatPanel(chat, false) : h('p.pick', null, 'Pick a pane to read it.')))];
+    }
+    const screen = (key, content, withTabs) => [h('main.screen', { key }, content), withTabs ? tabs(r.at) : null];
+    if (r.at === 'items') return screen('items', itemsView(), true);
+    if (r.at === 'settings') return screen('settings', settingsView(), true);
+    if (r.at === 'master') return screen('m:' + r.win, masterPanel(r.win, true));
+    if (r.at === 'chat') return screen('c:' + r.win + '/' + r.pane, chatPanel(r, true));
+    if (r.at === 'item') return screen('i:' + r.win + '/' + r.item, itemView(r));
+    if (r.at === 'mac') return screen('mac', macView());
+    return screen('home', homeView(), true);
+  }
+
+  function overlays() {
+    const out = [];
+    if (S.sheet) {
+      const r = shownChat() || { win: route().win };
+      const w = S.masters.get(r.win), p = paneOf(w, r.pane ?? (w && w.master_pane));
+      const row = (title, sub, click) => h('button.row', { type: 'button', click }, h('span.main', null, h('b', null, title), h('small', null, sub)));
+      out.push(h('div.backdrop', { key: 'sheet', click: (e) => { if (e.target.classList.contains('backdrop')) { S.sheet = false; render(); } } }, h('div.sheet', null, h('h3', null, 'Add'),
+        row('Attach photos', 'From this device, up to 4', () => { S.sheet = false; render(); picker.click(); }),
+        row('Commands and skills', 'Search what this pane can run', () => { S.sheet = false; if (p) { S.drafts.set(chatKey(w.id, p.pane), '/'); loadCommands(w.id, p.pane); } render(); const b = document.querySelector('.composer textarea'); if (b) b.focus(); }))));
+    }
+    if (S.confirm) {
+      const c = S.confirm;
+      out.push(h('div.backdrop', { key: 'confirm', click: (e) => { if (e.target.classList.contains('backdrop')) { S.confirm = null; render(); } } }, h('div.sheet', null, h('h3', null, c.title), h('p', null, c.text),
+        btn('wide.danger', () => { S.confirm = null; render(); c.go(); }, c.yes), btn('wide', () => { S.confirm = null; render(); }, 'Cancel'))));
+    }
+    if (S.viewer) out.push(h('div.viewer' + (S.viewer.zoom ? '.zoom' : ''), { key: 'viewer' }, h('img', { src: S.viewer.src, alt: 'Picture', click: () => { S.viewer.zoom = !S.viewer.zoom; render(); } }), btn('close', () => { S.viewer = null; render(); }, icon('x'))));
+    if (S.toast) out.push(h('div.toast', { key: 'toast', role: 'status' }, S.toast.text));
+    return out;
+  }
+
+  let toastTimer = 0;
+  function toast(text) {
+    S.toast = { text };
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { S.toast = null; render(); }, 3500);
+    render();
+  }
+
+  const root = document.getElementById('app');
+  const picker = document.getElementById('picker');
+  let queued = false;
+  function render() { if (!queued) { queued = true; queueMicrotask(draw); } }
+  function draw() {
+    queued = false;
+    if (K.theme) document.documentElement.dataset.theme = K.theme; else delete document.documentElement.dataset.theme;
+    // where the reader is in a list, before it changes: at the end of a chat it stays at the end; above it, the lines on screen stay put
+    const before = new Map([...root.querySelectorAll('[data-scroll]')].map((e) => [e.dataset.scroll, { top: e.scrollTop, height: e.scrollHeight, first: e.querySelector('[data-key]:not(.older)')?.dataset.key }]));
+    const next = document.createElement('div');
+    next.append(...[...page(), ...overlays()].filter(Boolean));
+    morph(root, next);
+    for (const e of root.querySelectorAll('[data-scroll]')) {
+      const id = e.dataset.scroll, was = before.get(id);
+      if (e.hasAttribute('data-stick')) {
+        if (S.follow.get(id) !== false) e.scrollTop = e.scrollHeight;
+        else if (!was) e.scrollTop = S.scroll.get(id) || 0;
+        else if (was.first !== e.querySelector('[data-key]:not(.older)')?.dataset.key) e.scrollTop = was.top + e.scrollHeight - was.height;
+      } else if (!was) e.scrollTop = S.scroll.get(id) || 0;
+    }
+    for (const e of root.querySelectorAll('[data-path]')) fitPath(e);
+    // the message box grows with its words, up to five lines (CSS caps it)
+    for (const e of root.querySelectorAll('.composer textarea')) { e.style.height = 'auto'; e.style.height = e.scrollHeight + 'px'; }
+    const at = shownChat(), key = at ? chatKey(at.win, at.pane) : '';
+    if (key !== chatShown) { chatShown = key; S.photos = []; if (key) fetchChat(); }
+    const n = asks().length;
+    document.title = (n ? '(' + n + ') ' : '') + 'Master Agent';
+  }
+
+  // one line, the last folder visible: whole folders are cut from the front, then letters of the last one
+  function fitPath(e) {
+    const fit = e.dataset.path + '|' + e.clientWidth;
+    if (e._fit === fit) return;
+    e._fit = fit;
+    let parts = e.dataset.path.split('/');
+    const over = () => e.scrollWidth > e.clientWidth;
+    e.textContent = e.dataset.path;
+    while (over() && parts.length > 1) { parts.shift(); e.textContent = '…/' + parts.join('/'); }
+    let last = parts[parts.length - 1];
+    while (over() && last.length > 1) { last = last.slice(1); e.textContent = '…' + last; }
+  }
+
+  document.addEventListener('click', (e) => {
+    for (let n = e.target; n && n !== document; n = n.parentNode) if (n._act) {
+      e.preventDefault();
+      // the click that ends a drag over a button's words is not a tap on it
+      const picked = getSelection();
+      if (!picked || picked.isCollapsed || !n.contains(picked.anchorNode)) n._act(e);
+      return;
+    }
   });
-  const release = (e) => { const k = e.target.closest && e.target.closest('.key.hold'); $$('.key.holding').forEach((n) => n.classList.remove('holding')); if (hold) { clearTimeout(hold); hold = null; if (k) toast('Hold ' + k.dataset.key + ' to send'); } };
-  document.addEventListener('pointerup', release); document.addEventListener('pointercancel', release);
-  document.addEventListener('contextmenu', (e) => { if (e.target.closest('.key')) e.preventDefault(); });
-  $('#w-msg').addEventListener('focus', () => $('#w-keys').classList.add('compact'));
-  $('#w-msg').addEventListener('blur', () => $('#w-keys').classList.remove('compact'));
-  $('#w-msg').addEventListener('input', (e) => { const t = e.target; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 120) + 'px'; });
-  // two-finger pinch on the terminal
-  let pinch0;
-  const dist = (e) => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-  document.addEventListener('touchstart', (e) => { if (e.touches.length === 2 && e.target.closest('.term-scroll')) pinch0 = [dist(e), S.fontSize]; });
-  document.addEventListener('touchmove', (e) => { if (pinch0 && e.touches.length === 2) { S.fontSize = Math.min(20, Math.max(5, Math.round(pinch0[1] * dist(e) / pinch0[0]))); for (const p of S.panes.values()) p.term.options.fontSize = S.fontSize; } }, { passive: true });
-  document.addEventListener('touchend', () => { pinch0 = null; });
-
-  // --- braille spinner (the TUI's frames); not with reduced motion ---
-  const FR = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  let fr = 2;
-  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) setInterval(() => { fr++; $$('.spin').forEach((n) => { n.textContent = FR[fr % FR.length]; }); }, 100);
-
-  // --- sleep / network: reconnect when the tab wakes ---
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
-    // a socket that slept may look open and be dead: no word from the Mac for a while means connect again now
-    const stale = S.authed && Date.now() - S.net.lastRx > 8000;
-    if ((!S.authed || stale) && !S.final && keyB64 && S.ws && (S.ws.readyState > 1 || stale)) { S.net.attempt = 0; connect(); } else render();
+  document.addEventListener('input', (e) => { if (e.target._in) e.target._in(e); });
+  document.addEventListener('scroll', (e) => {
+    const t = e.target;
+    if (!t.dataset || !t.dataset.scroll) return;
+    S.scroll.set(t.dataset.scroll, t.scrollTop);
+    if (t.hasAttribute('data-stick')) S.follow.set(t.dataset.scroll, t.scrollHeight - t.scrollTop - t.clientHeight < 40);
+  }, true);
+  // Return sends on a computer (Shift-Return: a new line); on a touch screen Return is a new line, as in the app
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && (S.viewer || S.sheet || S.confirm)) { S.viewer = S.sheet = S.confirm = null; return render(); }
+    const key = e.target.getAttribute && e.target.getAttribute('data-send');
+    if (key && e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer: fine)').matches) {
+      e.preventDefault();
+      const i = key.lastIndexOf('/');
+      send(key.slice(0, i), Number(key.slice(i + 1)));
+    }
+    if (e.key === 'Enter' && e.target.dataset && e.target.dataset.key === 'link') pairTyped();
   });
-  addEventListener('online', () => { if (!S.authed && !S.final && keyB64) connect(); });
-  addEventListener('hashchange', () => { S.answered = S.route && parseRoute().v === 'd' ? S.answered : null; render(); });
-  setInterval(() => { if (!document.hidden && S.authed && ['home', 'w', 'd'].includes(S.route?.v)) render(); }, 15000); // the ages tick
+  const composing = () => document.activeElement && document.activeElement.closest('.composer');
+  document.addEventListener('paste', (e) => { const f = [...(e.clipboardData?.files || [])]; if (f.length && composing()) { e.preventDefault(); addPics(f); } });
+  document.addEventListener('dragover', (e) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
+  document.addEventListener('drop', (e) => { if (e.dataTransfer?.files?.length) { e.preventDefault(); if (document.querySelector('.composer textarea')) addPics(e.dataTransfer.files); } });
+  picker.addEventListener('change', () => { addPics(picker.files).then(() => (picker.value = '')); });
 
-  S.render = render; S.askFeed = askFeed; S.askOlder = askOlder; S.gotFeed = gotFeed;
-  // the chat: the reader's own scroll decides whether it follows; a size change (the box grows, the keyboard opens) keeps the end in view while it does
-  $('#chat').addEventListener('scroll', () => {
-    if (S.route?.v !== 'w') return;
-    const at = gap($('#chat')) < 40; S.follow.set(S.route.id, at); if (at) S.unseen.set(S.route.id, 0);
-    renderJump();
-    if ($('#chat').scrollTop < 300) askOlder(S.route.id); // near the top: the turns before load by themselves
-  }, { passive: true });
-  $('#w-jump').addEventListener('click', () => toEnd(S.route.id));
-  const pin = () => { const c = $('#chat'); if (S.route?.v === 'w' && S.follow.get(S.route.id) !== false && c.offsetParent) c.scrollTop = c.scrollHeight; };
-  if (window.ResizeObserver) { new ResizeObserver(pin).observe($('#chat')); new ResizeObserver(() => $('#app').style.setProperty('--dockh', $('#w-dock').offsetHeight + 'px')).observe($('#w-dock')); }
-  // iOS Safari does not shrink the page when the keyboard opens: it covers the bottom of it. The page sizes itself to what is really visible.
+  addEventListener('popstate', moved);
+  addEventListener('hashchange', () => { if (!takeLink()) moved(); });
+  addEventListener('resize', render);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !online() && (K.device || S.pairing)) start(); else render(); });
+  // iOS Safari does not shrink the page when the keyboard opens: the page sizes itself to what is visible
   const vv = window.visualViewport;
+  // It also scrolls the page under the keyboard: the app follows what is visible, and a chat that was at its end stays there (draw)
   if (vv) {
-    const fit = () => { const a = $('#app'); a.style.top = vv.offsetTop + 'px'; a.style.height = vv.height + 'px'; a.style.bottom = 'auto'; if (vv.offsetTop) window.scrollTo(0, 0); pin(); };
+    const fit = () => { const s = document.documentElement.style; s.setProperty('--vh', vv.height + 'px'); s.setProperty('--vt', vv.offsetTop + 'px'); if (vv.offsetTop) scrollTo(0, 0); render(); };
     vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); fit();
   }
-  S.route = parseRoute();
-  if (!keyB64) { S.pair = { state: 'none' }; render(); }
-  else { S.pair = { state: token ? 'connecting' : 'resume' }; render(); connect(); }
+
+  setInterval(() => { if (online() && !document.hidden) fetchChat(); }, POLL_MS);
+  setInterval(() => { if (!document.hidden) render(); }, 1000);
+
+  if (!takeLink()) start();
+  render();
 })();

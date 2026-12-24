@@ -156,6 +156,15 @@ fn a_pane_that_ends_on_its_own_and_a_jobs_report_are_events_a_job_has_no_extra_s
 }
 
 #[test]
+fn a_jobs_report_and_its_closing_reach_the_master_in_one_message_with_the_cleanup_line() {
+    let e = E::new();
+    e.events.start();
+    e.start_job("jobby", "report please");
+    let both = |m: &String| m.contains("RESULT\tjobby\t") && m.contains("WORKER_STOPPED\tjobby\t") && m.contains("\ndo WORKER_STOPPED: clean up what it left");
+    e.until("the report and the closing", || envelopes(&e).iter().any(both));
+}
+
+#[test]
 fn a_dialog_only_the_user_answers_is_needs_user_once() {
     // a pane the master was not told about (it did not start it through a tool): the window says it, once per change
     let e = E::new();

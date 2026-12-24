@@ -46,8 +46,6 @@ fn sort(v: &mut [Iface]) {
     v.sort_by_key(|i| (!i.name.starts_with("en"), i.name.clone()));
 }
 
-pub const NO_ADDRESS: &str = "no LAN address: this Mac has no Wi-Fi or Ethernet connection with a private IPv4 address (192.168.x.x, 10.x.x.x, 172.16-31.x.x). Connect to the phone's network, or name an address: --remote-web <ip>[:port]";
-
 #[cfg(test)]
 mod tests {
     use super::*;

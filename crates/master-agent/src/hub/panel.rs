@@ -1,8 +1,8 @@
-//! A window's view of the hub for its panel (Ctrl-] m, then a): the code, the paired devices, the network. An admin client of `hub.sock`
+//! A window's view of the hub for its panel (Ctrl-] m): the code, the paired devices, the network. An admin client of `hub.sock`
 //! that the window opens only when the panel is asked for; the hub then says every change.
 use super::Paths;
 use crate::remote;
-use ma_ui::remote::{HubCtl, HubDevice, HubPairing, HubStatus, Net, Tail};
+use ma_ui::remote::{HubCtl, HubDevice, HubPairing, HubStatus, Net, Tail, WebLink};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex};
@@ -17,8 +17,8 @@ struct State {
     queued: Vec<Value>,
     status: Option<(Value, Instant)>,
     error: Option<String>,
-    /// the QR of the last URL, made once
-    qr: (String, Vec<Vec<bool>>),
+    /// the QRs of the last code (the app's and each browser link's), made once
+    qr: (String, Vec<Vec<bool>>, Vec<WebLink>),
 }
 
 pub struct Panel {
@@ -32,6 +32,11 @@ impl Panel {
     }
 
     fn follow(&self) {
+        // a test's window must never reach, or start, the hub the person's own devices are paired with
+        if !self.paths.may_link() {
+            self.st.lock().unwrap().error = Some("a debug build joins no hub unless MASTER_AGENT_HUB_DIR names one".into());
+            return;
+        }
         {
             let mut st = self.st.lock().unwrap();
             if std::mem::replace(&mut st.running, true) {
@@ -102,10 +107,11 @@ impl HubCtl for Panel {
         let Some((v, at)) = st.status.clone() else { return HubStatus { error, ..HubStatus::default() } };
         let pairing = v["pairing"]["url"].as_str().map(|url| {
             if st.qr.0 != url {
-                st.qr = (url.to_string(), remote::qr_modules(url));
+                let web = v["pairing"]["web"].as_array().into_iter().flatten().filter_map(|u| u.as_str());
+                st.qr = (url.to_string(), remote::qr_modules(url), web.map(|u| WebLink { url: u.to_string(), modules: remote::qr_modules(u) }).collect());
             }
             let left = v["pairing"]["left_s"].as_u64().unwrap_or(0).saturating_sub(at.elapsed().as_secs());
-            HubPairing { modules: st.qr.1.clone(), control: v["pairing"]["mode"] == "control", left_s: left }
+            HubPairing { modules: st.qr.1.clone(), web: st.qr.2.clone(), control: v["pairing"]["mode"] == "control", left_s: left }
         });
         let now = remote::unix_ms();
         let devices = v["devices"]

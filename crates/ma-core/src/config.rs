@@ -22,6 +22,8 @@ pub struct Config {
     pub default_size: (u16, u16),
     /// between the paste and Enter (worker_tmux PAUSE_S)
     pub paste_pause_ms: u64,
+    /// how long a question must have stood unchanged on a pane's screen before somebody away from it is shown it or can answer it (ms)
+    pub question_settle_ms: u64,
     /// how long a send waits for proof that the turn started (worker_tmux SUBMIT_WAIT_S)
     pub ack_wait_ms: u64,
     /// SIGTERM -> SIGKILL grace on kill
@@ -45,6 +47,7 @@ impl Default for Config {
             scrollback: 10_000,
             default_size: (40, 120),
             paste_pause_ms: 400,
+            question_settle_ms: 250,
             ack_wait_ms: 3000,
             kill_grace_ms: 3000,
             wake_events: false,

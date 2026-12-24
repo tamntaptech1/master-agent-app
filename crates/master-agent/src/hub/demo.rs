@@ -31,7 +31,19 @@ struct Window {
 fn pane(n: u64, name: &str, ui: &str, since_ms: u64, line: &str) -> Value {
     let role = if n == 1 { "master" } else { "worker" };
     json!({"pane": n, "name": name, "role": role, "proc": "alive", "ui": ui, "since_ms": since_ms, "ended_ms": null, "exit_status": null,
-           "line": line, "title": name, "draft": false, "held": false, "chat": true, "ask": null})
+           "line": line, "title": name, "draft": false, "held": false, "chat": true, "ask": null,
+           "model": {"id": "claude-sonnet-5-6", "name": "Sonnet 5.6", "effort": "high"}})
+}
+
+/// The models the sample account offers.
+fn models() -> Value {
+    let efforts = ["low", "medium", "high", "xhigh", "max"];
+    let model = |value: &str, id: &str, name: &str, desc: &str| json!({"value": value, "id": id, "name": name, "desc": desc, "efforts": efforts, "more": false});
+    json!([
+        model("opus", "claude-opus-5-6", "Opus 5.6", "For complex work and everyday tasks"),
+        model("sonnet", "claude-sonnet-5-6", "Sonnet 5.6", "Most efficient for simpler tasks"),
+        model("haiku", "claude-haiku-5-5", "Haiku 5.5", "Fastest for quick answers"),
+    ])
 }
 
 fn permission(id: &str, body: &[&str], second: &str) -> Value {
@@ -170,6 +182,16 @@ impl Window {
             }
             "screen" => (json!({"ok": true, "rows": ["$ cargo test -p price", "running 48 tests", p["line"].clone()]}), None),
             "commands" => (json!({"ok": true, "items": [{"n": "compact", "d": "Summarise the conversation so far", "k": "builtin"}, {"n": "clear", "d": "Start a new conversation", "k": "builtin"}]}), None),
+            "models" => (json!({"ok": true, "models": models()}), None),
+            "model" => {
+                let list = models();
+                let Some(m) = list.as_array().into_iter().flatten().find(|m| m["value"] == req["value"]) else { return no("bad_request", "no such model") };
+                let now = json!({"id": m["id"], "name": m["name"], "effort": req["effort"].as_str().unwrap_or("high")});
+                if let Some(pane) = self.pane(n) {
+                    pane["model"] = now.clone();
+                }
+                (json!({"ok": true, "model": now}), None)
+            }
             "send" => {
                 if p["ask"].is_object() {
                     return no("dialog", "permission");
@@ -247,7 +269,7 @@ fn window(sock: PathBuf, dir: PathBuf, mut w: Window) {
             Ok(v) if v["t"] == "req" => {
                 let (res, later) = w.handle(&dir, &v["req"]);
                 due.extend(later.map(|(d, n)| (Instant::now() + d, n)));
-                let changed = matches!(v["req"]["op"].as_str(), Some("send" | "answer"));
+                let changed = matches!(v["req"]["op"].as_str(), Some("send" | "answer" | "model"));
                 if !say(json!({"t": "res", "rid": v["rid"], "res": res})) || (changed && !say(json!({"t": "state", "state": w.state()}))) {
                     return;
                 }
@@ -277,7 +299,7 @@ pub fn run(listen: SocketAddr) -> Result<()> {
     let dir = PathBuf::from(format!("/tmp/ma-hub-demo-{}", std::process::id()));
     let paths = Paths { dir: dir.join("hub"), sock: dir.join("hub.sock") };
     ma_core::server::bind(&paths.sock).and_then(|_| std::fs::remove_file(&paths.sock)).context("cannot use the demo folder")?;
-    let opts = server::Options { dir: paths.dir.clone(), sock: paths.sock.clone(), listen: Some(listen), pair_ttl: Duration::from_secs(365 * 24 * 3600), reusable_code: true, name: Some("Demo Mac".into()) };
+    let opts = server::Options { dir: paths.dir.clone(), sock: paths.sock.clone(), listen: Some(listen), web_listen: None, pair_ttl: Duration::from_secs(365 * 24 * 3600), reusable_code: true, name: Some("Demo Mac".into()) };
     let push = push::configured(&Paths::from_env().dir);
     let hub = std::thread::spawn(move || server::run(opts, push, &|| crate::STOP.load(Ordering::SeqCst)));
     let t = Instant::now();

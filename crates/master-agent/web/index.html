@@ -1,118 +1,21 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
-<meta name="referrer" content="no-referrer">
-<title>master-agent remote</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="/xterm.css">
-<link rel="stylesheet" href="/app.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Master Agent</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<div class="app" id="app">
-
-<div class="offbar" id="offbar" hidden></div>
-
-<section class="screen" id="s-pair"><div class="center" id="pair"></div></section>
-
-<section class="screen" id="s-home">
-  <header class="bar"><h1>master-agent <span class="chip view" id="home-view" hidden>VIEW ONLY</span></h1><div class="conn" data-conn></div></header>
-  <div class="scroll" id="home-list"></div>
-  <nav class="tabs" aria-label="Sections" data-tabs></nav>
-</section>
-
-<section class="screen" id="s-worker">
-  <header class="bar">
-    <a class="ibtn back" href="#home" aria-label="Back to workers">←</a>
-    <h1 id="w-title"></h1>
-    <a class="ibtn pill" id="w-term" href="#home" aria-label="Open the terminal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span>Terminal</span></a>
-  </header>
-  <div class="banner warn" id="w-view" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><div class="grow">View only. This phone can read, not type.</div></div>
-  <div class="banner" id="w-ended" hidden></div>
-  <div class="scroll chat" id="chat"></div>
-  <button class="jump" id="w-jump" hidden>↓ Latest</button>
-  <div class="toast" id="toast" role="status"></div>
-  <div class="dock" id="w-dock">
-    <div class="guard" id="w-guard" hidden><span class="dot dialog">!</span><div class="grow" id="w-guard-t"></div></div>
-    <div class="held" id="w-held" hidden>The Mac’s input box holds unsent text. Your message is sent on its own; that text stays there.</div>
-    <div class="keys" id="w-keys"></div>
-    <div class="thumbs" id="w-thumbs" hidden></div>
-    <div class="imgerr" id="w-imgerr" role="alert" hidden></div>
-    <div class="compose">
-      <button class="attach" id="w-attach" aria-label="Attach pictures">+</button>
-      <button class="attach" id="w-slash" aria-label="Skills and commands">/</button>
-      <input type="file" id="w-file" accept="image/*" multiple hidden>
-      <textarea rows="1" id="w-msg" aria-label="Message" autocomplete="off" autocapitalize="sentences"></textarea>
-      <button class="send" id="w-send" aria-label="Send">↑</button>
-    </div>
-  </div>
-  <div class="sheet-bg" id="w-cmds" hidden>
-    <div class="cmds" role="dialog" aria-modal="true" aria-label="Skills and commands">
-      <div class="cmds-head"><input type="search" id="w-cmds-q" placeholder="Search skills and commands" aria-label="Search skills and commands" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"><button class="btn quiet sm" id="w-cmds-x">Close</button></div>
-      <div id="w-cmds-list"></div>
-    </div>
-  </div>
-  <div class="dock" id="w-lock" hidden>
-    <div class="lock"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>View only. No keys, no text. The Mac refuses input from this phone.</span></div>
-    <a class="btn quiet" id="w-lock-term" href="#home">Open terminal (read only)</a>
-  </div>
-</section>
-
-<section class="screen" id="s-dialog">
-  <header class="bar">
-    <a class="ibtn back" href="#home" aria-label="Back to workers">←</a>
-    <h1 id="d-title"></h1>
-    <a class="ibtn pill" id="d-term" href="#home" aria-label="Open the terminal"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8l4 4-4 4M12 17h7"/></svg><span>Terminal</span></a>
-  </header>
-  <div class="banner warn" id="d-view" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><div class="grow">View only. Answer on the Mac.</div></div>
-  <div class="scroll chat" id="d-chat"></div>
-  <div class="answer" id="answer"></div>
-</section>
-
-<section class="screen term" id="s-terminal">
-  <header class="bar">
-    <a class="ibtn back" id="t-back" href="#home" aria-label="Back">←</a>
-    <h1 id="t-title"></h1>
-    <button class="ibtn" data-zoom="-1" aria-label="Smaller text">A−</button>
-    <button class="ibtn" data-zoom="1" aria-label="Larger text">A+</button>
-  </header>
-  <div class="term-wrap">
-    <nav class="term-rail" aria-label="Terminal tools">
-      <a class="ibtn" id="t-back2" href="#home" aria-label="Back">←</a>
-      <button class="ibtn" data-zoom="1" aria-label="Larger text">A+</button>
-      <button class="ibtn" data-zoom="-1" aria-label="Smaller text">A−</button>
-      <button class="ibtn" data-zoom="0" aria-label="Fit width">⤢</button>
-    </nav>
-    <div class="term-scroll" id="term-scroll" tabindex="0" aria-label="Terminal output, scrolls both ways"></div>
-    <div class="term-hint" id="term-hint">Drag to scroll · pinch to zoom · the pane keeps its size</div>
-  </div>
-  <div class="term-keys" id="term-keys"></div>
-</section>
-
-<section class="screen" id="s-items">
-  <header class="bar"><h1>Open items <small id="i-n"></small></h1><div class="conn" data-conn></div></header>
-  <div class="filters" id="i-filters" role="group" aria-label="Filter by kind"></div>
-  <div class="scroll" id="i-list"></div>
-  <nav class="tabs" aria-label="Sections" data-tabs></nav>
-</section>
-
-<section class="screen" id="s-settings">
-  <header class="bar"><h1>Settings</h1><div class="conn" data-conn></div></header>
-  <div class="scroll" id="set"></div>
-  <nav class="tabs" aria-label="Sections" data-tabs></nav>
-</section>
-
-<section class="screen" id="s-revoked"><div class="center" id="revoked"></div></section>
-
-</div>
-<div class="sheet-bg" id="sheet" hidden></div>
-<script src="/nacl.js"></script>
-<script src="/xterm.js"></script>
-<script src="/md.js"></script>
-<script src="/app.js"></script>
+  <div id="app"></div>
+  <input id="picker" type="file" accept="image/*" multiple hidden>
+  <noscript>This page needs JavaScript.</noscript>
+  <script src="/crypto.js"></script>
+  <script src="/wire.js"></script>
+  <script src="/md.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

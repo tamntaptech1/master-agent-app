@@ -1,7 +1,7 @@
 //! A window's (or the daemon's) side of the hub: it dials `hub.sock`, says what its panes hold whenever that changes, and answers the hub's
 //! requests. With no hub it tries again now and then and costs a failed connect. A window that only mirrors a daemon never links: the daemon
 //! owns the panes.
-use super::{ops, server, wire, Paths};
+use super::{ops, server, status, wire, Paths};
 use crate::remote;
 use ma_core::Manager;
 use ma_master::worker_redact::redact;
@@ -87,7 +87,7 @@ fn session(m: &Arc<Manager>, images: &Arc<remote::images::Store>, id: &str, s: U
                     // the person at the Mac hears of every new phone, so that one they did not pair does not go unnoticed
                     Some("paired") => {
                         let text = |k: &str| v[k].as_str().unwrap_or("?").chars().filter(|c| !c.is_control()).collect::<String>();
-                        m.notify(None, format!("A new phone was paired: {} ({}). Not you? Remove it: Ctrl-] m", text("label"), text("mode")), "report".into());
+                        m.notify(None, format!("A new device was paired: {} ({}). Not you? Remove it: Ctrl-] m", text("label"), text("mode")), "report".into());
                     }
                     Some("error") => eprintln!("hub: {}", v["error"].as_str().unwrap_or("?")),
                     _ => {}
@@ -148,7 +148,8 @@ fn body_lines(body: &[String]) -> Vec<String> {
 fn pane_of(p: &ma_core::pane::Pane, master: u32) -> Value {
     let s = p.state();
     let title = s["title"].as_str().unwrap_or("");
-    let ask = p.ask().map(|a| {
+    // a question still being drawn is not offered yet: half of it can read like all of it
+    let ask = p.ask().filter(|a| p.settled(&a.id)).map(|a| {
         let blind = blind(&a);
         // no choices to tap on a question that cannot be approved
         let options: Vec<Value> = a.options.iter().filter(|_| blind.is_none()).map(|o| json!({"n": o.n, "text": text(&o.text), "cursor": o.cursor})).collect();
@@ -159,12 +160,17 @@ fn pane_of(p: &ma_core::pane::Pane, master: u32) -> Value {
         }
         ask
     });
-    let chat = s["transcript"].as_str().is_some_and(|t| !t.is_empty());
+    let transcript = s["transcript"].as_str().filter(|t| !t.is_empty()).map(std::path::Path::new);
+    let chat = transcript.is_some();
+    let ask = ask.unwrap_or(Value::Null);
+    // every state in which a turn is open: busy, or stopped on a dialog or a held message
+    let working = s["proc"] == "alive" && !matches!(s["ui"].as_str(), Some("idle" | "starting"));
+    let line = status::line(&ask, working, transcript, &p.screen_text(40, false), title);
     json!({
-        "pane": p.id, "name": p.name, "role": if p.id == master { "master" } else { "worker" },
+        "pane": p.id, "pid": s["pid"], "name": p.name, "role": if p.id == master { "master" } else { "worker" },
         "proc": s["proc"], "ui": s["ui"], "since_ms": s["since_ms"], "ended_ms": s["ended_ms"], "exit_status": s["exit_status"],
-        "line": text(&ma_ui::cards::last_line(&p.screen_text(40, false), title)), "title": text(title),
-        "draft": s["draft"], "held": s["held"], "chat": chat, "ask": ask,
+        "line": text(&line), "title": text(title),
+        "draft": s["draft"], "held": s["held"], "chat": chat, "ask": ask, "model": p.model(),
     })
 }
 
@@ -194,6 +200,113 @@ fn without_ages(state: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
+    /// The screen of the report: claude at work, its update notice over the input box, a tip, the status bar.
+    fn screen(notice: &str, said: &str) -> Vec<u8> {
+        let rows = [
+            said,
+            "  ⎿  Running…",
+            "",
+            "✻ Forging… (2h 3m · ↓ 12.0k tokens · esc to interrupt)",
+            "  ⎿  Tip: Use /btw to ask a quick side question",
+            "",
+            notice,
+            "────────────────────────────────────────────────────────────",
+            "❯ ",
+            "────────────────────────────────────────────────────────────",
+            "  ➜  proj  ⎇ main",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+        ];
+        rows.join("\r\n").into_bytes()
+    }
+
+    const NOTICES: [&str; 2] = ["                              ✔ Update installed · /restart to apply", "                              ✔ Update installed · Restart to update"];
+
+    fn pane(m: &std::sync::Arc<ma_core::Manager>, draws: &[u8]) -> std::sync::Arc<ma_core::pane::Pane> {
+        let p = m
+            .spawn(ma_proto::SpawnReq { name: "w".into(), argv: vec!["cat".into()], cwd: "/tmp".into(), env: [("PATH".to_string(), "/usr/bin:/bin".to_string())].into(), rows: Some(40), cols: Some(120), on_exit: None })
+            .unwrap();
+        p.feed(draws);
+        m.pane(p.id).unwrap()
+    }
+
+    fn line(m: &ma_core::Manager) -> String {
+        super::state(m)["panes"][0]["line"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn claudes_own_update_notice_is_never_a_panes_line() {
+        for notice in NOTICES {
+            let m = ma_core::Manager::new(ma_core::config::Config::default());
+            pane(&m, &screen(notice, "⏺ Running the parallel QA flows"));
+            assert_eq!(line(&m), "Running the parallel QA flows", "{notice}");
+            // nothing of claude's on the screen: the title, never the notice
+            let m = ma_core::Manager::new(ma_core::config::Config::default());
+            pane(&m, &[b"\x1b]0;\xe2\x9c\xb3 Fix the passkey login\x07".to_vec(), screen(notice, "")].concat());
+            assert_eq!(line(&m), "Fix the passkey login", "{notice}");
+        }
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"type": "user", "message": {"content": text}})
+    }
+    fn said(text: &str) -> Value {
+        json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+    }
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
+    }
+    fn result(id: &str) -> Value {
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+    }
+
+    #[test]
+    fn the_line_follows_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let m = ma_core::Manager::new(ma_core::config::Config::default());
+        let p = pane(&m, &screen(NOTICES[0], "⏺ Bash(cargo test)"));
+        let mut records = vec![user("fix the login")];
+        let mut now = |hook: &str, more: Vec<Value>| {
+            records.extend(more);
+            std::fs::write(&path, records.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            if hook == "Stop" {
+                // the recorded screen of a claude at rest: the spinner on the old one would keep the pane busy
+                p.feed(b"\x1b[2J\x1b[H");
+                p.feed(&std::fs::read(format!("{}/../../fixtures/screens/idle.ansi", env!("CARGO_MANIFEST_DIR"))).unwrap());
+            }
+            p.on_hook(hook, &json!({"transcript_path": path}));
+            // a pane that has just drawn may still be "starting"
+            let t = std::time::Instant::now();
+            let want = if hook == "Stop" { "idle" } else { "busy" };
+            while p.state()["ui"] != want && t.elapsed() < std::time::Duration::from_secs(20) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(p.state()["ui"], want);
+            line(&m)
+        };
+        assert_eq!(now("UserPromptSubmit", vec![]), "Working on: fix the login");
+        assert_eq!(now("UserPromptSubmit", vec![said("I found it. Now the **session** check in `auth.rs`.")]), "Now the session check in auth.rs.");
+        assert_eq!(now("UserPromptSubmit", vec![call("t1", "Bash", json!({"command": "cargo test -p auth", "description": "Run the auth tests"}))]), "Run the auth tests");
+        assert_eq!(now("UserPromptSubmit", vec![result("t1"), call("t2", "Read", json!({"file_path": "/x/src/auth.rs"}))]), "Reading auth.rs");
+        assert_eq!(now("UserPromptSubmit", vec![result("t2")]), "Now the session check in auth.rs.");
+        let reply = "## Result\n\n- **Fixed** the [login](https://example.com) with key sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\nMore below.";
+        let done = now("Stop", vec![said(reply)]);
+        assert!(done.starts_with("Fixed the login with key ") && !done.contains("aaaaaaaa"), "{done}");
+        let report = call("r1", "mcp__master__report", json!({"text": "Login fixed, 12 tests pass.\nDetails follow."}));
+        assert_eq!(now("Stop", vec![user("report"), report, result("r1"), said("Reported.")]), "Login fixed, 12 tests pass.");
+        // a later turn with no report: its own reply, not the old report
+        assert_eq!(now("Stop", vec![user("and now?"), said("Nothing else to do.")]), "Nothing else to do.");
+    }
+
+    #[test]
+    fn a_waiting_pane_says_its_question() {
+        let ask = json!({"kind": "permission", "title": "Do you want to proceed?", "body": ["Bash command", "npm run deploy"]});
+        assert_eq!(super::status::line(&ask, true, None, &[], ""), "npm run deploy");
+        assert_eq!(super::status::line(&json!({"kind": "dialog", "title": "Merge now?", "body": []}), true, None, &[], ""), "Merge now?");
+    }
+
     #[test]
     fn a_question_with_characters_nobody_sees_is_blind() {
         let ask = |body: &str, whole| ma_core::detect::Ask { id: "1".into(), kind: ma_proto::Ui::Permission, title: "Do you want to proceed?".into(), body: vec![body.into()], options: vec![], whole };
@@ -201,6 +314,15 @@ mod tests {
         assert_eq!(super::blind(&ask("echo ok", false)), Some("cut"));
         assert_eq!(super::blind(&ask("rm \u{202e}txt.exe", true)), Some("unseen"));
         assert_eq!(super::blind(&ask("-----BEGIN PRIVATE KEY-----", true)), Some("redacted"));
+    }
+
+    #[test]
+    fn the_trust_and_countdown_questions_can_be_approved_from_a_device() {
+        for name in ["trust_repository", "bash_countdown"] {
+            let rows: Vec<String> = std::fs::read_to_string(format!("{}/../../fixtures/asks/{name}.txt", env!("CARGO_MANIFEST_DIR"))).unwrap().lines().map(String::from).collect();
+            let a = ma_core::detect::ask(&rows, &Default::default()).expect(name);
+            assert_eq!(super::blind(&a), None, "{name}: shown whole, nothing hidden");
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! What a window does for a device: the reads and writes of the panes it owns. The hub has already checked who asks and what it may do
 //! (server.rs); here each write goes through the same guards as everywhere else (a dialog, a busy pane, typed text on the Mac).
 use super::link;
-use crate::remote::{self, conn::How, conn::BLIND, conn::CANCEL};
+use crate::hub::models;
+use crate::remote::{self, conn::BLIND, conn::CANCEL};
 use ma_core::Manager;
 use ma_master::worker_redact::redact;
 use serde_json::{json, Value};
@@ -46,18 +47,40 @@ pub fn handle(m: &Manager, images: &remote::images::Store, req: &Value) -> Value
             let at = remote::catalog::Places::of(transcript().as_deref(), cwd, config);
             json!({"ok": true, "items": remote::catalog::catalog(&at)})
         }
+        "models" => match models::list(&pane) {
+            Ok(models) => json!({"ok": true, "models": models}),
+            Err(e) => no("unavailable", e),
+        },
+        // the model and effort of this session only, through claude's own menu
+        "model" => {
+            let list = match models::list(&pane) {
+                Ok(l) => l,
+                Err(e) => return no("unavailable", e),
+            };
+            let Some(want) = list.iter().find(|m| m["value"] == req["value"]) else { return no("bad_request", "this account does not offer that model") };
+            let effort = req["effort"].as_str();
+            if effort.is_some_and(|e| !want["efforts"].as_array().is_some_and(|l| l.iter().any(|x| x == e))) {
+                return no("bad_request", "that model does not offer that effort");
+            }
+            if pane.model().is_none() {
+                return no("unavailable", "this session does not say which model it is on: change it on the Mac");
+            }
+            match m.set_model(pane.id, want["name"].as_str().unwrap_or(""), want["id"].as_str().unwrap_or(""), effort) {
+                Ok(model) => json!({"ok": true, "model": model}),
+                Err(e) => no(e.code, e.msg),
+            }
+        }
         "send" => {
             let text = req["text"].as_str().unwrap_or("").to_string();
             if text.len() > remote::images::MAX_TEXT {
                 return no("bad_request", "the message is too long");
             }
             let pictures = req["images"].as_array().cloned().unwrap_or_default();
-            let how = if req["queue"] == true { How::Queue } else { How::AroundDraft };
             // a send ends in Enter: never into a screen with no input box, where Enter would confirm something the device was not shown
-            if pane.state()["proc"] == "alive" && !pane.input_box() {
+            if pane.state()["proc"] == "alive" && !pane.input_box() && !pane.is_switching() {
                 return no("dialog", "the pane shows no input box: look at it on the Mac");
             }
-            let mut r = remote::conn::send_with_images(m, images, pane.id, text, &pictures, how);
+            let mut r = remote::conn::send_with_images(m, images, pane.id, text, &pictures);
             if let Value::Object(o) = &mut r {
                 o.remove("ev");
                 o.remove("pane");
@@ -87,6 +110,8 @@ pub fn handle(m: &Manager, images: &remote::images::Store, req: &Value) -> Value
             let cancels = keys.iter().all(|k| CANCEL.contains(&k.as_str()));
             match pane.ask() {
                 Some(a) if !cancels && link::blind(&a).is_some() => return no("blind", BLIND),
+                // the question the device names must be the one judged here: a frame half drawn now can be whole by the time of the typing
+                a if !cancels && req["ask"].as_str().is_some_and(|id| a.as_ref().is_none_or(|a| a.id != id)) => return no("dialog", "the question changed: nothing was typed"),
                 // a screen that is neither the input box nor a question that can be read: Enter or Space may approve something unseen
                 None if keys.iter().any(|k| k == "Enter" || k == "Space") && !pane.input_box() => return no("blind", BLIND),
                 _ => {}

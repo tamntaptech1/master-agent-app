@@ -18,6 +18,7 @@ pub const FOCUS: &str = "web-aaaa";
 pub struct Rec {
     pub ended: Mutex<Vec<(String, String, Option<i32>)>>,
     pub jobs: Mutex<Vec<(String, String, bool)>>,
+    pub closed: Mutex<Vec<(String, String)>>,
 }
 
 impl WorkerEvents for Rec {
@@ -26,6 +27,9 @@ impl WorkerEvents for Rec {
     }
     fn job_report(&self, name: &str, text: &str, interrupted: bool) {
         self.jobs.lock().unwrap().push((name.into(), text.into(), interrupted));
+    }
+    fn job_closed(&self, name: &str, session: &str) {
+        self.closed.lock().unwrap().push((name.into(), session.into()));
     }
 }
 

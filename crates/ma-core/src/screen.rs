@@ -68,6 +68,8 @@ pub struct LinkRun {
 
 pub trait Screen: Send {
     fn process(&mut self, bytes: &[u8]);
+    /// the child is inside a frame it marked as unfinished (synchronized output, DEC mode 2026): the rows are part old, part new
+    fn drawing(&self) -> bool;
     fn set_size(&mut self, rows: u16, cols: u16);
     fn size(&self) -> (u16, u16);
     /// the visible rows as plain text, trailing spaces trimmed (like tmux capture-pane -p)
@@ -142,6 +144,7 @@ fn osc8_id(params: &[u8]) -> String {
 #[derive(Default)]
 struct Cb {
     events: Vec<ScreenEvent>,
+    drawing: bool,
     /// The OSC 8 links the child printed, oldest first: (the text it showed, its target). vt100 keeps no link per cell, so a click finds
     /// the link again by the text under it (which also follows the text when the screen scrolls, and forgets it when it is repainted).
     links: Vec<Link>,
@@ -181,6 +184,11 @@ pub fn is_web(url: &str) -> bool {
 }
 
 impl vt100::Callbacks for Cb {
+    fn unhandled_csi(&mut self, _: &mut vt100::Screen, i1: Option<u8>, _: Option<u8>, params: &[&[u16]], c: char) {
+        if i1 == Some(b'?') && matches!(c, 'h' | 'l') && params.iter().any(|p| *p == [2026]) {
+            self.drawing = c == 'h';
+        }
+    }
     fn audible_bell(&mut self, _: &mut vt100::Screen) {
         self.events.push(ScreenEvent::Bell);
     }
@@ -270,6 +278,9 @@ impl Screen for Vt100Screen {
         let n = all.len() - cut_char(&all);
         self.cut = all.split_off(n);
         self.p.process(&all);
+    }
+    fn drawing(&self) -> bool {
+        self.p.callbacks().drawing
     }
     fn set_size(&mut self, rows: u16, cols: u16) {
         self.p.screen_mut().set_size(nz(rows), nz(cols));

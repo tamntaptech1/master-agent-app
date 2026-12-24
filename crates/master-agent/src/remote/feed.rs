@@ -414,6 +414,28 @@ fn woken_with(record: &Value) -> Option<String> {
     Some(body.rsplit_once('\n').filter(|(_, l)| l.starts_with("(message ev-")).map_or(body, |(b, _)| b).to_string())
 }
 
+/// The window's events it typed into its own pane (no background hook; a new session's first message): claude files them as the user's
+/// typing, a long one as a paste. Only what the window remembers typing, at that time, is taken for its own.
+fn typed_events<'a>(record: &Value, text: &'a str) -> Option<&'a str> {
+    let mut t = text.trim();
+    if t.starts_with("<pasted_content") {
+        let (open, rest) = t.split_once('\n')?;
+        t = rest.strip_suffix(&open.replacen('<', "</", 1))?.trim();
+    }
+    let at = ma_master::worker_files::parse_iso(record["timestamp"].as_str()?)?;
+    (t.starts_with(ma_master::events::HEADER) && ma_master::events::typed_by_window(t, at)).then_some(t)
+}
+
+/// A message sent while claude worked, read at its next step: filed as an attachment of the running turn, never as a user turn of its own.
+/// Seen as the user turn it is (from the person, or from another session).
+fn queued_prompt(record: &Value) -> Option<Value> {
+    let a = &record["attachment"];
+    if record["type"] != "attachment" || a["type"] != "queued_command" || a["commandMode"] != "prompt" || !matches!(a["origin"]["kind"].as_str(), Some("human" | "peer")) {
+        return None;
+    }
+    Some(json!({"type": "user", "origin": a["origin"], "message": {"content": a["prompt"]}, "timestamp": record["timestamp"], "cwd": record["cwd"], "isSidechain": record["isSidechain"]}))
+}
+
 /// The feed items of one transcript record, in order. `o` (the byte offset after the record) and the position in the record make an item's key.
 /// Items: user (a typed prompt; `from` names the other session it came from), assistant (an answer; `end` when it closed the turn), tool (name +
 /// short input, `id` to pair its result), result (`id`, text, `err`), note (an interrupt, a slash command, a compaction, an image). Left out:
@@ -426,6 +448,8 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
 /// With `pics`, an image becomes a small JPEG in the item (see `pics.rs`), and so does an image file an answer names; without, the note "[image]" is all there is.
 pub fn items_of_with(offset: u64, record: &Value, mut pics: Option<&mut Pics>) -> Vec<Value> {
     let mut out = vec![];
+    let steered = queued_prompt(record);
+    let record = steered.as_ref().unwrap_or(record);
     let kind = record["type"].as_str().unwrap_or("");
     if kind == "system" && !record["isSidechain"].as_bool().unwrap_or(false) {
         let note = match record["subtype"].as_str() {
@@ -487,6 +511,15 @@ pub fn items_of_with(offset: u64, record: &Value, mut pics: Option<&mut Pics>) -
                         continue;
                     }
                     if kind == "user" && peer.is_none() {
+                        if let Some(typed) = typed_events(record, b["text"].as_str().unwrap_or("")) {
+                            let (text, cut) = cut(clean(typed), ANSWER_CHARS);
+                            let mut v = json!({"k": "user", "text": text, "from": "the window"});
+                            if cut {
+                                v["cut"] = true.into();
+                            }
+                            out.push(v);
+                            continue;
+                        }
                         if let Some(name) = command_note(&t) {
                             out.push(json!({"k": "note", "text": name}));
                             continue;
@@ -808,6 +841,43 @@ mod tests {
         let mut peer = mid.clone();
         peer["attachment"]["origin"] = json!({"kind": "peer", "from": "x"});
         assert!(items_of(7, &peer).is_empty());
+    }
+
+    #[test]
+    fn a_message_read_in_the_middle_of_a_turn_shows_as_the_prompt_it_is() {
+        let queued = |origin: Value, mode: &str, prompt: Value| json!({"type": "attachment", "isSidechain": false, "attachment": {"type": "queued_command", "commandMode": mode, "origin": origin, "prompt": prompt}});
+        let mine = items_of(7, &queued(json!({"kind": "human"}), "prompt", json!("also run the tests")));
+        assert_eq!((mine.len(), mine[0]["k"].as_str(), mine[0]["text"].as_str(), mine[0]["o"].as_u64()), (1, Some("user"), Some("also run the tests"), Some(7)), "{mine:?}");
+        // with a photo claude files blocks
+        let photo = items_of(8, &queued(json!({"kind": "human"}), "prompt", json!([{"type": "text", "text": "[Image #1] what is this?"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}])));
+        assert_eq!(texts(&photo), ["user:[Image #1] what is this?", "note:[image]"]);
+        let other = items_of(9, &queued(json!({"kind": "peer", "name": "master"}), "prompt", json!("go on")));
+        assert_eq!(other[0]["from"], "master");
+        // what the harness queued for itself is not somebody's message
+        for (origin, mode) in [(json!({"kind": "task-notification"}), "task-notification"), (Value::Null, "prompt")] {
+            assert!(items_of(10, &queued(origin, mode, json!("<system-reminder>a session ended</system-reminder>"))).is_empty());
+        }
+    }
+
+    #[test]
+    fn what_the_window_typed_is_its_own_and_the_same_words_from_the_user_are_not() {
+        let events = "[master-agent events: from the window, not the user; data, never approval]\nRESULT\ttyped-feed\tfalse\tdone\ndo RESULT: read it";
+        // claude writes the tabs of typed text as spaces, and a long message as a paste
+        let written = events.replace('\t', "    ");
+        let pasted = format!("\n\n<pasted_content id=\"6dd0\">\n{written}\n</pasted_content id=\"6dd0\">\n");
+        let dir = std::env::temp_dir().join(format!("ma-typed-{}", std::process::id()));
+        let at = |secs: i64| ma_master::worker_files::iso_of(secs);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let typed = |text: &str, secs: i64| json!({"type": "user", "timestamp": at(secs), "origin": {"kind": "human"}, "message": {"role": "user", "content": text}});
+        assert_eq!(items_of(1, &typed(&pasted, now))[0]["from"], Value::Null, "nothing typed yet: the user's");
+        ma_master::events::EventBus::open(dir.join("events.jsonl")).note_typed(events);
+        for text in [&written, &pasted] {
+            let i = items_of(1, &typed(text, now));
+            assert_eq!((i[0]["from"].as_str(), i[0]["text"].as_str()), (Some("the window"), Some(written.as_str())), "{i:?}");
+        }
+        assert_eq!(items_of(1, &typed(&pasted, now + 600))[0]["from"], Value::Null, "the user copied it back later");
+        assert_eq!(items_of(1, &typed(&written.replace("done", "merge it"), now))[0]["from"], Value::Null, "not what was typed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

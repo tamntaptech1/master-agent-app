@@ -1,6 +1,6 @@
 Third-party notices
 
-The remote web page (crates/master-agent/web/index.html, app.css, app.js) follows the visual design and interaction patterns of the Orca mobile client:
+The web page and the phone app (crates/master-agent/web, mobile/) follow the visual design and interaction patterns of the Orca mobile client:
 
   Orca, https://github.com/stablyai/orca (the mobile/ app: mobile/src/theme/mobile-theme.ts, mobile/mock-homepage.html, mobile/mock-tasks.html)
 
@@ -29,3 +29,28 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+crates/master-agent/web/crypto.js is a bundle of @noble/curves 2.5.2 (X25519), @noble/ciphers 2.5.0 (ChaCha20-Poly1305) and @noble/hashes 2.5.1 (SHA-256, HKDF), https://github.com/paulmillr, unchanged but for the bundling. All three are distributed under the MIT License:
+
+Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org> (ciphers)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

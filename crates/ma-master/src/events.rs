@@ -26,6 +26,7 @@ use ma_core::Manager;
 use ma_proto::tool::{CallCtx, HookReply, Role, ToolLayer, ToolOut, WAIT_EVENTS};
 use ma_proto::code;
 use std::sync::OnceLock;
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -110,6 +111,35 @@ fn field(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
+// -- what was typed ------------------------------------------------------------------------------------------------------
+/// A message typed into the master pane leaves a transcript record like one the user typed. The window remembers the hash and time of
+/// what it typed, so the phone can tell them apart (and only them: the same words typed later are the user's).
+static TYPED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+const KEEP_TYPED: usize = 200;
+/// Seconds from the typing to claude's record of it.
+const TYPED_WITHIN: f64 = 60.0;
+
+/// The words only: claude writes a tab as spaces and may add blank lines.
+fn typed_hash(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Sha256::digest(words.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+fn remember(hash: String, at: u64) {
+    let mut t = TYPED.lock().unwrap();
+    if !t.iter().any(|e| e.0 == hash && e.1 == at) {
+        t.push((hash, at));
+        let n = t.len().saturating_sub(KEEP_TYPED);
+        t.drain(..n);
+    }
+}
+
+/// Whether the window typed `text` into its master at about `at` (unix seconds).
+pub fn typed_by_window(text: &str, at: f64) -> bool {
+    let hash = typed_hash(text);
+    TYPED.lock().unwrap().iter().any(|(h, t)| *h == hash && (-5.0..=TYPED_WITHIN).contains(&(at - *t as f64)))
+}
+
 // -- the bus -------------------------------------------------------------------------------------------------------------
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -148,6 +178,7 @@ struct Bus {
     next: u64,
     delivered: u64,
     handed: Option<Handed>,
+    typed: Vec<(String, u64)>,
 }
 
 /// state/events.jsonl: `{"seq","ts","tag","f":[…]}` per event, `{"handed":N,"id","claude"}` per message a background hook took (N 0: given
@@ -164,11 +195,14 @@ const COMPACT_BYTES: u64 = 256 * 1024;
 impl EventBus {
     pub fn open(path: impl Into<PathBuf>) -> EventBus {
         let path = path.into();
-        let mut bus = Bus { events: vec![], next: 1, delivered: 0, handed: None };
+        let mut bus = Bus { events: vec![], next: 1, delivered: 0, handed: None, typed: vec![] };
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         for l in text.lines() {
             let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
-            if let Some(d) = v["delivered"].as_u64() {
+            if let (Some(h), Some(at)) = (v["typed"].as_str(), v["at"].as_u64()) {
+                remember(h.into(), at);
+                bus.typed.push((h.into(), at));
+            } else if let Some(d) = v["delivered"].as_u64() {
                 bus.delivered = bus.delivered.max(d);
             } else if let Some(upto) = v["handed"].as_u64() {
                 bus.handed = Some(Handed { upto, id: v["id"].as_str().unwrap_or("").into(), at: Instant::now(), claude: v["claude"].as_u64().unwrap_or(0) as u32, taken: true });
@@ -217,10 +251,22 @@ impl EventBus {
             out.push_str(&format!("{}
 ", json!({"handed": h.upto, "id": h.id, "claude": h.claude})));
         }
+        for (h, at) in st.typed.iter().skip(st.typed.len().saturating_sub(KEEP_TYPED)) {
+            out.push_str(&format!("{}\n", json!({"typed": h, "at": at})));
+        }
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
         }
+    }
+
+    /// `text` is about to be typed into the master pane.
+    pub fn note_typed(&self, text: &str) {
+        let (h, at) = (typed_hash(text), unix_now() as u64);
+        remember(h.clone(), at);
+        let mut st = self.st.lock().unwrap();
+        self.append(&json!({"typed": h, "at": at}));
+        st.typed.push((h, at));
     }
 
     /// A new event; its seq.
@@ -717,6 +763,13 @@ impl Inner {
         Some(self.bus())
     }
 
+    fn note_typed(&self, text: &str) {
+        match self.bus_opt() {
+            Some(b) => b.note_typed(text),
+            None => remember(typed_hash(text), unix_now() as u64),
+        }
+    }
+
     fn poke(&self) {
         let _ = self.wake.lock().unwrap().send(());
     }
@@ -944,6 +997,7 @@ impl Inner {
         if let Some(l) = self.ledger.get() {
             l.record_tui_text(master, &text);
         }
+        self.note_typed(&text);
         let n = due.as_ref().map_or(0, |a| a.n);
         let msg_id = format!("ev-{}-{}-{}", last, pend.len(), n);
         let done = |how: &str| {
@@ -1295,6 +1349,7 @@ impl Inner {
         if let Some(l) = self.ledger.get() {
             l.record_tui_text(ctx.pane, &text);
         }
+        self.note_typed(&text);
         said["initialUserMessage"] = json!(text);
         Some(HookReply { stdout: Some(json!({"hookSpecificOutput": said}).to_string()), stderr: None, exit: 0 })
     }
@@ -1429,6 +1484,11 @@ impl WorkerEvents for EventsLayer {
     fn job_report(&self, name: &str, text: &str, interrupted: bool) {
         let t = if interrupted { format!("[interrupted] {text}") } else { text.to_string() };
         self.0.push("RESULT", &[name.into(), "false".into(), self.0.result_text(name, &t)]);
+    }
+
+    /// Pushed right after the report, so both go to the master in one message.
+    fn job_closed(&self, name: &str, session: &str) {
+        self.0.push("WORKER_STOPPED", &[name.into(), session.into()]);
     }
 }
 

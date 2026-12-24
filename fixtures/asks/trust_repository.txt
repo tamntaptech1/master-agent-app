@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /Volumes/work/Projects/ios/shop-app
+ Opened from /Volumes/work/Projects/ios/shop-app/.claude/worktrees/inbox-actions
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel
