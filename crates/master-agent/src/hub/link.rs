@@ -121,22 +121,13 @@ fn text(s: &str) -> String {
     redact(s).chars().filter(|c| !c.is_control()).collect()
 }
 
-/// Characters that are not seen, or that reorder what is: with one of them a screen need not say what the command does.
-fn unseen(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-}
-
 /// Why a device cannot be shown exactly what this question would approve, if it cannot: it may then only cancel it. None: it is all there.
 pub(super) fn blind(a: &ma_core::detect::Ask) -> Option<&'static str> {
-    if !a.whole {
-        return Some("cut");
-    }
-    let body = a.body.join("\n");
-    let mut shown = [a.title.as_str(), body.as_str()].into_iter().chain(a.options.iter().map(|o| o.text.as_str()));
-    if shown.clone().any(|t| t.chars().any(unseen)) {
-        return Some("unseen");
-    }
-    shown.any(|t| redact(t) != t).then_some("redacted")
+    a.blind().or_else(|| {
+        let body = a.body.join("\n");
+        let mut shown = [a.title.as_str(), body.as_str()].into_iter().chain(a.options.iter().map(|o| o.text.as_str()));
+        shown.any(|t| redact(t) != t).then_some("redacted")
+    })
 }
 
 /// The question's lines as a device shows them: redacted, without the box's side borders, the indentation they all share and the blank

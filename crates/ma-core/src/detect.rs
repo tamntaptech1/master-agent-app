@@ -207,6 +207,23 @@ pub struct Ask {
     pub whole: bool,
 }
 
+/// Characters that are not seen, or that reorder what is: with one of them a screen need not say what the command does.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+impl Ask {
+    /// Why somebody who is not at this screen cannot be shown exactly what this question would approve, if they cannot: they may then
+    /// only cancel it. None: it is all there.
+    pub fn blind(&self) -> Option<&'static str> {
+        if !self.whole {
+            return Some("cut");
+        }
+        let mut shown = std::iter::once(&self.title).chain(&self.body).chain(self.options.iter().map(|o| &o.text));
+        shown.any(|t| t.chars().any(unseen)).then_some("unseen")
+    }
+}
+
 /// claude's own words for "there is more than you see": a scrolled dialog or list ("↑ 38 more lines", "↓ 2 more") and an edit too large to draw.
 fn cut_mark() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();

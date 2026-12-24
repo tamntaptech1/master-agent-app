@@ -1,15 +1,12 @@
 //! What a window does for a device: the reads and writes of the panes it owns. The hub has already checked who asks and what it may do
 //! (server.rs); here each write goes through the same guards as everywhere else (a dialog, a busy pane, typed text on the Mac).
 use super::link;
-use crate::remote::{self, conn::How};
+use crate::remote::{self, conn::How, conn::BLIND, conn::CANCEL};
 use ma_core::Manager;
 use ma_master::worker_redact::redact;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// What a device may still press on a question it cannot be shown whole: these cancel it.
-const CANCEL: [&str; 2] = ["Esc", "C-c"];
-const BLIND: &str = "this phone cannot show all that would be approved: answer it on the Mac";
 /// The keys a device may press. Words are typed by `send`, which knows what is on the screen.
 pub const KEYS: [&str; 10] = ["Up", "Down", "Left", "Right", "Enter", "Esc", "Tab", "Space", "Backspace", "C-c"];
 const SCREEN_LINES: usize = 200;

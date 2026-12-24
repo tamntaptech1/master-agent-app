@@ -634,8 +634,10 @@
       el.style.borderTopColor = ''; el.innerHTML = '<div class="q"><span class="dot idle">✓</span><span>Answered “' + esc(a.key) + '” from this phone</span></div><p class="dim hint">The dialog closed on the Mac too. If both of you answered, the first one counts.</p><a class="btn primary" href="#home">Back to workers</a>';
       return;
     }
-    const title = p.state.dialog_title || 'The session waits for you';
-    const opts = p.state.dialog_options || [];
+    // the card is drawn from the question its buttons answer: title, choices and lines come with the one id
+    const q = p.state.ask;
+    const title = q?.title || p.state.dialog_title || 'The session waits for you';
+    const opts = q?.options || [];
     const off = view ? ' disabled' : '';
     // every button carries the question it was drawn with: a state that arrived since does not lend it another one
     const ask = ' data-ask="' + esc(p.state.ask?.id || '') + '"';
@@ -645,14 +647,13 @@
       (view ? '<div class="lock">' + SV(PATH.lock) + '<span>View only: buttons are off.</span></div>' : '') + (S.dlgErr ? '<div class="guard"><span class="dot dialog">!</span><div class="grow">' + esc(S.dlgErr) + '</div></div>' : '');
     if (a) { // answered, and the dialog is still there: claude has not moved on yet
       h += '<div class="working-line"><span class="dot busy"><span class="spin">⠹</span></span>sent “' + esc(a.key) + '”: waiting for claude…</div>';
-    } else if (opts.length >= 2) {
+    } else if (q?.blind) {
+      h += '<div class="guard"><span class="dot dialog">!</span><div class="grow">This phone cannot show all that would be approved (' + (q.blind === 'cut' ? 'part of it is cut off' : 'it has characters nobody sees') + '). Answer it on the Mac; from here you can only cancel it.</div></div>';
+    } else if (!q) {
+      h += '<p class="dim hint">The question cannot be read here: look at it in the terminal.</p>';
+    } else if (opts.length) {
       // the choices as the screen shows them: the one with the highlight is the dialog's own default
       h += '<div class="opts-land">' + opts.map((o, i) => '<button class="opt' + (o.cursor ? ' sel' : '') + '" data-choice="' + i + '"' + ask + off + '><span class="num">' + esc(o.n ?? i + 1) + '</span><span>' + esc(o.text) + '</span></button>').join('') + '</div>';
-    } else {
-      // the options could not be read from the screen: plain keys for the highlighted choice
-      h += (view ? '' : '<p class="dim hint">The options are in the terminal: move to one, then confirm.</p>') +
-        '<div class="opts-land">' + key('Up', '<span class="num">↑</span><span>Up</span>') + key('Down', '<span class="num">↓</span><span>Down</span>') + key('Enter', '<span class="num">⏎</span><span>Enter: confirm the highlighted choice</span>') + '</div>' +
-        (k === 'permission' || k === 'dialog' ? '<div class="alt mb">' + ['1', '2', '3', '4'].map((n) => key(n, n, 'btn quiet sm')).join('') + '</div>' : '');
     }
     h += '<div class="alt"><a class="btn quiet sm" href="#t/' + p.id + '">See it in the terminal</a>' + key('Esc', 'Esc', 'btn quiet sm') + '</div>';
     el.innerHTML = h;
@@ -664,7 +665,7 @@
     return l.map((x) => x.slice(pad)).join('\n').replace(/^\n+|\n+$/g, '');
   }
   function choose(i, ask) {
-    const p = S.panes.get(S.route.id), o = p && (p.state.dialog_options || [])[i];
+    const p = S.panes.get(S.route.id), o = p && (p.state.ask?.options || [])[i];
     if (!o || S.mode !== 'control' || justChanged(p)) return;
     // drawn with a question that is gone: draw the one that stands now
     if (ask !== (p.state.ask?.id || '')) return render();

@@ -1060,7 +1060,16 @@ impl Pane {
 
 /// The question as a state carries it to whoever answers it from elsewhere: its identity and what it asks about.
 fn shown(ask: Option<detect::Ask>) -> Value {
-    ask.map_or(Value::Null, |a| json!({"id": a.id, "lines": a.body}))
+    ask.map_or(Value::Null, |a| {
+        let blind = a.blind();
+        // no choices to tap on a question that cannot be approved
+        let options: Vec<Value> = a.options.iter().filter(|_| blind.is_none()).map(|o| json!({"n": o.n, "text": o.text, "cursor": o.cursor})).collect();
+        let mut v = json!({"id": a.id, "lines": a.body, "title": a.title, "options": options});
+        if let Some(why) = blind {
+            v["blind"] = why.into();
+        }
+        v
+    })
 }
 
 fn no_claude(pane: u32) -> ApiErr {

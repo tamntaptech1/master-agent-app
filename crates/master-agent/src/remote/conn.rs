@@ -432,6 +432,7 @@ impl Conn {
             // Whatever can answer a dialog says which question the phone showed (`ask`, none for a screen that asked nothing): the pane refuses it
             // when the screen asks anything else by now, and the phone is sent the question that stands there
             "input" => match v["b64"].as_str().and_then(|s| B64.decode(s).ok()) {
+                Some(b) if !CANCEL_BYTES.contains(&b.as_slice()) && blind(&pane, v["ask"].as_str()) => refused(&tap, &pane, ApiErr::new("blind", BLIND)),
                 Some(b) if b.len() <= MAX_INPUT => {
                     if let Err(e) = pane.input_seen(v["ask"].as_str(), &b) {
                         refused(&tap, &pane, e);
@@ -440,6 +441,7 @@ impl Conn {
                 _ => reply(t, "bad or too long input".into()),
             },
             // a button of the dialog the phone showed: the pane moves its highlight there and confirms
+            "answer" if blind(&pane, v["ask"].as_str()) => refused(&tap, &pane, ApiErr::new("blind", BLIND)),
             "answer" => match pane.answer_ask(v["ask"].as_str().unwrap_or(""), v["choice"].as_u64().unwrap_or(u64::MAX) as usize) {
                 Ok(_) => {
                     tap.send(Frame::Json(json!({"ev": "answered", "pane": pane.id, "ok": true, "text": v["text"].as_str().unwrap_or("")})));
@@ -448,6 +450,10 @@ impl Conn {
             },
             "keys" => {
                 let keys: Vec<String> = v["keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()).unwrap_or_default();
+                if keys.iter().any(|k| !CANCEL.contains(&k.as_str())) && blind(&pane, v["ask"].as_str()) {
+                    refused(&tap, &pane, ApiErr::new("blind", BLIND));
+                    return true;
+                }
                 match pane.send_keys_seen(v["ask"].as_str(), &keys) {
                     Err(e) if e.code == ma_proto::code::DIALOG || e.code == ma_proto::code::BUSY => refused(&tap, &pane, e),
                     Err(e) => reply(t, e.msg),
@@ -472,6 +478,18 @@ impl Conn {
         }
         true
     }
+}
+
+/// What somebody away from the screen may still press on a question they cannot be shown whole: these cancel it.
+pub const CANCEL: [&str; 2] = ["Esc", "C-c"];
+/// The same, as the bytes a terminal sends for them.
+const CANCEL_BYTES: [&[u8]; 2] = [b"\x1b", b"\x03"];
+pub const BLIND: &str = "this phone cannot show all that would be approved: answer it on the Mac";
+
+/// Is `seen` the question on the pane, and one that cannot be shown whole? Its id names all of its content, so the one judged here is the
+/// one the pane takes the keys for: for any other id it takes none.
+fn blind(pane: &Pane, seen: Option<&str>) -> bool {
+    pane.ask().is_some_and(|a| Some(a.id.as_str()) == seen && a.blind().is_some())
 }
 
 /// The pane took nothing: the pane as it stands now (its new question, if one is up) and why.
