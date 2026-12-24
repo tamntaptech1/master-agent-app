@@ -140,7 +140,7 @@ pub fn slash_list(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, h: f32) {
 enum Block<'a> {
     Older,
     User(&'a Entry),
-    Text(&'a str),
+    Text(&'a Entry),
     Tools(Vec<(&'a Entry, Option<&'a Entry>)>),
     Diff(&'a Entry, serde_json::Value),
     Plan(&'a Entry),
@@ -190,7 +190,11 @@ fn blocks(chat: &Chat) -> Vec<Block<'_>> {
             }
             "assistant" => {
                 flush(&mut out, &mut run);
-                out.push(Block::Text(&e.text));
+                out.push(Block::Text(e));
+                // the files it names show under it
+                if !crate::pictures::of(e).is_empty() {
+                    out.push(Block::Pics(e, false));
+                }
             }
             "note" => {
                 flush(&mut out, &mut run);
@@ -255,7 +259,7 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
                 Block::User(e) => (e.o, e.i) == *entry,
                 Block::Tools(run) => run.iter().any(|(e, _)| (e.o, e.i) == *entry),
                 Block::Diff(e, _) | Block::Plan(e) | Block::Pics(e, _) => (e.o, e.i) == *entry,
-                Block::Text(t) => chat.items.iter().any(|e| (e.o, e.i) == *entry && std::ptr::eq(e.text.as_str(), *t)),
+                Block::Text(e) => (e.o, e.i) == *entry,
                 _ => false,
             };
             if let Some(n) = blocks.iter().position(has) {
@@ -306,7 +310,10 @@ fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
             }
             head + bh
         }
-        Block::Text(t) => markdown(p, t, x, y, w),
+        Block::Text(e) => {
+            let pictures = crate::pictures::links(e);
+            markdown(p, &crate::links::prune(&e.text, |to| pictures.iter().any(|(path, _)| path == to)), x, y, w)
+        }
         Block::Tools(run) => tools(app, p, run, x, y, w),
         Block::Diff(e, d) => diff(app, p, e, d, x, y, w),
         Block::Plan(e) => plan(p, e, x, y, w),

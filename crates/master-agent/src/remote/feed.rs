@@ -423,7 +423,7 @@ pub fn items_of(offset: u64, record: &Value) -> Vec<Value> {
     items_of_with(offset, record, None)
 }
 
-/// With `pics`, an image becomes a small JPEG in the item (see `pics.rs`); without, the note "[image]" is all there is.
+/// With `pics`, an image becomes a small JPEG in the item (see `pics.rs`), and so does an image file an answer names; without, the note "[image]" is all there is.
 pub fn items_of_with(offset: u64, record: &Value, mut pics: Option<&mut Pics>) -> Vec<Value> {
     let mut out = vec![];
     let kind = record["type"].as_str().unwrap_or("");
@@ -509,6 +509,15 @@ pub fn items_of_with(offset: u64, record: &Value, mut pics: Option<&mut Pics>) -
                     }
                     if end {
                         v["end"] = true.into();
+                    }
+                    // the image files claude names, for a phone that may control: only its own words, and only those it is shown
+                    if kind == "assistant" && peer.is_none() {
+                        if let Some(c) = pics.as_deref_mut() {
+                            let found = c.of_answer(v["text"].as_str().unwrap_or(""), record["cwd"].as_str());
+                            if !found.is_empty() {
+                                v["pics"] = found.into();
+                            }
+                        }
                     }
                     out.push(v);
                 }
@@ -1151,6 +1160,25 @@ mod tests {
         let b = items_of_with(3, &bad, Some(&mut p));
         assert_eq!(texts(&b), ["note:[image]", "note:[image]"]);
         assert!(b.iter().all(|v| v.get("pic").is_none()));
+    }
+
+    #[test]
+    fn only_an_answer_of_claude_makes_the_mac_read_a_file_it_names() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(dir.join("qa")).unwrap();
+        use base64::Engine as _;
+        std::fs::write(dir.join("qa/sheet.png"), crate::remote::secret::B64.decode(pic_png(300, 200)).unwrap()).unwrap();
+        let link = format!("see [sheet.png]({}/qa/sheet.png) or qa/sheet.png", dir.display());
+        let say = |who: &str| rec(&json!({"type": who, "cwd": dir, "message": {"content": [{"type": "text", "text": link}]}}).to_string());
+        let mut p = Pics::with(&std::env::temp_dir(), super::super::pics::FEED_BYTES);
+        let a = items_of_with(1, &say("assistant"), Some(&mut p));
+        assert_eq!(a[0]["pics"].as_array().map(|a| a.len()), Some(2), "{a:?}");
+        assert_eq!(a[0]["pics"][1]["p"], "qa/sheet.png");
+        // a person's words, and a result, name nothing; a view-only phone gets no pixels
+        let mut p = Pics::with(&std::env::temp_dir(), super::super::pics::FEED_BYTES);
+        assert!(items_of_with(1, &say("user"), Some(&mut p)).iter().all(|v| v.get("pics").is_none()));
+        assert!(items_of(1, &say("assistant")).iter().all(|v| v.get("pics").is_none()));
     }
 
     #[test]

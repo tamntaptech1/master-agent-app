@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - The board is drawn in 24-bit colour, mixed from the terminal's own background; 256-colour, 16-colour, no-colour and ASCII terminals get a plainer one.
 - A worker card's time is the time in its state (it was the time since the last output). The task and the action come from claude's hooks, so a running daemon needs a restart (`Ctrl-] R`, then `e`) to report them.
 
+### Fixed
+- Phone app: a link in an answer shows its label, not the markdown; web addresses open in the browser.
+- A picture file that claude's answer names (a link or a path) now comes with the answer and opens full screen, for a paired device that may control. The Mac reads it only from claude's own words, only when its bytes and the name it resolves to are an image, never a relative path that leaves the worker's folder, and nothing under Library, a dot folder or a photo library of the home folder unless it is in the worker's own folder. Up to 3 per answer, 8 MB each, sent scaled down.
+
 ## [0.10.0] - 2026-12-23
 
 ### Added

@@ -5,6 +5,7 @@ mod link;
 pub mod model;
 pub mod native;
 pub mod photos;
+pub mod links;
 pub mod pictures;
 pub mod push;
 pub mod sample;
@@ -119,6 +120,8 @@ pub enum Action {
     ViewPic(String),
     ZoomPic,
     ClosePic,
+    /// A link of an answer that was tapped, as written.
+    OpenLink(String),
     /// The master's conversation with the item's id in its message box, not sent.
     AskMaster(String, String, String),
     /// A choice of the question the card showed when it was drawn, named by its id: never the one that stands there at the tap.
@@ -575,6 +578,7 @@ impl App for Phone {
             A::ViewPic(name) => format!("view:{name}"),
             A::ZoomPic => "zoom-pic".into(),
             A::ClosePic => "close-pic".into(),
+            A::OpenLink(to) => format!("link:{to}"),
             A::AskMaster(m, w, i) => format!("ask-master:{m}/{w}/{i}"),
             A::Answer(n, ask) => format!("answer:{n}:{ask}"),
             A::Key(k, Some(ask)) => format!("key:{k}:{ask}"),
@@ -629,6 +633,7 @@ impl App for Phone {
             "view" => A::ViewPic(arg.into()),
             "zoom-pic" => A::ZoomPic,
             "close-pic" => A::ClosePic,
+            "link" => A::OpenLink(arg.into()),
             "item" | "ask-master" => {
                 let (m, rest) = arg.split_once('/')?;
                 let (w, i) = rest.split_once('/')?;
@@ -877,6 +882,13 @@ impl Phone {
                 }
             }
             Action::ClosePic => self.viewer = None,
+            Action::OpenLink(to) => {
+                if links::web(&to) {
+                    cx.open_url(&to);
+                } else if let Some(name) = self.open_chat().and_then(|k| self.chats.get(k)).and_then(|c| c.items.iter().rev().flat_map(pictures::links).find(|(p, _)| *p == to)).map(|(_, name)| name) {
+                    self.act(Action::ViewPic(name), cx);
+                }
+            }
             Action::Back => {
                 cx.dismiss_keyboard();
                 self.sheet = None;
