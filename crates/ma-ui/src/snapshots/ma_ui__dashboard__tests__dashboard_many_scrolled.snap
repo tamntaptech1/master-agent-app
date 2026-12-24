@@ -1,0 +1,28 @@
+---
+source: crates/ma-ui/src/dashboard.rs
+expression: "dump(&draw(89, 24, &many, &s, Some(&Cursor::Worker(30)), &theme).0)"
+---
+╭─────────────────╮ ╭──────────────────────────────────── ▲ 19 more ╮ ╭─────────────────╮
+│ ● Open items  4 │ │ ● Workers                                 40  │ │ ● Done       0  │
+│                 │ │                                               │ │                 │
+│  i30      ask   │ │ WORKING · 14 ──────────────────────────────── │ │ nothing yet     │
+│  Submit the     │ │ ▎ ● w18                                 12m   │ │                 │
+│  mobile app t…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│  i10     wait   │ │                                               │ │                 │
+│  Beta tester    │ │ ▎ ● w21                                 12m   │ │                 │
+│  list for lau…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│  i12     wait   │ │                                               ┃ │                 │
+│  Flaky restart  │ │ ▎ ● w24                                 12m   ┃ │                 │
+│  test in mast…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│  i13 17:00      │ │                                               │ │                 │
+│  Browser        │ │ ▎ ● w27                                 12m   │ │                 │
+│  approval mat…  │ │ ▎   a task                                    │ │                 │
+│                 │ │ ▎   ▸ a command                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ ││▎ ● w30                                 12m  ││ │                 │
+│                 │ ││▎   a task                                   ││ │                 │
+│                 │ ││▎   ▸ a command                              ││ │                 │
+╰─────────────────╯ ╰──────────────────────────────────── ▼ 16 more ╯ ╰─────────────────╯

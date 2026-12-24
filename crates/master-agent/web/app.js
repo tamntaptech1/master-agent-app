@@ -611,7 +611,7 @@
         if (ask) { h += askCard(i, res); continue; }
         if (i.k === 'tool') { h += toolLine(i, res); continue; }
         if (i.k === 'note') h += '<div class="msg">' + picHtml([i.pic], i) + '</div>';
-        else if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
+        else if (i.k === 'assistant') h += '<div class="msg"><div class="md-src" data-md="' + esc(i.text) + '"></div>' + (i.cut ? '<p class="dim">…</p>' : '') + picHtml(i.pics, i) + '</div>';
         else h += '<div class="msg">' + para(i.text) + (i.cut ? '<p class="dim">…</p>' : '') + '</div>';
       }
       flush();

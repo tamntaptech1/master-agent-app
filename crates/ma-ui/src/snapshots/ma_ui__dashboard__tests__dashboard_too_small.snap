@@ -1,12 +1,5 @@
 ---
 source: crates/ma-ui/src/dashboard.rs
-expression: dump(&buf)
+expression: "dump(&draw(20, 6, &m, &Scroll::default(), None, &theme).0)"
 ---
- master | board
-window too small: prefix l fo…
-
-
-
-
-
-status bar
+window too small: p…

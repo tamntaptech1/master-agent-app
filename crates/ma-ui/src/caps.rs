@@ -21,6 +21,8 @@ pub struct Caps {
     pub color: bool,
     /// the state dots move (false: MASTER_AGENT_REDUCE_MOTION is set, or the profile says "reduce-motion")
     pub motion: bool,
+    /// box and mark characters (false: the profile says "ascii"; the board then draws with plain ASCII)
+    pub unicode: bool,
     pub tmux: bool,
     pub profile: String,
 }
@@ -51,6 +53,7 @@ pub fn detect(get: &dyn Fn(&str) -> Option<String>) -> Result<Caps, String> {
         osc8: prog != "Apple_Terminal",
         color: !get("NO_COLOR").is_some_and(|v| !v.is_empty()),
         motion: !get("MASTER_AGENT_REDUCE_MOTION").is_some_and(|v| !v.is_empty() && v != "0"),
+        unicode: true,
         ssh: get("SSH_CONNECTION").map_or(false, |v| !v.is_empty()),
         tmux: get("TMUX").map_or(false, |v| !v.is_empty()) || term.starts_with("screen") || term.starts_with("tmux"),
         profile: "auto".into(),
@@ -67,6 +70,7 @@ pub fn detect(get: &dyn Fn(&str) -> Option<String>) -> Result<Caps, String> {
                 "no-osc52" => c.osc52 = false,
                 "no-osc8" => c.osc8 = false,
                 "reduce-motion" => c.motion = false,
+                "ascii" => c.unicode = false,
                 _ => {}
             }
         }

@@ -694,6 +694,7 @@ impl Pane {
             "exit_status": st.exit_status, "pid": st.pid,
             "session_id": st.s1.session_id, "transcript": st.s1.transcript,
             "draft": draft, "held": st.hold.is_some(), "title": st.title, "stopped": st.stopped,
+            "work": detect::Work { cwd: if st.s1.work.cwd.is_empty() { st.spec.cwd.clone() } else { st.s1.work.cwd.clone() }, ..st.s1.work.clone() },
             "mcp": self.mcp.load(Ordering::SeqCst),
             "signals": {"s1_busy": st.s1.busy, "s3_busy": v.s3_busy, "prompt": v.prompt, "healed": v.healed,
                         "quiet_ms": quiet_ms,
@@ -849,6 +850,10 @@ impl Pane {
         if s["proc"] != json!(Proc::Alive) {
             return Err(ApiErr::new(code::DEAD, format!("pane {} is not running", self.id)));
         }
+        // there is no claude to read it, and the Enter after it would run the highlighted command: a claude nobody asked for
+        if self.at_home() {
+            return Err(no_claude(self.id));
+        }
         let ui: Ui = serde_json::from_value(s["ui"].clone()).unwrap_or(Ui::Starting);
         if !force {
             if matches!(ui, Ui::Trust | Ui::Dialog | Ui::Permission | Ui::Held) {
@@ -922,6 +927,11 @@ impl Pane {
         true
     }
 
+    /// The home screen is up (the master pane, before its claude or after it ended).
+    fn at_home(&self) -> bool {
+        self.st.lock().unwrap().title == crate::HOME_TITLE
+    }
+
     /// A question has taken the place of the input box (a message that quotes one stands inside the box).
     fn question_up(&self) -> bool {
         self.ask().is_some() && !self.screen_says(|s| detect::input_box_shown(&s.rows()))
@@ -949,6 +959,10 @@ impl Pane {
         if opened() {
             return Err(unconfirmed());
         }
+        // claude ended while the message was typed: no Enter into the home screen
+        if self.at_home() {
+            return Err(no_claude(self.id));
+        }
         self.write_raw(b"\r").map_err(io)?;
         // a slash command may open a menu and leave no other proof: the box letting go of it is one, and a blind Enter would confirm the menu
         let slash = text.starts_with('/');
@@ -962,7 +976,7 @@ impl Pane {
             return Err(unconfirmed());
         }
         // the second Enter: around a stash only while the note says it is still set aside, or it would submit the person's text
-        if !around_stash || self.screen_says(detect::stash_shown) {
+        if !self.at_home() && (!around_stash || self.screen_says(detect::stash_shown)) {
             self.write_raw(b"\r").map_err(io)?;
         }
         if let Some(a) = self.wait_ack(before_sub, before_size, was_busy, around_stash) {
@@ -1056,6 +1070,10 @@ fn shown(ask: Option<detect::Ask>) -> Value {
         }
         v
     })
+}
+
+fn no_claude(pane: u32) -> ApiErr {
+    ApiErr::new(code::DEAD, format!("pane {pane} has no claude: it shows the home screen"))
 }
 
 fn changed() -> ApiErr {

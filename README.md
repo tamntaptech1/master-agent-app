@@ -92,16 +92,14 @@ Detach with `Ctrl-] d` (the panes keep running) and come back with `master-agent
 
 ## The dashboard
 
-<p align="center"><img src="docs/assets/dashboard.png" alt="The dashboard: the master on the left, five columns of cards on the right" width="900"></p>
+<p align="center"><img src="docs/assets/dashboard.png" alt="The dashboard: the master on the left, the board on the right" width="900"></p>
 
-Every worker is a card, and its column is its state. A card shows the time since the last output and the last line, or the question it asks.
+Every worker is a card in the wide **Workers** column, under the section of its state. A card shows the task and what the worker is doing now, or the question it asks.
 
 | Column | Holds |
 | --- | --- |
 | 🔵 **Open items** | what is still open in this piece of work: waiting on you, waiting on something else, or for later |
-| 🟠 **Working** | busy workers, and workers still starting |
-| 🔴 **Needs you** | a trust or permission dialog, or a crash |
-| 🟢 **Idle** | alive and waiting for a brief |
+| 🟣 **Workers** | 🔴 **Needs you** (a trust or permission dialog, or a crash), 🟠 **Working** (busy or starting), 🟢 **Idle** (waiting for a brief) |
 | ⚪ **Done** | the 10 workers that ended last; one the master stops keeps a card with its summary, and a click opens it |
 
 Click a card, or move with the arrow keys and press `Enter`, to open that worker in a **quick look**: a small live pane over the board. Type your answer there. `[ full ]` makes it fullscreen, `[ x ]` or a click outside closes it. More in [docs/dashboard](docs/dashboard/README.md).
@@ -123,6 +121,8 @@ The prefix is `Ctrl-]` (change it with `--prefix` or `MASTER_AGENT_PREFIX`), the
 | `z` | fullscreen the focused pane (again: back); a click on `[ full ]` in a pane header does the same |
 | `x` | dismiss the dashboard's quick look (Enter, Space or a click on a card opens it; its keys go to the session) |
 | `l` | switch grid / dashboard (or click the `[ grid ]` / `[ dash ]` chip, bottom right) |
+| `s` | move the master pane: left, right, top, bottom |
+| `←` `→` `↑` `↓` | the keyboard that way on screen; with Shift, move the divider |
 | `c` | show / hide the worker column |
 | `[` | copy mode (`j k h l`, `v` `V`, `y`, `/` search, `q`) |
 | `t` | clean transcript of the focused session |

@@ -1,28 +1,34 @@
 ---
 source: crates/ma-ui/src/dashboard.rs
-expression: dump(&buf)
+expression: "dump(&draw(89, 30, &m3, &Scroll::default(), None, &theme).0)"
 ---
- master | board
-╭──────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮ ╭─────────────╮
-│● Open items 0│ │● Working   2│ │● Needs you 0│ │● Idle      0│ │● Done      0│
-│items unreada…│ │╭───────────╮│ │             │ │             │ │             │
-│              │ ││● r01   12s││ │             │ │             │ │             │
-│              │ ││Edited mai…││ │             │ │             │ │             │
-│              │ │╰───────────╯│ │             │ │             │ │             │
-│              │ │╭───────────╮│ │             │ │             │ │             │
-│              │ ││● api    3m││ │             │ │             │ │             │
-│              │ ││running te…││ │             │ │             │ │             │
-│              │ │╰───────────╯│ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│              │ │             │ │             │ │             │ │             │
-│+2 legacy rows│ │             │ │             │ │             │ │             │
-╰──────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯ ╰─────────────╯
-status bar
+╭─────────────────╮ ╭───────────────────────────────────────────────╮ ╭─────────────────╮
+│ ● Open items  0 │ │ ● Workers                                  4  │ │ ● Done       0  │
+│                 │ │                                               │ │                 │
+│ items unreadab… │ │ NEEDS YOU · 1 ─────────────────────────────── │ │ nothing yet     │
+│                 │ │╭─────────────────────────────────────────────╮│ │                 │
+│                 │ ││▎ ! publish-build                        1m  ││ │                 │
+│                 │ ││▎   Deploy the web build to hosting?         ││ │                 │
+│                 │ ││▎   firebase deploy --only hosting           ││ │                 │
+│                 │ ││▎  ↵ open and answer                         ││ │                 │
+│                 │ │╰─────────────────────────────────────────────╯│ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ WORKING · 2 ───────────────────────────────── │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ ▎ ● mobile-release                      12m   │ │                 │
+│                 │ │ ▎   Fix approvals in the browser remote       │ │                 │
+│                 │ │ ▎   ▸ cargo test -p master-agent              │ │                 │
+│                 │ │ ▎ [master-agent] [⎇ fix/remote-approval]      │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ ▎ ● render-fix                          12m   │ │                 │
+│                 │ │ ▎   Measure cut-mode frame rate on iPhone     │ │                 │
+│                 │ │ ▎   ▸ Edit src/cut.rs                         │ │                 │
+│                 │ │ ▎ [game-engine] [⎇ fix/cut-lag]               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │                                               │ │                 │
+│                 │ │ IDLE · 1 ──────────────────────────────────── │ │                 │
+│                 │ │ ▎ ○ copy-review  Done: 12 strings, 3 ne… 8m   │ │                 │
+│                 │ │                                               │ │                 │
+│ +2 legacy rows  │ │                                               │ │                 │
+╰─────────────────╯ ╰───────────────────────────────────────────────╯ ╰─────────────────╯
