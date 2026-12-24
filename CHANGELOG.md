@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- Events of a window are no longer typed into the home screen. When the master's claude ended while a worker's result was waiting, the window could type it into the home screen, whose Enter runs the highlighted command: a claude started that nobody asked for. The events now wait for the next claude, and a message sent to a pane on the home screen is refused.
+
 ## [0.10.0] - 2026-12-23
 
 ### Added

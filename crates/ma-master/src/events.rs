@@ -858,6 +858,10 @@ impl Inner {
         }
         let Ok(p) = self.m.pane(master) else { return };
         let s = p.state();
+        // no claude in the master pane: the events wait for the next one
+        if s["title"] == json!(ma_core::HOME_TITLE) {
+            return;
+        }
         if let Some((b, h)) = bus.and_then(|b| b.handed().map(|h| (b, h))) {
             let idle = s["proc"] == json!("alive") && s["ui"] == json!("idle") && s["since_ms"].as_u64().unwrap_or(0) >= self.cfg.confirm.as_millis() as u64;
             // a claude that ended took the message with it: the next one is woken with it, at once
