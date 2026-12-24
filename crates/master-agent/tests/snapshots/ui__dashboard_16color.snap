@@ -1,35 +1,35 @@
 ---
 source: crates/master-agent/tests/ui.rs
-expression: "format!(\"{}\\n--- styles (row col-col style text) ---\\n{}\", snap_dash(&o),\ndir_placeholder(&o, styles))"
+expression: "format!(\"{}\\n--- styles (row col-col style text) ---\\n{}\", snap_dash(&o),\ndir_placeholder(&o, mask_age_runs(&styles)))"
 ---
  ○ master  ▦ board
-╭────────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮ ╭───────────────────╮
-│● Open items       3│ │● Working         1│ │● Needs you       2│ │● Idle            1│ │● Done            1│
-│╭──────────────────╮│ │┏━━━━━━━━━━━━━━━━━┓│ │╭─────────────────╮│ │╭─────────────────╮│ │╭─────────────────╮│
-││? i3 you     01-01││ │┃● api          Ns┃│ ││! dlg          Ns││ ││○ ana          Ns││ ││✓ fin          Ns││
-││reply to North    ││ │┃▝▝   ▝▝   /priva…┃│ ││trust this folde…││ ││▝▝   ▝▝   /priva…││ ││ended (status 0) ││
-│╰──────────────────╯│ │┗━━━━━━━━━━━━━━━━━┛│ │╰─────────────────╯│ │╰─────────────────╯│ │╰─────────────────╯│
-│╭──────────────────╮│ │                   │ │╭─────────────────╮│ │                   │ │                   │
-││? i1 you     01-01││ │                   │ ││✗ bad          Ns││ │                   │ │                   │
-││ship 0.3 notes    ││ │                   │ ││ended (status 1) ││ │                   │ │                   │
-│╰──────────────────╯│ │                   │ │╰─────────────────╯│ │                   │ │                   │
-│╭──────────────────╮│ │                   │ │                   │ │                   │ │                   │
-││~ i2 wait    12-19││ │                   │ │                   │ │                   │ │                   │
-││CI fix on main    ││ │                   │ │                   │ │                   │ │                   │
-│╰──────────────────╯│ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-│                    │ │                   │ │                   │ │                   │ │                   │
-╰────────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯ ╰───────────────────╯
+╭────────────────────╮ ╭──────────────────────────────────────────────────────────────╮ ╭────────────────────╮
+│ ● Open items    3  │ │ ● Workers                                                 4  │ │ ● Done          1  │
+│                    │ │                                                              │ │                    │
+│  i3 01-01    ask   │ │ NEEDS YOU · 2 ────────────────────────────────────────────── │ │  ✓ fin         Ns  │
+│  reply to North    │ │┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓│ │  ended (status 0)  │
+│                    │ │┃▎ ! dlg                                                 Ns  ┃│ │                    │
+│  i1 01-01    ask   │ │┃▎   trust this folder?                                      ┃│ │                    │
+│  ship 0.3 notes    │ │┃▎  ↵ open and answer                                        ┃│ │                    │
+│                    │ │┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛│ │                    │
+│  i2 12-19   wait   │ │╭────────────────────────────────────────────────────────────╮│ │                    │
+│  CI fix on main    │ ││▎ ✗ bad                                                 Ns  ││ │                    │
+│                    │ ││▎   ended (status 1)                                        ││ │                    │
+│                    │ ││▎  ↵ open                                                   ││ │                    │
+│                    │ │╰────────────────────────────────────────────────────────────╯│ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │ WORKING · 1 ──────────────────────────────────────────────── │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │ ▎ ● api                                                 Ns   │ │                    │
+│                    │ │ ▎   work                                                     │ │                    │
+│                    │ │ ▎ [ma-ui-NNNNN-dash16] [⎇ main]                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │ IDLE · 1 ─────────────────────────────────────────────────── │ │                    │
+│                    │ │ ▎ ○ ana                                                 Ns   │ │                    │
+│                    │ │                                                              │ │                    │
+│                    │ │                                                              │ │                    │
+╰────────────────────╯ ╰──────────────────────────────────────────────────────────────╯ ╰────────────────────╯
 prefix: Ctrl-]  1 ○master   Tab next  z full  c col  [ copy  t log  p paste  ] key  r revive  u update
 m phone  b bell  R restart  q quit  ? help                                                          l [ dash ]
 --- styles (row col-col style text) ---
@@ -37,39 +37,50 @@ m phone  b bell  R restart  q quit  ? help                                      
  0   3-8   dim inverse              "master"
  0  11-11  bold inverse             "▦"
  0  13-17  bold inverse             "board"
- 2   1-1   fg=6                     "●"
- 2   3-12  bold                     "Open items"
- 2  24-24  fg=3                     "●"
- 2  26-32  bold                     "Working"
- 2  46-46  fg=1                     "●"
- 2  48-56  bold                     "Needs you"
- 2  68-68  fg=2                     "●"
- 2  70-73  bold                     "Idle"
- 2  90-90  fg=8                     "●"
- 2  92-95  dim                      "Done"
- 2 108-109 dim                      "1│"
- 4   2-2   fg=6                     "?"
- 4  15-19  fg=1 bold                "01-01"
- 4  25-25  bg=5 bold inverse        "●"
- 4  26-41  inverse                  " api          Ns"
- 4  47-47  fg=1 bold                "!"
- 4  69-69  bold                     "○"
- 4  91-91  bold                     "✓"
- 4  93-95  dim                      "fin"
- 4 106-109 dim                      "Ns││"
- 5   2-15  dim                      "reply to North"
- 5  25-26  dim                      "▝▝"
- 5  30-31  dim                      "▝▝"
- 5  35-41  dim                      "/priva…"
- 5  69-70  dim                      "▝▝"
- 5  74-75  dim                      "▝▝"
- 5  79-85  dim                      "/priva…"
- 5  89-109 dim                      "││ended (status 0) ││"
- 8   2-2   fg=6                     "?"
- 8  47-47  fg=1 bold                "✗"
- 9   2-15  dim                      "ship 0.3 notes"
-12   2-2   fg=6                     "~"
-13   2-15  dim                      "CI fix on main"
+ 2   2-2   fg=6                     "●"
+ 2   4-13  bold                     "Open items"
+ 2  25-25  fg=5                     "●"
+ 2  27-33  bold                     "Workers"
+ 2  90-90  fg=8 dim                 "●"
+ 2  92-95  bold                     "Done"
+ 4   3-4   bold                     "i3"
+ 4   6-10  fg=1 bold                "01-01"
+ 4  15-17  fg=1                     "ask"
+ 4  25-37  fg=1 bold                "NEEDS YOU · 2"
+ 4  91-95  bold                     "✓ fin"
+ 4 105-106 dim                      "Ns"
+ 5  91-106 dim                      "ended (status 0)"
+ 6  25-25  fg=1                     "▎"
+ 6  27-27  fg=1 bold                "!"
+ 6  29-31  bold                     "dlg"
+ 6  81-82  dim                      "Ns"
+ 7   3-4   bold                     "i1"
+ 7   6-10  dim                      "01-01"
+ 7  15-17  fg=1                     "ask"
+ 7  25-25  fg=1                     "▎"
+ 8  25-25  fg=1                     "▎"
+ 8  28-44  fg=1                     "↵ open and answer"
+10   3-4   bold                     "i2"
+10   6-10  dim                      "12-19"
+10  14-17  fg=6                     "wait"
+11  24-25  fg=1                     "│▎"
+11  27-27  fg=1 bold                "✗"
+11  29-31  bold                     "bad"
+11  81-82  dim                      "Ns"
+12  24-25  fg=1                     "│▎"
+13  24-25  fg=1                     "│▎"
+13  28-33  fg=1                     "↵ open"
+16  25-35  fg=3 bold                "WORKING · 1"
+18  25-25  fg=3                     "▎"
+18  27-27  fg=5 bold                "●"
+18  29-31  bold                     "api"
+18  81-82  dim                      "Ns"
+19  25-25  fg=3                     "▎"
+20  25-25  fg=3                     "▎"
+23  25-32  fg=2 bold                "IDLE · 1"
+24  25-25  fg=2                     "▎"
+24  27-31  bold                     "○ ana"
+24  81-82  dim                      "Ns"
 28   0-15  inverse                  "prefix: Ctrl-]"
 28  16-16  bold inverse             "1"
 28  18-18  bold inverse             "○"

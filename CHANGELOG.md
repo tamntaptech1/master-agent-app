@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- The master pane can sit on any side: left (as before), right, top or bottom. `Ctrl-]` then `s` takes the next one, `ui.toml` keeps it (`master = "top"`). The arrows after `Ctrl-]` move the keyboard that way on screen, with Shift they move the divider; dragging it works on every side. A window too low for top / bottom draws the master at the left.
+
+### Changed
+- The dashboard board has three columns: Open items, **Workers**, Done. Workers lists Needs you, Working and Idle in that order (an empty section is not drawn); a card shows the task, the current action, the project folder and the branch. Every worker is reachable without pages: each is a card of its own; cards shrink, then the column scrolls, with a scrollbar and how many are above and below. Under 79 columns the side columns are counts at the bottom that a click brings up.
+- The board is drawn in 24-bit colour, mixed from the terminal's own background; 256-colour, 16-colour, no-colour and ASCII terminals get a plainer one.
+- A worker card's time is the time in its state (it was the time since the last output). The task and the action come from claude's hooks, so a running daemon needs a restart (`Ctrl-] R`, then `e`) to report them.
+
 ### Fixed
 - Phone app: a link in an answer shows its label, not the markdown; web addresses open in the browser.
 - A picture file that claude's answer names (a link or a path) now comes with the answer and opens full screen, for a paired device that may control. The Mac reads it only from claude's own words, only when its bytes and the name it resolves to are an image, never a relative path that leaves the worker's folder, and nothing under Library, a dot folder or a photo library of the home folder unless it is in the worker's own folder. Up to 3 per answer, 8 MB each, sent scaled down.

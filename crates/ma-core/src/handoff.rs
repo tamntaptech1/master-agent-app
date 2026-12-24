@@ -3,7 +3,7 @@
 //! The sender freezes the manager (`Manager::handoff_freeze`: readers parked, requests held, nothing written), sends the master fds with
 //! SCM_RIGHTS and this snapshot, and lets go (its exec closes its copies) once the receiver took over. The receiver builds the same panes
 //! around those fds (`Manager::adopt`). Everything here is additive: a reader ignores fields it does not know.
-use crate::detect::S1;
+use crate::detect::{Work, S1};
 use base64::Engine;
 use ma_proto::{SpawnReq, Ui};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,8 @@ pub struct S1Snap {
     pub ended: bool,
     /// (the last hook event, how long ago)
     pub last: Option<(String, u64)>,
+    #[serde(default)]
+    pub work: Work,
 }
 
 impl S1Snap {
@@ -39,6 +41,7 @@ impl S1Snap {
             attention: s.attention.clone(),
             ended: s.ended,
             last: s.last.as_ref().map(|(e, t)| (e.clone(), t.elapsed().as_millis() as u64)),
+            work: s.work.clone(),
         }
     }
 
@@ -52,6 +55,7 @@ impl S1Snap {
             attention: self.attention,
             ended: self.ended,
             last: self.last.map(|(e, ms)| (e, ago(ms))),
+            work: self.work,
         }
     }
 }

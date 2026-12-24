@@ -4,6 +4,7 @@
 use crate::screen::Screen;
 use ma_proto::Ui;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -368,6 +369,60 @@ pub struct S1 {
     pub attention: Option<String>,
     pub ended: bool,
     pub last: Option<(String, Instant)>,
+    /// what the hooks say it works on, for the dashboard's cards
+    pub work: Work,
+}
+
+/// What a pane's claude works on, in one line each ("" when the hooks did not say).
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Work {
+    /// the first prompt of the session (of a worker: its brief)
+    pub task: String,
+    /// the last tool call of the running turn
+    pub action: String,
+    /// what a PermissionRequest asks about
+    pub asking: String,
+    /// the first line of the last answer
+    pub answer: String,
+    /// claude's working directory
+    pub cwd: String,
+}
+
+const LINE: usize = 200;
+
+/// The first line that says something: not blank, not a tag around pasted or injected text, not a bare slash command.
+fn first_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| {
+        let tag = l.starts_with('<') && l.ends_with('>');
+        let command = l.starts_with('/') && !l.contains(' ');
+        !l.is_empty() && !tag && !command && !l.starts_with("[master-agent") && !l.starts_with("[Request interrupted")
+    });
+    let line = line.unwrap_or("").trim_start_matches(['#', '*', '>', ' ']).trim_end_matches('*');
+    line.chars().take(LINE).map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// One line for a tool call: the command, the file, the pattern. "" for the calls that only keep claude's own books.
+fn tool_line(payload: &Value, cwd: &str) -> String {
+    let name = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let input = &payload["tool_input"];
+    let arg = |key: &str| input.get(key).and_then(Value::as_str).map(|v| v.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
+    let path = |key: &str| arg(key).map(|p| p.strip_prefix(cwd).filter(|_| !cwd.is_empty()).and_then(|p| p.strip_prefix('/')).unwrap_or(p));
+    let line = match name {
+        "" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "ToolSearch" => return String::new(),
+        "Bash" => arg("command").unwrap_or("").to_string(),
+        "Edit" | "Write" | "Read" | "MultiEdit" | "NotebookEdit" => format!("{name} {}", path("file_path").or_else(|| path("notebook_path")).unwrap_or("")),
+        "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or(name).to_string(),
+        _ => {
+            // mcp__server__tool reads as "server tool"
+            let shown = name.strip_prefix("mcp__").map_or_else(|| name.to_string(), |n| n.replace("__", " "));
+            match ["command", "description", "pattern", "query", "url", "file_path", "path"].into_iter().find_map(arg) {
+                Some(a) => format!("{shown} {a}"),
+                None => shown,
+            }
+        }
+    };
+    line.chars().take(LINE).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().to_string()
 }
 
 impl S1 {
@@ -381,6 +436,34 @@ impl S1 {
         }
         if let Some(s) = payload.get("transcript_path").and_then(Value::as_str) {
             self.transcript = Some(s.to_string());
+        }
+        let own = payload.get("agent_id").is_none(); // not a subagent's hook
+        let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
+        if own && !text("cwd").is_empty() {
+            self.work.cwd = text("cwd").to_string();
+        }
+        match event {
+            "PreToolUse" | "PermissionRequest" => {
+                let line = tool_line(payload, &self.work.cwd);
+                if event == "PermissionRequest" {
+                    self.work.asking = line;
+                } else if !line.is_empty() {
+                    self.work.action = line;
+                }
+            }
+            "PostToolBatch" if own => self.work.asking.clear(),
+            "UserPromptSubmit" => {
+                if self.work.task.is_empty() {
+                    self.work.task = first_line(text("prompt"));
+                }
+                (self.work.action, self.work.asking, self.work.answer) = Default::default();
+            }
+            "Stop" => {
+                (self.work.action, self.work.asking) = Default::default();
+                self.work.answer = first_line(text("last_assistant_message"));
+            }
+            "SessionStart" if text("source") == "clear" => (self.work.task, self.work.answer) = Default::default(),
+            _ => {}
         }
         match event {
             "SessionStart" => self.ended = false,
@@ -473,6 +556,44 @@ pub fn ui(i: &Inputs, t: &Timing) -> Verdict {
         Ui::Starting
     };
     Verdict { ui, s3_busy: s3, prompt, healed }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_hooks_say_the_task_the_current_call_and_the_answer() {
+        let mut s = S1::default();
+        let at = |mut v: Value| {
+            v["cwd"] = "/p/app".into();
+            v
+        };
+        s.on_hook("UserPromptSubmit", &at(json!({"prompt": "<pasted_content id=\"1\">\n# Fix approvals in the browser remote\nmore\n</pasted_content>"})));
+        assert_eq!((s.work.task.as_str(), s.work.cwd.as_str()), ("Fix approvals in the browser remote", "/p/app"));
+        s.on_hook("PreToolUse", &at(json!({"tool_name": "Bash", "tool_input": {"command": "cargo test -p ma-ui\necho done"}})));
+        assert_eq!(s.work.action, "cargo test -p ma-ui");
+        s.on_hook("PreToolUse", &at(json!({"tool_name": "Edit", "tool_input": {"file_path": "/p/app/src/cut.rs"}})));
+        assert_eq!(s.work.action, "Edit src/cut.rs");
+        s.on_hook("PreToolUse", &at(json!({"tool_name": "TodoWrite", "tool_input": {}})));
+        assert_eq!(s.work.action, "Edit src/cut.rs", "claude's own bookkeeping is not what it is doing");
+        s.on_hook("PreToolUse", &at(json!({"tool_name": "mcp__master__report", "tool_input": {"text": "x"}})));
+        assert_eq!(s.work.action, "master report");
+        s.on_hook("PermissionRequest", &at(json!({"tool_name": "Bash", "tool_input": {"command": "firebase deploy"}})));
+        assert_eq!(s.work.asking, "firebase deploy");
+        s.on_hook("PostToolBatch", &json!({}));
+        assert_eq!(s.work.asking, "", "answered");
+        s.on_hook("Stop", &at(json!({"last_assistant_message": "Done: 12 strings\n\ndetails"})));
+        assert_eq!((s.work.action.as_str(), s.work.answer.as_str()), ("", "Done: 12 strings"));
+        // a later prompt is not another task, and takes the old answer away; /clear forgets the task
+        s.on_hook("UserPromptSubmit", &at(json!({"prompt": "also rebase"})));
+        assert_eq!((s.work.task.as_str(), s.work.answer.as_str()), ("Fix approvals in the browser remote", ""));
+        s.on_hook("SessionStart", &json!({"source": "clear"}));
+        assert_eq!(s.work.task, "");
+        s.on_hook("UserPromptSubmit", &json!({"prompt": "/clear"}));
+        assert_eq!(s.work.task, "", "a bare command says nothing");
+    }
 }
 
 #[cfg(test)]

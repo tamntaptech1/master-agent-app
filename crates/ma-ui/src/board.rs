@@ -68,6 +68,19 @@ pub struct Worker {
     pub quiet_ms: u64,
     /// time since the child ended (None while it runs, or when the state did not say)
     pub ended_ms: Option<u64>,
+    /// time in its present state (working, idle, waiting)
+    pub since_ms: u64,
+    /// what it was asked to do: claude's title for the session, else the first line of its brief ("" when neither is known)
+    pub task: String,
+    /// the tool call it made last ("" when the hooks did not say)
+    pub action: String,
+    /// the command or file it asks permission for ("" when it asks for none)
+    pub asking: String,
+    /// the first line of its last answer
+    pub answer: String,
+    /// the folder of the project it works in, and the branch checked out there ("" when unknown)
+    pub project: String,
+    pub branch: String,
     /// the question of a dialog or permission prompt ("" when none was read)
     pub title: String,
 }
@@ -78,9 +91,9 @@ impl Worker {
         self.ended_ms.unwrap_or(self.quiet_ms)
     }
 
-    /// The age a card shows in row 1: time since last output (for an ended worker, about the time since it ended).
+    /// The age a card shows in row 1: how long it has been working, idle or waiting; for an ended worker, the time since it ended.
     pub fn age_ms(&self) -> u64 {
-        if self.dead { self.ended_age_ms() } else { self.quiet_ms }
+        if self.dead { self.ended_age_ms() } else { self.since_ms }
     }
 
     fn crashed(&self) -> bool {
@@ -423,7 +436,7 @@ mod tests {
     #[test]
     fn age_reads_12s_3m_1h() {
         assert_eq!([0, 999, 12_000, 59_999, 60_000, 185_000, 3_599_000, 3_600_000, 90_000_000].map(age), ["0s", "0s", "12s", "59s", "1m", "3m", "59m", "1h", "25h"]);
-        // an ended card shows the time since it ended, a live one the time since its last output
+        // an ended card shows the time since it ended, a live one the time in its present state
         let mut e = dead(Some(0), false);
         e.quiet_ms = 5_000;
         e.ended_ms = Some(540_000);
@@ -431,8 +444,9 @@ mod tests {
         e.ended_ms = None;
         assert_eq!(e.age_ms(), 5_000);
         let mut l = w("busy");
-        l.quiet_ms = 12_000;
-        assert_eq!(l.age_ms(), 12_000);
+        l.quiet_ms = 1_000;
+        l.since_ms = 12_000;
+        assert_eq!(l.age_ms(), 12_000, "not the time since its last output: a busy pane writes all the time");
     }
 
     #[test]

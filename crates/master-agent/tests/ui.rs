@@ -330,7 +330,9 @@ fn norm_cards(t: &str) -> String {
                     while j < c.len() && c[j].is_ascii_digit() {
                         j += 1;
                     }
-                    if j < c.len() && matches!(c[j], 's' | 'm' | 'h') && (j + 1 == c.len() || matches!(c[j + 1], '│' | '┃')) {
+                    // (a board card leaves a blank or two between the age and its edge)
+                    let edge = |from: usize| c[from..].iter().position(|ch| *ch != ' ').map_or(true, |p| p <= 3 && matches!(c[from + p], '│' | '┃'));
+                    if j < c.len() && matches!(c[j], 's' | 'm' | 'h') && edge(j + 1) {
                         // spaces already written before the age belong to it
                         let spaces = out.chars().rev().take_while(|ch| *ch == ' ').count();
                         let keep = out.len() - spaces;
@@ -380,7 +382,21 @@ fn dir_placeholder(o: &Outer, text: String) -> String {
         (12..=cs.len()).rev().map(|n| cs[..n].iter().collect::<String>()).find(|p| t.contains(p.as_str())).map_or(t.clone(), |p| t.replace(&p, &pad(&p)))
     };
     let t = hide(hide(text, &private), &plain);
-    t.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+    // a board card names the worker's folder without its path, pid and all: the pid reads NNNNN whatever its digits, and the line gives back
+    // the cells that adds before its next border (a style run has its columns in it, so the run with the folder's name is left out)
+    let (name, pid) = (o.dir.file_name().unwrap().to_string_lossy().into_owned(), std::process::id().to_string());
+    let (short, masked) = (format!("ma-ui-{pid}-"), "ma-ui-NNNNN-");
+    let more = 5usize.saturating_sub(pid.len());
+    let t = t.lines().filter(|l| !(l.contains(&name[..short.len()]) && l.contains("  dim  "))).map(|l| {
+        let Some(at) = l.find(&short) else { return l.trim_end().to_string() };
+        let mut rest = l[at + short.len()..].to_string();
+        if let Some(b) = rest.find('│').filter(|_| more > 0) {
+            let spaces = rest[..b].len() - rest[..b].trim_end_matches(' ').len();
+            rest.replace_range(b - more.min(spaces)..b, "");
+        }
+        format!("{}{masked}{rest}", &l[..at]).trim_end().to_string()
+    });
+    t.collect::<Vec<_>>().join("\n")
 }
 
 const PREFIX: &[u8] = b"\x1d";
@@ -2392,11 +2408,11 @@ fn ui_fullscreen_key_and_button_share_state() {
     o.send(b"2");
     o.wait_focus("ana");
     let last = |t: &str| t.lines().last().unwrap_or("").to_string();
-    assert!(!last(&o.text()).contains("z back"), "no way-back hint while split");
+    assert!(!bar(&o.text()).contains("z back"), "no way-back hint while split");
     o.send(PREFIX);
     o.send(b"z");
     let t = o.wait("fullscreen by key: button reads back", |t| !t.contains('│') && t.contains("[ back ]"));
-    assert!(last(&t).contains("z back"), "the status bar names the way back:\n{t}");
+    assert!(bar(&t).contains("z back"), "the status bar names the way back:\n{t}");
     let (bx, by) = fs_button(&fs_info(&mut c), ana).unwrap();
     fs_click(&mut o, bx, by);
     let t = o.wait("button restored the split", |t| t.contains('│') && !t.contains("[ back ]"));
@@ -2837,7 +2853,7 @@ fn ui_restart_resumes_the_workers_and_leaves_no_stale_events() {
     let bridge = format!("/tmp/ma-ui-{}-rwork/claude", std::process::id());
     let mut o = restartable("rwork", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
     o.wait_for("○ master");
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
     let mut c = o.ctl();
     let sid1 = wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "restart test"}));
@@ -2954,7 +2970,7 @@ fn real_claude_master_starts_by_itself_from_the_home_screen() {
     // USER / LOGNAME: claude reads its login from the keychain under the user's name
     let (user, logname) = (std::env::var("USER").unwrap_or_default(), std::env::var("LOGNAME").unwrap_or_default());
     let mut o = Outer::launch_with("rself", 140, 40, &[("CLAUDE_CONFIG_DIR", &cfg_dir), ("USER", &user), ("LOGNAME", &logname), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir)], false);
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
     o.wait_for(HOME);
     o.send(b"\r");
     let mut c = o.ctl();
@@ -3118,7 +3134,8 @@ fn card_rect(i: &Value, name: &str) -> (u64, u64) {
     for l in i["lanes"].as_array().unwrap() {
         for c in l["cards"].as_array().unwrap() {
             if c["name"] == json!(name) || c["id"] == json!(name) {
-                return (c["rect"]["x"].as_u64().unwrap() + 3, c["rect"]["y"].as_u64().unwrap() + 1);
+                // (a card of one row has no second row to click)
+                return (c["rect"]["x"].as_u64().unwrap() + 3, c["rect"]["y"].as_u64().unwrap() + c["rect"]["h"].as_u64().unwrap().saturating_sub(1).min(1));
             }
         }
     }
@@ -3434,7 +3451,7 @@ fn ui_arrange_persists_only_from_the_user() {
         o.wait_for("○ master");
         o.ctl().worker("ana", "idle", &[]);
         o.wait_for("[ dash ]");
-        o.wait_for("Idle");
+        o.wait_for("IDLE");
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(std::fs::read_to_string(&ui).unwrap(), old, "loading never rewrites the file");
     }
@@ -3448,6 +3465,131 @@ fn ui_arrange_persists_only_from_the_user() {
         assert!(o.exited(0).is_none());
     }
     let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// The master on any of the four sides: the key walks them, the choice is kept, arrows go the way the screen is, the
+/// divider moves by key and by drag, and every pane's pty follows.
+#[test]
+fn ui_master_sits_on_any_side() {
+    let cfg = PathBuf::from(format!("/tmp/ma-ui-{}-sides", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg);
+    std::fs::create_dir_all(&cfg).unwrap();
+    let (commands, ui) = (cfg.join("commands.toml"), cfg.join("ui.toml"));
+    let env = [("MASTER_AGENT_CONFIG", commands.to_str().unwrap())];
+    const LEFT: &[u8] = b"\x1b[D";
+    const RIGHT: &[u8] = b"\x1b[C";
+    const UP: &[u8] = b"\x1b[A";
+    const DOWN: &[u8] = b"\x1b[B";
+    const SHIFT_UP: &[u8] = b"\x1b[1;2A";
+    const SHIFT_LEFT: &[u8] = b"\x1b[1;2D";
+    let key = |o: &mut Outer, k: &[u8]| {
+        o.send(PREFIX);
+        o.send(k);
+    };
+    let n = |v: &Value| v.as_u64().unwrap();
+    // (master header x, y, content w, h) and the divider
+    let master = |i: &Value| {
+        let p = &i["panes"][0];
+        (n(&p["header"]["x"]), n(&p["header"]["y"]), n(&p["content"]["w"]), n(&p["content"]["h"]))
+    };
+    let flat = |i: &Value| n(&i["divider"]["h"]) == 1 && n(&i["divider"]["w"]) == n(&i["cols"]);
+    {
+        let mut o = Outer::launch("sides1", 160, 44, &env);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        let ana = c.worker("ana", "idle", &[]);
+        let i = wait_info(&mut c, "the two panes", |i| i["panes"].as_array().is_some_and(|p| p.len() == 2));
+        assert_eq!((i["master_at"].as_str(), master(&i).0, flat(&i)), (Some("left"), 0, false));
+
+        key(&mut o, b"s");
+        let i = wait_info(&mut c, "master right", |i| i["master_at"] == "right");
+        assert!(master(&i).0 > n(&i["divider"]["x"]) && n(&i["panes"][1]["header"]["x"]) == 0, "{i}");
+        sizes_match(&mut c);
+        // the arrows follow the screen: the worker is to the left of the master now
+        key(&mut o, LEFT);
+        wait_info(&mut c, "the worker", |i| n(&i["focus"]) == ana);
+        key(&mut o, RIGHT);
+        wait_info(&mut c, "the master", |i| n(&i["focus"]) == 1);
+        let w = master(&info(&mut c)).2;
+        key(&mut o, SHIFT_LEFT);
+        wait_info(&mut c, "a wider master", |i| master(i).2 > w);
+        sizes_match(&mut c);
+
+        key(&mut o, b"s");
+        let i = wait_info(&mut c, "master top", |i| i["master_at"] == "top" && flat(i));
+        assert!(master(&i).1 == 0 && n(&i["panes"][1]["header"]["y"]) > n(&i["divider"]["y"]), "{i}");
+        sizes_match(&mut c);
+        key(&mut o, DOWN);
+        wait_info(&mut c, "the worker below", |i| n(&i["focus"]) == ana);
+        key(&mut o, UP);
+        wait_info(&mut c, "the master above", |i| n(&i["focus"]) == 1);
+        // drag the flat divider: the master ends where the pointer let go
+        let d = n(&info(&mut c)["divider"]["y"]);
+        for (b, y, press) in [(0, d, true), (32, 28, true), (0, 28, false)] {
+            o.send(&mouse(b, 40, y as u16, press));
+        }
+        wait_info(&mut c, "the divider under the pointer", |i| n(&i["divider"]["y"]).abs_diff(28) <= 1);
+        sizes_match(&mut c);
+
+        key(&mut o, b"s");
+        let i = wait_info(&mut c, "master bottom", |i| i["master_at"] == "bottom" && flat(i));
+        assert!(master(&i).1 > n(&i["divider"]["y"]) && n(&i["panes"][1]["header"]["y"]) == 0, "{i}");
+        sizes_match(&mut c);
+        let h = master(&i).3;
+        key(&mut o, SHIFT_UP);
+        wait_info(&mut c, "a taller master", |i| master(i).3 > h);
+        let d = n(&info(&mut c)["divider"]["y"]);
+        for (b, y, press) in [(0, d, true), (32, 12, true), (0, 12, false)] {
+            o.send(&mouse(b, 40, y as u16, press));
+        }
+        wait_info(&mut c, "the divider under the pointer", |i| n(&i["divider"]["y"]).abs_diff(12) <= 1);
+        sizes_match(&mut c);
+
+        // the board is above the master too: up goes to it, down comes back
+        key(&mut o, b"l");
+        wait_info(&mut c, "the board over the master", |i| i["arrange"] == "dashboard" && i["board"]["y"] == 0 && i["board"]["w"] == 160);
+        o.wait_for("Workers");
+        key(&mut o, UP);
+        wait_info(&mut c, "the board has the keyboard", |i| i["board_focus"] == true);
+        key(&mut o, DOWN);
+        wait_info(&mut c, "the master has it", |i| i["board_focus"] == false && n(&i["focus"]) == 1);
+        sizes_match(&mut c);
+        let saved = std::fs::read_to_string(&ui).unwrap();
+        assert!(saved.contains("master = \"bottom\"") && saved.contains("arrange = \"dashboard\""), "{saved}");
+    }
+    // a new window reads it; too low a window draws the master at the left without forgetting the choice
+    {
+        let o = Outer::launch("sides2", 160, 44, &env);
+        o.wait_for("○ master");
+        let mut c = o.ctl();
+        c.worker("ana", "idle", &[]);
+        wait_info(&mut c, "the saved side", |i| i["master_at"] == "bottom" && i["arrange"] == "dashboard" && flat(i));
+        o.resize(160, 16);
+        wait_info(&mut c, "no room for top / bottom", |i| i["master_at"] == "bottom" && i["rows"] == 16 && !flat(i));
+        sizes_match(&mut c);
+        o.resize(160, 44);
+        wait_info(&mut c, "room again", flat);
+        sizes_match(&mut c);
+    }
+    let _ = std::fs::remove_dir_all(&cfg);
+}
+
+/// The card of a worker says the task it was given and what it is doing, and one that asks says the command: all from claude's hooks.
+#[test]
+fn ui_a_card_says_the_task_and_the_action_from_the_hooks() {
+    let mut o = Outer::launch("cardwork", 200, 50, &[]);
+    o.wait_for("○ master");
+    let mut c = o.ctl();
+    let api = c.worker("api", "idle", &[("FAKE_WORK_S", "600"), ("FAKE_BUSY_FOOTER", "1"), ("FAKE_TOOL", "cargo test -p api")]);
+    let web = c.worker("web", "permission", &[("FAKE_TOOL", "firebase deploy --only hosting")]);
+    o.send(PREFIX);
+    o.send(b"l");
+    wait_info(&mut c, "both on the board", |i| lane_cards(i, "Idle").len() == 2);
+    for (pane, text) in [(api, "Fix the login redirect"), (web, "Publish the web build")] {
+        assert_eq!(c.call(json!({"op": "send", "pane": pane, "text": text}))["ok"], true);
+    }
+    o.wait("the task and the action", |t| t.contains("Fix the login redirect") && t.contains("▸ cargo test -p api"));
+    o.wait("the question and its command", |t| t.contains("firebase deploy --only hosting") && t.contains("↵ open and answer"));
 }
 
 fn winches(o: &Outer, name: &str) -> usize {
@@ -3692,7 +3834,7 @@ fn ui_dashboard_overflow_scrolls_inside_the_lane() {
         assert!(idle["cards"].as_array().unwrap().len() < 60 && idle["below"].as_u64().unwrap() > 0, "{cols}x{rows}: the lane scrolls: {idle}");
         let t = o.settle();
         assert!(!t.to_lowercase().contains("page"), "no page indicator: {t}");
-        assert!(t.contains(&format!("▼ {}", idle["below"])), "the hidden count is drawn on the border: {t}");
+        assert!(t.contains(&format!("▼ {} more", idle["below"])), "the hidden count is drawn on the border: {t}");
         // every name is reached by the keys, and the cursor never leaves the screen
         o.send(b"\x1b[H");
         wait_info(&mut c, "Home", |i| i["cursor"]["id"] == json!(pane[0]));
@@ -3713,7 +3855,7 @@ fn ui_dashboard_overflow_scrolls_inside_the_lane() {
         let l = &end["lanes"][3];
         assert!(lane_cards(&end, "Idle").contains(&"v60".to_string()) && l["above"].as_u64().unwrap() > 0 && l["below"] == json!(0), "{l}");
         assert!(!seen.is_empty());
-        // the wheel over the lane scrolls that lane by 3 rows
+        // the wheel over the lane scrolls that lane by a card
         let r = &end["lanes"][3]["rect"];
         let (x, y) = (r["x"].as_u64().unwrap() as u16 + 3, r["y"].as_u64().unwrap() as u16 + 3);
         let before = end["lanes"][3]["scroll"].as_u64().unwrap();
@@ -3793,26 +3935,26 @@ fn ui_dashboard_narrow_tab_and_master() {
     // the master is the tab in front: its pane, the tab bar names both tabs
     o.wait("tab bar", |t| t.lines().next().unwrap_or("").contains("master") && t.lines().next().unwrap_or("").contains("▦ board"));
     assert!(o.text().contains("Claude Code"), "the master is shown: {}", o.text());
-    assert!(!o.text().contains("Working"), "and not the board");
+    assert!(!o.text().contains("● Workers"), "and not the board");
     assert!(o.text().lines().last().unwrap().trim_end().ends_with("[ dash ]"), "the chip is the way back to the grid: {}", o.text());
     // prefix Tab: the board takes the window; prefix 1: the master again
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait("the board", |t| t.contains("Working") && t.contains("Needs you") && !t.contains("Claude Code"));
+    o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
     assert!(head(&o).contains("board"), "{}", head(&o));
     o.send(PREFIX);
     o.send(b"1");
-    o.wait("the master", |t| t.contains("Claude Code") && !t.contains("Working"));
+    o.wait("the master", |t| t.contains("Claude Code") && !t.contains("● Workers"));
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait("the board again", |t| t.contains("Working"));
+    o.wait("the board again", |t| t.contains("● Workers"));
     // a click on the tabs does the same
     let tabs = head(&o);
     let at = |w: &str| tabs.chars().take_while(|_| true).collect::<Vec<_>>().windows(w.chars().count()).position(|s| s.iter().collect::<String>() == w).unwrap() as u64;
     click(&mut o, at("master") + 1, 0);
-    o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("Working"));
+    o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("● Workers"));
     click(&mut o, at("▦ board") + 3, 0);
-    o.wait("the board by click", |t| t.contains("Working"));
+    o.wait("the board by click", |t| t.contains("● Workers"));
 }
 
 /// Decision i12: below 100 columns the board has the whole window and the master pane is hidden; the status bar still has the master, and the
@@ -3828,7 +3970,7 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     o.wait("workers up", |t| t.contains("ana") && t.contains("bob"));
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
     let i = wait_info(&mut c, "the board, master hidden", |i| i["master_hidden"] == json!(true));
-    o.wait("the board with its hint", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    o.wait("the board with its hint", |t| t.contains("● Workers") && t.contains("master hidden: prefix 1"));
     let t = o.settle(); // (not a frame half way: the master's rows are still on a screen the board has not repainted)
     assert!(!t.contains("Claude Code"), "the master pane is not drawn: {t}");
     assert_eq!((i["board"]["x"].clone(), i["board"]["w"].clone(), i["board_focus"].clone(), i["tabbed"].clone()), (json!(0), json!(80), json!(true), json!(false)), "{i}");
@@ -3837,7 +3979,7 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     // prefix 1: the master, full width (like a zoom of it); the board is hidden then, the hint is gone
     o.send(PREFIX);
     o.send(b"1");
-    o.wait("the master", |t| t.contains("Claude Code") && !t.contains("Working"));
+    o.wait("the master", |t| t.contains("Claude Code") && !t.contains("● Workers"));
     let t = o.settle();
     let i = wait_info(&mut c, "the master in front", |i| i["master_hidden"] == json!(false) && i["board_focus"] == json!(false));
     assert_eq!((i["panes"][0]["content"]["w"].clone(), i["focus"].clone()), (json!(80), i["panes"][0]["pane"].clone()), "{i}");
@@ -3845,12 +3987,12 @@ fn ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back(
     // prefix Tab: the board again, master hidden again
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait("the board again", |t| t.contains("Working") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
+    o.wait("the board again", |t| t.contains("● Workers") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
     wait_info(&mut c, "hidden again", |i| i["master_hidden"] == json!(true) && i["board_focus"] == json!(true));
     // a click on the master in the status bar brings it up too
     let (x, y) = on_bar(&o, "master");
     click(&mut o, x + 1, y);
-    o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("Working"));
+    o.wait("the master by click", |t| t.contains("Claude Code") && !t.contains("● Workers"));
 }
 
 /// The master that needs the user (a trust dialog) stays visible while it is hidden: its entry of the menu has its dot and the dialog name.
@@ -3862,7 +4004,7 @@ fn ui_dashboard_small_window_status_bar_chip_shows_the_masters_state() {
     let mut c = o.ctl();
     c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
     wait_info(&mut c, "the board, master hidden", |i| i["master_hidden"] == json!(true));
-    o.wait("the board", |t| t.contains("Working") && t.contains("master hidden: prefix 1"));
+    o.wait("the board", |t| t.contains("● Workers") && t.contains("master hidden: prefix 1"));
     // (the hint on the first row and the lanes arrive before the rest of the frame: a half-drawn screen still has the dialog's rows in it)
     let t = o.settle();
     assert!(bar(&t).contains("!master(trust)"), "the bar shows the master needs the user: {t}");
@@ -3886,7 +4028,7 @@ fn ui_dashboard_resize_across_100_columns_switches_live_and_keeps_the_focus_sens
     o.resize(99, 30);
     let i = wait_info(&mut c, "99 columns", |i| i["cols"] == json!(99) && i["master_hidden"] == json!(true));
     assert_eq!((i["board"]["w"].clone(), i["board_focus"].clone(), i["panes"].as_array().unwrap().len()), (json!(99), json!(true), 0), "{i}");
-    o.wait("the board with the hint", |t| t.contains("Working") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
+    o.wait("the board with the hint", |t| t.contains("● Workers") && t.contains("master hidden: prefix 1") && !t.contains("Claude Code"));
     // 100: tabs again (the board is in front: the focus stays on it), no hint
     o.resize(100, 30);
     let i = wait_info(&mut c, "100 columns", |i| i["cols"] == json!(100) && i["master_hidden"] == json!(false));
@@ -3922,7 +4064,7 @@ fn ui_dashboard_draws_and_takes_keys_in_every_terminal() {
         let pane = spawn_workers(&mut c, &names("t", 3));
         c.call(json!({"op": "layout", "action": "arrange_dashboard"}));
         wait_info(&mut c, "3 idle", |i| lane_count(i, 3) == Some(3));
-        o.wait("the board", |t| t.contains("● Idle") && t.contains("○ t01"));
+        o.wait("the board", |t| t.contains("● Workers") && t.contains("○ t01"));
         o.send(PREFIX);
         o.send(b"\t");
         wait_info(&mut c, tag, |i| i["cursor"] == json!({"kind": "worker", "id": pane[0]}));
@@ -3980,16 +4122,16 @@ fn ui_dashboard_snapshots_80x24_120x40_200x50() {
     for (cols, rows) in [(120, 40), (80, 24), (99, 30), (100, 30), (200, 50)] {
         o.resize(cols, rows);
         wait_info(&mut c, "resized", |i| i["cols"] == json!(cols) && i["rows"] == json!(rows));
-        if cols < 120 && !o.text().contains("● Working") {
+        if cols < 120 && !o.text().contains("● Workers") {
             o.send(PREFIX);
             o.send(b"\t");
-            o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+            o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
         }
         insta::assert_snapshot!(format!("dashboard_{cols}x{rows}"), calm_dash(&o));
         if cols == 100 {
             o.send(PREFIX);
             o.send(b"1");
-            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
+            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Workers"));
         }
     }
 }
@@ -4102,26 +4244,25 @@ fn style_runs(o: &Outer) -> String {
 }
 
 #[test]
-fn ui_dashboard_snapshot_60x20_bands() {
-    // Pass: below 79 cells the five lanes stack as bands (header, then cards, one band under the other) in a 60x20 window, a mix of states
-    // in them; the same scene as the 80x24 snapshot, so the two read side by side.
-    let mut o = restorable("dashbands", 120, 40, &[]); // the scene is built in a window wide enough for every pane, then the window shrinks
+fn ui_dashboard_snapshot_60x20_narrow() {
+    // Pass: in a 60x20 window the workers have the whole width, their sections in order, and the side columns are counts at the bottom that a click
+    // brings up; the same scene as the 80x24 snapshot, so the two read side by side.
+    let mut o = restorable("dashnarrow", 120, 40, &[]); // the scene is built in a window wide enough for every pane, then the window shrinks
     let mut c = o.ctl();
     dash_scene(&o, &mut c);
     o.resize(60, 20);
     wait_info(&mut c, "resized", |i| i["cols"] == json!(60) && i["rows"] == json!(20));
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
     o.wait("the status bar, not a notice", |t| !bar(t).is_empty() && t.contains("! dlg"));
     o.settle();
     let t = snap_dash(&o);
-    // the bands: one header under the other, in the order of the lanes, all on the screen
     let at = |h: &str| t.lines().position(|l| l.contains(h)).unwrap_or_else(|| panic!("{h:?} not on screen:\n{t}"));
-    let heads = ["Open items", "Working", "Needs you", "Idle", "Done"].map(at);
-    assert!(heads.windows(2).all(|w| w[0] < w[1]), "the lanes are stacked in order: {heads:?}\n{t}");
+    let heads = ["● Workers", "NEEDS YOU · 2", "WORKING · 1", "● Open items 3"].map(at);
+    assert!(heads.windows(2).all(|w| w[0] < w[1]), "the sections in order, the counts under them: {heads:?}\n{t}");
     assert!(t.lines().all(|l| l.chars().count() <= 60), "{t}");
-    insta::assert_snapshot!("dashboard_60x20_bands", t);
+    insta::assert_snapshot!("dashboard_60x20_narrow", t);
 }
 
 #[test]
@@ -4135,7 +4276,7 @@ fn ui_dashboard_snapshot_16color() {
     wait_info(&mut c, "resized", |i| i["cols"] == json!(110) && i["rows"] == json!(30));
     o.send(PREFIX);
     o.send(b"\t"); // the board is its own tab here
-    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
     wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
     o.wait("the status bar, not a notice", |t| !bar(t).is_empty() && t.contains("✗ bad"));
     o.send(b"\x1b[C"); // → : the cursor leaves the open items for the card of the busy worker
@@ -4146,16 +4287,21 @@ fn ui_dashboard_snapshot_16color() {
     let raw = String::from_utf8_lossy(&o.raw.lock().unwrap()).to_string();
     assert!(!raw.contains("38;2;") && !raw.contains("48;2;"), "no RGB reached the terminal");
     let line = |needle: &str| styles.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no style line with {needle:?}:\n{styles}")).to_string();
-    // the lane headers keep their hues (cyan, yellow, red, green, grey), the card of a crash its red, and a busy dot the one colour it has at 16 colours
-    for (lane, fg) in [("Open items", 6), ("Working", 3), ("Needs you", 1), ("Idle", 2), ("Done", 8)] {
-        let head = styles.lines().find(|l| l.starts_with(" 2 ") && l.contains(&format!("fg={fg} ")) && l.contains("●")).unwrap_or_else(|| panic!("{lane}: no ● in fg={fg} on the header row:\n{styles}"));
-        assert!(!head.is_empty());
+    // each section keeps its hue (red, yellow, green), and a crash its red
+    for (head, fg) in [("\"NEEDS YOU · 2\"", 1), ("\"WORKING · 1\"", 3), ("\"IDLE · 1\"", 2)] {
+        assert!(line(head).contains(&format!("fg={fg} ")), "{head} in fg={fg}:\n{styles}");
     }
     assert!(line("\"✗").contains("fg=1"), "a crash is red");
-    // the cursor is on the busy worker's card: its row is reverse video (the state dot is then the background), and it is the only reversed row of the board
-    assert!(line("api").contains("inverse"), "the card under the cursor is reversed");
-    assert!(styles.lines().filter(|l| l.contains("inverse") && !l.starts_with("28 ") && !l.starts_with("29 ") && !l.starts_with(" 0 ")).all(|l| l.contains("bg=5") || l.contains("api")), "only the cursor card is reversed:\n{styles}");
-    insta::assert_snapshot!("dashboard_16color", format!("{}\n--- styles (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, styles)));
+    // the card under the cursor has a border at its left edge, and no other worker card has one
+    let i = info(&mut c);
+    let screen: Vec<Vec<char>> = o.text().lines().map(|l| l.chars().collect()).collect();
+    for card in i["lanes"].as_array().unwrap().iter().skip(1).take(3).flat_map(|l| l["cards"].as_array().unwrap()) {
+        let at = |k: &str| card["rect"][k].as_u64().unwrap() as usize;
+        let edge = screen[at("y")].get(at("x")).copied().unwrap_or(' ');
+        // (a card that asks has a border of its own, light: the cursor's is the heavy one)
+        assert_eq!(edge == '┏', card["id"] == i["cursor"]["id"], "{card}: {edge:?}\n{}", o.text());
+    }
+    insta::assert_snapshot!("dashboard_16color", format!("{}\n--- styles (row col-col style text) ---\n{}", snap_dash(&o), dir_placeholder(&o, mask_age_runs(&styles))));
 }
 
 // ---- the card popup: a click on a session card opens a small pane over the board; [ full ] in it is the fullscreen -----------------------------
@@ -4361,7 +4507,7 @@ fn ui_popup_click_dismiss_button_closes_it_and_restores_the_size() {
     let w = winch(&o);
     assert_eq!((w.len() - base, w.last().cloned()), (2, Some(format!("{} {}", was.0, was.1))), "the second resize puts the size back: {w:?}");
     // (the board is drawn after the layout says the popup is gone: wait for the screen, then say what it must be)
-    o.wait("the board is back, no popup", |t| !t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Idle"));
+    o.wait("the board is back, no popup", |t| !t.contains("[ x ]") && !t.contains("─ bob") && t.contains("● Workers"));
     // the other two panes were never resized
     assert_eq!(["ana", "cy"].iter().map(|n| winches(&o, n)).collect::<Vec<_>>(), others, "ana and cy were not touched");
 }
@@ -4589,7 +4735,7 @@ fn ui_popup_snapshots_80x24_120x40_200x50() {
         if cols < 120 {
             o.send(PREFIX);
             o.send(b"\t");
-            o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+            o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
         }
         o.settle();
         let i = open_popup(&mut o, &mut c, "ana");
@@ -4612,7 +4758,7 @@ fn ui_popup_snapshots_80x24_120x40_200x50() {
         if cols < 120 {
             o.send(PREFIX);
             o.send(b"1");
-            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
+            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Workers"));
         }
     }
 }
@@ -4628,7 +4774,7 @@ fn ui_popup_16color_draws_only_the_16_theme_colours() {
     wait_info(&mut c, "resized", |i| i["cols"] == json!(110) && i["rows"] == json!(30));
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
     wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
     let i = open_popup(&mut o, &mut c, "ana");
     o.wait("the pane redrawn at the box's size, the status bar and not a notice", |t| t.contains("⏵⏵ bypass") && !bar(t).is_empty());
@@ -4684,7 +4830,7 @@ fn restorable(name: &str, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Outer
     env.extend_from_slice(extra);
     let o = Outer::launch(name, cols, rows, &env);
     std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success()); // the notes live in the project's repository
     o
 }
 
@@ -5065,7 +5211,7 @@ fn ui_restart_from_the_home_screen_still_resumes_the_workers() {
     let d = format!("/tmp/ma-ui-{}-rhs-a", std::process::id());
     let (sock, argv, sess, cfgd, home, bridge) = (format!("{d}/ma"), format!("{d}/argv.log"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"), fx.dir.join("bin/claude").display().to_string());
     let mut o = Outer::launch_with("rhs-a", 160, 40, &[("PATH", &path), ("SHELL", &shell), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock), ("FAKE_ARGV", &argv), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfgd), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home), ("BRIDGE_CLAUDE", &bridge)], false);
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     o.wait_for(HOME);
     o.send(b"\r");
     o.wait_for("Claude Code");
@@ -5344,7 +5490,7 @@ fn ui_update_then_restart_resumes_every_session_with_the_new_binary() {
     let (bridge, sess, cfg, home) = (format!("{d}/claude"), format!("{d}/sessions"), format!("{d}/cfg"), format!("{d}/home"));
     let mut o = uw.launch_with("updn", 200, 50, &[("BRIDGE_CLAUDE", &bridge), ("FAKE_SESSIONS", &sess), ("FAKE_CFG_DIR", &cfg), ("FAKE_BUSY_FOOTER", "1"), ("HOME", &home)]);
     std::fs::create_dir_all(o.dir.join("cfg")).unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     o.wait_for("○ master");
     let mut c = o.ctl();
     let msid = wait_master_sid(&mut c);
@@ -5616,7 +5762,8 @@ fn dots_before(o: &Outer, name: &str, glyph: impl Fn(&str) -> bool) -> Vec<(bool
     let want: Vec<String> = format!(" {name} ").chars().map(String::from).collect();
     let mut out = vec![];
     for r in 0..rows - 1 {
-        let cells: Vec<String> = (0..cols).map(|c| s.cell(r, c).map_or(String::new(), |c| c.contents().to_string())).collect();
+        // (a blank cell the window never had to write reads as "": the same blank)
+        let cells: Vec<String> = (0..cols).map(|c| s.cell(r, c).map_or("", |c| c.contents())).map(|t| if t.is_empty() { " ".into() } else { t.into() }).collect();
         for i in 1..cols as usize {
             if cells[i..].starts_with(&want) && glyph(&cells[i - 1]) {
                 let c = s.cell(r, i as u16 - 1).unwrap();
@@ -5653,6 +5800,9 @@ fn ui_dots_in_headers_and_cards_are_never_blocks_selected_or_not() {
                 for (inverse, fg, bg) in dots_before(&o, name, glyph) {
                     if inverse {
                         assert_eq!((fg, bg), (DEFAULT, colour), "{name}: reverse video shows the colour as the glyph's, the row's own background behind it");
+                    } else if matches!(bg, vt100::Color::Rgb(..)) {
+                        // a card of the board has its own tint, and the glyph is one of the board's colours on it
+                        assert!(matches!(fg, vt100::Color::Rgb(..)) && fg != bg, "{name}: {fg:?} on the card's {bg:?}");
                     } else {
                         assert_eq!((fg, bg), (colour, DEFAULT), "{name}: a plain row has the default background");
                     }
@@ -5661,8 +5811,8 @@ fn ui_dots_in_headers_and_cards_are_never_blocks_selected_or_not() {
             }
         }
     }
-    for want in [("cy", false), ("cy", true), ("ana", false), ("ana", true)] {
-        assert!(seen.contains(&want), "never saw {want:?} (plain and selected/focused rows, both kinds): {seen:?}\n{}", o.frames());
+    for want in [("cy", false), ("ana", false)] {
+        assert!(seen.contains(&want), "never saw {want:?} (both kinds of worker): {seen:?}\n{}", o.frames());
     }
 }
 
@@ -6098,8 +6248,7 @@ fn ui_dot_colours_have_3_to_1_contrast_on_black_and_white_in_the_bar_and_the_sel
                 }
             }
         }
-        assert!(seen.iter().any(|s| s.starts_with("cy header/card") && s.contains(&format!("{busy:?}"))), "{profile}: the busy dot was given {busy:?}: {seen:#?}");
-        assert!(seen.iter().any(|s| s.contains("cy header/card inverse=true")), "{profile}: a reverse-video card or header was checked: {seen:#?}");
+        assert!(seen.iter().any(|s| s.starts_with("cy header/card") && (s.contains(&format!("{busy:?}")) || s.contains("Rgb(") || profile == "256color" && s.contains("Idx("))), "{profile}: the busy dot was given {busy:?}: {seen:#?}");
         assert!(seen.iter().any(|s| s.contains("cy header/card inverse=false")), "{profile}: a plain row was checked: {seen:#?}");
         assert!(seen.iter().any(|s| s.starts_with("dlg header/card")), "{profile}: the asking dot was checked");
         // (at 16 colours an idle dot is the terminal's own text colour: nothing to measure)
@@ -6125,7 +6274,7 @@ impl Rx {
         let fx = Fx::new(&format!("rx-{name}"));
         let proj = fx.dir.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
-        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&proj).status().unwrap().success()); // the notes live in the project's repository
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&proj).status().unwrap().success()); // the notes live in the project's repository
         let run = if exec { "[ \"$1\" = -ic ] && exec sh -c \"$2\"\n" } else { "" };
         stub(fx.dir.join("myshell"), format!("#!/bin/sh\necho \"$* | $PWD\" >> {}/runs.txt\n{run}", fx.dir.display()));
         std::fs::create_dir_all(fx.dir.join("cfg")).unwrap();
@@ -6346,7 +6495,7 @@ fn ui_two_folders_never_mix_their_saved_work() {
     let rx = Rx::new("two", true);
     let b = rx.fx.dir.join("proj-b");
     std::fs::create_dir_all(&b).unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&b).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&b).status().unwrap().success());
     let b = std::fs::canonicalize(&b).unwrap();
     let now = now_s();
     let fa = rx.plant(&rx.proj, now - 600, Some("SA"), Some("claude"), &["ana"], None);
@@ -6977,8 +7126,8 @@ fn ui_dashboard_board_is_there_with_no_worker_no_item_and_no_ended_worker() {
     let i = wait_info(&mut c, "the empty board", |i| !i["board"].is_null());
     assert_eq!((i["arrange"].clone(), i["cards"].clone()), (json!("dashboard"), json!([])), "{i}");
     let t = o.wait_for("Done");
-    for lane in ["Working", "Needs you", "Idle"] {
-        assert!(t.contains(lane), "{lane} lane header on the empty board:\n{t}");
+    for column in ["● Open items", "● Workers", "● Done", "no workers running"] {
+        assert!(t.contains(column), "{column:?} on the empty board:\n{t}");
     }
     tool_call(&mut c, "master_start", json!({"title": "empty board"}));
     start_worker(&mut c, &o, "ana", "hello ana");
@@ -6990,7 +7139,7 @@ fn ui_dashboard_board_is_there_with_no_worker_no_item_and_no_ended_worker() {
 /// worker and no item (as in ui_dashboard_board_is_there_with_no_worker_no_item_and_no_ended_worker), and when that claude exits it goes again.
 #[test]
 fn ui_dashboard_has_no_board_while_the_master_pane_is_at_the_home_screen() {
-    const LANES: [&str; 3] = ["Open items", "Working", "Needs you"];
+    const LANES: [&str; 3] = ["Open items", "● Workers", "● Done"];
     let home_only = |o: &Outer, c: &mut Ctl, cols: u16, what: &str| {
         let i = wait_info(c, what, |i| i["board"].is_null() && i["chip"].is_null() && i["panes"].as_array().is_some_and(|p| p.len() == 1));
         let t = o.wait_for(HOME);
@@ -7017,7 +7166,7 @@ fn ui_dashboard_has_no_board_while_the_master_pane_is_at_the_home_screen() {
     o.wait_for("Claude Code");
     let i = wait_info(&mut c, "the board beside claude", |i| !i["board"].is_null());
     assert_eq!(i["cards"], json!([]), "{i}");
-    let t = o.wait("the lanes", |t| ["Working", "Needs you", "Idle", "Done"].iter().all(|l| t.contains(l)));
+    let t = o.wait("the lanes", |t| ["Open items", "● Workers", "● Done"].iter().all(|l| t.contains(l)));
     assert!(!t.contains(HOME), "{t}");
     o.wait("claude idle at its prompt", |t| t.contains("○ master"));
     wait_info(&mut c, "still the board", |i| !i["board"].is_null());
@@ -7040,7 +7189,7 @@ fn ui_done_snapshots_80x24_120x40_200x50() {
         if cols < 120 {
             o.send(PREFIX);
             o.send(b"\t");
-            o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+            o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
         }
         let board = calm_dash(&o);
         assert!(board.contains("✓ web") && board.contains("✓ api"), "{board}");
@@ -7057,7 +7206,7 @@ fn ui_done_snapshots_80x24_120x40_200x50() {
         if cols < 120 {
             o.send(PREFIX);
             o.send(b"1");
-            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Working"));
+            o.wait("the master again", |t| t.contains("Claude Code") && !t.contains("● Workers"));
         }
     }
 }
@@ -7069,11 +7218,16 @@ fn mask_age_runs(styles: &str) -> String {
         .lines()
         .map(|l| {
             let (Some((head, text)), true) = (l.split_once(" \""), l.contains(" dim ")) else { return l.to_string() };
-            let Some(rest) = text.strip_prefix("Ns \u{2502}").or_else(|| text.strip_prefix("Ns │")) else { return l.to_string() };
+            // (a board card's age is a run of its own: two digits leave it one blank longer than one digit does)
+            let (rest, mark) = match (text.strip_prefix("Ns \u{2502}"), text) {
+                (Some(rest), _) => (rest, "│"),
+                (None, "Ns \"") => ("\"", ""),
+                _ => return l.to_string(),
+            };
             let (row, cols) = (head[..2].trim(), head[3..10].trim().split_once('-'));
             let Some((c0, c1)) = cols.and_then(|(a, b)| Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))) else { return l.to_string() };
             let style = head[11..].trim();
-            format!("{row:>2} {:>3}-{c1:<3} {style:<24} \"Ns│{rest}", c0 + 1)
+            format!("{row:>2} {:>3}-{c1:<3} {style:<24} \"Ns{mark}{rest}", c0 + 1)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -7089,7 +7243,7 @@ fn ui_done_snapshot_16color() {
     wait_info(&mut c, "resized", |i| i["cols"] == json!(110) && i["rows"] == json!(30));
     o.send(PREFIX);
     o.send(b"\t");
-    o.wait("the board", |t| t.contains("● Working") && !t.contains("Claude Code"));
+    o.wait("the board", |t| t.contains("● Workers") && !t.contains("Claude Code"));
     let i = wait_info(&mut c, "the keyboard on the board", |i| i["board_focus"] == json!(true));
     let (x, y) = card_rect(&i, "api");
     click(&mut o, x, y);
@@ -7200,7 +7354,7 @@ fn standalone_r_y_hands_the_panes_to_a_daemon_and_they_keep_running() {
     let mut o = restartable("hand1", 180, 40, &[("BRIDGE_CLAUDE", &bridge)]); // (wide: the status bar keeps one row when attach adds "d detach")
     let _left = Leftovers(PathBuf::from(&d), vec![]);
     o.wait_for("○ master");
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     let mut c = o.ctl();
     wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "handoff"}));
@@ -7310,7 +7464,7 @@ fn a_handoff_that_fails_falls_back_to_the_restart_and_says_why() {
         let mut o = restartable(name, 160, 40, &[("BRIDGE_CLAUDE", &bridge), ("MASTER_AGENT_HANDOFF_WAIT_S", "2"), env]);
         let _left = Leftovers(PathBuf::from(&d), vec![]);
         o.wait_for("○ master");
-        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
         let mut c = o.ctl();
         let sid = wait_master_sid(&mut c);
         tool_call(&mut c, "master_start", json!({"title": "fallback"}));
@@ -7573,7 +7727,7 @@ fn after_a_handoff_e_restarts_everything_and_the_sessions_resume() {
     let mut o = restartable("hande", 160, 40, &[("BRIDGE_CLAUDE", &bridge)]);
     let _left = Leftovers(PathBuf::from(&d), vec![]);
     o.wait_for("○ master");
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     let mut c = o.ctl();
     let sid = wait_master_sid(&mut c);
     tool_call(&mut c, "master_start", json!({"title": "handoff then e"}));
@@ -8160,7 +8314,7 @@ fn real_claude_master_that_is_stuck_or_killed_is_notified_and_one_that_is_not_is
     let (user, logname) = (std::env::var("USER").unwrap_or_default(), std::env::var("LOGNAME").unwrap_or_default());
     let env = [("HOME", home.as_str()), ("CLAUDE_CONFIG_DIR", &cfg_dir), ("USER", &user), ("LOGNAME", &logname), ("SHELL", "/bin/sh"), ("MASTER_AGENT_CONFIG", &cfg), ("MASTER_AGENT_DIR", &sock_dir), ("MASTER_AGENT_NO_NOTIFY", ""), ("MASTER_AGENT_OSASCRIPT", &osa)];
     let mut o = Outer::launch_with("rstuck", 140, 40, &env, false);
-    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&o.dir).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["init", "-q", "-b", "main"]).arg(&o.dir).status().unwrap().success());
     o.wait_for(HOME);
     o.send(b"\r");
     let mut c = o.ctl();

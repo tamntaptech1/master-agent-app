@@ -1,6 +1,6 @@
 # Dashboard (second arrangement)
 
-A board with one column per state replaces the old rail. `prefix l` or the `[ grid ]` / `[ dash ]` chip switches between grid and dashboard; `ui.toml` keeps the choice (`arrange = "dashboard"`, written only by the user's key or click; a saved `"rail"` reads as dashboard and is not rewritten).
+A board of three columns, Open items | Workers | Done. `prefix l` or the `[ grid ]` / `[ dash ]` chip switches between grid and dashboard; `ui.toml` keeps the choice (`arrange = "dashboard"`, written only by the user's key or click; a saved `"rail"` reads as dashboard and is not rewritten).
 
 ## Home screen: no board
 
@@ -10,13 +10,19 @@ While the master pane shows the home screen (no claude started yet, or its claud
 
 | Column | Holds |
 | --- | --- |
-| Open items | the open items of the focus this master is attached to (overdue first, then kind, then oldest); read-only |
-| Working | busy workers and workers still starting |
-| Needs you | a dialog (trust, permission) or a crash (non-zero or unknown exit) |
-| Idle | alive and waiting for a brief |
+| Open items | the open items of the focus this master is attached to (overdue first, then kind, then oldest); read-only. A card: id, due, kind (`ask` / `wait` / `later`), up to 2 lines of text |
+| Workers | three sections in this order, an empty one not drawn: **Needs you** (a trust or permission dialog, or a crash: non-zero or unknown exit), **Working** (busy or starting), **Idle** (waiting for a brief). About three times as wide as a side column |
 | Done | the 10 workers that ended last, newest first: panes that ended by themselves, and workers the master stopped with `worker_stop` (a card with the summary it gave, no pane); older ended panes stay panes (`prefix 2-9`, `Tab next`) |
 
-A worker card shows the state glyph, name, time since its last output, and a second row: the last output line, the dialog it asks, or `ended (status N)`.
+A worker card shows the state glyph, name, the time in its state, then:
+
+| Section | Card |
+| --- | --- |
+| Needs you | the question, the command it asks about, `↵ open and answer` |
+| Working | the task, the current action, chips with the project folder and the branch |
+| Idle | one row: name and its last answer |
+
+The task, action and question come from claude's hooks (`work` in the pane state). Without them (an older daemon) the card falls back to the terminal title, then to the last line of the screen; claude's tips, spinner lines and banner are never shown.
 
 ## Done: stopped workers and their summary
 
@@ -34,20 +40,31 @@ The info box is the open item's box (a reverse-video pop-up, centred, wrapped to
 
 ## Layout
 
-| Window | Result |
+| Board width | Result |
 | --- | --- |
-| 120 columns or more | master left (40 cells at 120, growing with the window), board right, never under 79 cells; the divider drag is clamped to 79 |
-| 100 to 119 | one view at a time behind a tab bar `master | board`; `prefix Tab` or `prefix 1` switch |
-| under 100 | the board takes the whole window and the master pane is hidden (`MASTER_HIDDEN_BELOW` in `layout.rs`). The first row says `▦ board  master hidden: prefix 1`; the status bar's entry `1 ○master` keeps its state dot (`1 !master(trust)` when it needs you). `prefix 1` (or a click on that entry) shows the master full width behind the tab bar, `prefix Tab` brings the board back. The window puts the keyboard on the board when it gets under 100 columns (a resize, the start, a switch to the dashboard), and leaves it where the user put it until it leaves and comes back. Under 79 columns the lanes stack as bands |
+| 79 cells or more | three columns |
+| under 79 | the workers alone; the side columns are counts at the bottom, a click brings one up |
 
-Cards shrink 4-row bordered, 2-row, 1-row; a lane that still overflows scrolls with exact `▲ N` / `▼ N` counts. No paging.
+Every worker is a card of its own. Cards shrink (boxed, padded, compact: name, task, action); when the compact ones do not fit, the column scrolls by whole cards (wheel, arrows; the selected card stays on screen), with the section heading kept on top, a thumb on the right border and `▲ N more` / `▼ N more`. No paging.
+
+The board is beside the master or above / below it (`prefix s`: left, right, top, bottom; `master` in `ui.toml`; side by side is the default). `prefix` arrows move the keyboard that way on screen, `prefix Shift`+arrows or a drag move the divider.
+
+| Master at | Window | Result |
+| --- | --- | --- |
+| left, right | 120 columns or more | side by side; the board is never under 79 cells |
+| left, right | 100 to 119 | one view at a time behind a tab bar `master \| board`; `prefix Tab` or `prefix 1` switch |
+| left, right | under 100 | the board takes the whole window and the master pane is hidden (`MASTER_HIDDEN_BELOW`); `prefix 1` shows it |
+| top, bottom | tall enough | both full width, the flat divider between them; the board keeps at least 8 rows (`STACK_BOARD_ROWS`) |
+| top, bottom | too low | drawn as master left; the choice is kept |
+
+The colours are mixed from the terminal's background (24-bit or 256); 16 colours use the theme's own and no backgrounds, `NO_COLOR` none, an `ascii` profile plain lines.
 
 ## Keys (board focused)
 
 | Key | Does |
 | --- | --- |
-| ← → | previous / next non-empty lane, same row (clamped) |
-| ↑ ↓, Home, End | move inside the lane |
+| ← → | previous / next non-empty column, same row (clamped) |
+| ↑ ↓, Home, End | move inside the column (in Workers: across the sections) |
 | Tab, Shift-Tab | next / previous card in reading order; past the last card the keyboard goes to the master |
 | Enter, Space | worker: the quick look (below); item: its worker fullscreen, or a read-only box with the full text; a Done card with a summary (a stopped worker): a box with the summary |
 | Esc | keyboard back to the master |
@@ -56,7 +73,7 @@ Nothing else is typed anywhere: with the board focused no key reaches a worker's
 
 ## Mouse
 
-Click a worker card: the quick look (below). Click an item: as Enter. Wheel over a lane scrolls that lane. Click the master pane: keyboard to the master. Drag the divider to resize.
+Click a worker card: the quick look (below). Click an item: as Enter. Wheel over a column scrolls that column. Click the master pane: keyboard to the master. Drag the divider to resize.
 
 ## Quick look
 
@@ -77,7 +94,7 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | --- | --- |
 | ma-ui board::*, dashboard::* | column mapping is total, item links and sort, Done keeps 10, density ladder, scroll, cursor moves, split rule |
 | ui_dashboard_has_no_board_while_the_master_pane_is_at_the_home_screen, ma-ui layout::dashboard_has_no_board_at_the_home_screen | home screen alone at 80x24, 120x40, 200x50; the board once a command runs; gone again after claude exits |
-| ui_dashboard_columns_by_state_120x40 | each state lands in its column (info and snapshot) |
+| ui_dashboard_columns_by_state_120x40 | each state lands in its section (info and snapshot) |
 | ui_done_a_summary_opens_the_box_and_a_live_worker_or_a_pane_without_one_opens_the_quick_look | one board: a live card and an ended pane without a record open the quick look, a stopped worker's card opens the box |
 | ui_dashboard_click_opens_fullscreen_and_back | click (quick look), `[ full ]`, `[ back ]`, `prefix z` |
 | ui_popup_click_on_a_card_opens_a_small_pane_in_every_lane | a click on a card of each lane opens the quick look; the pty is the box's size; dismissing puts it back |
@@ -92,6 +109,8 @@ ctl `layout arrange_dashboard / arrange_grid / arrange_toggle` (`arrange_rail` i
 | ui_dashboard_keyboard_only | the `no-mouse` profile reaches and opens 12 workers and an item; nothing typed into a worker |
 | ui_dashboard_overflow_scrolls_inside_the_lane | 60 workers at 80x24 and 120x40, every name reachable |
 | ui_dashboard_done_shows_the_last_10 | Done cap, newest first, crashed workers stay in Needs you |
+| ui_master_sits_on_any_side, ma-ui layout::the_master_sits_on_any_of_the_four_sides | left / right / top / bottom: keys, arrows, drag, pty sizes, ui.toml, too-low window |
+| ui_dashboard_snapshot_60x20_narrow | side columns collapsed to counts |
 | ui_dashboard_zero_sigwinch | switching grid / dashboard resizes no worker pty |
 | ui_dashboard_narrow_tab_and_master | tab bar and chip from 100 to 119 columns |
 | ui_dashboard_small_window_hides_the_master_and_its_keys_bring_it_up_and_back | 80x24: board full width, hint on row 1, `prefix 1` master full width, `prefix Tab` and a click on the status bar |

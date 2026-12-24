@@ -29,7 +29,8 @@ Env: FAKE_LOG        jsonl, one line per submitted message: {"text": ..., "nbyte
      FAKE_MOUSE=1    ask for mouse reports (1003 + 1006) like claude does
      FAKE_IMAGES=1   like claude with an image path in the prompt: every absolute path to a png / jpg / gif / webp in a submitted message is opened and described
                      ({"images": [{path, bytes, kind, size}]} on that message's FAKE_LOG line; the transcript record gets an image block; the answer says what it saw)
-     FAKE_CFG_DIR    a folder with <basename of the cwd>.json = {"mode": ..., "work_s": ...}: one fake claude per folder behaves differently"""
+     FAKE_TOOL=cmd   a turn runs a Bash tool call of cmd (the PreToolUse hook; in permission mode the PermissionRequest hook and the dialog show it)
+     FAKE_CFG_DIR    a folder with <basename of the cwd>.json = {"mode": ..., "work_s": ..., "tool": ...}: one fake claude per folder behaves differently"""
 import fcntl
 import json
 import re
@@ -55,6 +56,7 @@ if os.environ.get("FAKE_CFG_DIR"):
         with open(os.path.join(os.environ["FAKE_CFG_DIR"], os.path.basename(os.getcwd()) + ".json")) as _f:
             _cfg = json.load(_f)
         MODE, WORK = _cfg.get("mode", MODE), float(_cfg.get("work_s", WORK))
+        os.environ.update({"FAKE_TOOL": _cfg["tool"]} if "tool" in _cfg else {})
     except OSError:
         pass
 SID = "00000000-0000-4000-8000-%012d" % os.getpid()
@@ -309,6 +311,8 @@ def submit(woken=None):
     state["note"] = ""
     if MODE == "permission":  # the turn works for a moment, then the tool call needs the user's yes (the dialog opens when the work time is up)
         state["perm_pending"] = text.split("\n")[0]
+    elif os.environ.get("FAKE_TOOL"):
+        state["tool_at"] = time.time() + 0.5  # after the UserPromptSubmit hook has landed (hooks run side by side)
 
 
 def answer_permission():
@@ -437,9 +441,15 @@ while True:
         on_bytes(b"", final=True)
     if wakes and state["mode"] == "idle" and not state["busy_until"]:
         take_wake()
+    if state.get("tool_at") and time.time() >= state["tool_at"]:
+        del state["tool_at"]
+        hook("PreToolUse", tool_name="Bash", tool_input={"command": os.environ["FAKE_TOOL"]})
     if state["busy_until"] and time.time() >= state["busy_until"]:
         if state.get("perm_pending"):
             state.update(mode="permission", choice=0, busy_until=0.0, perm_text=state.pop("perm_pending"), dirty=True)
+            if os.environ.get("FAKE_TOOL"):
+                state["perm_text"] = os.environ["FAKE_TOOL"]
+                hook("PermissionRequest", tool_name="Bash", tool_input={"command": os.environ["FAKE_TOOL"]})
         else:
             finish_turn()
         state["dirty"] = True

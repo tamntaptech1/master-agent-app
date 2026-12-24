@@ -12,14 +12,14 @@ expression: snap(&o)
                             │ prefix (default Ctrl-]) then:                                                                        │
                             │   Tab / o     next pane (dashboard: next card)   1-9  pane by number (1 = master)                    │execute files here.
                             │   z           fullscreen the focused pane / the card's worker / the quick look (again: back)         │
-                            │   l           layout: grid of panes / dashboard board (or click the chip)                            │
+                            │   l / s       grid of panes / dashboard board (or click the chip) · master: left, right, top, bottom │
+                            │   arrows      the keyboard that way on screen · with Shift: move the divider                         │
                             │   dashboard:  arrows Home End · Tab card · Enter / Space / click: quick look (x closes) · Esc master │
                             │   c           show / hide the worker column     b  bell: notifications on this Mac (on / off, test)  │
                             │   [           copy mode: j k h l  Ctrl-u Ctrl-d  g G  v V  y  / ? n N  q                             │
                             │   t           transcript of the focused session (clean history)                                      │
                             │   ]           send the prefix key itself to the pane     p  paste the in-app register (last copy)    │
-                            │   r           restart the master pane when it has ended                                              │
-                            │   q           quit: ends the master and every worker (asks first)                                    │
+                            │   r           restart an ended master pane   q  quit: ends the master and every worker (asks first)  │
                             │   R           restart the app, asks first. y: new binary here, panes keep running; e: all resume     │
                             │   u           update: what is installed, check now, restart to apply, auto-update on / off           │
                             │   m           phone: the app's pairing code, or a browser page (QR, paired phones)                   │
