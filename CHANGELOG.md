@@ -17,6 +17,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - One way to connect a phone or a browser: the hub. The web page is now the hub's page, paired once for every window (`Ctrl-] m`, `s`, then `w`; or `master-agent hub pair --web`), with the screens, wording and rules of the phone app: the same questions may be approved, view only is enforced on the Mac. It has **Needs you** under the masters, each master's folder, and the window's event messages as closed cards. After updating, `master-agent hub install` restarts a hub that is already running.
 - A message from the phone (app or web page) to a working pane goes at once: claude reads it at its next step, not after the turn. It shows in the chat from the tap on Send. A dialog, a question, or text typed at the Mac in a working pane still refuses it.
 - Phone app: the window's events in a master's chat are a card each, opened by a tap.
+- Phone app: **Open items** is one line an item under Asks you, Waiting and Later, overdue and today first. With several masters a switcher at the top shows one or all, and the choice is kept.
 
 ### Removed
 - The per-window browser remote: its pairing, its device list, the live terminal and key row on the phone, the `◉ phone` status and `docs/remote`. `--remote-web` and its companion flags are accepted and ignored, so a window restarted with them still starts. Pair the browser again.

@@ -46,6 +46,15 @@ impl Default for Settings {
     }
 }
 
+/// The master the Open items tab is on. The id changes when its window restarts, the folder does not.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemsPick {
+    pub mac: String,
+    pub master: String,
+    pub path: String,
+}
+
 /// A relay's ticket for this phone's device token.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +71,8 @@ pub struct State {
     pub macs: Vec<SavedMac>,
     pub settings: Settings,
     pub consent_asked: bool,
+    /// `None`: all masters
+    pub items_pick: Option<ItemsPick>,
     /// by relay address
     pub tickets: BTreeMap<String, Ticket>,
 }

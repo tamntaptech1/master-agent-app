@@ -146,12 +146,17 @@ fn open_items_are_counted_by_the_kinds_items_json_holds() {
     app.rt.app.macs[0].saved.masters[0].items = serde_json::from_value(file["items"].clone()).unwrap();
     app.act(Action::Tab(Tab::Items));
     let seen = app.see();
-    for chip in ["All 5", "Asks you 1", "Waiting 3", "Later 1"] {
-        assert!(seen.contains(chip), "{chip}: {seen}");
+    for row in ["payment pull request", "Android release", "yearly plan", "old screenshots", "about the listing"] {
+        assert!(seen.contains(row), "{row}: {seen}");
     }
-    app.tap("filter:2");
-    let seen = app.see();
-    assert!(seen.contains("Android release") && !seen.contains("yearly plan") && !seen.contains("old screenshots"), "{seen}");
+    let drawn: Vec<String> = app.rt.frame().cmds.into_iter().filter_map(|c| match c {
+        rustcanvas::DrawCmd::Text { text, .. } => Some(text),
+        _ => None,
+    }).collect();
+    for (heading, n) in [("ASKS YOU", "1"), ("WAITING", "3"), ("LATER", "1")] {
+        let at = drawn.iter().position(|t| t == heading).unwrap_or_else(|| panic!("no {heading}: {drawn:?}"));
+        assert_eq!(drawn[at + 1], n, "{heading}: {drawn:?}");
+    }
 }
 
 #[test]

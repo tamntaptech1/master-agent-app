@@ -157,7 +157,8 @@ pub enum Action {
     Expand(String),
     LoadOlder,
     Retry(String),
-    Filter(u8),
+    /// the switcher of the Open items tab: Mac and master, `None` for all
+    ItemsOf(Option<(String, String)>),
     OpenMac(String),
     Forget(String),
     ViewOnly(String),
@@ -350,7 +351,11 @@ pub struct Phone {
     tickets: BTreeMap<String, Ticket>,
     pub nav: Nav<Screen>,
     pub tab: Tab,
-    pub filter: u8,
+    items_pick: Option<store::ItemsPick>,
+    /// the same while the sample is shown: the sample never changes what is stored
+    demo_pick: Option<store::ItemsPick>,
+    /// the Open items tab was shown since the launch
+    items_shown: bool,
     pub chats: HashMap<Key, Chat>,
     pub drafts: HashMap<Key, String>,
     /// what was sent and the transcript does not show yet
@@ -437,7 +442,9 @@ impl App for Phone {
             tickets: state.tickets,
             nav: Nav::new(Screen::Home),
             tab: Tab::Masters,
-            filter: 0,
+            items_pick: state.items_pick,
+            demo_pick: None,
+            items_shown: false,
             chats: HashMap::new(),
             drafts: HashMap::new(),
             outbox: Vec::new(),
@@ -673,7 +680,8 @@ impl App for Phone {
             A::Expand(id) => format!("expand:{id}"),
             A::LoadOlder => "older".into(),
             A::Retry(m) => format!("retry:{m}"),
-            A::Filter(n) => format!("filter:{n}"),
+            A::ItemsOf(Some((m, w))) => format!("items-of:{m}/{w}"),
+            A::ItemsOf(None) => "items-of:all".into(),
             A::OpenMac(m) => format!("mac:{m}"),
             A::Forget(m) => format!("forget:{m}"),
             A::ViewOnly(m) => format!("view-only:{m}"),
@@ -741,7 +749,8 @@ impl App for Phone {
             "expand" => A::Expand(arg_s()),
             "older" => A::LoadOlder,
             "retry" => A::Retry(arg_s()),
-            "filter" => A::Filter(arg.parse().ok()?),
+            "items-of" if arg == "all" => A::ItemsOf(None),
+            "items-of" => arg.split_once('/').map(|(m, w)| A::ItemsOf(Some((m.into(), w.into()))))?,
             "mac" => A::OpenMac(arg_s()),
             "forget" => A::Forget(arg_s()),
             "view-only" => A::ViewOnly(arg_s()),
@@ -781,6 +790,11 @@ impl Phone {
         let master = mac.master(&k.master)?;
         Some((mac, master, master.pane(k.pane)?))
     }
+    /// The master picked in the Open items tab.
+    pub fn items_pick(&self) -> Option<&store::ItemsPick> {
+        if self.sample.is_some() { self.demo_pick.as_ref() } else { self.items_pick.as_ref() }
+    }
+
     pub fn sample_on(&self) -> bool {
         self.sample.is_some()
     }
@@ -803,7 +817,7 @@ impl Phone {
     fn save(&self) {
         let real = if self.sample.is_some() { &self.parked } else { &self.macs };
         let macs = real.iter().map(|m| m.saved.clone()).collect();
-        self.store.save(&store::State { macs, settings: self.settings.clone(), consent_asked: self.consent_asked, tickets: self.tickets.clone() });
+        self.store.save(&store::State { macs, settings: self.settings.clone(), consent_asked: self.consent_asked, items_pick: self.items_pick.clone(), tickets: self.tickets.clone() });
     }
 
     /// At the first frame: the keys from the Keychain, then the links.
@@ -952,6 +966,12 @@ impl Phone {
                 self.tab = t;
                 while self.nav.can_pop() {
                     self.nav.pop(cx);
+                }
+                // the switcher starts at its left end: the remembered master may be beyond the screen
+                if t == Tab::Items && !std::mem::replace(&mut self.items_shown, true) {
+                    if let Some(dx) = ui::reveal(self) {
+                        cx.scroll_by(ui::STRIP, dx);
+                    }
                 }
             }
             Action::ViewPic(name) => {
@@ -1118,7 +1138,18 @@ impl Phone {
                     l.send(Cmd::Retry);
                 }
             }
-            Action::Filter(n) => self.filter = n,
+            Action::ItemsOf(pick) => {
+                let pick = pick.map(|(mac, master)| {
+                    let path = self.mac(&mac).and_then(|m| m.master(&master)).map(|w| w.path.clone()).unwrap_or_default();
+                    store::ItemsPick { mac, master, path }
+                });
+                if self.sample.is_some() {
+                    self.demo_pick = pick;
+                } else {
+                    self.items_pick = pick;
+                    self.save();
+                }
+            }
             Action::OpenMac(mac) => self.nav.push(Screen::Mac(mac), cx),
             Action::Forget(mac) => {
                 let name = self.mac(&mac).map(|m| m.saved.name.clone()).unwrap_or_default();
