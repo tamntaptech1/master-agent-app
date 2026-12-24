@@ -5,6 +5,7 @@ mod chat;
 mod events;
 mod home;
 mod item;
+mod items;
 mod kit;
 mod model;
 mod master;
@@ -13,6 +14,7 @@ mod table;
 mod tablet;
 
 pub use chat::scroll_id;
+pub(crate) use items::{reveal, STRIP};
 
 use crate::model::{Ask, Master, Pane};
 use crate::{Action, Key, Phone, Screen, Sheet, Tab};

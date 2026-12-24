@@ -2,11 +2,14 @@
 use super::*;
 use crate::Screen;
 
+/// The column of the tabs.
+pub(super) const LEFT_W: f32 = 330.0;
+
 pub fn draw(app: &Phone, p: &mut P) {
     let v = p.ui.viewport;
     let c = p.c;
     let top = p.ui.insets.top;
-    let (a, b) = (330.0, 340.0);
+    let (a, b) = (LEFT_W, 340.0);
     let chat = app.open_chat().cloned();
     let shown = chat.as_ref().map(|k| (k.mac.clone(), k.master.clone())).or_else(|| {
         app.nav.stack().iter().rev().find_map(|s| match s {
@@ -22,7 +25,7 @@ pub fn draw(app: &Phone, p: &mut P) {
     match app.tab {
         Tab::Masters => home::masters(app, p, Rect::new(0.0, top, a, height), bottom, selected),
         Tab::Items => {
-            home::items(app, p, Rect::new(0.0, top, a, height), bottom);
+            items::draw(app, p, Rect::new(0.0, top, a, height), bottom);
             back_to_masters(p, a, top);
         }
         Tab::Settings => {

@@ -20,6 +20,8 @@ pub trait Native: Send + Sync {
     fn post(&self, url: String, body: String) -> u16;
     /// Whether the phone itself is set to dark.
     fn system_dark(&self) -> bool;
+    /// What the phone's time zone adds to UTC, in seconds.
+    fn utc_offset(&self) -> i32;
 }
 
 static NATIVE: OnceLock<Arc<dyn Native>> = OnceLock::new();
@@ -89,6 +91,9 @@ mod soft {
         }
         fn system_dark(&self) -> bool {
             true
+        }
+        fn utc_offset(&self) -> i32 {
+            0
         }
     }
 }

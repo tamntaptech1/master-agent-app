@@ -1,6 +1,6 @@
-//! The three tabs: every master, every open item, the settings.
+//! Two of the tabs: every master, and the settings.
 use super::*;
-use crate::model::{Item, Master};
+use crate::model::Master;
 use crate::store::Look;
 use crate::{now_ms, Mac, Net, Switch};
 
@@ -10,19 +10,19 @@ pub fn draw(app: &Phone, p: &mut P) {
     let bottom = TABS_H + p.ui.insets.bottom + if app.sample_on() { 70.0 } else { 0.0 };
     match app.tab {
         Tab::Masters => masters(app, p, r, bottom, None),
-        Tab::Items => items(app, p, r, bottom),
+        Tab::Items => super::items::draw(app, p, r, bottom),
         Tab::Settings => settings(app, p, r, bottom),
     }
     tabs(p, app.tab, app.asks().len());
 }
 
-fn title(p: &mut P, r: Rect, s: &str, sub: &str, right: f32) {
+pub(super) fn title(p: &mut P, r: Rect, s: &str, sub: &str, right: f32) {
     let c = p.c;
     p.t(s, r.x + 16.0, r.y + 4.0, r.w - right - 16.0, 25.0, true, c.fg, L);
     p.t(sub, r.x + 16.0, r.y + 38.0, r.w - 32.0, 13.0, false, c.dim, L);
 }
 
-fn count(n: usize, one: &str) -> String {
+pub(super) fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -227,85 +227,6 @@ fn empty(p: &mut P, r: Rect) {
     p.button("Try the demo", x + 16.0, by + 62.0, w - 32.0, 52.0, false, Action::Sample);
     p.ic("lock", x + 40.0, by + 144.0, 18.0, c.faint);
     p.para("Your phone talks straight to your Mac. No account.", x + 66.0, by + 143.0, w - 106.0, 13.0, false, c.dim, 3, L);
-}
-
-// ---- open items ------------------------------------------------------------------------------------------------------------------------
-
-/// The kinds items.json holds (ma-notes, items.rs), each with the word of its chip.
-const KINDS: [(&str, &str); 3] = [("ask", "Asks you"), ("wait", "Waiting"), ("later", "Later")];
-
-pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
-    let c = p.c;
-    let all: Vec<(&Mac, &Master, &Item)> = app.macs.iter().flat_map(|mac| mac.saved.masters.iter().flat_map(move |w| w.items.iter().map(move |i| (mac, w, i)))).collect();
-    let windows = app.macs.iter().flat_map(|m| &m.saved.masters).filter(|w| !w.items.is_empty()).count();
-    title(p, r, "Open items", &format!("{} across {}", all.len(), count(windows, "master")), 16.0);
-    let mut x = r.x + 16.0;
-    let n = |k: &str| all.iter().filter(|(_, _, i)| i.kind == k).count();
-    let chips = [("All".to_string(), all.len()), (KINDS[0].1.into(), n(KINDS[0].0)), (KINDS[1].1.into(), n(KINDS[1].0)), (KINDS[2].1.into(), n(KINDS[2].0))];
-    for (i, (name, count)) in chips.iter().enumerate() {
-        let s = format!("{name} {count}");
-        let pw = chip_w(&s);
-        let on = app.filter as usize == i;
-        if on {
-            p.fill(x, r.y + 68.0, pw, 34.0, 17.0, c.primary);
-        } else {
-            p.boxed(x, r.y + 68.0, pw, 34.0, 17.0, c.surface, c.line);
-        }
-        p.t(&s, x, r.y + 76.2, pw, 13.0, true, if on { c.on_primary } else { c.dim }, C);
-        p.hit(x, r.y + 62.0, pw, 46.0, &s, Action::Filter(i as u8));
-        x += pw + 8.0;
-    }
-    let kind = (app.filter > 0).then(|| KINDS[(app.filter as usize - 1).min(2)].0);
-    let area = Rect::new(r.x, r.y + 112.0, r.w, r.h - 112.0);
-    let (x, w) = (r.x + 16.0, r.w - 32.0);
-    let body = |p: &mut P, mut y: f32| -> f32 {
-        let start = y;
-        y += 10.0;
-        let mut any = false;
-        for mac in &app.macs {
-            for m in &mac.saved.masters {
-                let rows: Vec<&Item> = m.items.iter().filter(|i| kind.is_none_or(|k| i.kind == k)).collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                any = true;
-                let mw = measure(&m.name, 13.0, true).min(w * 0.6);
-                p.t(&m.name, x + 4.0, y, mw + 2.0, 13.0, true, c.dim, L);
-                p.t(&mac.saved.name, x + 11.0 + mw, y + 0.5, w - mw - 14.0, 12.5, false, c.faint, L);
-                y += 25.0;
-                let heights: Vec<f32> = rows.iter().map(|i| 40.0 + wrap(&i.text, w - 28.0, 15.0, false).len().min(3) as f32 * 21.0).collect();
-                p.boxed(x, y, w, heights.iter().sum(), 14.0, c.surface, c.line);
-                for (n, (i, h)) in rows.iter().zip(&heights).enumerate() {
-                    if n > 0 {
-                        p.fill(x + 14.0, y, w - 28.0, 1.0, 0.0, c.line);
-                    }
-                    let mark = p.ui.snapshot();
-                    let used = p.para(&i.text, x + 14.0, y + 9.0, w - 28.0, 15.0, true, c.fg, 3, L);
-                    let (word, col) = match i.kind.as_str() {
-                        "ask" => ("asks you", c.alert_t),
-                        "wait" => ("waiting", c.dim),
-                        other => (other, c.dim),
-                    };
-                    p.t(word, x + 14.0, y + used + 13.0, 140.0, 13.0, false, col, L);
-                    p.t(&i.due, x + w - 120.0, y + used + 13.0, 106.0, 13.0, false, if i.due == "today" { c.busy_t } else { c.faint }, R);
-                    p.hit(x, y, w, *h, &i.text, Action::OpenItem(mac.saved.id.clone(), m.id.clone(), i.id.clone()));
-                    p.ui.selectable_since(mark, &format!("open:{}/{}/{}", mac.saved.id, m.id, i.id), Rect::new(x, y, w, *h), &i.text);
-                    y += h;
-                }
-                y += 18.0;
-            }
-        }
-        if !any {
-            y += 40.0;
-            p.t("Nothing open here.", x, y, w, 15.0, false, c.dim, C);
-            y += 30.0;
-        }
-        y - start
-    };
-    let content = body(&mut P { ui: p.ui, c, draw: false }, 0.0);
-    p.ui.scroll_area_padded("items", area, 0.0, bottom, content, |ui, rect| {
-        body(&mut P { ui, c, draw: true }, rect.y);
-    });
 }
 
 // ---- settings --------------------------------------------------------------------------------------------------------------------------

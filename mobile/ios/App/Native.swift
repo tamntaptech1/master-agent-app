@@ -59,4 +59,8 @@ final class PhoneNative: Native {
     func systemDark() -> Bool {
         UIScreen.main.traitCollection.userInterfaceStyle != .light
     }
+
+    func utcOffset() -> Int32 {
+        Int32(TimeZone.current.secondsFromGMT())
+    }
 }
