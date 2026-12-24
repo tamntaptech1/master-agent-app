@@ -78,16 +78,21 @@ async function apns(env, service, token, message) {
     jwt(env[key], { alg: 'ES256', kid: env[kid] }, { iss: env.TEAM_ID, iat: now() }, { name: 'ECDSA', namedCurve: 'P-256' }, { name: 'ECDSA', hash: 'SHA-256' }));
   // The ticket travels as an alert too: iOS delivers a background push only when it likes. The app shows nothing for it while in front.
   const welcome = message.ticket !== undefined;
+  // silent: iOS wakes the app to remove notifications of questions that are over, when and if it likes
+  const silent = message.clear !== undefined;
   const body = welcome
     ? { aps: { alert: { body: WELCOME }, 'mutable-content': 1 }, ma_ticket: message.ticket }
-    : { aps: { alert: { body: ALERT }, sound: 'default', 'mutable-content': 1 }, ma: message.sealed };
+    : silent
+      ? { aps: { 'content-available': 1 }, ma_clear: message.clear }
+      : { aps: { alert: { body: ALERT }, sound: 'default', 'mutable-content': 1 }, ma: message.sealed };
   const r = await fetch(`https://${host}/3/device/${token}`, {
     method: 'POST',
     headers: {
       authorization: 'bearer ' + bearer,
       'apns-topic': env.TOPIC,
-      'apns-push-type': 'alert',
-      'apns-priority': '10',
+      // Apple refuses a silent push sent any other way
+      'apns-push-type': silent ? 'background' : 'alert',
+      'apns-priority': silent ? '5' : '10',
       // a phone that is off for a moment still gets it; after an hour the question is old news
       'apns-expiration': String(now() + 3600),
     },
@@ -123,7 +128,7 @@ async function fcm(env, token, message) {
   const account = JSON.parse(env.FCM_SERVICE_ACCOUNT);
   const bearer = await cached('fcm', 3000, () => googleToken(account));
   // data only: the app opens the seal and words the notification itself
-  const data = message.ticket !== undefined ? { ma_ticket: message.ticket } : { ma: message.sealed };
+  const data = message.ticket !== undefined ? { ma_ticket: message.ticket } : message.clear !== undefined ? { ma_clear: message.clear } : { ma: message.sealed };
   const r = await fetch(`https://fcm.googleapis.com/v1/projects/${account.project_id}/messages:send`, {
     method: 'POST',
     headers: { authorization: 'Bearer ' + bearer, 'content-type': 'application/json' },
@@ -161,11 +166,11 @@ const send = (env, service, token, message) => (service === 'fcm' ? fcm(env, tok
 
 async function handle(req, env) {
   const path = new URL(req.url).pathname;
-  if (req.method !== 'POST' || (path !== '/v1/register' && path !== '/v1/push')) return answer(404, 'not_found');
+  if (req.method !== 'POST' || !['/v1/register', '/v1/push', '/v1/clear'].includes(path)) return answer(404, 'not_found');
   // a missing or short secret hashes to a key anyone can work out: do nothing at all
   if (typeof env.TICKET_KEY !== 'string' || env.TICKET_KEY.length < MIN_TICKET_KEY) return answer(500, 'not_configured');
   const from = req.headers.get('cf-connecting-ip') || '?';
-  if (!(await within(path === '/v1/push' ? env.PER_IP : env.REGISTER, from))) return answer(429, 'slow_down');
+  if (!(await within(path === '/v1/register' ? env.REGISTER : env.PER_IP, from))) return answer(429, 'slow_down');
   const v = await body(req);
   if (!v) return answer(400, 'bad_request');
 
@@ -181,8 +186,10 @@ async function handle(req, env) {
   if (typeof ticket !== 'string' || typeof sealed !== 'string' || sealed.length > MAX_SEALED || !/^[A-Za-z0-9+/]+=*$/.test(sealed)) return answer(400, 'bad_request');
   const to = await openTicket(env, ticket);
   if (!to) return answer(401, 'bad_ticket');
-  if (!(await within(env.PER_DEVICE, await hash(to.token)))) return answer(429, 'slow_down');
-  return (await send(env, to.service, to.token, { sealed })) || answer(200);
+  // silent pushes have their own count: they never take the room of a question
+  const clear = path === '/v1/clear';
+  if (!(await within(env.PER_DEVICE, (clear ? 'clear:' : '') + await hash(to.token)))) return answer(429, 'slow_down');
+  return (await send(env, to.service, to.token, clear ? { clear: sealed } : { sealed })) || answer(200);
 }
 
 export default {

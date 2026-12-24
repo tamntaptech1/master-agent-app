@@ -72,6 +72,20 @@ test('a stranger reaches nobody: no ticket, a forged one or an expired one never
   assert.equal(calls.length, before, 'nothing left the relay');
 });
 
+test('a clear is silent, sent as Apple asks, and takes no room from a question', async () => {
+  const e = env({ device: 2 }), calls = upstream();
+  const ticket = await ticketFor(e, calls);
+  const clear = () => post(e, '/v1/clear', { ticket, sealed: 'c2VhbGVk' });
+  assert.deepEqual(await clear(), { status: 200 });
+  const sent = calls.at(-1);
+  assert.deepEqual(JSON.parse(sent.body), { aps: { 'content-available': 1 }, ma_clear: 'c2VhbGVk' });
+  assert.deepEqual([sent.headers['apns-push-type'], sent.headers['apns-priority']], ['background', '5']);
+  assert.deepEqual([(await clear()).status, (await clear()).status], [200, 429]);
+  assert.equal((await post(e, '/v1/push', { ticket, sealed: 'eA==' })).status, 200, 'the question still goes out');
+  assert.equal(calls.at(-1).headers['apns-push-type'], 'alert');
+  assert.equal((await post(e, '/v1/clear', { ticket: 'forged', sealed: 'eA==' })).code, 'bad_ticket');
+});
+
 test('each device and each address is rate limited', async () => {
   const e = env({ device: 2, ip: 4, register: 2 }), calls = upstream();
   const ticket = await ticketFor(e, calls);
