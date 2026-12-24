@@ -102,15 +102,30 @@ fn pair_read_answer_and_send_over_a_real_hub() {
     app.tap("photo");
     app.until("the picture is attached", |a| a.rt.app.photos.len() == 1);
     app.tap("send");
-    app.until("the Mac took the picture", |a| a.rt.app.photos.is_empty());
-    app.until("the message is in the chat", |a| {
-        !a.rt.app.drafts.contains_key(&tests) && a.rt.app.chats[&tests].items.iter().any(|e| e.k == "user" && e.text == "Chạy lại toàn bộ test")
+    // at once: gone from the box, and in the chat before the Mac has answered
+    assert!(!app.rt.app.drafts.contains_key(&tests) && app.rt.app.photos.is_empty());
+    assert!(app.see().contains("Chạy lại toàn bộ test"), "{}", app.see());
+    app.until("the message is in the chat's transcript and no longer on its way", |a| {
+        a.rt.app.outbox.is_empty() && a.rt.app.chats[&tests].items.iter().any(|e| e.k == "user" && e.text == "Chạy lại toàn bộ test")
     });
 
     // the commands come from the Mac
     app.tap("add");
     app.tap("commands");
     app.until("the command list", |a| a.see().contains("pick:0"));
+
+    // the model pill: what the pane is on, the account's models, and another for this session
+    app.act(Action::CloseSheet);
+    app.rt.app.drafts.remove(&tests);
+    let on = |a: &App, key: &Key| a.rt.app.pane(key).and_then(|(_, _, p)| p.model.clone()).map(|m| (m.name, m.effort.unwrap_or_default()));
+    app.until("the pane says its model", |a| on(a, &tests).is_some());
+    assert!(app.see().contains(&format!("models:{}/{}/{}", tests.mac, tests.master, tests.pane)), "{}", app.see());
+    app.tap(&format!("models:{}/{}/{}", tests.mac, tests.master, tests.pane));
+    app.until("the models of the account", |a| a.see().contains("use-model"));
+    app.tap("model:0");
+    app.tap("effort:max");
+    app.tap("use-model");
+    app.until("the Mac has changed it", |a| on(a, &tests) == Some(("Opus 5.6".into(), "max".into())) && a.rt.app.switching.is_none());
 
     // a new launch of the app reconnects with what it kept (the key stays in the Keychain's stand-in: the same run)
     app.act(Action::Retry(publish.mac.clone()));
@@ -249,4 +264,53 @@ fn a_new_install_drops_the_keys_an_older_one_left_in_the_keychain() {
     *rt.plugin::<Secure>().unwrap() = keychain;
     let mut app = App { rt, dir };
     app.until("the old keys are gone", |a| a.rt.plugin::<Secure>().unwrap().state()["items"] == 0);
+}
+
+/// The rules the app last handed to the notification centre, as (Mac, what stays); None: nothing new since the last look.
+fn tidied(app: &mut App) -> Option<Vec<(String, Vec<String>)>> {
+    let out: serde_json::Value = serde_json::from_str(&app.cmd("plugin notes calls")).unwrap();
+    let call = out.pointer("/calls").or_else(|| out.pointer("/result/calls"))?.as_array()?.last()?.clone();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    Some(call["rules"].as_array().unwrap().iter().map(|r| (text(&r["mac"]), r["keep"].as_array().unwrap().iter().map(text).collect())).collect())
+}
+
+#[test]
+fn notifications_that_are_over_or_being_read_are_removed() {
+    let Some(bin) = hub_bin() else { return };
+    let hub = Hub::start(&bin);
+    let mut app = paired("tidy", &hub.url);
+    app.tap(&format!("open-paired:{}", app.rt.app.macs[0].saved.id));
+    app.tap("consent:false");
+    let publish = key(&app, "publish-build");
+    let mac = publish.mac.clone();
+    let named = |k: &Key, ask: &str| format!("{}:{}:{ask}", k.master, k.pane);
+    let ask = app.ask_of(&publish).unwrap();
+
+    app.cmd("plugin lifecycle Background");
+    tidied(&mut app);
+    app.cmd("plugin lifecycle Foreground");
+    let mut last = None;
+    app.until("the app opened: what waits stays", |a| {
+        last = tidied(a).or(last.take());
+        last.as_ref().is_some_and(|r| r.len() == 1 && r[0].1.contains(&named(&publish, &ask)))
+    });
+    let waiting = last.unwrap()[0].1.len();
+
+    // being read: its notification goes, the others stay
+    app.chat(&publish);
+    let keep = tidied(&mut app).expect("the pane was opened").remove(0).1;
+    assert!(!keep.contains(&named(&publish, &ask)) && keep.len() == waiting - 1, "{keep:?}");
+
+    // answered: it does not come back when the pane is left
+    app.until("the chat loads", |a| a.rt.app.chats.get(&publish).is_some_and(|c| !c.items.is_empty()));
+    app.answer(&publish, 0);
+    app.until("the question goes away", |a| a.ask_of(&publish).is_none());
+    app.act(Action::Back);
+    let keep = tidied(&mut app).map(|mut r| r.remove(0).1);
+    assert!(keep.as_ref().is_none_or(|k| !k.iter().any(|k| k.ends_with(&ask))), "{keep:?}");
+
+    // unpaired: everything that Mac announced goes
+    app.act(Action::Forget(mac.clone()));
+    app.act(Action::Confirm);
+    assert_eq!(tidied(&mut app), Some(vec![(mac, vec![])]));
 }

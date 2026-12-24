@@ -61,6 +61,23 @@ pub fn fit(s: &str, w: f32, size: f32, bold: bool) -> String {
     format!("{}…", c.trim_end())
 }
 
+/// A folder of the Mac as a card shows it: the home as `~`, and when it is wider than `w`, cut at the start so the last folder stays.
+pub fn fit_path(path: &str, w: f32, size: f32) -> String {
+    let home = path.strip_prefix("/Users/").or_else(|| path.strip_prefix("/home/"));
+    let path = match home {
+        Some(rest) => rest.find('/').map_or_else(|| "~".to_string(), |i| format!("~{}", &rest[i..])),
+        None => path.to_string(),
+    };
+    if measure(&path, size, false) <= w {
+        return path;
+    }
+    let fits = |s: &str| measure(s, size, false) <= w;
+    // whole folders off the front first, then letters of the last one
+    let folders = path.match_indices('/').map(|(i, _)| format!("…{}", &path[i..]));
+    let letters = path.char_indices().skip(1).map(|(i, _)| format!("…{}", &path[i..]));
+    folders.chain(letters).find(|s| fits(s)).unwrap_or_else(|| "…".into())
+}
+
 pub struct P<'a> {
     pub ui: &'a mut Ui<Action>,
     pub c: Pal,

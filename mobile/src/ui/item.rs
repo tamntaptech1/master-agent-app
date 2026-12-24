@@ -43,12 +43,14 @@ pub fn draw(app: &Phone, p: &mut P, mac_id: &str, master: &str, id: &str) {
         let mut y = rect.y + 12.0;
         p.boxed(x, y, w, text_h, 14.0, c.surface, c.line);
         let mut at = y + 12.0;
+        let m = p.ui.snapshot();
         for l in item.text.split('\n') {
             for part in wrap(l, w - 28.0, 16.0, false) {
                 p.text_raw(part, Rect::new(x + 14.0, at, w - 28.0, 23.2), 16.0, false, c.fg, L);
                 at += 23.2;
             }
         }
+        p.ui.selectable_since(m, "item", Rect::new(x, y, w, text_h), &item.text);
         y += text_h + 12.0;
         p.boxed(x, y, w, facts_h, 14.0, c.surface, c.line);
         for (n, (name, value)) in rows.iter().enumerate() {

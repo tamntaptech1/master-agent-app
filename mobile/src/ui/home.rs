@@ -58,12 +58,6 @@ pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&
     let body = |p: &mut P, mut y: f32| -> f32 {
         let start = y;
         y += 8.0;
-        let asks = app.asks();
-        if !asks.is_empty() {
-            p.lane("Needs you", &asks.len().to_string(), x, y, w, true);
-            y += 23.0;
-            y += ask_list(app, p, x, y, w, &asks) + 20.0;
-        }
         for mac in &app.macs {
             mac_head(app, p, x, y, w, mac);
             y += 25.0;
@@ -87,6 +81,12 @@ pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&
             }
             y += 18.0;
         }
+        let asks = app.asks();
+        if !asks.is_empty() {
+            p.lane("Needs you", &asks.len().to_string(), x, y, w, true);
+            y += 23.0;
+            y += ask_list(app, p, x, y, w, &asks) + 20.0;
+        }
         y - start
     };
     let content = body(&mut P { ui: p.ui, c, draw: false }, 0.0);
@@ -98,27 +98,36 @@ pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&
 fn ask_list(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, asks: &[(Key, &Mac, &Master, &crate::model::Pane)]) -> f32 {
     let c = p.c;
     let (bg, line) = (mix(c.alert, c.surface, 0.09), mix(c.alert, c.line, 0.40));
-    let rh = 68.0;
-    p.boxed(x, y, w, rh * asks.len() as f32, 14.0, bg, line);
+    // two masters of one name are told apart by their folders
+    let twin = |m: &Master| !m.path.is_empty() && app.macs.iter().flat_map(|mac| &mac.saved.masters).filter(|o| o.name == m.name).count() > 1;
+    let height = |m: &Master| if twin(m) { 86.0 } else { 68.0 };
+    let total: f32 = asks.iter().map(|a| height(a.2)).sum();
+    p.boxed(x, y, w, total, 14.0, bg, line);
     let now = now_ms();
+    let mut ry = y;
     for (i, (key, mac, master, pane)) in asks.iter().enumerate() {
-        let ry = y + rh * i as f32;
+        let rh = height(master);
         if i > 0 {
             p.fill(x + 14.0, ry, w - 28.0, 1.0, 0.0, mix(c.alert, c.line, 0.18));
         }
         let q = pane.ask.as_ref().map(question).unwrap_or_default();
         let who = if pane.pane == master.master_pane { "Master" } else { &pane.name };
         p.dot(x + 14.0, ry + 17.0, 9.0, c.alert);
+        let m = p.ui.snapshot();
         p.t(&q, x + 33.0, ry + 11.0, w - 100.0, 15.0, true, c.fg, L);
         p.t(&age(master.age(pane, now)), x + w - 60.0, ry + 13.0, 46.0, 12.0, false, c.faint, R);
         let ww = measure(who, 13.0, true).min(w * 0.5);
         p.t(who, x + 33.0, ry + 36.0, ww + 2.0, 13.0, true, c.dim, L);
         p.t(&format!("· {} · {}", master.name, mac.saved.name), x + 37.0 + ww, ry + 36.0, w - ww - 80.0, 13.0, false, c.dim, L);
+        if twin(master) {
+            p.t(&fit_path(&master.path, w - 66.0, 12.5), x + 33.0, ry + 58.0, w - 66.0, 12.5, false, c.faint, L);
+        }
         p.ic("right", x + w - 30.0, ry + 36.0, 16.0, c.faint);
         p.hit(x, ry, w, rh, &format!("Answer {who}: {q}"), Action::OpenChat(key.clone()));
+        p.ui.selectable_since(m, &format!("waits:{}/{}/{}", key.mac, key.master, key.pane), Rect::new(x, ry, w, rh), "");
+        ry += rh;
     }
-    let _ = app;
-    rh * asks.len() as f32
+    total
 }
 
 /// "online · 24 ms", "offline · seen 2h ago".
@@ -138,23 +147,30 @@ fn mac_head(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) {
     let c = p.c;
     let (net, dot) = net_text(app, mac);
     p.ic("mac", x + 2.0, y - 1.0, 18.0, c.faint);
+    let m = p.ui.snapshot();
     let nw = measure(&net, 12.0, false);
     p.t(&mac.saved.name, x + 26.0, y, w - nw - 50.0, 13.0, true, c.dim, L);
     p.dot(x + w - nw - 17.0, y + 5.0, 7.0, dot);
     p.t(&net, x + w - nw - 4.0, y + 0.7, nw + 2.0, 12.0, false, c.faint, L);
     p.hit(x, y - 6.0, w, 28.0, &format!("{} {net}", mac.saved.name), Action::OpenMac(mac.saved.id.clone()));
+    p.ui.selectable_since(m, &format!("mac:{}", mac.saved.id), Rect::new(x, y - 6.0, w, 28.0), "");
 }
 
 pub(crate) fn master_rows(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac, selected: Option<(&str, &str)>) -> f32 {
     let c = p.c;
-    let rh = 62.0;
     let rows = &mac.saved.masters;
-    p.boxed(x, y, w, rh * rows.len() as f32, 14.0, c.surface, c.line);
+    // a line more for the folder; a hub that says none keeps the shorter card
+    let height = |m: &Master| if m.path.is_empty() { 62.0 } else { 80.0 };
+    let total: f32 = rows.iter().map(height).sum();
+    p.boxed(x, y, w, total, 14.0, c.surface, c.line);
     let off = mac.net != Net::Online;
     let now = now_ms();
     let mut marked = false;
+    let mut ry = y;
     for (i, m) in rows.iter().enumerate() {
-        let ry = y + rh * i as f32;
+        let rh = height(m);
+        // where the line under the name (and the folder) starts
+        let below = ry + rh - 29.0;
         let sel = selected == Some((mac.saved.id.as_str(), m.id.as_str()));
         let mut under = c.surface;
         if sel {
@@ -178,17 +194,23 @@ pub(crate) fn master_rows(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac, selected
         let meta = if off { format!("Last known: {}", summary(m)) } else { summary(m) };
         // the newest news of the window: its youngest pane
         let newest = m.panes.iter().map(|x| m.age(x, now)).min().unwrap_or(0);
-        p.avatar(&m.name, x + 13.0, ry + 11.0, 40.0, c.raised, under, state);
+        p.avatar(&m.name, x + 13.0, ry + (rh - 40.0) / 2.0, 40.0, c.raised, under, state);
+        let mark = p.ui.snapshot();
         p.t(&m.name, x + 66.0, ry + 11.0, w - 150.0, 15.0, true, fg, L);
-        p.t(&meta, x + 66.0, ry + 33.0, w - 110.0, 13.0, false, dim, L);
+        if !m.path.is_empty() {
+            p.t(&fit_path(&m.path, w - 80.0, 12.5), x + 66.0, ry + 31.5, w - 80.0, 12.5, false, c.faint, L);
+        }
+        p.t(&meta, x + 66.0, below, w - 110.0, 13.0, false, dim, L);
         p.t(&age(newest), x + w - 76.0, ry + 12.5, 62.0, 12.0, false, c.faint, R);
         if asks > 0 {
-            p.dot(x + w - 34.0, ry + 32.0, 20.0, mix(c.alert, c.surface, 0.22));
-            p.t(&asks.to_string(), x + w - 34.0, ry + 34.0, 20.0, 12.0, true, c.alert_t, C);
+            p.dot(x + w - 34.0, below - 1.0, 20.0, mix(c.alert, c.surface, 0.22));
+            p.t(&asks.to_string(), x + w - 34.0, below + 1.0, 20.0, 12.0, true, c.alert_t, C);
         }
         p.hit(x, ry, w, rh, &format!("{} on {}", m.name, mac.saved.name), Action::OpenMaster(mac.saved.id.clone(), m.id.clone()));
+        p.ui.selectable_since(mark, &format!("master:{}/{}", mac.saved.id, m.id), Rect::new(x, ry, w, rh), "");
+        ry += rh;
     }
-    rh * rows.len() as f32
+    total
 }
 
 fn empty(p: &mut P, r: Rect) {
@@ -257,6 +279,7 @@ pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
                     if n > 0 {
                         p.fill(x + 14.0, y, w - 28.0, 1.0, 0.0, c.line);
                     }
+                    let mark = p.ui.snapshot();
                     let used = p.para(&i.text, x + 14.0, y + 9.0, w - 28.0, 15.0, true, c.fg, 3, L);
                     let (word, col) = match i.kind.as_str() {
                         "ask" => ("asks you", c.alert_t),
@@ -266,6 +289,7 @@ pub fn items(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
                     p.t(word, x + 14.0, y + used + 13.0, 140.0, 13.0, false, col, L);
                     p.t(&i.due, x + w - 120.0, y + used + 13.0, 106.0, 13.0, false, if i.due == "today" { c.busy_t } else { c.faint }, R);
                     p.hit(x, y, w, *h, &i.text, Action::OpenItem(mac.saved.id.clone(), m.id.clone(), i.id.clone()));
+                    p.ui.selectable_since(mark, &format!("open:{}/{}/{}", mac.saved.id, m.id, i.id), Rect::new(x, y, w, *h), &i.text);
                     y += h;
                 }
                 y += 18.0;

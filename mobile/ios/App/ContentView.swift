@@ -27,6 +27,12 @@ struct ContentView: View {
     @State private var returnKey: HostReturnKey = .return
     /// The focused field as the keyboard edits it, and the `editorRev` it was last read at.
     @State private var input = RustCanvasTextModel()
+    /// The text fields as real platform views above the canvas, and the field Rust has the focus on.
+    @State private var fields = RustCanvasFieldLayer()
+    @State private var reader = RustCanvasTextLayer()
+    @State private var focused: String?
+    /// True: the focused field's own view holds the keyboard, and `KeyCatcher` stays out of it.
+    @State private var ownKeyboard = false
     @State private var editorRev: UInt32 = 0
     @State private var waker = Waker()
     /// Height the on-screen keyboard covers (SwiftUI does not count it as a safe-area inset here).
@@ -68,6 +74,8 @@ struct ContentView: View {
                         _ = timeline.date
                         let cmds = app.scene()
                         place(natives: cmds)  // the real views of native widgets move with this very frame
+                        fields.place(app.textFields().map(RustCanvasField.init))  // and so do the text views
+                        reader.place(app.nativeText().map(RustCanvasText.init))
                         draw(cmds, in: ctx)
                         // `view()` declares its animation (`animate_until`) only while it is drawn, after the change that
                         // caused this draw was already asked about. While at rest, ask again once the draw is done: tied to
@@ -80,6 +88,9 @@ struct ContentView: View {
                 .overlay { TouchSurface(handle: touchHandle) { id, phase, p in send(id, phase, p) } }
                 // Native widgets (a web view, a map): their real views sit above the canvas, empty space stays the canvas's.
                 .overlay { NativeOverlay(layer: plugins.native) }
+                // The text fields are real text views: suggestions, cursor drag, selection and the edit menu are the system's.
+                .overlay { FieldOverlay(layer: fields) }
+                .overlay { TextOverlay(layer: reader) }
                 // VoiceOver: Rust's accessibility nodes as invisible native elements over the canvas.
                 .overlay(alignment: .topLeading) {
                     if voiceOver || ProcessInfo.processInfo.arguments.contains("-rustCanvasA11y") { accessibilityLayer }  // `-rustCanvasA11y`: debug aid, the simulator has no VoiceOver
@@ -103,6 +114,16 @@ struct ContentView: View {
                         return app.editor().map(RustCanvasEditor.init)
                     }
                     input.onReturn = { if app.key(key: .enter) { frame += 1 }; sync() }
+                    app.setNativeFields(on: true)
+                    app.setNativeText(on: true)
+                    reader.font = { fonts.uiFont(size: $0, bold: $1, code: $2) }
+                    reader.onEnd = { if app.endNativeText() { frame += 1 } }
+                    ownKeyboard = app.showsNativeFields()
+                    fields.font = { fonts.uiFont(size: $0) }
+                    fields.onFocus = { if app.focusField(id: $0) { frame += 1 }; sync() }
+                    fields.onBlur = { if app.blurField(id: $0) { frame += 1 }; sync() }
+                    fields.onEdit = input.onEdit
+                    fields.onReturn = input.onReturn
                     app.setDensity(pixelsPerPoint: Float(displayScale))
                     resize(geo.size, outer.safeAreaInsets)
                     sync()
@@ -148,6 +169,10 @@ struct ContentView: View {
     /// action (an action makes VoiceOver call the element a button). Live regions are spoken through the
     /// `a11y` plugin (`announce`), so nothing extra is set here.
     @ViewBuilder private func element(_ n: A11yNode) -> some View {
+        if n.role == .textField, let id = n.id, fields.shows(id) { EmptyView() } else { canvasElement(n) }  // the text view is its own element
+    }
+
+    @ViewBuilder private func canvasElement(_ n: A11yNode) -> some View {
         let base = Color.clear
             .frame(width: CGFloat(n.w), height: CGFloat(n.h))
             .offset(x: CGFloat(n.x), y: CGFloat(n.y))
@@ -180,12 +205,17 @@ struct ContentView: View {
     private func sync() {
         let status = app.status()
         if status.animating != animating { animating = status.animating }  // setting it redraws, and a draw at rest asks again
-        if status.keyboard != keyboard { keyboard = status.keyboard }
         if status.returnKey != returnKey { returnKey = status.returnKey }
         if status.editorRev != editorRev {
             editorRev = status.editorRev
-            input.adopt(app.editor().map(RustCanvasEditor.init))
+            let editor = app.editor().map(RustCanvasEditor.init)
+            focused = editor?.field
+            fields.adopt(editor)
+            input.adopt(editor)
         }
+        // Two views after the keyboard would take it from each other: with text views, the hidden one is never used.
+        fields.focus(status.keyboard ? focused : nil, returnKey: status.returnKey.uiKit)
+        if (status.keyboard && !ownKeyboard) != keyboard { keyboard = status.keyboard && !ownKeyboard }
         if status.dark != dark { dark = status.dark }
         if status.imagesRev != imagesRev {
             for asset in app.imagesChanged(since: imagesRev) {
@@ -431,6 +461,15 @@ struct HostFonts {
         return d.flatMap { CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String }
     }
 
+    /// The faces for the text views of fields and of selected text, as `font` picks them.
+    func uiFont(size: CGFloat, bold isBold: Bool = false, code: Bool = false) -> UIFont {
+        let name = code ? (isBold ? monoBold : mono) : (isBold ? bold : regular)
+        if let name, let font = UIFont(name: name, size: size) { return font }
+        let weight: UIFont.Weight = isBold ? .bold : .regular
+        // SF Mono advances 0.618 em; Rust lays code out in 0.6 em cells.
+        return code ? .monospacedSystemFont(ofSize: size * 0.6 / 0.618, weight: weight) : .systemFont(ofSize: size, weight: weight)
+    }
+
     func font(size: CGFloat, bold isBold: Bool, code: Bool = false) -> Font {
         let name = code ? (isBold ? monoBold : mono) : (isBold ? bold : regular)
         if let name { return .custom(name, fixedSize: size) }
@@ -552,7 +591,7 @@ struct KeyCatcher: UIViewRepresentable {
     func makeUIView(context: Context) -> RustCanvasTextInputView { RustCanvasTextInputView(model: input) }
 
     func updateUIView(_ view: RustCanvasTextInputView, context: Context) {
-        let type: UIReturnKeyType = switch returnKey { case .return: .default; case .done: .done; case .search: .search }
+        let type = returnKey.uiKit
         if view.returnKeyType != type {
             view.returnKeyType = type
             if view.isFirstResponder { view.reloadInputViews() }  // the label of the key on a keyboard that is already up
@@ -562,6 +601,52 @@ struct KeyCatcher: UIViewRepresentable {
         } else if !active && view.isFirstResponder {
             DispatchQueue.main.async { _ = view.resignFirstResponder() }
         }
+    }
+}
+
+/// Mounts the text fields' views (`RustCanvasFieldLayer`) above the canvas.
+struct TextOverlay: UIViewRepresentable {
+    let layer: RustCanvasTextLayer
+    func makeUIView(context: Context) -> RustCanvasTextLayer { layer }
+    func updateUIView(_ view: RustCanvasTextLayer, context: Context) {}
+}
+
+struct FieldOverlay: UIViewRepresentable {
+    let layer: RustCanvasFieldLayer
+    func makeUIView(context: Context) -> RustCanvasFieldLayer { layer }
+    func updateUIView(_ view: RustCanvasFieldLayer, context: Context) {}
+}
+
+private extension HostReturnKey {
+    var uiKit: UIReturnKeyType {
+        switch self {
+        case .return: .default
+        case .done: .done
+        case .search: .search
+        }
+    }
+}
+
+private extension RustCanvasField {
+    init(_ f: HostField) {
+        self.init(id: f.id, text: f.text, label: f.label, x: Double(f.x), y: Double(f.y), w: Double(f.w), h: Double(f.h),
+                  vx: Double(f.vx), vy: Double(f.vy), vw: Double(f.vw), vh: Double(f.vh),
+                  padX: Double(f.padX), padY: Double(f.padY), size: Double(f.size), lineHeight: Double(f.lineH),
+                  color: f.color, accent: f.accent, multiline: f.multiline, interactive: f.interactive,
+                  autocorrect: f.autocorrect, capitalize: f.capitalize, smartPunctuation: f.smartPunctuation)
+    }
+}
+
+private extension RustCanvasText {
+    init(_ t: HostText) {
+        self.init(id: t.id, x: Double(t.x), y: Double(t.y), w: Double(t.w), h: Double(t.h),
+                  vx: Double(t.vx), vy: Double(t.vy), vw: Double(t.vw), vh: Double(t.vh),
+                  atX: Double(t.atX), atY: Double(t.atY), accent: t.accent,
+                  runs: t.runs.map {
+                      RustCanvasRun(text: $0.text, x: Double($0.x), y: Double($0.y), w: Double($0.w), h: Double($0.h),
+                                    size: Double($0.size), bold: $0.bold, mono: $0.mono, color: $0.color,
+                                    line: Int($0.line), join: $0.join)
+                  })
     }
 }
 

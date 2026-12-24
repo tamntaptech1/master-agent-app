@@ -1,10 +1,14 @@
 //! Master Agent: the phone app. Every screen, rule and byte of the hub's protocol lives here in Rust; the hosts (ios/) draw the frames and
 //! give the platform: camera, Keychain, Face ID, push, CryptoKit.
+pub mod events;
 pub mod fuzzy;
 mod link;
 pub mod model;
 pub mod native;
+pub mod notes;
 pub mod photos;
+pub mod outbox;
+pub mod secret;
 pub mod links;
 pub mod pictures;
 pub mod push;
@@ -16,7 +20,7 @@ pub mod wire;
 use link::{Cmd, Link, Spec, Start};
 use model::{Entry, Master, Pane};
 use rustcanvas::draw::Edit;
-use rustcanvas::{App, BackDrag, Cx, Env, FontSource, GestureEvent, Haptic, Input, Mailbox, Nav, PinchPhase, PluginEvent, Plugins, ReturnKey, Ui};
+use rustcanvas::{App, BackDrag, Cx, Env, FontSource, GestureEvent, Haptic, Input, InputTraits, Mailbox, Nav, PinchPhase, PluginEvent, Plugins, ReturnKey, Ui};
 use rustcanvas_plugin_biometric::{BiometricEvent, Refusal as FaceRefusal};
 use rustcanvas_plugin_push::PushEvent;
 use rustcanvas_plugin_qr::{QrEvent, Refusal as ScanRefusal};
@@ -141,6 +145,15 @@ pub enum Action {
     DropPhoto(usize),
     /// Interrupt the turn of the agent that is working: Esc, as on the Mac.
     Stop(Key),
+    /// A message that may not have reached the Mac goes back to the message box.
+    Recall(u64),
+    /// The model pill: the sheet with the models and effort levels of that pane.
+    Models(Key),
+    PickModel(usize),
+    PickEffort(String),
+    MoreModels,
+    /// Use the picked model and effort, for that session only.
+    UseModel,
     Expand(String),
     LoadOlder,
     Retry(String),
@@ -208,10 +221,14 @@ enum Pending {
     Feed { key: Key, older: bool },
     Screen(Key),
     Commands(Key),
+    Models(Key),
+    Model(Key),
     Send(Key),
     Answer(Key),
     Keys,
     Ticket,
+    /// the answer to a request for a secret
+    Secret,
     Other,
 }
 
@@ -224,6 +241,21 @@ enum Guarded {
     Open(Key),
     /// Coming back to the app from the background.
     Resume,
+    /// Showing the sheet for a secret the Mac asks for, when no check passed since the app was last away.
+    Secret,
+}
+
+/// A secret a Mac asks for: what it said, until it is over.
+struct SecretAsk {
+    mac: String,
+    /// the hub's `secret` event
+    asked: Value,
+    /// its sheet is up
+    shown: bool,
+    /// the sheet gave its answer; a request the Mac tells of again did not get it
+    answered: bool,
+    /// when it was told: the hub's `left_ms` counts from then
+    since: u64,
 }
 
 /// Something to do on the Mac from an open session.
@@ -275,6 +307,19 @@ pub enum Sheet {
     /// photos, or the command list
     Add,
     Confirm { title: String, body: String, button: String, action: Action },
+    Model(ModelSheet),
+}
+
+/// The model picker of one pane.
+pub struct ModelSheet {
+    pub key: Key,
+    /// None while the Mac is asked
+    pub list: Option<Vec<model::ModelChoice>>,
+    pub error: Option<String>,
+    pub pick: usize,
+    pub effort: Option<String>,
+    /// "More models" is open
+    pub more: bool,
 }
 
 struct Pairing {
@@ -308,6 +353,10 @@ pub struct Phone {
     pub filter: u8,
     pub chats: HashMap<Key, Chat>,
     pub drafts: HashMap<Key, String>,
+    /// what was sent and the transcript does not show yet
+    pub outbox: Vec<outbox::Outgoing>,
+    /// the pane whose model is being changed
+    pub switching: Option<Key>,
     pub photos: Vec<String>,
     /// the pictures of the chats the canvas holds, by name, with their size in pixels ((0, 0): one that cannot be drawn)
     pub pictures: std::collections::HashMap<String, (u32, u32)>,
@@ -322,6 +371,9 @@ pub struct Phone {
     session: Option<Key>,
     /// in the background, or not yet back from it
     away: bool,
+    secret: Option<SecretAsk>,
+    /// a Face ID check passed since the app was last in the background
+    checked: bool,
     /// when the check at the return to the app passed with no session on screen
     resumed: Option<u64>,
     /// the pane Stop was last pressed for, and when
@@ -346,6 +398,8 @@ pub struct Phone {
     secure: HashMap<u64, String>,
     scan: Option<u64>,
     push: PushState,
+    /// the rules last handed to `notes`, so that only a change is
+    tidied: Vec<Value>,
     /// a tapped notification whose pane is not here yet
     open_later: Option<(String, String, u64)>,
     /// a tapped notification still sealed
@@ -386,6 +440,8 @@ impl App for Phone {
             filter: 0,
             chats: HashMap::new(),
             drafts: HashMap::new(),
+            outbox: Vec::new(),
+            switching: None,
             photos: Vec::new(),
             pictures: Default::default(),
             viewer: None,
@@ -396,6 +452,8 @@ impl App for Phone {
             unlocked: Vec::new(),
             session: None,
             away: false,
+            secret: None,
+            checked: false,
             resumed: None,
             stopped: None,
             typing: None,
@@ -413,6 +471,7 @@ impl App for Phone {
             secure: HashMap::new(),
             scan: None,
             push: PushState::default(),
+            tidied: Vec::new(),
             open_later: None,
             sealed_later: None,
             local_only: LOCAL_ONLY,
@@ -511,6 +570,17 @@ impl App for Phone {
         ReturnKey::Return
     }
 
+    /// The message box is prose, but it goes to a terminal: no curly quotes and no dash made of "--". A command
+    /// name being typed after "/" is taken as it is.
+    fn input_traits(&self, field: &str) -> InputTraits {
+        let draft = field.strip_prefix("composer:").and_then(Key::parse).and_then(|k| self.drafts.get(&k));
+        if draft.is_some_and(|d| slash_query(d).is_some()) {
+            InputTraits::PLAIN
+        } else {
+            InputTraits { smart_punctuation: false, ..InputTraits::default() }
+        }
+    }
+
     fn dark(&self) -> bool {
         match self.settings.look {
             Look::System => self.system_dark,
@@ -533,6 +603,8 @@ impl App for Phone {
             .with(rustcanvas_plugin_biometric::Biometric::new())
             .with(rustcanvas_plugin_push::Push::new())
             .with(photos::Photos)
+            .with(notes::Notes::default())
+            .with(secret::SecretInput::default())
     }
 
     fn screen(&self) -> String {
@@ -592,6 +664,12 @@ impl App for Phone {
             A::AddPhoto => "photo".into(),
             A::DropPhoto(n) => format!("drop-photo:{n}"),
             A::Stop(k) => format!("stop:{}", k.id()),
+            A::Recall(n) => format!("recall:{n}"),
+            A::Models(k) => format!("models:{}", k.id()),
+            A::PickModel(n) => format!("model:{n}"),
+            A::PickEffort(e) => format!("effort:{e}"),
+            A::MoreModels => "more-models".into(),
+            A::UseModel => "use-model".into(),
             A::Expand(id) => format!("expand:{id}"),
             A::LoadOlder => "older".into(),
             A::Retry(m) => format!("retry:{m}"),
@@ -654,6 +732,12 @@ impl App for Phone {
             "photo" => A::AddPhoto,
             "drop-photo" => A::DropPhoto(arg.parse().ok()?),
             "stop" => A::Stop(Key::parse(arg)?),
+            "recall" => A::Recall(arg.parse().ok()?),
+            "models" => A::Models(Key::parse(arg)?),
+            "model" => A::PickModel(arg.parse().ok()?),
+            "effort" => A::PickEffort(arg.into()),
+            "more-models" => A::MoreModels,
+            "use-model" => A::UseModel,
             "expand" => A::Expand(arg_s()),
             "older" => A::LoadOlder,
             "retry" => A::Retry(arg_s()),
@@ -710,7 +794,7 @@ impl Phone {
             .filter(|m| m.net != Net::Unpaired)
             .flat_map(|mac| mac.saved.masters.iter().flat_map(move |w| w.panes.iter().filter(|p| p.ask.is_some()).map(move |p| (Key::new(&mac.saved.id, &w.id, p.pane), mac, w, p))))
             .collect();
-        all.sort_by_key(|(_, _, w, p)| w.age(p, now));
+        all.sort_by_key(|(_, _, w, p)| std::cmp::Reverse(w.age(p, now)));
         all
     }
 
@@ -805,7 +889,9 @@ impl Phone {
         } else if let (Some(link), Net::Online) = (&m.link, m.net) {
             link.send(Cmd::Send(req));
         } else {
-            self.pending.remove(&rid);
+            if let Some((_, Pending::Send(_))) = self.pending.remove(&rid) {
+                self.unsend(rid);
+            }
             self.answering = None;
             self.say("Your Mac is not answering. Nothing was sent.", cx);
         }
@@ -939,6 +1025,9 @@ impl Phone {
                 self.deed(Deed::Keys { key, ask, keys: vec![k] }, cx);
             }
             Action::Send => self.send(cx),
+            Action::Recall(rid) => {
+                self.unsend(rid);
+            }
             Action::Stop(key) => {
                 // one Esc a turn: a second one on the idle prompt would open Claude Code's rewind menu. Sent without a question's
                 // id, so the Mac refuses it should a dialog have come up meanwhile: Stop never answers anything.
@@ -982,6 +1071,27 @@ impl Phone {
                 }
             }
             Action::CloseSheet => self.sheet = None,
+            Action::Models(key) => self.open_models(key, cx),
+            Action::PickModel(n) => {
+                if let Some(Sheet::Model(s)) = &mut self.sheet {
+                    if let Some(m) = s.list.as_ref().and_then(|l| l.get(n)) {
+                        // a level the model does not have becomes one it has
+                        s.effort = s.effort.take().filter(|e| m.efforts.contains(e)).or_else(|| m.efforts.iter().find(|e| *e == "high").or(m.efforts.first()).cloned());
+                        s.pick = n;
+                    }
+                }
+            }
+            Action::PickEffort(e) => {
+                if let Some(Sheet::Model(s)) = &mut self.sheet {
+                    s.effort = Some(e);
+                }
+            }
+            Action::MoreModels => {
+                if let Some(Sheet::Model(s)) = &mut self.sheet {
+                    s.more = !s.more;
+                }
+            }
+            Action::UseModel => self.use_model(cx),
             Action::AddPhoto => {
                 self.sheet = None;
                 photos::pick(cx, 4usize.saturating_sub(self.photos.len()));
@@ -1164,6 +1274,43 @@ impl Phone {
         }
         self.sync_slash(cx);
         self.sync_pictures(cx);
+        self.tidy_notes(cx);
+    }
+
+    /// Delivered notifications that are over, or about the question being read, are removed. Only a Mac that just said what it
+    /// holds, or that unpaired this phone, has a rule: what an unreachable Mac announced stays.
+    fn tidy_notes(&mut self, cx: &mut Cx) {
+        if self.away || self.sample.is_some() {
+            return;
+        }
+        let reading = self.composer_key().filter(|k| !self.locked(k));
+        let rules: Vec<Value> = self
+            .macs
+            .iter()
+            .filter_map(|mac| {
+                let mut keep = Vec::new();
+                match mac.net {
+                    Net::Unpaired => {}
+                    Net::Online if mac.ready => {
+                        for w in &mac.saved.masters {
+                            let waiting = w.panes.iter().filter(|p| reading.as_ref() != Some(&Key::new(&mac.saved.id, &w.id, p.pane)));
+                            keep.extend(waiting.filter_map(|p| p.ask.as_ref().map(|a| format!("{}:{}:{}", w.id, p.pane, a.id))));
+                        }
+                        // a secret still waited for has no window and no pane
+                        let secret = self.secret.as_ref().filter(|s| s.mac == mac.saved.id && !s.answered);
+                        keep.extend(secret.and_then(|s| s.asked["id"].as_str()).map(|id| format!(":0:{id}")));
+                    }
+                    _ => return None,
+                }
+                Some(json!({"mac": mac.saved.id, "keep": keep}))
+            })
+            .collect();
+        if rules != self.tidied {
+            if !rules.is_empty() {
+                notes::tidy(cx, &rules);
+            }
+            self.tidied = rules;
+        }
     }
 
     /// Gives the canvas the pictures the chats hold, and takes back those they no longer do.
@@ -1211,8 +1358,47 @@ impl Phone {
         }
     }
 
+    /// The sheet for the secret asked for, once nothing stands in front of it.
+    fn show_secret(&mut self, cx: &mut Cx) {
+        if self.away || self.secret.as_ref().is_none_or(|s| s.shown) {
+            return;
+        }
+        if self.settings.face_id && !self.checked {
+            return self.ask_face(Guarded::Secret, "Unlock to type a secret for your Mac", cx);
+        }
+        let Some(s) = self.secret.as_mut() else { return };
+        let Some(mac) = self.macs.iter().find(|m| m.saved.id == s.mac) else { return };
+        let Some(key) = &mac.key else { return };
+        let mut args = s.asked.clone();
+        args["mac"] = mac.saved.name.clone().into();
+        // a sheet brought back after a failed send has less time than the first one had
+        args["left_ms"] = args["left_ms"].as_u64().unwrap_or(0).saturating_sub(now_ms().saturating_sub(s.since)).into();
+        args["device_key"] = B64.encode(key).into();
+        s.shown = true;
+        secret::show(cx, args);
+    }
+
+    fn secret_done(&mut self, mac_id: &str, msg: &Value, cx: &mut Cx) {
+        if !self.secret.as_ref().is_some_and(|s| s.mac == mac_id && s.asked["id"] == msg["id"]) {
+            return;
+        }
+        self.secret = None;
+        secret::close(cx);
+        match msg["status"].as_str().unwrap_or("") {
+            "done" => self.say("Done on the Mac.", cx),
+            "timed_out" => self.say("Too late: the Mac stopped waiting.", cx),
+            "failed" | "refused" => {
+                let why = msg["error"].as_str().unwrap_or("it did not work").to_string();
+                self.say(&format!("Not done: {why}"), cx);
+            }
+            _ => {}
+        }
+    }
+
     fn passed(&mut self, what: Guarded) {
+        self.checked = true;
         match what {
+            Guarded::Secret => {}
             Guarded::FaceIdOff => {
                 self.settings.face_id = false;
                 self.save();
@@ -1267,9 +1453,63 @@ impl Phone {
             Deed::Send { key, text, images, queue } => {
                 let id = key.mac.clone();
                 let req = json!({"op": "send", "master": key.master, "pane": key.pane, "text": text, "images": images, "queue": queue});
+                let after = self.chats.get(&key).and_then(|c| c.items.last()).map(|e| (e.o, e.i));
+                self.outbox.push(outbox::Outgoing { key: key.clone(), text, images, rid: self.next_rid, after, state: outbox::Sent::Sending, settled: false });
+                // it is in the chat from here on: a second tap finds an empty box
+                self.drafts.remove(&key);
+                self.photos.clear();
+                cx.scroll_to_end(&ui::scroll_id(&key));
                 self.request(&id, req, Pending::Send(key), cx);
             }
         }
+    }
+
+    fn open_models(&mut self, key: Key, cx: &mut Cx) {
+        if self.locked(&key) {
+            return self.ask_face(Guarded::Open(key), "Open the session", cx);
+        }
+        let ready = self.pane(&key).is_some_and(|(m, _, p)| m.can_control() && m.net == Net::Online && p.alive() && p.model.is_some());
+        if !ready || self.switching.is_some() {
+            return;
+        }
+        cx.dismiss_keyboard();
+        let id = key.mac.clone();
+        let req = json!({"op": "models", "master": key.master, "pane": key.pane});
+        self.sheet = Some(Sheet::Model(ModelSheet { key: key.clone(), list: None, error: None, pick: 0, effort: None, more: false }));
+        self.request(&id, req, Pending::Models(key), cx);
+    }
+
+    fn use_model(&mut self, cx: &mut Cx) {
+        let Some(Sheet::Model(s)) = &self.sheet else { return };
+        let Some(m) = s.list.as_ref().and_then(|l| l.get(s.pick)) else { return };
+        let (key, value, effort) = (s.key.clone(), m.value.clone(), s.effort.clone());
+        self.sheet = None;
+        if !self.mac(&key.mac).is_some_and(Mac::can_control) {
+            return self.say("This phone can only view. Change it on the Mac.", cx);
+        }
+        cx.haptic(Haptic::Light);
+        let mut req = json!({"op": "model", "master": key.master, "pane": key.pane, "value": value});
+        if let Some(e) = effort {
+            req["effort"] = e.into();
+        }
+        let id = key.mac.clone();
+        self.switching = Some(key.clone());
+        self.request(&id, req, Pending::Model(key), cx);
+    }
+
+    /// The Mac took nothing: the words go back to the message box, before anything typed since. False: nothing was on its way any more.
+    fn unsend(&mut self, rid: u64) -> bool {
+        let Some(n) = self.outbox.iter().position(|o| o.rid == rid) else { return false };
+        let o = self.outbox.remove(n);
+        if !o.text.is_empty() {
+            let draft = self.drafts.entry(o.key.clone()).or_default();
+            *draft = if draft.is_empty() { o.text } else { format!("{}\n{draft}", o.text) };
+        }
+        if self.composer_key().as_ref() == Some(&o.key) {
+            self.photos.splice(0..0, o.images);
+            self.photos.truncate(4);
+        }
+        true
     }
 
     fn toggle(&mut self, s: Switch, cx: &mut Cx) {
@@ -1350,6 +1590,7 @@ impl Phone {
         self.macs = std::mem::take(&mut self.parked);
         self.chats.retain(|k, _| !k.mac.starts_with("sample-"));
         self.drafts.retain(|k, _| !k.mac.starts_with("sample-"));
+        self.outbox.retain(|o| !o.key.mac.starts_with("sample-"));
         self.banner = None;
         self.sheet = None;
         self.tab = Tab::Masters;
@@ -1399,7 +1640,14 @@ impl Phone {
                 "Background" => {
                     // every session is locked again; a prompt the system took down with the app is asked afresh
                     self.away = true;
+                    // what arrived while away is looked at again
+                    self.tidied.clear();
                     self.viewer = None;
+                    // the sheet goes with the app; the Mac tells of the request again when it is back
+                    self.checked = false;
+                    if self.secret.take().is_some_and(|s| s.shown) {
+                        secret::close(cx);
+                    }
                     self.unlocked.clear();
                     self.resumed = None;
                     self.guarded.take_if(|(_, g)| !matches!(g, Guarded::FaceIdOff));
@@ -1426,6 +1674,21 @@ impl Phone {
                 }
                 _ => {}
             }
+            return;
+        }
+        if let Some((id, mut said)) = secret::parse(&ev) {
+            let Some(mac) = self.secret.as_mut().filter(|s| s.asked["id"] == id.as_str()).map(|s| {
+                s.answered = true;
+                s.mac.clone()
+            }) else {
+                return;
+            };
+            said["op"] = "secret".into();
+            said["id"] = id.into();
+            if !self.mac(&mac).is_some_and(|m| m.net == Net::Online) {
+                self.say("Not connected to the Mac: nothing was sent.", cx);
+            }
+            self.request(&mac, said, Pending::Secret, cx);
             return;
         }
         if let Some(images) = photos::parse(&ev) {
@@ -1489,6 +1752,7 @@ impl Phone {
                 BiometricEvent::Passed { token } => {
                     if let Some((_, what)) = self.guarded.take_if(|(t, _)| *t == token) {
                         self.passed(what);
+                        self.show_secret(cx);
                     }
                 }
                 BiometricEvent::Refused { token, why } => {
@@ -1573,7 +1837,11 @@ impl Phone {
                 mac.retry_in = v["in"].as_u64().unwrap_or(0);
                 // requests on the way are lost with the connection
                 self.pending.retain(|_, (m, _)| *m != id);
+                for o in self.outbox.iter_mut().filter(|o| o.key.mac == id && o.state == outbox::Sent::Sending) {
+                    o.state = outbox::Sent::Unsure;
+                }
                 self.answering = self.answering.take().filter(|(k, _)| k.mac != id);
+                self.switching = self.switching.take().filter(|k| k.mac != id);
                 for (k, c) in &mut self.chats {
                     if k.mac == id {
                         c.loading = false;
@@ -1595,7 +1863,14 @@ impl Phone {
                     if lost.as_ref().is_some_and(|(_, p)| matches!(p, Pending::Answer(_) | Pending::Keys)) {
                         self.answering = None;
                     }
-                    if lost.is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys)) {
+                    if matches!(lost, Some((_, Pending::Send(_)))) {
+                        self.unsend(rid);
+                    }
+                    if matches!(lost, Some((_, Pending::Model(_)))) {
+                        self.switching = None;
+                        self.say("The connection dropped. The model was not changed.", cx);
+                    }
+                    if lost.is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys | Pending::Secret)) {
                         self.say("The connection dropped. Nothing was sent.", cx);
                     }
                 }
@@ -1690,7 +1965,7 @@ impl Phone {
                 self.save();
                 if self.settings.notify {
                     if let Some(t) = relay.as_ref().and_then(|r| self.tickets.get(r)).map(|t| t.ticket.clone()) {
-                        self.request(mac_id, json!({"op": "push_register", "ticket": t}), Pending::Ticket, cx);
+                        self.request(mac_id, json!({"op": "push_register", "ticket": t, "clears": true}), Pending::Ticket, cx);
                     }
                     self.register_relays(cx);
                 }
@@ -1714,6 +1989,14 @@ impl Phone {
                 self.save();
             }
             "reply" => self.reply(mac_id, msg, cx),
+            "secret" => {
+                // told again after a reconnect: a sheet already up stays, with what is typed in it
+                if !self.secret.as_ref().is_some_and(|s| s.mac == mac_id && s.asked["id"] == msg["id"] && !s.answered) {
+                    self.secret = Some(SecretAsk { mac: mac_id.to_string(), asked: msg, shown: false, answered: false, since: now_ms() });
+                }
+                self.show_secret(cx);
+            }
+            "secret_done" => self.secret_done(mac_id, &msg, cx),
             _ => {}
         }
     }
@@ -1739,8 +2022,9 @@ impl Phone {
                     return;
                 }
                 let new: Vec<Entry> = msg["items"].as_array().into_iter().flatten().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+                let mut fresh: Vec<Entry> = Vec::new();
                 if older {
-                    self.anchor = chat.items.first().map(|e| (key, (e.o, e.i)));
+                    self.anchor = chat.items.first().map(|e| (key.clone(), (e.o, e.i)));
                     let have: HashSet<(u64, u64)> = chat.items.iter().map(|e| (e.o, e.i)).collect();
                     let mut all: Vec<Entry> = new.into_iter().filter(|e| !have.contains(&(e.o, e.i))).collect();
                     all.append(&mut chat.items);
@@ -1752,7 +2036,10 @@ impl Phone {
                     for e in new {
                         match chat.items.iter_mut().find(|x| (x.o, x.i) == (e.o, e.i)) {
                             Some(x) => *x = e,
-                            None => chat.items.push(e),
+                            None => {
+                                fresh.push(e.clone());
+                                chat.items.push(e);
+                            }
                         }
                     }
                     chat.offset = msg["offset"].as_u64();
@@ -1760,6 +2047,21 @@ impl Phone {
                 if older || msg["reset"] == true {
                     chat.more = msg["more"] == true;
                     chat.start = msg["start"].as_u64().unwrap_or(0);
+                }
+                let last = chat.items.last().map(|e| (e.o, e.i));
+                let ends: Vec<(u64, u64)> = chat.items.iter().filter(|e| e.end).map(|e| (e.o, e.i)).collect();
+                if msg["reset"] == true && !older {
+                    // another transcript (a new session): where a message was sent no longer says anything
+                    for o in self.outbox.iter_mut().filter(|o| o.key == key && o.after > last) {
+                        o.after = None;
+                    }
+                }
+                outbox::arrived(&mut self.outbox, &key, &fresh);
+                // its turn is over and the transcript never showed it: it stays where it was sent, not under all that follows
+                if !self.pane(&key).is_some_and(|(_, _, p)| p.busy()) {
+                    for o in self.outbox.iter_mut().filter(|o| o.key == key && o.state == outbox::Sent::Delivered) {
+                        o.settled |= ends.iter().any(|e| Some(*e) > o.after);
+                    }
                 }
                 cx.animate(50.0);
             }
@@ -1779,10 +2081,50 @@ impl Phone {
                     Some(Command { name, desc: c["d"].as_str().unwrap_or("").to_string() })
                 }).collect();
             }
-            Pending::Send(key) => {
+            Pending::Models(key) => {
+                let pane = self.pane(&key).and_then(|(_, _, p)| p.model.clone()).unwrap_or_default();
+                let Some(Sheet::Model(s)) = &mut self.sheet else { return };
+                if s.key != key {
+                    return;
+                }
+                let list: Vec<model::ModelChoice> = serde_json::from_value(msg["models"].clone()).unwrap_or_default();
+                if !ok || list.is_empty() {
+                    s.error = Some(msg["error"].as_str().unwrap_or("The Mac listed no model.").to_string());
+                    return;
+                }
+                // two rows can run the same model ("Default" and its own name): the named one is what the session is on
+                let bare = |id: &str| id.split('[').next().unwrap_or("").to_string();
+                // right after a command at the Mac only its name is known
+                let on = |m: &model::ModelChoice| if pane.id.is_empty() { m.name == pane.name } else { bare(&m.id) == bare(&pane.id) };
+                s.pick = list.iter().position(|m| on(m) && m.value != "default").or_else(|| list.iter().position(on)).unwrap_or(0);
+                s.effort = pane.effort.clone().filter(|e| list[s.pick].efforts.contains(e));
+                s.more = list[s.pick].more;
+                s.list = Some(list);
+            }
+            Pending::Model(key) => {
+                self.switching = None;
                 if ok {
-                    self.drafts.remove(&key);
-                    self.photos.clear();
+                    // the window's own state says it too, a moment later
+                    let now: Option<model::ModelUse> = serde_json::from_value(msg["model"].clone()).ok();
+                    if let Some(p) = self.macs.iter_mut().find(|m| m.saved.id == key.mac).and_then(|m| m.saved.masters.iter_mut().find(|w| w.id == key.master)).and_then(|w| w.panes.iter_mut().find(|p| p.pane == key.pane)) {
+                        p.model = now.or(p.model.take());
+                    }
+                } else {
+                    let why = match msg["code"].as_str() {
+                        Some("draft") => "Text is typed on the Mac: the model was not changed.",
+                        _ => msg["error"].as_str().unwrap_or("The model was not changed."),
+                    };
+                    self.say(why, cx);
+                }
+            }
+            Pending::Send(key) => {
+                let rid = msg["rid"].as_u64().unwrap_or_default();
+                if ok {
+                    // a command makes no prompt in the transcript to wait for
+                    self.outbox.retain(|o| o.rid != rid || !o.text.starts_with('/'));
+                    if let Some(o) = self.outbox.iter_mut().find(|o| o.rid == rid) {
+                        o.state = outbox::Sent::Delivered;
+                    }
                     cx.scroll_to_end(&ui::scroll_id(&key));
                     if let Some(c) = self.chats.get_mut(&key) {
                         c.loading = false;
@@ -1792,7 +2134,7 @@ impl Phone {
                     } else {
                         self.say("Sent.", cx);
                     }
-                } else {
+                } else if self.unsend(rid) {
                     let text = refusal(code, &msg);
                     self.say(&text, cx);
                 }
@@ -1821,6 +2163,19 @@ impl Phone {
                     self.fetch_chat(k, cx);
                 }
             }
+            Pending::Secret => {
+                if !ok {
+                    let text = refusal(code, &msg);
+                    self.say(&text, cx);
+                    // the request still waits on the Mac: the sheet comes back
+                    if code != "gone" && code != "view_only" {
+                        if let Some(s) = self.secret.as_mut() {
+                            (s.shown, s.answered) = (false, false);
+                        }
+                        self.show_secret(cx);
+                    }
+                }
+            }
             Pending::Ticket | Pending::Other => {}
         }
     }
@@ -1831,10 +2186,12 @@ impl Phone {
         }
         self.macs.retain(|m| m.saved.id != id);
         if !id.starts_with("sample-") {
+            notes::tidy(cx, &[json!({"mac": id, "keep": []})]);
             rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
             self.share_push_keys(cx);
         }
         self.chats.retain(|k, _| k.mac != id);
+        self.outbox.retain(|o| o.key.mac != id);
         self.save();
         while self.nav.can_pop() {
             self.nav.pop(cx);
@@ -1934,7 +2291,7 @@ impl Phone {
         rustcanvas_plugin_secure::delete(cx, PUSH_TICKET, Scope::Shared);
         let ids: Vec<String> = self.macs.iter().filter(|m| m.net == Net::Online && !m.sample && m.saved.relay.as_deref() == Some(relay.as_str())).map(|m| m.saved.id.clone()).collect();
         for id in ids {
-            self.request(&id, json!({"op": "push_register", "ticket": ticket}), Pending::Ticket, cx);
+            self.request(&id, json!({"op": "push_register", "ticket": ticket, "clears": true}), Pending::Ticket, cx);
         }
         self.next_relay(cx);
     }
@@ -1992,8 +2349,7 @@ pub fn refusal(code: &str, msg: &Value) -> String {
         "view_only" => "This phone can only view. Change it on the Mac.",
         "version" => "This Mac's master-agent is too old to take that.",
         "dialog" => "A question is open there. Answer it first.",
-        "busy" => "It is busy. Try again when the turn ends.",
-        "draft" => "Text is typed on the Mac and could not be set aside.",
+        "draft" => "Text is typed on the Mac: nothing was sent. Send or clear it there.",
         "dead" => "That pane has ended.",
         "no_pane" | "gone" => "That window is gone.",
         "not_submitted" => "Typed on the Mac, but the turn did not start.",

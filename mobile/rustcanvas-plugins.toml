@@ -26,3 +26,15 @@ swift_class = "PushPlugin"
 ns = "photos"
 swift_import = "Foundation"
 swift_class = "PhotosPlugin"
+
+# the app's own: removes delivered notifications (ios/App/NotesPlugin.swift)
+[[plugin]]
+ns = "notes"
+swift_import = "Foundation"
+swift_class = "NotesPlugin"
+
+# the app's own: the secure field for a password or code the Mac asks for (ios/App/SecretPlugin.swift)
+[[plugin]]
+ns = "secretinput"
+swift_import = "Foundation"
+swift_class = "SecretPlugin"

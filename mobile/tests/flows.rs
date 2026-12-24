@@ -361,6 +361,63 @@ fn a_message_is_typed_sent_and_answered() {
 }
 
 #[test]
+fn a_long_press_on_what_is_shown_selects_it_and_presses_nothing() {
+    use rustcanvas::Phase;
+    let mut app = sample("select-text");
+    app.rt.set_native_text(true);
+    app.act(Action::OpenMaster("sample-mbp".into(), "shop".into()));
+    app.rt.scene();
+    // a worker's card: a tap opens it, a long press selects its words
+    let nodes = app.rt.frame().nodes;
+    let card = nodes.iter().find(|n| n.label.as_deref().is_some_and(|l| l.starts_with("publish-build needs you"))).expect("the card").rect;
+    let (x, y) = (card.x + card.w / 2.0, card.y + card.h / 2.0);
+    let now = app.rt.clock.now() + 10_000;
+    app.rt.clock.set(now);
+    app.rt.scene();
+    app.rt.pointer(Phase::Down, x, y);
+    app.rt.clock.set(now + 600);
+    app.rt.scene();
+    app.rt.pointer(Phase::Up, x, y);
+    app.rt.scene();
+    let text = app.rt.native_text().expect("its text is handed to the text view");
+    let said: String = text.runs.iter().map(|r| format!("{}{}", r.join, r.text)).collect();
+    assert!(said.contains("publish-build") && said.contains("Deploy the web build to hosting"), "{said}");
+    assert!(app.see().contains("publish-build needs you"), "the card was opened");
+}
+
+#[test]
+fn the_message_box_is_a_platform_text_view() {
+    let mut app = sample("native-composer");
+    app.rt.set_native_fields(true);
+    app.chat(&shop(4));
+    app.cmd("focus composer:sample-mbp/shop/4");
+    app.cmd("type Chạy lại test");
+    let field = |app: &mut App| {
+        app.rt.scene();
+        app.rt.native_fields().first().cloned()
+    };
+    let f = field(&mut app).expect("the composer");
+    assert_eq!(f.text, "Chạy lại test");
+    assert!(f.multiline && f.interactive);
+    // the whole box is the field's, so a long press or a cursor drag beside the line is too
+    assert!(f.rect.h >= 50.0 && f.rect.h == 2.0 * f.pad_y + f.line_h, "{f:?}");
+    // suggestions and autocorrect, but nothing that rewrites a flag such as --force
+    assert!(f.traits.autocorrect && !f.traits.smart_punctuation);
+    // a command name is taken as typed; its arguments are prose again
+    app.rt.app.drafts.insert(shop(4), "/comp".into());
+    assert_eq!(field(&mut app).unwrap().traits, rustcanvas::InputTraits::PLAIN);
+    app.rt.app.drafts.insert(shop(4), "/compact keep the plan".into());
+    assert!(field(&mut app).unwrap().traits.autocorrect);
+    // a line break makes one more line, not two
+    app.rt.app.drafts.insert(shop(4), "one\n".into());
+    let f = field(&mut app).unwrap();
+    assert_eq!(f.rect.h, 2.0 * f.line_h + 29.0);
+    // under a sheet the canvas draws it, so no view floats above the sheet
+    app.tap("add");
+    assert_eq!(field(&mut app), None);
+}
+
+#[test]
 fn slash_commands_fill_the_composer() {
     let mut app = sample("commands");
     app.chat(&shop(4));
@@ -441,6 +498,36 @@ fn a_long_command_is_shown_whole_in_the_question() {
     for word in ["npm", "firebase", "deploy", "--only", "hosting"] {
         assert!(seen.contains(word), "{word} is missing: {seen}");
     }
+}
+
+/// In a git worktree claude asks about the repository: the card's header must not say "folder" over that.
+#[test]
+fn the_trust_card_is_headed_with_what_claude_asks_about() {
+    for (title, head) in [("Trust this repository?", "Trust this repository?"), ("Trust this folder?", "Trust this folder?"), ("Do you trust the files in this folder?", "Trust this folder?")] {
+        let mut app = sample("trust-head");
+        for p in app.rt.app.macs.iter_mut().flat_map(|m| &mut m.saved.masters).flat_map(|m| &mut m.panes) {
+            if let Some(ask) = &mut p.ask {
+                (ask.kind, ask.title, ask.body) = ("trust".into(), title.into(), vec![title.into(), "/work/shop-app".into()]);
+            }
+        }
+        app.chat(&shop(2));
+        let texts: Vec<String> = app.rt.frame().cmds.into_iter().filter_map(|c| match c {
+            rustcanvas::DrawCmd::Text { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t == head), "{title}: no header {head:?}: {texts:?}");
+        let other = if head.contains("folder") { "Trust this repository?" } else { "Trust this folder?" };
+        assert!(!texts.iter().any(|t| t == other), "{title}: {texts:?}");
+    }
+}
+
+/// A trust dialog's choices have no numbers: the hub says `"n": null`, and that must not drop the whole window.
+#[test]
+fn the_trust_card_with_unnumbered_choices_keeps_its_window() {
+    let window = serde_json::json!({"id": "shop", "panes": [{"pane": 4, "ask": {"id": "a", "kind": "trust", "title": "Trust this repository?", "body": [],
+        "options": [{"n": null, "text": "No, exit", "cursor": true}, {"n": null, "text": "Yes, I trust this repository", "cursor": false}]}}]});
+    let master: ma_mobile::model::Master = serde_json::from_value(window).expect("the window is dropped");
+    assert_eq!(master.panes[0].ask.as_ref().unwrap().options.len(), 2);
 }
 
 #[test]

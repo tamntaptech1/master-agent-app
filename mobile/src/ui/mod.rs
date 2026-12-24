@@ -2,9 +2,11 @@
 // drawing calls take a place, a size and colours
 #![allow(clippy::too_many_arguments)]
 mod chat;
+mod events;
 mod home;
 mod item;
 mod kit;
+mod model;
 mod master;
 mod pair;
 mod table;
@@ -140,6 +142,7 @@ fn overlays(app: &Phone, p: &mut P) {
             p.button(button, left + 16.0, by, width - 32.0, 52.0, true, Action::Confirm);
             p.button("Cancel", left + 16.0, by + 62.0, width - 32.0, 52.0, false, Action::CloseSheet);
         }
+        Some(Sheet::Model(s)) => model::draw(p, s, left, width),
         None => {}
     }
 }
@@ -198,8 +201,10 @@ fn nav(p: &mut P, r: Rect, title: &str, sub: &str, sub_c: u32, back: bool, right
         p.ic("left", r.x + 8.0, top + 14.0, 24.0, c.fg);
         p.hit(r.x, top, 40.0, 52.0, "Back", Action::Back);
     }
+    let m = p.ui.snapshot();
     p.t(title, x, top + 5.0, r.right() - x - right - 8.0, 17.0, true, c.fg, L);
     p.t(sub, x, top + 27.0, r.right() - x - right - 8.0, 13.0, false, sub_c, L);
+    p.ui.selectable_since(m, &format!("head:{}", r.x), Rect::new(x, top, r.right() - x - right - 8.0, 52.0), "");
     p.fill(r.x, top + 52.0, r.w, 1.0, 0.0, c.line);
     53.0
 }
