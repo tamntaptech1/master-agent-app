@@ -22,6 +22,12 @@ pub fn of(e: &Entry) -> Vec<(String, &str)> {
         .collect()
 }
 
+/// The pictures of the files an answer names: the path as written, and the name it is drawn by.
+pub fn links(e: &Entry) -> Vec<(String, String)> {
+    let named = e.pics.as_array().into_iter().flatten().enumerate();
+    of(e).into_iter().filter_map(|(name, d)| named.clone().find(|(_, p)| p["d"].as_str() == Some(d)).and_then(|(_, p)| p["p"].as_str()).map(|p| (p.to_string(), name))).collect()
+}
+
 /// The entry stands for a picture: one the phone has, or one the Mac did not send.
 pub fn stands_for_one(e: &Entry) -> bool {
     e.pic.is_object() || e.pics.as_array().is_some_and(|a| !a.is_empty()) || ((e.k == "note" || e.k == "result") && e.text == "[image]")
