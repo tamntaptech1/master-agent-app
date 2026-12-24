@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-24
+
 ### Security
 - The browser remote no longer approves a question it cannot show whole (part of it cut off or scrolled away, its choices unreadable, characters that are not seen): no choices are drawn and only Esc or Ctrl-C are taken, as in the phone app. The card's title and choices now come from the very question its buttons answer. (That a yes for one command cannot approve the command that replaced it was fixed in 0.9.3.)
 
@@ -240,6 +242,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.11.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.11.0
 [0.10.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.10.0
 [0.9.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.3
 [0.9.2]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.2
