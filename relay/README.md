@@ -1,6 +1,11 @@
-# Push relay
+# Relay
 
-A Cloudflare Worker between a Mac's [hub](../docs/hub/README.md) and Apple / Google. It holds the push keys, which belong to the app's publisher. Wire format: [protocol.md, Notifications](../docs/hub/protocol.md#notifications).
+A Cloudflare Worker for a Mac's [hub](../docs/hub/README.md). Two jobs:
+
+| Job | |
+|---|---|
+| Notifications | between the hub and Apple / Google. It holds the push keys, which belong to the app's publisher. Wire format: [protocol.md, Notifications](../docs/hub/protocol.md#notifications) |
+| Remote access | a room per Mac (a Durable Object) that passes on what a phone and its Mac say to each other, sealed end to end. Wire format and limits: [protocol.md, Remote access](../docs/hub/protocol.md#remote-access) |
 
 ## Who sees what
 
@@ -8,9 +13,10 @@ A Cloudflare Worker between a Mac's [hub](../docs/hub/README.md) and Apple / Goo
 |---|---|
 | Relay, Apple, Google | a device token, a time, a length, "A master needs you" (Google: no words), and when a silent "remove notifications" goes out |
 | Relay only | the Mac's IP address, in memory, for the rate limit |
+| Relay, with remote access | both IP addresses, the room id, the time and size of each message; in memory only. A subscriber's signed App Store transaction, checked and not kept |
 | Nobody in between | project, worker, question, answer, code |
 
-It stores nothing and logs nothing: no storage binding, no `console` call, observability and logpush off. Cloudflare's dashboard still counts requests.
+It stores nothing and logs nothing: the rooms write nothing to their storage, no `console` call, observability and logpush off. Cloudflare's dashboard still counts requests.
 
 ## Abuse
 
@@ -30,6 +36,15 @@ npx wrangler@4 secret put APNS_KEY_PRODUCTION
 npx wrangler@4 secret put FCM_SERVICE_ACCOUNT   # the service account's JSON
 openssl rand -base64 32 | npx wrangler@4 secret put TICKET_KEY   # changing it makes every ticket void; under 32 characters the relay refuses to work
 ```
+
+Subscription, only for a relay that charges for remote access (unset: any paired phone comes in):
+
+```sh
+openssl rand -base64 32 | npx wrangler@4 secret put PASS_KEY   # signs the passes; under 32 characters /v1/pass refuses to work
+echo 1 | npx wrangler@4 secret put REQUIRE_PASS                # paired phones now need a pass
+```
+
+`/v1/pass` takes a StoreKit 2 transaction of `TOPIC`'s app signed by Apple, and answers a pass that runs out with the period paid for. The free plan is enough for one person; past its daily quota rooms and notifications stop together.
 
 Key ids, team and bundle id are in `wrangler.jsonc`: a fork with its own app changes them.
 

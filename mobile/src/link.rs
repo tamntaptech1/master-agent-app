@@ -1,11 +1,18 @@
-//! One connection to one Mac's hub, on a thread of its own: dials the addresses in turn, shakes hands, then passes the hub's messages to the
-//! app (through the mailbox) and the app's requests to the hub. A paired link retries for ever; a pairing link tries once.
+//! One connection to one Mac's hub, on a thread of its own. It tries the Mac's addresses and, a moment later, the relay: the first one
+//! whose hello ends in a sealed welcome is the connection. Then it passes the hub's messages to the app (through the mailbox) and the app's
+//! requests to the hub. While on the relay it keeps trying the addresses and moves to one that answers. A paired link retries for ever; a
+//! pairing link tries once.
+use crate::native::{native, WsRead};
+use crate::store::RemoteAt;
 use crate::wire::{self, Channel, B64};
 use base64::Engine as _;
 use rustcanvas::{Mailbox, PluginEvent};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
@@ -14,8 +21,20 @@ pub const NS: &str = "hub";
 /// Seconds between two attempts.
 pub const RETRY_S: u64 = 8;
 const DIAL: Duration = Duration::from_secs(4);
+/// The relay answers once the Mac has dialled in for this phone.
+const RELAY_HELLO: Duration = Duration::from_secs(10);
+/// The address that answered last is tried alone this long, then the others.
+const OTHERS_AFTER: Duration = Duration::from_millis(250);
+/// The relay is tried this long after the addresses, so that the own network wins when it is there.
+const RELAY_AFTER: Duration = Duration::from_secs(1);
+/// While on the relay, how often the addresses are tried again.
+const PROBE: Duration = Duration::from_secs(60);
+/// After a change of network a connection that says nothing for this long is gone.
+const STILL_THERE: Duration = Duration::from_secs(5);
 const PING: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_secs(40);
+/// One wait for a message in the talk.
+const TICK: Duration = Duration::from_millis(50);
 
 /// How the link proves itself.
 #[derive(Clone)]
@@ -24,11 +43,18 @@ pub enum Start {
     Pair { secret: Vec<u8> },
 }
 
+#[derive(Clone)]
 pub struct Spec {
     /// Events carry it, so that those of a link the app dropped are ignored.
     pub conn: u64,
-    /// `host:port`, tried in order.
+    /// `host:port`, the last one that answered first.
     pub addrs: Vec<String>,
+    /// The Mac's room at a relay.
+    pub remote: Option<RemoteAt>,
+    /// What the relay asks of a paired phone, when the app has one.
+    pub pass: Option<String>,
+    /// Debug aid: leave the addresses alone.
+    pub relay_only: bool,
     pub start: Start,
     /// The phone's name, as the Mac lists it.
     pub name: String,
@@ -41,6 +67,10 @@ pub enum Cmd {
     /// While a chat or a screen is open, a `beat` comes every 2 seconds instead of every 30.
     Watch(bool),
     Addrs(Vec<String>),
+    Remote(Option<RemoteAt>),
+    Pass(String),
+    /// The phone changed networks.
+    Probe,
 }
 
 /// Dropping it ends the connection.
@@ -74,6 +104,14 @@ enum End {
     Lost,
 }
 
+/// Why one way in did not work.
+enum Miss {
+    Refused(String),
+    /// the relay's answer to the upgrade
+    Relay(u16),
+    Lost,
+}
+
 struct Out {
     conn: u64,
     mailbox: Mailbox,
@@ -92,7 +130,9 @@ fn run(mut spec: Spec, rx: Receiver<Cmd>, mailbox: Mailbox) {
     let mut watch = false;
     loop {
         out.post("connecting", json!({}));
-        match session(&mut spec, &rx, &out, &mut watch) {
+        let was_pairing = matches!(spec.start, Start::Pair { .. });
+        let mut now = false;
+        match session(&mut spec, &rx, &out, &mut watch, &mut now) {
             End::Closed => return,
             End::Revoked => return out.post("denied", json!({"reason": "revoked"})),
             End::Refused(reason) if matches!(spec.start, Start::Pair { .. }) => return out.post("denied", json!({"reason": reason})),
@@ -100,8 +140,14 @@ fn run(mut spec: Spec, rx: Receiver<Cmd>, mailbox: Mailbox) {
             End::Lost if pairing && matches!(spec.start, Start::Pair { .. }) => return out.post("unreachable", json!({})),
             End::Lost => {}
         }
+        // a phone that has just paired through the relay is closed by the Mac at once and comes back as a paired one
+        let wait = match (was_pairing, now) {
+            (_, true) => 0,
+            (true, _) => 1,
+            _ => RETRY_S,
+        };
         // wait before the next attempt, saying how long
-        let until = Instant::now() + Duration::from_secs(RETRY_S);
+        let until = Instant::now() + Duration::from_secs(wait);
         loop {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -109,10 +155,8 @@ fn run(mut spec: Spec, rx: Receiver<Cmd>, mailbox: Mailbox) {
             }
             out.post("down", json!({"in": left.as_secs_f32().ceil() as u64}));
             match rx.recv_timeout(left.min(Duration::from_secs(1))) {
-                Ok(Cmd::Retry) => break,
-                Ok(Cmd::Watch(w)) => watch = w,
-                Ok(Cmd::Addrs(a)) => spec.addrs = a,
-                Ok(Cmd::Send(v)) => out.post("unsent", json!({"rid": v["rid"]})),
+                Ok(Cmd::Retry | Cmd::Probe) => break,
+                Ok(cmd) => keep(&mut spec, &out, &mut watch, cmd),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -120,149 +164,372 @@ fn run(mut spec: Spec, rx: Receiver<Cmd>, mailbox: Mailbox) {
     }
 }
 
-fn dial(addr: &str) -> Option<WebSocket<TcpStream>> {
-    for a in addr.to_socket_addrs().ok()? {
-        let Ok(stream) = TcpStream::connect_timeout(&a, DIAL) else { continue };
+/// What a command changes while there is no connection to send on.
+fn keep(spec: &mut Spec, out: &Out, watch: &mut bool, cmd: Cmd) {
+    match cmd {
+        Cmd::Watch(w) => *watch = w,
+        Cmd::Addrs(a) => spec.addrs = a,
+        Cmd::Remote(r) => spec.remote = r,
+        Cmd::Pass(p) => spec.pass = Some(p),
+        Cmd::Send(v) => out.post("unsent", json!({"rid": v["rid"]})),
+        Cmd::Retry | Cmd::Probe => {}
+    }
+}
+
+// ---- the two kinds of socket --------------------------------------------------------------------------------------------------------
+
+/// The platform's socket through the relay.
+struct Relayed(u64);
+
+impl Drop for Relayed {
+    fn drop(&mut self) {
+        native().ws_close(self.0);
+    }
+}
+
+enum Pipe {
+    Direct(Box<WebSocket<TcpStream>>),
+    Relayed(Relayed),
+}
+
+enum Read {
+    Text(String),
+    /// a ping of the protocol below: the other side is there
+    Alive,
+    Idle,
+    Closed,
+}
+
+impl Pipe {
+    fn send(&mut self, text: String) -> bool {
+        match self {
+            Pipe::Direct(ws) => ws.send(Message::text(text)).is_ok(),
+            Pipe::Relayed(r) => native().ws_send(r.0, text),
+        }
+    }
+
+    fn read(&mut self, wait: Duration) -> Read {
+        match self {
+            Pipe::Direct(ws) => {
+                let _ = ws.get_mut().set_read_timeout(Some(wait));
+                match ws.read() {
+                    Ok(Message::Text(t)) => Read::Text(t.to_string()),
+                    Ok(Message::Close(_)) => Read::Closed,
+                    Ok(_) => Read::Alive,
+                    Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Read::Idle,
+                    Err(_) => Read::Closed,
+                }
+            }
+            Pipe::Relayed(r) => match native().ws_read(r.0, wait.as_millis() as u32) {
+                WsRead::Text { text } => Read::Text(text),
+                WsRead::Idle => Read::Idle,
+                WsRead::Closed => Read::Closed,
+            },
+        }
+    }
+
+    /// The next message of the handshake.
+    fn text(&mut self, wait: Duration) -> Option<String> {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            match self.read(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))) {
+                Read::Text(t) => return Some(t),
+                Read::Closed => return None,
+                Read::Alive | Read::Idle => {}
+            }
+        }
+        None
+    }
+}
+
+/// Which way a connection goes, as the screens say it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Wifi,
+    Vpn,
+    Relay,
+}
+
+/// A connection whose welcome is read.
+struct Open {
+    pipe: Pipe,
+    ch: Channel,
+    welcome: Value,
+    /// the new key of a pairing
+    key: Option<Vec<u8>>,
+    start: Start,
+    way: Way,
+    addr: String,
+}
+
+fn direct(addr: &str, start: &Start, name: &str) -> Result<Open, Miss> {
+    let ws = addr.to_socket_addrs().map_err(|_| Miss::Lost)?.find_map(|a| {
+        let stream = TcpStream::connect_timeout(&a, DIAL).ok()?;
         let _ = stream.set_read_timeout(Some(DIAL));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
         let _ = stream.set_nodelay(true);
-        if let Ok((ws, _)) = tungstenite::client(format!("ws://{addr}/hub"), stream) {
-            return Some(ws);
-        }
-    }
-    None
+        tungstenite::client(format!("ws://{addr}/hub"), stream).ok().map(|(ws, _)| ws)
+    });
+    let mut pipe = Pipe::Direct(Box::new(ws.ok_or(Miss::Lost)?));
+    let (ch, welcome, key, start) = shake(&mut pipe, start, name, DIAL, false)?;
+    let way = if wire::is_local(addr) { Way::Wifi } else { Way::Vpn };
+    Ok(Open { pipe, ch, welcome, key, start, way, addr: addr.to_string() })
 }
 
-fn text(ws: &mut WebSocket<TcpStream>) -> Option<String> {
-    loop {
-        match ws.read() {
-            Ok(Message::Text(t)) => return Some(t.to_string()),
-            Ok(Message::Close(_)) | Err(_) => return None,
-            Ok(_) => {}
-        }
+fn through_relay(at: &RemoteAt, pass: Option<&str>, start: &Start, name: &str) -> Result<Open, Miss> {
+    let (token, query) = match start {
+        Start::Paired { key, .. } => (wire::relay_token(key), ""),
+        Start::Pair { secret } => (wire::pair_token(secret), "?pair=1"),
+    };
+    let mut headers = HashMap::from([("authorization".to_string(), format!("Bearer {token}"))]);
+    if let Some(p) = pass {
+        headers.insert("x-ma-pass".to_string(), p.to_string());
     }
+    let url = format!("{}/v1/r/{}{query}", at.url.replacen("http", "ws", 1), at.room);
+    let opened = native().ws_open(url, headers);
+    if opened.id == 0 {
+        return Err(if opened.status == 0 { Miss::Lost } else { Miss::Relay(opened.status) });
+    }
+    let mut pipe = Pipe::Relayed(Relayed(opened.id));
+    let (ch, welcome, key, start) = shake(&mut pipe, start, name, RELAY_HELLO, true)?;
+    Ok(Open { pipe, ch, welcome, key, start, way: Way::Relay, addr: String::new() })
 }
 
-/// The handshake: the sealed channel and the welcome.
-fn shake(spec: &mut Spec, ws: &mut WebSocket<TcpStream>) -> Result<(Channel, Value, Option<Vec<u8>>), End> {
-    let native = crate::native::native();
-    let hello: Value = text(ws).and_then(|t| serde_json::from_str(&t).ok()).ok_or(End::Lost)?;
-    let hub_nonce = hello["nonce"].as_str().and_then(|n| B64.decode(n).ok()).ok_or(End::Lost)?;
+/// What a handshake leaves: the sealed channel, the welcome, the new key of a pairing and how to prove this phone from now on.
+type Shaken = (Channel, Value, Option<Vec<u8>>, Start);
+
+/// The handshake.
+fn shake(pipe: &mut Pipe, start: &Start, name: &str, wait: Duration, relayed: bool) -> Result<Shaken, Miss> {
+    let native = native();
+    let hello: Value = pipe.text(wait).and_then(|t| serde_json::from_str(&t).ok()).ok_or(Miss::Lost)?;
+    let hub_nonce = hello["nonce"].as_str().and_then(|n| B64.decode(n).ok()).ok_or(Miss::Lost)?;
     let nonce = native.random(32);
     let salt = [hub_nonce, nonce.clone()].concat();
-    let mut auth = json!({"t": "auth", "nonce": B64.encode(&nonce)});
-    let said = json!({"proto": [wire::PROTO, wire::PROTO], "name": spec.name, "platform": "ios"}).to_string();
-    let (psk, secret) = match &spec.start {
+    let mine = native.random(32);
+    let mut auth = json!({"t": "auth", "nonce": B64.encode(&nonce), "epk": B64.encode(native.x25519_public(mine.clone()))});
+    let said = json!({"proto": [wire::PROTO, wire::PROTO], "name": name, "platform": "ios"}).to_string();
+    let psk = match start {
         Start::Paired { device, key } => {
             auth["device"] = device.clone().into();
-            (key.clone(), None)
+            key
         }
         Start::Pair { secret } => {
-            let mine = native.random(32);
             auth["pair"] = true.into();
-            auth["epk"] = B64.encode(native.x25519_public(mine.clone())).into();
-            (secret.clone(), Some(mine))
+            secret
         }
     };
-    let mut ch = Channel::device(&psk, &salt);
+    let mut ch = Channel::device(psk, &salt);
     auth["box"] = ch.seal(&said).into();
-    ws.send(Message::text(auth.to_string())).map_err(|_| End::Lost)?;
-    let answer = text(ws).ok_or(End::Lost)?;
+    if !pipe.send(auth.to_string()) {
+        return Err(Miss::Lost);
+    }
+    let answer = pipe.text(wait).ok_or(Miss::Lost)?;
     if answer.starts_with('{') {
-        let v: Value = serde_json::from_str(&answer).map_err(|_| End::Lost)?;
+        let v: Value = serde_json::from_str(&answer).map_err(|_| Miss::Lost)?;
         return Err(match v["reason"].as_str() {
-            Some(r) if v["t"] == "denied" => End::Refused(r.to_string()),
-            _ => End::Lost,
+            Some(r) if v["t"] == "denied" => Miss::Refused(r.to_string()),
+            _ => Miss::Lost,
         });
     }
-    let welcome: Value = ch.open(&answer).and_then(|t| serde_json::from_str(&t).ok()).ok_or(End::Lost)?;
-    let mut key = None;
-    if let Some(mine) = secret {
-        let theirs = welcome["epk"].as_str().and_then(|k| B64.decode(k).ok()).ok_or(End::Lost)?;
-        let shared = native.x25519(mine, theirs).ok_or(End::Lost)?;
-        let device_key = wire::device_key(&shared, &psk, &salt);
-        // after `welcome` both sides speak with the device key, counters back to 0
-        ch = Channel::device(&device_key, &salt);
-        let device = welcome["device"].as_str().ok_or(End::Lost)?.to_string();
-        spec.start = Start::Paired { device, key: device_key.clone() };
-        key = Some(device_key);
+    let welcome: Value = ch.open(&answer).and_then(|t| serde_json::from_str(&t).ok()).ok_or(Miss::Lost)?;
+    let shared = welcome["epk"].as_str().and_then(|k| B64.decode(k).ok()).and_then(|theirs| native.x25519(mine, theirs));
+    // after `welcome` both sides speak with another key, counters back to 0
+    match start {
+        Start::Pair { secret } => {
+            let device_key = wire::device_key(&shared.ok_or(Miss::Lost)?, secret, &salt);
+            let ch = Channel::device(&device_key, &salt);
+            let device = welcome["device"].as_str().ok_or(Miss::Lost)?.to_string();
+            let start = Start::Paired { device, key: device_key.clone() };
+            Ok((ch, welcome, Some(device_key), start))
+        }
+        Start::Paired { key, .. } => match shared {
+            Some(s) => Ok((Channel::device(&wire::session_key(&s, key, &salt), &salt), welcome, None, start.clone())),
+            // a master-agent from before the key per connection: only ever on its own network
+            None if !relayed => Ok((ch, welcome, None, start.clone())),
+            None => Err(Miss::Lost),
+        },
     }
-    Ok((ch, welcome, key))
 }
 
-/// The first address whose hello ends in a sealed welcome: another computer at one of them does not stand in the way of the rest.
-fn session(spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool) -> End {
-    let mut refused = None;
-    for addr in spec.addrs.clone() {
-        let Some(mut ws) = dial(&addr) else { continue };
-        match shake(spec, &mut ws) {
-            Ok((ch, welcome, key)) => return talk(ws, ch, addr, welcome, key, spec, rx, out, watch),
-            Err(End::Refused(reason)) => refused = Some(reason),
-            Err(_) => {}
+// ---- the race -----------------------------------------------------------------------------------------------------------------------
+
+struct Race {
+    won: Receiver<Result<Open, Miss>>,
+    left: usize,
+    /// set once one is in: an attempt that has not started yet does not
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Race {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
+}
+
+fn race(spec: &Spec, relay: bool) -> Race {
+    let (tx, won) = channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let mut left = 0;
+    let mut enter = |after: Duration, attempt: Box<dyn FnOnce() -> Result<Open, Miss> + Send>| {
+        let (tx, done) = (tx.clone(), done.clone());
+        left += 1;
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            if !done.load(Ordering::Relaxed) {
+                // nobody listens once another has won: the socket is dropped with the answer
+                let _ = tx.send(attempt());
+            }
+        });
+    };
+    let addrs: &[String] = if spec.relay_only { &[] } else { &spec.addrs };
+    for (i, addr) in addrs.iter().enumerate() {
+        let (addr, start, name) = (addr.clone(), spec.start.clone(), spec.name.clone());
+        enter(if i == 0 { Duration::ZERO } else { OTHERS_AFTER }, Box::new(move || direct(&addr, &start, &name)));
+    }
+    if let Some(at) = spec.remote.clone().filter(|_| relay) {
+        let (pass, start, name) = (spec.pass.clone(), spec.start.clone(), spec.name.clone());
+        let after = if addrs.is_empty() { Duration::ZERO } else { RELAY_AFTER };
+        enter(after, Box::new(move || through_relay(&at, pass.as_deref(), &start, &name)));
+    }
+    Race { won, left, done }
+}
+
+/// The first way in that works. `now`: something came that is worth trying again at once.
+fn first(spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool, now: &mut bool) -> Result<Open, End> {
+    let mut race = race(spec, true);
+    let (mut refused, mut relay) = (None, None);
+    while race.left > 0 {
+        match race.won.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(open)) => return Ok(open),
+            Ok(Err(miss)) => {
+                race.left -= 1;
+                match miss {
+                    Miss::Refused(r) => refused = Some(r),
+                    Miss::Relay(status) => relay = Some(status),
+                    Miss::Lost => {}
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    *now |= matches!(cmd, Cmd::Pass(_) | Cmd::Probe);
+                    keep(spec, out, watch, cmd);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err(End::Closed),
+            }
         }
     }
-    refused.map_or(End::Lost, End::Refused)
+    if let Some(status) = relay {
+        out.post("relay", json!({"status": status}));
+    }
+    Err(refused.map_or(End::Lost, End::Refused))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn talk(mut ws: WebSocket<TcpStream>, mut ch: Channel, addr: String, welcome: Value, key: Option<Vec<u8>>, spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool) -> End {
-    out.post("welcome", json!({"msg": welcome, "addr": addr, "key": key.map(|k| B64.encode(k))}));
-    let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(50)));
+fn session(spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool, now: &mut bool) -> End {
+    let mut open = match first(spec, rx, out, watch, now) {
+        Ok(o) => o,
+        Err(end) => return end,
+    };
+    loop {
+        spec.start = open.start.clone();
+        match talk(open, spec, rx, out, watch) {
+            // an address of the Mac answers again: what was on its way through the relay is lost with it
+            Ok(better) => {
+                out.post("switch", json!({}));
+                open = better;
+            }
+            Err(end) => return end,
+        }
+    }
+}
+
+/// Passes messages until the connection ends; `Ok`: a better connection to move to.
+fn talk(open: Open, spec: &mut Spec, rx: &Receiver<Cmd>, out: &Out, watch: &mut bool) -> Result<Open, End> {
+    let Open { mut pipe, mut ch, welcome, key, way, addr, .. } = open;
+    let via = match way {
+        Way::Wifi => "wifi",
+        Way::Vpn => "vpn",
+        Way::Relay => "relay",
+    };
+    out.post("welcome", json!({"msg": welcome, "addr": addr, "via": via, "key": key.map(|k| B64.encode(k))}));
     let start = Instant::now();
     let (mut heard, mut pinged, mut beat) = (Instant::now(), Instant::now() - PING, Instant::now());
+    let (mut probe, mut probed): (Option<Race>, Instant) = (None, Instant::now());
+    let (mut look, mut doubted): (bool, Option<Instant>) = (false, None);
     loop {
-        match ws.read() {
-            Ok(Message::Text(t)) => {
+        match pipe.read(TICK) {
+            Read::Text(t) => {
                 heard = Instant::now();
-                let Some(plain) = ch.open(&t) else { return End::Lost };
-                let Ok(msg) = serde_json::from_str::<Value>(&plain) else { continue };
-                if msg["ev"] == "reply" && msg["rid"] == "ping" {
-                    let ms = (start.elapsed().as_millis() as u64).saturating_sub(msg["ts"].as_u64().unwrap_or(0));
-                    out.post("rtt", json!({"ms": ms}));
-                    continue;
-                }
-                if msg["ev"] == "bye" {
+                doubted = None;
+                let Some(plain) = ch.open(&t) else { return Err(End::Lost) };
+                if let Ok(msg) = serde_json::from_str::<Value>(&plain) {
+                    if msg["ev"] == "reply" && msg["rid"] == "ping" {
+                        let ms = (start.elapsed().as_millis() as u64).saturating_sub(msg["ts"].as_u64().unwrap_or(0));
+                        out.post("rtt", json!({"ms": ms}));
+                        continue;
+                    }
+                    let bye = (msg["ev"] == "bye").then(|| msg["reason"] == "revoked");
                     out.post("msg", json!({"msg": msg}));
-                    return if msg["reason"] == "revoked" { End::Revoked } else { End::Lost };
+                    if let Some(revoked) = bye {
+                        return Err(if revoked { End::Revoked } else { End::Lost });
+                    }
                 }
-                out.post("msg", json!({"msg": msg}));
             }
-            Ok(Message::Close(_)) => return End::Lost,
-            Ok(_) => heard = Instant::now(),
-            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => return End::Lost,
+            Read::Alive => heard = Instant::now(),
+            Read::Idle => {}
+            Read::Closed => return Err(End::Lost),
         }
-        let mut send = |ws: &mut WebSocket<TcpStream>, v: &Value| ws.send(Message::text(ch.seal(&v.to_string()))).is_ok();
+        let mut send = |pipe: &mut Pipe, v: &Value| pipe.send(ch.seal(&v.to_string()));
         loop {
             match rx.try_recv() {
                 Ok(Cmd::Send(v)) => {
-                    if !send(&mut ws, &v) {
+                    if !send(&mut pipe, &v) {
                         out.post("unsent", json!({"rid": v["rid"]}));
-                        return End::Lost;
+                        return Err(End::Lost);
                     }
                 }
-                Ok(Cmd::Watch(w)) => *watch = w,
-                Ok(Cmd::Addrs(a)) => spec.addrs = a,
-                Ok(Cmd::Retry) => {}
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let _ = ws.close(None);
-                    return End::Closed;
+                Ok(Cmd::Probe) => {
+                    look = true;
+                    doubted.get_or_insert(Instant::now());
+                    pinged = Instant::now() - PING;
+                }
+                Ok(cmd) => keep(spec, out, watch, cmd),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err(End::Closed),
+            }
+        }
+        if way == Way::Relay && !spec.relay_only {
+            if probe.is_none() && (look || probed.elapsed() >= PROBE) {
+                (probe, probed, look) = (Some(race(spec, false)), Instant::now(), false);
+            }
+            if let Some(r) = &mut probe {
+                match r.won.try_recv() {
+                    Ok(Ok(better)) => return Ok(better),
+                    Ok(Err(_)) => r.left -= 1,
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => r.left = 0,
+                }
+                if r.left == 0 {
+                    probe = None;
                 }
             }
         }
         if pinged.elapsed() >= PING {
             pinged = Instant::now();
-            if !send(&mut ws, &json!({"op": "ping", "rid": "ping", "ts": start.elapsed().as_millis() as u64})) {
-                return End::Lost;
+            if !send(&mut pipe, &json!({"op": "ping", "rid": "ping", "ts": start.elapsed().as_millis() as u64})) {
+                return Err(End::Lost);
             }
         }
         if beat.elapsed() >= Duration::from_secs(if *watch { 2 } else { 30 }) {
             beat = Instant::now();
             out.post("beat", json!({}));
         }
-        if heard.elapsed() > SILENCE {
-            return End::Lost;
+        if heard.elapsed() > SILENCE || doubted.is_some_and(|d| d.elapsed() > STILL_THERE) {
+            return Err(End::Lost);
         }
     }
 }

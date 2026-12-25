@@ -2,7 +2,7 @@
 //! that the window opens only when the panel is asked for; the hub then says every change.
 use super::Paths;
 use crate::remote;
-use ma_ui::remote::{HubCtl, HubDevice, HubPairing, HubStatus, Net, Tail, WebLink};
+use ma_ui::remote::{Anywhere, HubCtl, HubDevice, HubPairing, HubStatus, Net, Tail, WebLink};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::{Arc, Mutex};
@@ -129,10 +129,12 @@ impl HubCtl for Panel {
                     Some(_) => Tail::Away,
                     None => Tail::No,
                 },
+                anywhere: d["remote"] == true,
             })
             .collect();
         HubStatus {
             connected: true,
+            anywhere: Anywhere { on: v["remote"]["on"] == true, relay: v["remote"]["relay"] == true, state: v["remote"]["state"].as_str().unwrap_or("off").to_string() },
             net: super::net::parse(v["net"].as_str()).unwrap_or(Net::Lan),
             pairing,
             devices,
@@ -155,6 +157,9 @@ impl HubCtl for Panel {
     }
     fn revoke_all(&self) {
         self.send(json!({"cmd": "revoke_all"}))
+    }
+    fn set_anywhere(&self, device: Option<&str>, on: bool) {
+        self.send(json!({"cmd": "remote", "device": device, "on": on}))
     }
     fn set_control(&self, device: &str, control: bool) {
         self.send(json!({"cmd": "mode", "device": device, "mode": if control { "control" } else { "view" }}))

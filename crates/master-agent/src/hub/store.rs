@@ -20,6 +20,12 @@ pub struct Config {
     pub port: u16,
     /// "lan", "tailscale", "both"; None: not chosen (the LAN, or the tailnet when there is no LAN address)
     pub net: Option<String>,
+    /// the seed of this Mac's Ed25519 key, which names its room at the relay
+    pub identity: [u8; 32],
+    /// remote access was switched on or off by hand; None: never, and a new code offers it
+    pub remote: Option<bool>,
+    /// the phone app may unlock the screen: off until the person turns it on at the Mac
+    pub unlock: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +42,8 @@ pub struct Device {
     pub push: Option<String>,
     /// its app takes the silent push that removes notifications of questions that are over
     pub clears: bool,
+    /// it may come through the relay. A device paired before there was one stays without until it is switched on.
+    pub remote: bool,
 }
 
 impl Device {
@@ -77,19 +85,23 @@ impl Store {
 
     pub fn config(&self) -> std::io::Result<Config> {
         let v = read(&self.dir.join("hub.json")).unwrap_or(Value::Null);
+        let identity = v["identity"].as_str().and_then(|k| B64.decode(k).ok()).and_then(|k| <[u8; 32]>::try_from(k).ok());
         let c = Config {
             id: v["id"].as_str().map_or_else(|| hex(&random::<8>()), String::from),
             port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0),
             net: v["net"].as_str().map(String::from),
+            identity: identity.unwrap_or_else(random::<32>),
+            remote: v["remote"].as_bool(),
+            unlock: v["unlock"].as_bool().unwrap_or(false),
         };
-        if v.is_null() {
+        if v.is_null() || identity.is_none() {
             self.save_config(&c)?;
         }
         Ok(c)
     }
 
     pub fn save_config(&self, c: &Config) -> std::io::Result<()> {
-        write_private(&self.dir.join("hub.json"), &json!({"id": c.id, "port": c.port, "net": c.net}))
+        write_private(&self.dir.join("hub.json"), &json!({"id": c.id, "port": c.port, "net": c.net, "identity": B64.encode(c.identity), "remote": c.remote, "unlock": c.unlock}))
     }
 
     pub fn devices(&self) -> Vec<Device> {
@@ -99,7 +111,7 @@ impl Store {
     pub fn save_devices(&self, devices: &[Device]) -> std::io::Result<()> {
         let list: Vec<Value> = devices
             .iter()
-            .map(|d| json!({"id": d.id, "key": B64.encode(d.key), "label": d.label, "mode": d.mode.name(), "created_ms": d.created_ms, "last_seen_ms": d.last_seen_ms, "tailnet": d.tailnet, "push": d.push, "clears": d.clears}))
+            .map(|d| json!({"id": d.id, "key": B64.encode(d.key), "label": d.label, "mode": d.mode.name(), "created_ms": d.created_ms, "last_seen_ms": d.last_seen_ms, "tailnet": d.tailnet, "push": d.push, "clears": d.clears, "remote": d.remote}))
             .collect();
         write_private(&self.dir.join("devices.json"), &json!({"devices": list}))
     }
@@ -123,6 +135,7 @@ pub fn devices_in(dir: &Path) -> Vec<Device> {
                 tailnet: d["tailnet"].as_bool().unwrap_or(false),
                 push: d["push"].as_str().map(String::from),
                 clears: d["clears"].as_bool().unwrap_or(false),
+                remote: d["remote"].as_bool().unwrap_or(false),
             })
         })
         .collect()
@@ -133,7 +146,7 @@ mod tests {
     use super::*;
 
     fn device(last_seen_ms: u64) -> Device {
-        Device { id: "a1".into(), key: [9; 32], label: "iPhone".into(), mode: Mode::View, created_ms: 1, last_seen_ms, tailnet: true, push: Some("ticket".into()), clears: true }
+        Device { id: "a1".into(), key: [9; 32], label: "iPhone".into(), mode: Mode::View, created_ms: 1, last_seen_ms, tailnet: true, push: Some("ticket".into()), clears: true, remote: true }
     }
 
     #[test]
@@ -142,8 +155,9 @@ mod tests {
         let at = dir.path().join("hub");
         let s = Store::open(&at).unwrap();
         let mut c = s.config().unwrap();
-        assert_eq!(s.config().unwrap().id, c.id, "the id is chosen once");
-        (c.port, c.net) = (7788, Some("both".into()));
+        assert_eq!(s.config().unwrap(), c, "the id and the key are chosen once");
+        assert!(!c.unlock, "unlocking from the phone is off until someone turns it on");
+        (c.port, c.net, c.remote, c.unlock) = (7788, Some("both".into()), Some(false), true);
         s.save_config(&c).unwrap();
         s.save_devices(&[device(5)]).unwrap();
         let again = Store::open(&at).unwrap();
@@ -152,6 +166,17 @@ mod tests {
         assert_eq!((mode(&at), mode(&at.join("devices.json")), mode(&at.join("hub.json"))), (0o700, 0o600, 0o600));
         std::fs::write(at.join("devices.json"), "{half").unwrap();
         assert!(again.devices().is_empty() && at.join("devices.bad").exists(), "a broken file is kept aside");
+    }
+
+    #[test]
+    fn a_hub_from_before_remote_access_gets_a_key_and_its_devices_stay_off_the_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("hub.json"), r#"{"id":"abc","port":7,"net":null}"#).unwrap();
+        std::fs::write(dir.path().join("devices.json"), format!(r#"{{"devices":[{{"id":"d","key":"{}","mode":"control","last_seen_ms":1}}]}}"#, B64.encode([3u8; 32]))).unwrap();
+        let c = s.config().unwrap();
+        assert_eq!((c.id.as_str(), c.remote, s.devices()[0].remote), ("abc", None, false));
+        assert_eq!(s.config().unwrap().identity, c.identity, "kept");
     }
 
     #[test]

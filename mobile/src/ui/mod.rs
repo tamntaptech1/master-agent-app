@@ -1,7 +1,9 @@
 //! The screens. Words of the interface are English; everything else is what the Mac says.
 // drawing calls take a place, a size and colours
 #![allow(clippy::too_many_arguments)]
+mod anywhere;
 mod chat;
+mod sideways;
 mod events;
 mod home;
 mod item;
@@ -46,7 +48,7 @@ pub fn view(app: &Phone, ui: &mut Ui<Action>) {
                 Screen::Home => home::draw(app, &mut p),
                 Screen::Master(mac, w) => master::draw(app, &mut p, mac, w),
                 Screen::Chat(key) => chat::draw(app, &mut p, key),
-                Screen::Pairing => pair::pairing(&mut p),
+                Screen::Pairing => pair::pairing(&mut p, app.pairing_anywhere()),
                 Screen::Paired(mac) => pair::paired(app, &mut p, mac),
                 Screen::PairFail(why) => pair::fail(&mut p, *why),
                 Screen::Consent => pair::consent(&mut p),
@@ -145,6 +147,7 @@ fn overlays(app: &Phone, p: &mut P) {
             p.button("Cancel", left + 16.0, by + 62.0, width - 32.0, 52.0, false, Action::CloseSheet);
         }
         Some(Sheet::Model(s)) => model::draw(p, s, left, width),
+        Some(Sheet::Subscribe) => anywhere::sheet(app, p, left, width),
         None => {}
     }
 }

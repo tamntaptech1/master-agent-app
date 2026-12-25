@@ -1,5 +1,6 @@
 //! Two of the tabs: every master, and the settings.
 use super::*;
+use super::anywhere;
 use crate::model::Master;
 use crate::store::Look;
 use crate::{now_ms, Mac, Net, Switch};
@@ -61,7 +62,16 @@ pub fn masters(app: &Phone, p: &mut P, r: Rect, bottom: f32, selected: Option<(&
         for mac in &app.macs {
             mac_head(app, p, x, y, w, mac);
             y += 25.0;
-            if mac.saved.masters.is_empty() {
+            if mac.can_unlock() {
+                y += unlock_button(p, x, y, w, mac);
+            }
+            let offered = anywhere::offered(mac);
+            if offered {
+                y += anywhere::card(app, p, x, y, w);
+                y += if mac.saved.masters.is_empty() { 0.0 } else { 8.0 };
+            }
+            if mac.saved.masters.is_empty() && offered {
+            } else if mac.saved.masters.is_empty() {
                 let text = match mac.net {
                     Net::Offline | Net::Connecting if mac.refused => "Refused, still trying. Removed on the Mac? Tap to pair.",
                     Net::Online => "No master-agent window is open on this Mac.",
@@ -135,7 +145,16 @@ pub(crate) fn net_text(app: &Phone, mac: &Mac) -> (String, u32) {
     let c = if app.dark() { DARK } else { LIGHT };
     let seen = || if mac.saved.seen == 0 { String::new() } else { match age(now_ms().saturating_sub(mac.saved.seen)) { a if a == "now" => " · seen just now".to_string(), a => format!(" · seen {a} ago") } };
     match mac.net {
-        Net::Online => (mac.rtt.map_or("online".into(), |ms| format!("online · {ms} ms")), c.idle),
+        Net::Online => {
+            let way = match mac.via.as_deref() {
+                Some("wifi") => "Wi-Fi",
+                Some("vpn") => "Tailscale",
+                Some("relay") => "Internet",
+                _ => "online",
+            };
+            (mac.rtt.map_or(way.into(), |ms| format!("{way} · {ms} ms")), c.idle)
+        }
+        _ if anywhere::offered(mac) => ("away from its Wi-Fi".into(), c.faint),
         Net::Connecting => ("connecting".into(), c.busy),
         Net::Offline if app.forgotten(mac) => ("pair again".into(), c.faint),
         Net::Offline => (format!("offline{}", seen()), c.faint),
@@ -154,6 +173,13 @@ fn mac_head(app: &Phone, p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) {
     p.t(&net, x + w - nw - 4.0, y + 0.7, nw + 2.0, 12.0, false, c.faint, L);
     p.hit(x, y - 6.0, w, 28.0, &format!("{} {net}", mac.saved.name), Action::OpenMac(mac.saved.id.clone()));
     p.ui.selectable_since(m, &format!("mac:{}", mac.saved.id), Rect::new(x, y - 6.0, w, 28.0), "");
+}
+
+/// "Unlock Mac", while its screen is locked. Returns the height used.
+pub(crate) fn unlock_button(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac) -> f32 {
+    let (label, action) = if mac.unlocking { ("Unlocking…", Action::Noop) } else { ("Unlock Mac", Action::UnlockMac(mac.saved.id.clone())) };
+    p.button(label, x, y + 2.0, w, 48.0, true, action);
+    58.0
 }
 
 pub(crate) fn master_rows(p: &mut P, x: f32, y: f32, w: f32, mac: &Mac, selected: Option<(&str, &str)>) -> f32 {
@@ -226,7 +252,7 @@ fn empty(p: &mut P, r: Rect) {
     p.button("Pair a Mac", x + 16.0, by, w - 32.0, 52.0, true, Action::Pair);
     p.button("Try the demo", x + 16.0, by + 62.0, w - 32.0, 52.0, false, Action::Sample);
     p.ic("lock", x + 40.0, by + 144.0, 18.0, c.faint);
-    p.para("Your phone talks straight to your Mac. No account.", x + 66.0, by + 143.0, w - 106.0, 13.0, false, c.dim, 3, L);
+    p.para("Sealed from your phone to your Mac. No account.", x + 66.0, by + 143.0, w - 106.0, 13.0, false, c.dim, 3, L);
 }
 
 // ---- settings --------------------------------------------------------------------------------------------------------------------------
@@ -248,7 +274,11 @@ pub fn settings(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
                 p.fill(x + 64.0, y, w - 78.0, 1.0, 0.0, c.line);
             }
             let mode = if mac.saved.mode == "control" { "Control" } else { "View only" };
-            let sub = if mac.net == Net::Online { format!("{mode} · {}", count(mac.saved.masters.len(), "master")) } else { format!("{mode} · {}", net_text(app, mac).0) };
+            let sub = match (mac.net, &mac.via) {
+                (Net::Online, None) => format!("{mode} · {}", count(mac.saved.masters.len(), "master")),
+                // the way it goes, without the time it takes
+                _ => format!("{mode} · {}", net_text(app, mac).0.split(" · ").next().unwrap_or_default()),
+            };
             p.fill(x + 13.0, y + 10.0, 40.0, 40.0, 11.0, c.raised);
             p.ic("mac", x + 21.0, y + 18.0, 24.0, c.fg);
             p.dot(x + 41.0, y + 38.0, 15.0, c.surface);
@@ -264,6 +294,10 @@ pub fn settings(app: &Phone, p: &mut P, r: Rect, bottom: f32) {
         p.t(if app.macs.is_empty() { "Pair a Mac" } else { "Pair another Mac" }, x + 66.0, y + 14.5, w - 80.0, 15.0, true, c.cyan, L);
         p.hit(x, y, w, 50.0, "Pair another Mac", Action::Pair);
         y += 70.0;
+
+        if !app.sample_on() {
+            y = anywhere::settings(app, p, x, y, w);
+        }
 
         p.lane("Notifications", "", x, y, w, false);
         y += 23.0;

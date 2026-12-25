@@ -1,0 +1,88 @@
+//! `remote`: what remote access needs from the phone. The App Store's subscription (StoreKit 2) and the news that the phone changed
+//! networks. The app's own plugin: Swift half in ios/App/RemotePlugin.swift.
+use rustcanvas::plugin::Fake;
+use rustcanvas::{Cx, Plugin, PluginCall, PluginEvent};
+use serde_json::{json, Value};
+use std::any::Any;
+
+pub const NS: &str = "remote";
+
+/// The subscription, as the App Store says it. Empty until it has answered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subscription {
+    /// in the store's currency and words, e.g. `$0.99`; empty: the store did not say
+    pub price: String,
+    /// this Apple ID may still have the free week
+    pub trial: bool,
+    pub active: bool,
+    /// when the period ends, unix ms
+    pub until: u64,
+    pub renews: bool,
+    /// the signed transaction of the running period, what the relay is shown for a pass
+    pub jws: String,
+}
+
+pub enum Event {
+    State(Subscription),
+    /// in words
+    Failed(String),
+    /// the phone changed networks
+    Path,
+}
+
+/// Asks what is for sale and what this Apple ID has; answered by `state`.
+pub fn status(cx: &mut Cx) {
+    cx.plugin(NS).notify("status", json!({}));
+}
+pub fn buy(cx: &mut Cx) {
+    cx.plugin(NS).notify("buy", json!({}));
+}
+/// The store's own "restore purchases": it may ask for the Apple ID.
+pub fn restore(cx: &mut Cx) {
+    cx.plugin(NS).notify("restore", json!({}));
+}
+/// The App Store's sheet of subscriptions.
+pub fn manage(cx: &mut Cx) {
+    cx.plugin(NS).notify("manage", json!({}));
+}
+
+pub fn parse(ev: &PluginEvent) -> Option<Event> {
+    if ev.ns != NS {
+        return None;
+    }
+    let v: Value = ev.value();
+    let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let flag = |k: &str| v[k].as_bool().unwrap_or(false);
+    Some(match ev.name.as_str() {
+        "state" => Event::State(Subscription { price: text("price"), trial: flag("trial"), active: flag("active"), until: v["until"].as_u64().unwrap_or(0), renews: flag("renews"), jws: text("jws") }),
+        "failed" => Event::Failed(text("why")),
+        "path" => Event::Path,
+        _ => return None,
+    })
+}
+
+/// Headless, the calls are kept (`plugin remote calls` hands them out, once) and a test says what the store answers:
+/// `plugin remote state {…}`.
+#[derive(Default)]
+pub struct Remote {
+    calls: Vec<String>,
+}
+
+impl Plugin for Remote {
+    fn ns(&self) -> &'static str {
+        NS
+    }
+    fn fake(&mut self, call: &PluginCall, _: &mut Fake) {
+        self.calls.push(call.op.clone());
+    }
+    fn agent(&mut self, op: &str, args: &Value, fx: &mut Fake) -> Value {
+        if op == "calls" {
+            return json!({ "ok": true, "calls": std::mem::take(&mut self.calls) });
+        }
+        fx.emit(op, args.clone());
+        json!({ "ok": true })
+    }
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+}

@@ -43,6 +43,19 @@ pub trait HubCtl: Send + Sync {
     fn revoke(&self, device: &str);
     fn revoke_all(&self);
     fn set_control(&self, device: &str, control: bool);
+    /// Remote access through the relay: for one device, or (`device` None) for every one and the codes to come.
+    fn set_anywhere(&self, device: Option<&str>, on: bool);
+}
+
+/// Remote access through the relay, as the hub says it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Anywhere {
+    /// a new code offers it (not switched off)
+    pub on: bool,
+    /// a relay is set up
+    pub relay: bool,
+    /// "off" (nobody to serve), "connecting", "connected", "unreachable"
+    pub state: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +68,14 @@ pub struct HubStatus {
     /// windows and daemons behind it
     pub masters: usize,
     pub error: Option<String>,
+    pub anywhere: Anywhere,
+}
+
+impl HubStatus {
+    /// Devices that may not come through the relay (paired before there was one, or switched off).
+    fn local_only(&self) -> usize {
+        self.devices.iter().filter(|d| !d.anywhere).count()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +114,8 @@ pub struct HubDevice {
     pub connected: usize,
     pub seen_ago_ms: u64,
     pub tail: Tail,
+    /// it may come through the relay
+    pub anywhere: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,10 +159,32 @@ pub const WARNING: &str = "A paired phone or browser reads every window's chats 
 /// What the browser's link adds to it.
 pub const WEB_WARNING: &str = "The page comes over HTTPS through Tailscale: the browser must be on your tailnet.";
 
+/// What the switch says next to itself.
+pub const ANYWHERE_WARNING: &str = "A paired phone with control can act on this Mac from any network.";
+
+fn anywhere_line(a: &Anywhere) -> String {
+    let state = match (a.relay, a.state.as_str()) {
+        (false, _) => "no relay set up",
+        (true, _) if !a.on => "on the networks above only",
+        (true, "connected") => "through the relay · connected",
+        (true, "connecting") => "through the relay · connecting",
+        (true, "unreachable") => "relay not reachable",
+        _ => "through the relay",
+    };
+    format!("Anywhere: ▸{}  [a]   {state}", if a.on { "ON " } else { "OFF" })
+}
+
+/// The rows the code page needs besides the QR itself, in full and cut to what matters.
+pub const ROWS_FULL: u16 = 19;
+pub const ROWS_SHORT: u16 = 10;
+
 /// The code page. `qr_fits`: how many blank rows and columns to leave for the QR (the window paints it there); None with a code on offer: the
-/// window is too small for it.
-pub fn code_lines(st: &HubStatus, v: &View, qr_fits: Option<(u16, u16)>) -> Vec<String> {
+/// window is too small for it. `short`: a low window leaves out the explanations to keep the code.
+pub fn code_lines(st: &HubStatus, v: &View, qr_fits: Option<(u16, u16)>, short: bool) -> Vec<String> {
     let mut l = vec!["Pair once, every master-agent window on this Mac shows up.".to_string(), String::new()];
+    if short {
+        l.clear();
+    }
     if !st.connected {
         l.push(match &st.error {
             Some(e) => format!("No hub: {e}"),
@@ -150,17 +195,31 @@ pub fn code_lines(st: &HubStatus, v: &View, qr_fits: Option<(u16, u16)>) -> Vec<
         return l;
     }
     let pick = |k: char, n: Net| format!("{}[{k}] {}", if st.net == n { "▸" } else { " " }, n.name());
+    let anywhere = st.anywhere.on && st.anywhere.relay;
     l.push(format!("Network: {}  {}  {}", pick('1', Net::Lan), pick('2', Net::Tailscale), pick('3', Net::Both)));
-    l.push(match st.net {
-        Net::Lan => "The phone or computer must be on the same Wi-Fi.".into(),
-        Net::Tailscale => "It needs Tailscale on, in the same tailnet; it can be anywhere.".into(),
-        Net::Both => "Same Wi-Fi, or anywhere with Tailscale on in the same tailnet.".into(),
-    });
+    if !short {
+        l.push(match st.net {
+            Net::Lan if anywhere => "Direct on the same Wi-Fi.".into(),
+            Net::Lan => "The phone or computer must be on the same Wi-Fi.".into(),
+            Net::Tailscale => "It needs Tailscale on, in the same tailnet; it can be anywhere.".into(),
+            Net::Both => "Same Wi-Fi, or anywhere with Tailscale on in the same tailnet.".into(),
+        });
+    }
+    l.push(anywhere_line(&st.anywhere));
+    if anywhere {
+        l.push(ANYWHERE_WARNING.into());
+        let n = st.local_only();
+        if n > 0 {
+            l.push(format!("{n} paired device{} stay{} on the network: [d] then [a] to change.", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" }));
+        }
+    }
     if let Some(e) = &st.error {
         l.push(format!("Problem: {e}"));
     }
-    l.push(WARNING.into());
-    l.push(String::new());
+    if !short {
+        l.push(WARNING.into());
+        l.push(String::new());
+    }
     match &st.pairing {
         Some(p) => {
             let link = v.web_link(st);
@@ -172,7 +231,7 @@ pub fn code_lines(st: &HubStatus, v: &View, qr_fits: Option<(u16, u16)>) -> Vec<
                 }
                 (Some(m), None) => {
                     let (rows, cols) = qr_size(m);
-                    l.push(format!("The window is too small for the code (it needs about {}x{}): enlarge it.", cols + 6, rows + 16));
+                    l.push(format!("The window is too small for the code (it needs about {}x{}): enlarge it.", cols + 6, rows + ROWS_SHORT));
                     l.push(String::new());
                 }
                 (None, _) => {}
@@ -197,7 +256,7 @@ pub fn code_lines(st: &HubStatus, v: &View, qr_fits: Option<(u16, u16)>) -> Vec<
         None => l.push("No code on offer.".into()),
     }
     l.push(String::new());
-    l.push(format!("[s] code (control)   [v] code (view only)   [d] paired devices ({})   Esc close", st.devices.len()));
+    l.push(format!("[s] code (control)   [v] code (view only)   [a] anywhere on/off   [d] paired devices ({})   Esc close", st.devices.len()));
     l
 }
 
@@ -213,11 +272,17 @@ pub fn device_lines(st: &HubStatus, v: &View) -> Vec<String> {
             Tail::Needs => "  needs Tailscale on the device",
             Tail::Away => "  last over Tailscale",
         };
+        let tail = match (st.anywhere.relay, d.anywhere) {
+            (false, _) => tail,
+            (true, true) => "  anywhere",
+            (true, false) if tail.is_empty() => "  local network only",
+            (true, false) => tail,
+        };
         l.push(format!("{} {:<22} {:<9} {}{tail}", if i == v.sel { ">" } else { " " }, d.label, if d.control { "control" } else { "view only" }, seen));
     }
     l.push(String::new());
     l.push("A device not seen for 7 days pairs again.".into());
-    l.push("[↑↓] select   [m] view only ⇄ control   [r] revoke   [R] revoke all   Esc back".into());
+    l.push("[↑↓] select   [m] view only ⇄ control   [a] anywhere on/off   [r] revoke   [R] revoke all   Esc back".into());
     l
 }
 
@@ -233,6 +298,8 @@ pub enum Act {
     Revoke(String),
     RevokeAll,
     SetControl(String, bool),
+    /// remote access: one device, or all (None)
+    Anywhere(Option<String>, bool),
 }
 
 pub fn key(v: &mut View, st: &HubStatus, k: char, arrow: i8) -> Act {
@@ -252,6 +319,7 @@ pub fn key(v: &mut View, st: &HubStatus, k: char, arrow: i8) -> Act {
                 Act::None
             }
             'c' => v.web_link(st).map_or(Act::None, |w| Act::Copy(w.url.clone())),
+            'a' => Act::Anywhere(None, !st.anywhere.on),
             'd' => {
                 (v.page, v.sel) = (Page::Devices, 0);
                 Act::None
@@ -274,6 +342,7 @@ pub fn key(v: &mut View, st: &HubStatus, k: char, arrow: i8) -> Act {
         ('r', Some(d)) => Act::Revoke(d.id.clone()),
         ('R', _) => Act::RevokeAll,
         ('m', Some(d)) => Act::SetControl(d.id.clone(), !d.control),
+        ('a', Some(d)) => Act::Anywhere(Some(d.id.clone()), !d.anywhere),
         _ => Act::None,
     }
 }
@@ -283,7 +352,7 @@ mod tests {
     use super::*;
 
     fn dev(id: &str, control: bool, tail: Tail) -> HubDevice {
-        HubDevice { id: id.into(), label: id.into(), control, connected: 0, seen_ago_ms: 3 * 3600 * 1000, tail }
+        HubDevice { id: id.into(), label: id.into(), control, connected: 0, seen_ago_ms: 3 * 3600 * 1000, tail, anywhere: false }
     }
     fn status() -> HubStatus {
         HubStatus { connected: true, net: Net::Both, devices: vec![dev("iPhone", true, Tail::Needs), dev("Pixel", false, Tail::No)], ..HubStatus::default() }
@@ -296,26 +365,48 @@ mod tests {
     #[test]
     fn the_panel_offers_one_code_for_the_app_or_a_browser() {
         let mut v = View::new();
-        let t = code_lines(&status(), &v, None).join("\n");
+        let t = code_lines(&status(), &v, None, false).join("\n");
         assert!(t.contains("▸[3] Wi-Fi + Tailscale") && t.contains("No code on offer") && t.contains("paired devices (2)"), "{t}");
         let st = offered(&["https://mac.t.ts.net:8443/#v=1&k=AA", "https://two.t.ts.net:8443/#v=1&k=AA"]);
-        assert!(code_lines(&st, &v, None).join("\n").contains("too small for the code"));
-        let t = code_lines(&st, &v, Some((23, 45))).join("\n");
+        assert!(code_lines(&st, &v, None, false).join("\n").contains("too small for the code"));
+        let t = code_lines(&st, &v, Some((23, 45)), false).join("\n");
         assert!(t.contains("Scan in the Master Agent app · one use · 1:01 left · view only") && t.contains("[w] code for a web browser"), "{t}");
         assert!(!t.contains("https://mac"), "the app's page shows no link: {t}");
         assert_eq!(key(&mut v, &st, 'c', 0), Act::None, "nothing to copy while the app's code shows");
 
         assert_eq!(key(&mut v, &st, 'w', 0), Act::None);
-        let t = code_lines(&st, &v, Some((23, 45))).join("\n");
+        let t = code_lines(&st, &v, Some((23, 45)), false).join("\n");
         assert!(t.contains("Open in a web browser") && t.contains("https://mac.t.ts.net:8443/#v=1&k=AA") && t.contains("over HTTPS") && t.contains("(1 of 2)"), "{t}");
         assert_eq!(key(&mut v, &st, 'c', 0), Act::Copy("https://mac.t.ts.net:8443/#v=1&k=AA".into()));
         key(&mut v, &st, 'h', 0);
         assert_eq!(key(&mut v, &st, 'c', 0), Act::Copy("https://two.t.ts.net:8443/#v=1&k=AA".into()));
         key(&mut v, &st, 'h', 0);
-        assert!(code_lines(&st, &v, None).join("\n").contains("(1 of 2)"), "it goes around");
-        let t = code_lines(&offered(&[]), &v, None).join("\n");
+        assert!(code_lines(&st, &v, None, false).join("\n").contains("(1 of 2)"), "it goes around");
+        let t = code_lines(&offered(&[]), &v, None, false).join("\n");
         assert!(t.contains("over HTTPS only") && t.contains("hub https on") && !t.contains("http://"), "no page: never a plain link: {t}");
         assert_eq!(key(&mut v, &offered(&[]), 'c', 0), Act::None);
+    }
+
+    #[test]
+    fn the_anywhere_switch_says_where_things_stand_and_warns_when_it_is_on() {
+        let v = View::new();
+        let with = |on, relay, state: &str| HubStatus { anywhere: Anywhere { on, relay, state: state.into() }, ..status() };
+        let text = |st: &HubStatus| code_lines(st, &v, None, false).join("\n");
+        let t = text(&with(true, true, "connected"));
+        assert!(t.contains("Anywhere: ▸ON   [a]   through the relay · connected") && t.contains(ANYWHERE_WARNING) && t.contains("2 paired devices stay on the network"), "{t}");
+        assert!(text(&with(true, true, "unreachable")).contains("relay not reachable"));
+        let t = text(&with(false, true, "off"));
+        assert!(t.contains("▸OFF") && !t.contains(ANYWHERE_WARNING), "{t}");
+        let t = text(&with(true, false, "off"));
+        assert!(t.contains("no relay set up") && !t.contains(ANYWHERE_WARNING), "nothing is open to the world: {t}");
+        let short = code_lines(&with(true, true, "connected"), &v, None, true).join("\n");
+        assert!(short.contains(ANYWHERE_WARNING) && !short.contains("Pair once"), "a low window keeps the warning: {short}");
+
+        let mut v = View::new();
+        assert_eq!(key(&mut v, &with(true, true, "connected"), 'a', 0), Act::Anywhere(None, false));
+        assert_eq!(key(&mut v, &with(false, true, "off"), 'a', 0), Act::Anywhere(None, true));
+        key(&mut v, &status(), 'd', 0);
+        assert_eq!(key(&mut v, &status(), 'a', 0), Act::Anywhere(Some("iPhone".into()), true), "one device, on the list");
     }
 
     #[test]

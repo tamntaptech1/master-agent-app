@@ -12,9 +12,11 @@ pub mod secret;
 pub mod links;
 pub mod pictures;
 pub mod push;
+pub mod remote;
 pub mod sample;
 pub mod store;
 mod ui;
+pub mod unlock;
 pub mod wire;
 
 use link::{Cmd, Link, Spec, Start};
@@ -29,7 +31,8 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
-use store::{Look, SavedMac, Store, Ticket};
+use store::{Look, RemoteAt, SavedMac, Store, Ticket};
+use unlock::UnlockEvent;
 use wire::B64;
 use base64::Engine as _;
 
@@ -38,6 +41,7 @@ use base64::Engine as _;
 pub const LOCAL_ONLY: bool = false;
 pub const PRIVACY_URL: &str = "https://github.com/trmquang93/master-agent-app/blob/main/mobile/PRIVACY.md";
 pub const HELP_URL: &str = "https://github.com/trmquang93/master-agent-app/blob/main/mobile/README.md";
+pub const TERMS_URL: &str = "https://github.com/trmquang93/master-agent-app/blob/main/mobile/TERMS.md";
 /// A Mac unheard for this long has forgotten the phone.
 const FORGOTTEN_MS: u64 = 7 * 24 * 3600 * 1000;
 
@@ -172,8 +176,17 @@ pub enum Action {
     ReadOnly(String),
     Privacy,
     Help,
+    Terms,
+    /// The sheet that offers remote access.
+    Subscribe,
+    Buy,
+    Restore,
+    ManageSubscription,
     Diagnostics,
     Banner,
+    /// "Unlock Mac": Face ID, then the password kept for that Mac goes to it.
+    UnlockMac(String),
+    ForgetPassword(String),
     /// Nothing: what a tap on a sheet's own background does.
     Noop,
 }
@@ -201,10 +214,18 @@ pub struct Mac {
     pub retry_in: u64,
     /// an address of it said no, unsealed: the key is kept and the link keeps trying
     pub refused: bool,
+    /// how the connection goes while online: `wifi`, `vpn` or `relay`
+    pub via: Option<String>,
+    /// the relay wants a pass and the app has none to show
+    pub pass_needed: bool,
     /// `mac` or `app`: the side that is too old
     pub upgrade: Option<String>,
     pub version: String,
     ready: bool,
+    /// its screen is locked and it lets this phone unlock it
+    pub locked: bool,
+    /// the password is on its way
+    pub unlocking: bool,
 }
 
 impl Mac {
@@ -213,6 +234,10 @@ impl Mac {
     }
     pub fn master(&self, id: &str) -> Option<&Master> {
         self.saved.masters.iter().find(|m| m.id == id)
+    }
+    /// Whether "Unlock Mac" is offered, on the Mac's network and through the relay alike.
+    pub fn can_unlock(&self) -> bool {
+        self.locked && !self.sample && self.net == Net::Online && self.can_control()
     }
 }
 
@@ -230,6 +255,7 @@ enum Pending {
     Ticket,
     /// the answer to a request for a secret
     Secret,
+    Unlock(String),
     Other,
 }
 
@@ -307,6 +333,8 @@ pub struct Command {
 pub enum Sheet {
     /// photos, or the command list
     Add,
+    /// remote access, what it costs
+    Subscribe,
     Confirm { title: String, body: String, button: String, action: Action },
     Model(ModelSheet),
 }
@@ -327,6 +355,8 @@ struct Pairing {
     conn: u64,
     link: Link,
     addrs: Vec<String>,
+    /// the code offers the relay too
+    anywhere: bool,
 }
 
 #[derive(Default)]
@@ -401,6 +431,8 @@ pub struct Phone {
     /// no state file at launch: a new install, while the Keychain may still hold an older one's keys
     fresh: bool,
     secure: HashMap<u64, String>,
+    /// calls to the `unlock` plugin, by the Mac they are for
+    unlock_calls: HashMap<u64, String>,
     scan: Option<u64>,
     push: PushState,
     /// the rules last handed to `notes`, so that only a change is
@@ -410,11 +442,20 @@ pub struct Phone {
     /// a tapped notification still sealed
     sealed_later: Option<String>,
     pub local_only: bool,
+    /// debug aid: connect through the relay only
+    pub relay_only: bool,
+    pub sub: remote::Subscription,
+    /// by relay address; kept in memory only
+    passes: HashMap<String, String>,
+    /// the relays whose pass is on its way
+    fetching: HashSet<String>,
     /// the app clock of the last frame, for the toast
     now: u64,
     /// earlier messages arrived above this entry: the view says how far down it now is, the next tick scrolls by it
     anchor: Option<(Key, (u64, u64))>,
     anchor_dy: Cell<Option<f32>>,
+    /// how far each code box was swiped when last drawn (`ui::sideways`)
+    slid: std::cell::RefCell<HashMap<String, f32>>,
 }
 
 const PUSH_KEYS: &str = "push.keys";
@@ -476,15 +517,21 @@ impl App for Phone {
             answering: None,
             fresh,
             secure: HashMap::new(),
+            unlock_calls: HashMap::new(),
             scan: None,
             push: PushState::default(),
             tidied: Vec::new(),
             open_later: None,
             sealed_later: None,
             local_only: LOCAL_ONLY,
+            relay_only: cfg!(debug_assertions) && std::env::var_os("MA_RELAY_ONLY").is_some(),
+            sub: Default::default(),
+            passes: HashMap::new(),
+            fetching: HashSet::new(),
             now: 0,
             anchor: None,
             anchor_dy: Cell::new(None),
+            slid: Default::default(),
         }
     }
 
@@ -612,6 +659,8 @@ impl App for Phone {
             .with(photos::Photos)
             .with(notes::Notes::default())
             .with(secret::SecretInput::default())
+            .with(remote::Remote::default())
+            .with(unlock::Unlock::default())
     }
 
     fn screen(&self) -> String {
@@ -693,8 +742,15 @@ impl App for Phone {
             A::ReadOnly(m) => format!("read-only:{m}"),
             A::Privacy => "privacy".into(),
             A::Help => "help".into(),
+            A::Terms => "terms".into(),
+            A::Subscribe => "subscribe".into(),
+            A::Buy => "buy".into(),
+            A::Restore => "restore".into(),
+            A::ManageSubscription => "manage-subscription".into(),
             A::Diagnostics => "diagnostics".into(),
             A::Banner => "banner".into(),
+            A::UnlockMac(m) => format!("unlock-mac:{m}"),
+            A::ForgetPassword(m) => format!("forget-password:{m}"),
             A::Noop => "noop".into(),
         }
     }
@@ -768,8 +824,15 @@ impl App for Phone {
             "read-only" => A::ReadOnly(arg_s()),
             "privacy" => A::Privacy,
             "help" => A::Help,
+            "terms" => A::Terms,
+            "subscribe" => A::Subscribe,
+            "buy" => A::Buy,
+            "restore" => A::Restore,
+            "manage-subscription" => A::ManageSubscription,
             "diagnostics" => A::Diagnostics,
             "banner" => A::Banner,
+            "unlock-mac" => A::UnlockMac(arg_s()),
+            "forget-password" => A::ForgetPassword(arg_s()),
             "noop" => A::Noop,
             _ => return None,
         })
@@ -793,6 +856,11 @@ impl Phone {
     /// The master picked in the Open items tab.
     pub fn items_pick(&self) -> Option<&store::ItemsPick> {
         if self.sample.is_some() { self.demo_pick.as_ref() } else { self.items_pick.as_ref() }
+    }
+
+    /// The code being paired offers the relay.
+    pub fn pairing_anywhere(&self) -> bool {
+        self.pairing.as_ref().is_some_and(|p| p.anywhere)
     }
 
     pub fn sample_on(&self) -> bool {
@@ -822,6 +890,7 @@ impl Phone {
 
     /// At the first frame: the keys from the Keychain, then the links.
     fn start(&mut self, cx: &mut Cx) {
+        remote::status(cx);
         if std::mem::take(&mut self.fresh) {
             let token = rustcanvas_plugin_secure::get(cx, DEVICE_INDEX, Scope::App);
             self.secure.insert(token, DEVICE_INDEX.into());
@@ -842,12 +911,14 @@ impl Phone {
     fn connect(&mut self, id: &str) {
         let conn = self.next_conn;
         self.next_conn += 1;
-        let local_only = self.local_only;
+        let (local_only, relay_only) = (self.local_only, self.relay_only);
         let mailbox = self.mailbox.clone();
+        let pass = self.mac(id).and_then(|m| m.saved.remote.as_ref()).and_then(|r| self.passes.get(&r.url)).cloned();
         let Some(mac) = self.mac_mut(id) else { return };
         let Some(key) = mac.key.clone() else { return };
         let addrs = mac.saved.addrs.iter().filter(|a| !local_only || wire::is_local(a)).cloned().collect();
-        let spec = Spec { conn, addrs, start: Start::Paired { device: mac.saved.device.clone(), key }, name: "iPhone".into() };
+        let remote = mac.saved.remote.clone().filter(|_| !local_only);
+        let spec = Spec { conn, addrs, remote, pass, relay_only, start: Start::Paired { device: mac.saved.device.clone(), key }, name: "iPhone".into() };
         mac.net = Net::Connecting;
         mac.ready = false;
         mac.link = Some(Link::open(spec, mailbox));
@@ -1211,9 +1282,32 @@ impl Phone {
             }
             Action::Privacy => cx.open_url(PRIVACY_URL),
             Action::Help => cx.open_url(HELP_URL),
+            Action::Terms => cx.open_url(TERMS_URL),
+            Action::Subscribe => {
+                self.sheet = Some(Sheet::Subscribe);
+                remote::status(cx);
+            }
+            Action::Buy => remote::buy(cx),
+            Action::Restore => remote::restore(cx),
+            Action::ManageSubscription => remote::manage(cx),
             Action::Diagnostics => {
                 cx.copy(&self.diagnostics());
                 self.say("Diagnostics copied. They hold no chat content.", cx);
+            }
+            Action::UnlockMac(id) => {
+                // one prompt and one password on its way at a time
+                if !self.mac(&id).is_some_and(|m| m.can_unlock() && !m.unlocking) || self.unlock_calls.values().any(|m| *m == id) {
+                    return;
+                }
+                self.ask_password(&id, cx);
+            }
+            Action::ForgetPassword(id) => {
+                unlock::forget(cx, &id);
+                if let Some(m) = self.mac_mut(&id) {
+                    m.saved.password = false;
+                }
+                self.save();
+                self.say("The Mac's password is removed from this iPhone.", cx);
             }
             Action::Noop => {}
             Action::Banner => {
@@ -1260,6 +1354,53 @@ impl Phone {
         }
         let queue = self.pane(&key).is_some_and(|(_, _, p)| p.busy());
         self.deed(Deed::Send { key, text, images: self.photos.clone(), queue }, cx);
+    }
+
+    // ---- unlocking a Mac ------------------------------------------------------------------------------------------------------------
+
+    /// Face ID, every time.
+    fn ask_password(&mut self, id: &str, cx: &mut Cx) {
+        let name = self.mac(id).map(|m| m.saved.name.clone()).unwrap_or_default();
+        let token = unlock::read(cx, id, &name);
+        self.unlock_calls.insert(token, id.into());
+    }
+
+    fn unlock_event(&mut self, event: UnlockEvent, cx: &mut Cx) {
+        let (UnlockEvent::Password { token, .. } | UnlockEvent::Saved { token } | UnlockEvent::Failed { token, .. }) = &event;
+        let Some(id) = self.unlock_calls.remove(token) else { return };
+        let Some(m) = self.mac_mut(&id) else { return };
+        match event {
+            UnlockEvent::Password { password: Some(password), .. } => {
+                m.saved.password = true;
+                let still = m.can_unlock();
+                if still {
+                    m.unlocking = true;
+                }
+                self.save();
+                if still {
+                    self.request(&id, json!({"op": "unlock", "password": password}), Pending::Unlock(id.clone()), cx);
+                } else {
+                    self.say("The screen is no longer locked. Nothing was sent.", cx);
+                }
+            }
+            // the first time, or Face ID was enrolled again: the phone lost what it kept
+            UnlockEvent::Password { password: None, .. } => {
+                m.saved.password = false;
+                let name = m.saved.name.clone();
+                let token = unlock::save(cx, &id, &name);
+                self.unlock_calls.insert(token, id);
+            }
+            UnlockEvent::Saved { .. } => {
+                m.saved.password = true;
+                self.save();
+                self.ask_password(&id, cx);
+            }
+            UnlockEvent::Failed { why, .. } => {
+                if why != "cancelled" {
+                    self.say(&why, cx);
+                }
+            }
+        }
     }
 
     // ---- the check --------------------------------------------------------------------------------------------------------------------
@@ -1640,6 +1781,12 @@ impl Phone {
         if ev.ns == link::NS {
             return self.link_event(&ev.name, ev.value(), cx);
         }
+        if ev.ns == "pass" {
+            return self.got_pass(ev.value(), cx);
+        }
+        if let Some(e) = remote::parse(&ev) {
+            return self.remote_event(e, cx);
+        }
         if ev.ns == "sample" {
             let v = ev.value();
             // the banner leaves by itself: it lies over the Back button
@@ -1673,6 +1820,8 @@ impl Phone {
                     self.away = true;
                     // what arrived while away is looked at again
                     self.tidied.clear();
+                    // a tap made before leaving sends no password afterwards
+                    self.unlock_calls.clear();
                     self.viewer = None;
                     // the sheet goes with the app; the Mac tells of the request again when it is back
                     self.checked = false;
@@ -1706,6 +1855,9 @@ impl Phone {
                 _ => {}
             }
             return;
+        }
+        if let Some(u) = UnlockEvent::parse(&ev) {
+            return self.unlock_event(u, cx);
         }
         if let Some((id, mut said)) = secret::parse(&ev) {
             let Some(mac) = self.secret.as_mut().filter(|s| s.asked["id"] == id.as_str()).map(|s| {
@@ -1742,6 +1894,7 @@ impl Phone {
                         let ids: Vec<String> = value.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
                         for id in ids.iter().filter(|id| !self.macs.iter().any(|m| m.saved.id == **id)) {
                             rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
+                            unlock::forget(cx, id);
                         }
                         rustcanvas_plugin_secure::delete(cx, DEVICE_INDEX, Scope::App);
                         // a state file from now on: the next launch is not a new install. Not before: the cleanup must have happened.
@@ -1829,8 +1982,10 @@ impl Phone {
         }
         let conn = self.next_conn;
         self.next_conn += 1;
-        let spec = Spec { conn, addrs: addrs.clone(), start: Start::Pair { secret: url.secret }, name: "iPhone".into() };
-        self.pairing = Some(Pairing { conn, link: Link::open(spec, self.mailbox.clone()), addrs });
+        let remote = url.remote.filter(|_| !self.local_only);
+        let anywhere = remote.is_some();
+        let spec = Spec { conn, addrs: addrs.clone(), remote, pass: None, relay_only: self.relay_only, start: Start::Pair { secret: url.secret }, name: "iPhone".into() };
+        self.pairing = Some(Pairing { conn, link: Link::open(spec, self.mailbox.clone()), addrs, anywhere });
         while self.nav.can_pop() {
             self.nav.pop(cx);
         }
@@ -1865,18 +2020,15 @@ impl Phone {
             "down" => {
                 mac.net = Net::Offline;
                 mac.ready = false;
+                mac.via = None;
                 mac.retry_in = v["in"].as_u64().unwrap_or(0);
-                // requests on the way are lost with the connection
-                self.pending.retain(|_, (m, _)| *m != id);
-                for o in self.outbox.iter_mut().filter(|o| o.key.mac == id && o.state == outbox::Sent::Sending) {
-                    o.state = outbox::Sent::Unsure;
-                }
-                self.answering = self.answering.take().filter(|(k, _)| k.mac != id);
-                self.switching = self.switching.take().filter(|k| k.mac != id);
-                for (k, c) in &mut self.chats {
-                    if k.mac == id {
-                        c.loading = false;
-                    }
+                self.lost(&id);
+            }
+            // moving from the relay to one of the Mac's addresses: a `welcome` follows
+            "switch" => self.lost(&id),
+            "relay" => {
+                if v["status"] == 402 {
+                    self.need_pass(&id);
                 }
             }
             "denied" => {
@@ -1901,7 +2053,12 @@ impl Phone {
                         self.switching = None;
                         self.say("The connection dropped. The model was not changed.", cx);
                     }
-                    if lost.is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys | Pending::Secret)) {
+                    if let Some((mac, _)) = lost.as_ref().filter(|(_, p)| matches!(p, Pending::Unlock(_))) {
+                        if let Some(m) = self.macs.iter_mut().find(|m| m.saved.id == *mac) {
+                            m.unlocking = false;
+                        }
+                    }
+                    if lost.is_some_and(|(_, p)| matches!(p, Pending::Send(_) | Pending::Answer(_) | Pending::Keys | Pending::Secret | Pending::Unlock(_))) {
                         self.say("The connection dropped. Nothing was sent.", cx);
                     }
                 }
@@ -1911,9 +2068,105 @@ impl Phone {
                     self.fetch_chat(k, cx);
                 }
             }
-            "welcome" => self.welcomed(&id, &v["msg"], cx),
+            "welcome" => {
+                mac.via = v["via"].as_str().map(String::from);
+                mac.pass_needed = false;
+                self.welcomed(&id, &v["msg"], cx)
+            }
             "msg" => self.on_message(&id, v["msg"].clone(), cx),
             _ => {}
+        }
+    }
+
+    /// Requests on the way to a Mac are lost with their connection.
+    fn lost(&mut self, id: &str) {
+        self.pending.retain(|_, (m, _)| m != id);
+        for o in self.outbox.iter_mut().filter(|o| o.key.mac == id && o.state == outbox::Sent::Sending) {
+            o.state = outbox::Sent::Unsure;
+        }
+        self.answering = self.answering.take().filter(|(k, _)| k.mac != id);
+        self.switching = self.switching.take().filter(|k| k.mac != id);
+        for (k, c) in &mut self.chats {
+            if k.mac == id {
+                c.loading = false;
+            }
+        }
+    }
+
+    // ---- remote access --------------------------------------------------------------------------------------------------------------
+
+    /// The relay of this Mac refused the phone for want of a pass: asks it for one, with the subscription's signed transaction.
+    fn need_pass(&mut self, id: &str) {
+        let Some(url) = self.mac(id).and_then(|m| m.saved.remote.as_ref()).map(|r| r.url.clone()) else { return };
+        // the one there was did not open the door
+        self.passes.remove(&url);
+        if self.sub.jws.is_empty() || !wire::safe_relay(&url) {
+            if let Some(m) = self.mac_mut(id) {
+                m.pass_needed = true;
+            }
+            return;
+        }
+        if self.fetching.insert(url.clone()) {
+            let (body, mailbox) = (json!({ "jws": self.sub.jws }).to_string(), self.mailbox.clone());
+            std::thread::spawn(move || {
+                let got = native::native().fetch(format!("{url}/v1/pass"), body);
+                let pass = serde_json::from_str::<Value>(&got.body).ok().and_then(|v| v["pass"].as_str().map(String::from));
+                mailbox.post(PluginEvent::new("pass", "answered", &json!({ "relay": url, "status": got.status, "pass": pass })));
+            });
+        }
+    }
+
+    fn got_pass(&mut self, v: Value, cx: &mut Cx) {
+        let url = v["relay"].as_str().unwrap_or("").to_string();
+        self.fetching.remove(&url);
+        let at = |m: &Mac| m.saved.remote.as_ref().is_some_and(|r| r.url == url);
+        match (v["status"].as_u64(), v["pass"].as_str()) {
+            (Some(200), Some(pass)) => {
+                self.passes.insert(url.clone(), pass.to_string());
+                for m in self.macs.iter_mut().filter(|m| at(m)) {
+                    m.pass_needed = false;
+                    if let Some(l) = &m.link {
+                        l.send(Cmd::Pass(pass.to_string()));
+                        l.send(Cmd::Retry);
+                    }
+                }
+            }
+            // the relay does not take this transaction: the store is asked again, and the offer stands
+            (Some(402 | 403), _) => {
+                for m in self.macs.iter_mut().filter(|m| at(m)) {
+                    m.pass_needed = true;
+                }
+                remote::status(cx);
+            }
+            // nobody answered: the link's next attempt asks again
+            _ => {}
+        }
+    }
+
+    fn remote_event(&mut self, e: remote::Event, cx: &mut Cx) {
+        match e {
+            remote::Event::State(sub) => {
+                let new = sub.active && sub.jws != self.sub.jws;
+                let bought = new && matches!(self.sheet, Some(Sheet::Subscribe));
+                self.sub = sub;
+                if bought {
+                    self.sheet = None;
+                    cx.haptic(Haptic::Success);
+                    self.say("Remote access is on.", cx);
+                }
+                if new {
+                    let waiting: Vec<String> = self.macs.iter().filter(|m| m.pass_needed).map(|m| m.saved.id.clone()).collect();
+                    for id in waiting {
+                        self.need_pass(&id);
+                    }
+                }
+            }
+            remote::Event::Failed(why) => self.say(&why, cx),
+            remote::Event::Path => {
+                for l in self.macs.iter().filter_map(|m| m.link.as_ref()) {
+                    l.send(Cmd::Probe);
+                }
+            }
         }
     }
 
@@ -1923,6 +2176,8 @@ impl Phone {
         let Some(mac) = self.mac_mut(id) else { return };
         mac.net = Net::Online;
         (mac.ready, mac.refused) = (false, false);
+        // the hub says it again if it still holds
+        (mac.locked, mac.unlocking) = (false, false);
         apply_welcome(mac, w);
         // the windows of the last connection go; the new ones follow
         mac.saved.masters.retain(|m| m.received > 0);
@@ -1931,6 +2186,7 @@ impl Phone {
         }
         if let Some(l) = &mac.link {
             l.send(Cmd::Addrs(mac.saved.addrs.clone()));
+            l.send(Cmd::Remote(mac.saved.remote.clone()));
         }
         if let Some(k) = self.open_chat().filter(|k| k.mac == id).cloned() {
             if let Some(c) = self.chats.get_mut(&k) {
@@ -1950,9 +2206,11 @@ impl Phone {
         self.macs.retain(|m| m.saved.id != id);
         let mut mac = Mac { saved: SavedMac { id: id.clone(), addrs: pairing.addrs, device: w["device"].as_str().unwrap_or("").to_string(), ..SavedMac::default() }, net: Net::Online, ..Mac::default() };
         apply_welcome(&mut mac, w);
+        mac.via = v["via"].as_str().map(String::from);
         rustcanvas_plugin_secure::set(cx, &format!("device.{id}"), &B64.encode(&key), Scope::App);
         mac.key = Some(key);
         pairing.link.send(Cmd::Addrs(mac.saved.addrs.clone()));
+        pairing.link.send(Cmd::Remote(mac.saved.remote.clone()));
         mac.link = Some(pairing.link);
         self.macs.push(mac);
         self.share_push_keys(cx);
@@ -2015,9 +2273,20 @@ impl Phone {
                     self.save();
                 }
             }
+            "remote" => {
+                mac.saved.remote = remote_of(&msg["remote"]);
+                if let Some(l) = &mac.link {
+                    l.send(Cmd::Remote(mac.saved.remote.clone()));
+                }
+                self.save();
+            }
             "mode" => {
                 mac.saved.mode = msg["mode"].as_str().unwrap_or("view").to_string();
                 self.save();
+            }
+            "screen" => {
+                mac.locked = msg["locked"] == true;
+                cx.animate(50.0);
             }
             "reply" => self.reply(mac_id, msg, cx),
             "secret" => {
@@ -2194,6 +2463,20 @@ impl Phone {
                     self.fetch_chat(k, cx);
                 }
             }
+            Pending::Unlock(id) => {
+                if let Some(m) = self.mac_mut(&id) {
+                    m.unlocking = false;
+                    m.locked &= !ok;
+                }
+                if ok {
+                    cx.haptic(Haptic::Success);
+                    self.say("Mac unlocked.", cx);
+                } else {
+                    cx.haptic(Haptic::Warning);
+                    let text = refusal(code, &msg);
+                    self.say(&text, cx);
+                }
+            }
             Pending::Secret => {
                 if !ok {
                     let text = refusal(code, &msg);
@@ -2219,6 +2502,7 @@ impl Phone {
         if !id.starts_with("sample-") {
             notes::tidy(cx, &[json!({"mac": id, "keep": []})]);
             rustcanvas_plugin_secure::delete(cx, &format!("device.{id}"), Scope::App);
+            unlock::forget(cx, id);
             self.share_push_keys(cx);
         }
         self.chats.retain(|k, _| k.mac != id);
@@ -2332,7 +2616,7 @@ impl Phone {
         let mut s = format!("Master Agent {} (protocol {})\n", env!("CARGO_PKG_VERSION"), wire::PROTO);
         for (i, m) in self.macs.iter().enumerate() {
             s += &format!(
-                "mac {}: {:?}, {}, hub {}, upgrade {}, {} windows, {} addresses, relay {}\n",
+                "mac {}: {:?}, {}, hub {}, upgrade {}, {} windows, {} addresses, relay {}, remote {}, via {}\n",
                 i + 1,
                 m.net,
                 m.saved.mode,
@@ -2341,6 +2625,8 @@ impl Phone {
                 m.saved.masters.len(),
                 m.saved.addrs.len(),
                 if m.saved.relay.is_some() { "yes" } else { "no" },
+                if m.saved.remote.is_some() { "yes" } else { "no" },
+                m.via.as_deref().unwrap_or("-"),
             );
         }
         s += &format!("settings: face id {}, notifications {}, token {}, tickets {}\n", self.settings.face_id, self.settings.notify, if self.push.token.is_empty() { "none" } else { &self.push.service }, self.tickets.len());
@@ -2358,6 +2644,9 @@ fn apply_welcome(mac: &mut Mac, w: &Value) {
     mac.saved.name = text(&w["mac"]["name"]).unwrap_or_else(|| "Mac".into());
     mac.saved.mode = text(&w["mode"]).unwrap_or_else(|| "view".into());
     mac.saved.relay = text(&w["relay"]);
+    mac.saved.remote = remote_of(&w["remote"]);
+    // a hub that does not say at all is from before remote access
+    mac.saved.outdated = w.get("remote").is_none();
     mac.upgrade = text(&w["upgrade"]);
     mac.version = text(&w["version"]).unwrap_or_default();
     let addrs: Vec<String> = w["addrs"].as_array().into_iter().flatten().filter_map(text).collect();
@@ -2372,6 +2661,10 @@ fn apply_welcome(mac: &mut Mac, w: &Value) {
         all.truncate(12);
         mac.saved.addrs = all;
     }
+}
+
+fn remote_of(v: &Value) -> Option<RemoteAt> {
+    wire::remote_at(v["url"].as_str()?, v["room"].as_str()?)
 }
 
 /// A refused request, in words.

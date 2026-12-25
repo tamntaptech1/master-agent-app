@@ -11,7 +11,12 @@ pub struct SavedMac {
     pub id: String,
     pub name: String,
     pub addrs: Vec<String>,
+    /// the relay of notifications
     pub relay: Option<String>,
+    /// how to reach the Mac from anywhere; None: remote access is off there
+    pub remote: Option<RemoteAt>,
+    /// its master-agent is too old to say: there is no way to it from outside
+    pub outdated: bool,
     pub mode: String,
     /// This phone's id at that Mac.
     pub device: String,
@@ -19,6 +24,16 @@ pub struct SavedMac {
     pub seen: u64,
     /// What it said then, to show while it does not answer.
     pub masters: Vec<Master>,
+    /// A password for its screen is in the Keychain (the password itself is never here).
+    pub password: bool,
+}
+
+/// A Mac's room at a relay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteAt {
+    /// `https://…`
+    pub url: String,
+    pub room: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -52,6 +52,19 @@ pub fn configured(dir: &Path) -> Box<dyn Push> {
     Box::new(super::server::NoPush)
 }
 
+/// The file in the hub's folder that names another relay for remote access alone: a try-out of one, with notifications left where they are.
+pub const REMOTE_FILE: &str = "remote.url";
+
+/// The relay of remote access: the one `remote.url` in the hub's folder names, else the one of notifications. An empty or unsafe
+/// `remote.url`: none.
+pub fn remote_relay(dir: &Path, notifications: Option<&str>) -> Option<String> {
+    let url = match std::fs::read_to_string(dir.join(REMOTE_FILE)) {
+        Ok(s) => s.trim().trim_end_matches('/').to_string(),
+        Err(_) => notifications?.to_string(),
+    };
+    safe(&url).then_some(url)
+}
+
 /// https, or a relay on this Mac.
 fn safe(url: &str) -> bool {
     url.starts_with("https://") || url.strip_prefix("http://127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok())
@@ -180,6 +193,21 @@ mod tests {
         // there and empty is off, not "ask the next one"
         assert_eq!((address(some(""), some("https://file.example"), built), address(None, some("\n"), built)), (String::new(), String::new()));
         assert_eq!(address(None, None, None), "");
+    }
+
+    #[test]
+    fn remote_url_names_another_relay_for_remote_access_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |push: Option<&str>| remote_relay(dir.path(), push);
+        assert_eq!(at(Some("https://push.example")).as_deref(), Some("https://push.example"), "without the file: the one of notifications");
+        assert_eq!(at(None), None);
+        std::fs::write(dir.path().join(REMOTE_FILE), "https://try.example/\n").unwrap();
+        assert_eq!(at(Some("https://push.example")).as_deref(), Some("https://try.example"));
+        assert_eq!(at(None).as_deref(), Some("https://try.example"));
+        for no in ["", "http://far.example"] {
+            std::fs::write(dir.path().join(REMOTE_FILE), no).unwrap();
+            assert_eq!(at(Some("https://push.example")), None, "{no:?} never falls back");
+        }
     }
 
     #[test]

@@ -121,6 +121,16 @@ fn text(s: &str) -> String {
     redact(s).chars().filter(|c| !c.is_control()).collect()
 }
 
+/// claude's title without the state mark it puts in front. While it works the mark is a spinner that turns every few hundred
+/// milliseconds: kept, three in four of the events a device gets would be nothing but that.
+fn unmarked(title: &str) -> &str {
+    let mut c = title.chars();
+    match (c.next(), c.next()) {
+        (Some('◐' | '◓' | '◑' | '◒' | '✳' | '\u{2800}'..='\u{28ff}'), Some(' ')) => c.as_str(),
+        _ => title,
+    }
+}
+
 /// Why a device cannot be shown exactly what this question would approve, if it cannot: it may then only cancel it. None: it is all there.
 pub(super) fn blind(a: &ma_core::detect::Ask) -> Option<&'static str> {
     a.blind().or_else(|| {
@@ -169,7 +179,7 @@ fn pane_of(p: &ma_core::pane::Pane, master: u32) -> Value {
     json!({
         "pane": p.id, "pid": s["pid"], "name": p.name, "role": if p.id == master { "master" } else { "worker" },
         "proc": s["proc"], "ui": s["ui"], "since_ms": s["since_ms"], "ended_ms": s["ended_ms"], "exit_status": s["exit_status"],
-        "line": text(&line), "title": text(title),
+        "line": text(&line), "title": text(unmarked(title)),
         "draft": s["draft"], "held": s["held"], "chat": chat, "ask": ask, "model": p.model(),
     })
 }
@@ -259,6 +269,18 @@ mod tests {
     }
     fn result(id: &str) -> Value {
         json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}})
+    }
+
+    #[test]
+    fn a_working_claudes_turning_title_changes_nothing_a_device_is_told() {
+        let m = ma_core::Manager::new(ma_core::config::Config::default());
+        let p = pane(&m, b"\x1b]0;\xe2\x97\x90 Fix the passkey login\x07");
+        let seen = super::without_ages(&super::state(&m));
+        assert_eq!(seen["panes"][0]["title"], "Fix the passkey login");
+        for turned in ["\u{25d1} ", "\u{2810} ", "\u{2733} "] {
+            p.feed(format!("\x1b]0;{turned}Fix the passkey login\x07").as_bytes());
+            assert_eq!(super::without_ages(&super::state(&m)), seen, "{turned:?}");
+        }
     }
 
     #[test]

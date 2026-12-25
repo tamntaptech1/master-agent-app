@@ -1,6 +1,7 @@
 //! The device's side of the hub protocol's crypto (docs/hub/protocol.md, "Keys"). The hub's side is
 //! crates/master-agent/src/hub/wire.rs.
 use crate::native::native;
+use crate::store::RemoteAt;
 use base64::Engine as _;
 
 pub const PROTO: u32 = 1;
@@ -49,12 +50,40 @@ pub fn push_key(device_key: &[u8]) -> Vec<u8> {
     native().hkdf(device_key.to_vec(), Vec::new(), "ma-hub/1 push".to_string())
 }
 
-/// What the QR says: `masteragent://pair#v=1&p=<port>&k=<secret>&a=<host>,<host>`.
+/// The key of one connection, for both sides once `welcome` is read: a key of this connection's own and the device key, so that what
+/// travels cannot be opened later with the device key alone.
+pub fn session_key(shared: &[u8], device_key: &[u8], salt: &[u8]) -> Vec<u8> {
+    native().hkdf([shared, device_key].concat(), salt.to_vec(), "ma-hub/1 session".to_string())
+}
+
+/// What the relay is shown to let this phone in: of a paired device from its key, of a phone that pairs from the QR secret.
+pub fn relay_token(device_key: &[u8]) -> String {
+    B64URL.encode(native().hkdf(device_key.to_vec(), Vec::new(), "ma-hub/1 relay".to_string()))
+}
+pub fn pair_token(qr: &[u8]) -> String {
+    B64URL.encode(native().hkdf(qr.to_vec(), Vec::new(), "ma-hub/1 relay-pair".to_string()))
+}
+
+/// https, or a relay on this machine (tests).
+pub fn safe_relay(url: &str) -> bool {
+    url.starts_with("https://") || url.strip_prefix("http://127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok())
+}
+
+/// The relay's address and the Mac's room there, when both are what they should be.
+pub fn remote_at(url: &str, room: &str) -> Option<RemoteAt> {
+    let room_ok = room.len() == 22 && room.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let url = url.trim_end_matches('/');
+    (safe_relay(url) && room_ok).then(|| RemoteAt { url: url.to_string(), room: room.to_string() })
+}
+
+/// What the QR says: `masteragent://pair#v=1&p=<port>&k=<secret>&a=<host>,<host>`, and `&r=<relay>&m=<room>` when the Mac can be
+/// reached from anywhere.
 #[derive(Debug, PartialEq)]
 pub struct PairingUrl {
     pub port: u16,
     pub secret: Vec<u8>,
     pub hosts: Vec<String>,
+    pub remote: Option<RemoteAt>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -77,7 +106,8 @@ pub fn parse_pairing(url: &str) -> Result<PairingUrl, UrlError> {
     if hosts.is_empty() {
         return Err(UrlError::NotOurs);
     }
-    Ok(PairingUrl { port, secret, hosts })
+    let remote = get("r").zip(get("m")).and_then(|(r, m)| remote_at(r, m));
+    Ok(PairingUrl { port, secret, hosts, remote })
 }
 
 /// `host` and `port` as one address; an IPv6 address gets its brackets.
@@ -116,7 +146,13 @@ mod tests {
     fn the_pairing_url_is_read_and_others_are_refused() {
         let k = B64URL.encode([7u8; 32]);
         let p = parse_pairing(&format!("masteragent://pair#v=1&p=7788&k={k}&a=192.168.1.4,mac.local")).unwrap();
-        assert_eq!((p.port, p.secret, p.hosts), (7788, vec![7u8; 32], vec!["192.168.1.4".to_string(), "mac.local".to_string()]));
+        assert_eq!((p.port, p.secret, p.hosts, p.remote), (7788, vec![7u8; 32], vec!["192.168.1.4".to_string(), "mac.local".to_string()], None));
+        let room = "a".repeat(22);
+        let at = |r: &str, m: &str| parse_pairing(&format!("masteragent://pair#v=1&p=1&k={k}&a=x&r={r}&m={m}")).unwrap().remote;
+        assert_eq!(at("https://relay.example/", &room), Some(RemoteAt { url: "https://relay.example".into(), room: room.clone() }));
+        // a code cannot send the phone to a relay in the clear, nor to a made-up path
+        assert_eq!(at("http://relay.example", &room), None);
+        assert_eq!(at("https://relay.example", "../x"), None);
         assert_eq!(parse_pairing("https://example.com"), Err(UrlError::NotOurs));
         assert_eq!(parse_pairing(&format!("masteragent://pair#v=2&p=1&k={k}&a=x")), Err(UrlError::Newer));
         assert_eq!(parse_pairing("masteragent://pair#v=1&p=7788&k=short&a=x"), Err(UrlError::NotOurs));

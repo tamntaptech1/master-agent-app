@@ -18,6 +18,20 @@ app · browser ── encrypted WebSocket, one port ──> hub <── local so
 
 Without `install`, the hub starts when the panel or `hub pair` is opened, and any window restarts it while a device is paired. A hub that was already running keeps its old version after an update: `hub install` restarts it.
 
+## From any network
+
+The phone reaches the Mac through the [relay](../../relay/README.md) when it is not on the Mac's network. Sealed end to end: the relay cannot read or forge anything.
+
+| | |
+|---|---|
+| Turn on or off | `a` on the QR panel. On for a new pairing code; a phone paired before needs a new code |
+| Needs | a relay with rooms, found as for [notifications](#notifications); `remote.url` in the hub's folder names another one for remote access alone (to try a relay out), and notifications stay where they are |
+| Same network | the phone still connects directly; the relay is the last thing tried |
+| The Mac | stays awake while this is on and it is plugged in. Asleep, it cannot be reached |
+| Cost | the official relay asks for the app's subscription. Pairing, the same Wi-Fi, Tailscale and your own relay are free |
+
+**A phone paired with control can then act on this Mac from any network.** Revoke it on the panel (`d`) if it is lost. A new pairing is announced in the open windows.
+
 ## The web page
 
 HTTPS only, through Tailscale: run `master-agent hub https on` once (off: `hub https off`). The hub serves the page on `127.0.0.1:47833` and `tailscale serve` puts it at `https://<mac>.<tailnet>.ts.net:8443/` for your tailnet, with a trusted certificate that Tailscale renews. Needs Tailscale on the Mac and on the phone or computer, with MagicDNS and HTTPS certificates enabled for the tailnet. It has the app's screens: Masters (with **Needs you** under them), a master's workers, the chat with its questions, open items, settings. A wide window shows three columns, as on a tablet.
@@ -29,9 +43,24 @@ HTTPS only, through Tailscale: run `master-agent hub https on` once (off: `hub h
 
 Coming from the old per-window page (`--remote-web`): pair again. The live terminal and the key row are gone; the flags are still accepted and do nothing.
 
+## Unlock the Mac from the phone (macOS)
+
+| | |
+|---|---|
+| Turn on, at the Mac | `master-agent hub unlock on` (off again: `off`). Off by default; a pane may not change it |
+| Allow typing, once | System Settings > Privacy & Security > **Accessibility**. macOS asks when you turn it on; `hub status` says when it is missing |
+| On the phone | **Unlock Mac** shows while the screen is locked. The first time it asks for the Mac's password and keeps it in the iPhone's Keychain; Face ID every time. Forget it on that Mac's screen in the app |
+
+- Nothing is typed unless macOS says this user's screen is locked. One attempt a tap; 10 s apart; 3 refused passwords stop it.
+- The password comes sealed, is typed and wiped. It is in no file or log of the Mac and reaches no window.
+- Away from the Mac it works through the relay too: sealed end to end with that connection's key, the relay sees only ciphertext.
+- The Mac must be awake (the display may sleep) and you must be logged in: not after a restart, a logout or during system sleep.
+- **Accessibility belongs to the program macOS holds responsible.** A hub started at login (`hub install`) is its own program; one a window started counts as your terminal. A release or self-built binary is signed ad hoc, so for a hub started at login the permission is **lost at every update**: remove `master-agent` from the list and add it again.
+- Any program running as you can read the hub's keys. While it could only read and steer panes before, with unlocking on it could also stand in for the hub and receive the password at your next tap.
+
 ## What it guarantees
 
-- Listens only while a device is paired or a code is shown, only on this Mac's Wi-Fi / Ethernet and tailnet addresses (the app) and on `127.0.0.1` (behind the web page's HTTPS), never `0.0.0.0`.
+- Listens only while a device is paired or a code is shown, only on this Mac's Wi-Fi / Ethernet and tailnet addresses (the app) and on `127.0.0.1` (behind the web page's HTTPS), never `0.0.0.0`. With remote access on it also connects **out** to the relay; no port is opened for that.
 - One key per device. A code's secret works once, for 2 minutes.
 - The web page is served over HTTPS only. The plain addresses serve no page and refuse a browser's socket; without HTTPS there is no browser link, never an HTTP one. A page that Tailscale Funnel would make public is not served.
 - The page answers only to its HTTPS name, and the socket refuses another page's origin.
