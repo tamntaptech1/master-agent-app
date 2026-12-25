@@ -172,7 +172,7 @@ impl Cb {
     }
 }
 
-/// A `file:` target, for the window to resolve (it opens a folder, nothing else): no control characters, not absurdly long.
+/// A `file:` target, for the window to resolve (it opens a folder or a picture, nothing else): no control characters, not absurdly long.
 pub fn is_file_link(url: &str) -> bool {
     url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")) && url.len() <= 4096 && !url.chars().any(|c| c.is_control())
 }

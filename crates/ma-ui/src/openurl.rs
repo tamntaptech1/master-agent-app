@@ -1,5 +1,6 @@
 //! Open a link a pane shows (a click on it; see Screen::link_at for what counts as one): a web link in the user's browser, a `file:` link to a
-//! FOLDER in the file manager (Finder). Nothing else is ever handed to the system: opening a file, a script or an application could run it.
+//! FOLDER in the file manager (Finder), or to a PICTURE (by name and first bytes) in the image viewer (Preview). Nothing else is ever handed
+//! to the system: opening another file, a script or an application could run it.
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, PathBuf};
@@ -12,6 +13,24 @@ pub enum Target {
     Web(String),
     /// an existing folder, symlinks resolved
     Folder(PathBuf),
+    /// an existing picture, symlinks resolved
+    Picture(PathBuf),
+}
+
+/// A png, jpg, gif or webp: by its name AND by how it begins.
+fn is_picture(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+    let mut head = [0u8; 12];
+    if !path.is_file() || std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_err() {
+        return false;
+    }
+    match ext.as_str() {
+        "png" => head.starts_with(b"\x89PNG"),
+        "jpg" | "jpeg" => head.starts_with(&[0xff, 0xd8, 0xff]),
+        "gif" => head.starts_with(b"GIF8"),
+        "webp" => head.starts_with(b"RIFF") && &head[8..] == b"WEBP",
+        _ => false,
+    }
 }
 
 /// Folders the file manager would not just show but run or install (`open Foo.app` starts the application): bundles, packages, plug-ins.
@@ -60,7 +79,7 @@ pub fn resolve(url: &str, mine: &str) -> Result<Target, String> {
     }
     let lower = url.get(..5).unwrap_or("").to_ascii_lowercase();
     if lower != "file:" {
-        return Err("only web links and folders are opened".into());
+        return Err("only web links, folders and pictures are opened".into());
     }
     let rest = &url[5..];
     let (host, path) = match rest.strip_prefix("//") {
@@ -80,6 +99,9 @@ pub fn resolve(url: &str, mine: &str) -> Result<Target, String> {
         return Err("the path has .. in it".into());
     }
     let real = std::fs::canonicalize(&path).map_err(|_| "there is no such folder".to_string())?;
+    if is_picture(&real) {
+        return Ok(Target::Picture(real));
+    }
     if !real.is_dir() {
         return Err("it is a file, not a folder (opening a file could run it)".into());
     }
@@ -99,21 +121,27 @@ pub fn open(url: &str) -> Result<(), String> {
     open_with(url, &this_host(), spawn)
 }
 
-fn open_with(url: &str, mine: &str, run: impl FnOnce(&OsStr) -> bool) -> Result<(), String> {
-    let arg = match resolve(url, mine)? {
-        Target::Web(u) => OsString::from(u),
-        Target::Folder(p) => p.into_os_string(),
+fn open_with(url: &str, mine: &str, run: impl FnOnce(&OsStr, bool) -> bool) -> Result<(), String> {
+    let (arg, picture) = match resolve(url, mine)? {
+        Target::Web(u) => (OsString::from(u), false),
+        Target::Folder(p) => (p.into_os_string(), false),
+        Target::Picture(p) => (p.into_os_string(), true),
     };
-    if run(&arg) { Ok(()) } else { Err(format!("could not start {}", opener())) }
+    if run(&arg, picture) { Ok(()) } else { Err(format!("could not start {}", opener())) }
 }
 
 fn opener() -> &'static str {
     if cfg!(target_os = "macos") { "open" } else { "xdg-open" }
 }
 
-fn spawn(arg: &OsStr) -> bool {
+fn spawn(arg: &OsStr, picture: bool) -> bool {
     // an absolute path or an http(s) URL: neither can be read as an option
-    match Command::new(opener()).arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    let mut cmd = Command::new(opener());
+    // Preview by name: a file can carry its own "open with", which is not followed
+    if picture && cfg!(target_os = "macos") {
+        cmd.args(["-a", "Preview"]);
+    }
+    match cmd.arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(mut child) => {
             // reaped off the UI thread
             std::thread::spawn(move || {
@@ -172,6 +200,7 @@ mod tests {
         match t {
             Target::Web(u) => Target::Web(u.clone()),
             Target::Folder(p) => Target::Folder(p.clone()),
+            Target::Picture(p) => Target::Picture(p.clone()),
         }
     }
 
@@ -182,6 +211,22 @@ mod tests {
             let why = refused(&url(&t, "", f));
             assert!(why.contains("file, not a folder"), "{f}: {why}");
         }
+    }
+
+    #[test]
+    fn a_picture_is_opened_in_the_viewer_and_a_file_that_only_has_the_name_of_one_is_not() {
+        let t = tree();
+        let p = t.path().canonicalize().unwrap();
+        std::fs::write(p.join("shot 1.PNG"), b"\x89PNG\r\n\x1a\n0000IHDR").unwrap();
+        std::fs::write(p.join("script.png"), "#!/bin/sh\necho no\n").unwrap();
+        symlink(p.join("run.sh"), p.join("link.png")).unwrap();
+        assert_eq!(resolve(&url(&t, "", "/shot%201.PNG"), ME), Ok(Target::Picture(p.join("shot 1.PNG"))));
+        for f in ["/script.png", "/link.png"] {
+            assert!(refused(&url(&t, "", f)).contains("file, not a folder"), "{f}");
+        }
+        let mut how = None;
+        assert_eq!(open_with(&url(&t, "", "/shot%201.PNG"), ME, |_, picture| { how = Some(picture); true }), Ok(()));
+        assert_eq!(how, Some(true));
     }
 
     #[test]
@@ -246,15 +291,15 @@ mod tests {
     fn the_opener_gets_the_resolved_folder_or_url_and_nothing_when_refused() {
         let t = tree();
         let mut got = None;
-        assert_eq!(open_with(&url(&t, "", "/link-to-dir"), ME, |a| { got = Some(a.to_os_string()); true }), Ok(()));
+        assert_eq!(open_with(&url(&t, "", "/link-to-dir"), ME, |a, _| { got = Some(a.to_os_string()); true }), Ok(()));
         assert_eq!(got.unwrap(), t.path().canonicalize().unwrap().join("dir").into_os_string(), "the folder itself, not the symlink");
         let mut got = None;
-        assert_eq!(open_with("https://example.com/x", ME, |a| { got = Some(a.to_os_string()); true }), Ok(()));
+        assert_eq!(open_with("https://example.com/x", ME, |a, _| { got = Some(a.to_os_string()); true }), Ok(()));
         assert_eq!(got.unwrap(), OsString::from("https://example.com/x"));
         for f in ["/file.txt", "/Foo.app", "/dir/../dir"] {
-            assert!(open_with(&url(&t, "", f), ME, |_| panic!("the opener must not run for {f}")).is_err());
+            assert!(open_with(&url(&t, "", f), ME, |_, _| panic!("the opener must not run for {f}")).is_err());
         }
-        assert_eq!(open_with(&url(&t, "", "/dir"), ME, |_| false), Err(format!("could not start {}", opener())));
+        assert_eq!(open_with(&url(&t, "", "/dir"), ME, |_, _| false), Err(format!("could not start {}", opener())));
     }
 
     #[test]

@@ -443,9 +443,57 @@
         "type": "object"
       },
       "name": "notify_user"
+    },
+    {
+      "description": "Show the user image files (screenshot, mockup, chart) whenever they want to see one; they may be on their phone. Returns link lines you must copy into your reply: the phone app then shows the pictures in the chat and the terminal makes each file name clickable. Tool results are not visible to the user.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "caption": {
+            "description": "one line about them",
+            "type": "string"
+          },
+          "paths": {
+            "description": "1 to 3 image files (png, jpg, gif, webp), absolute paths",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "type": "object"
+      },
+      "name": "show_picture"
     }
   ],
   "worker": [
+    {
+      "description": "Show the user image files (screenshot, mockup, chart) whenever they want to see one; they may be on their phone. Returns link lines you must copy into your reply: the phone app then shows the pictures in the chat and the terminal makes each file name clickable. Tool results are not visible to the user.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "caption": {
+            "description": "one line about them",
+            "type": "string"
+          },
+          "paths": {
+            "description": "1 to 3 image files (png, jpg, gif, webp), absolute paths",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "type": "object"
+      },
+      "name": "show_picture"
+    },
     {
       "description": "Ask the master a question. It arrives as an event; the answer comes back as a message typed into your session.",
       "inputSchema": {

@@ -374,6 +374,73 @@ impl Pics {
     }
 }
 
+/// `show_picture` (master and workers): the link lines claude is to put in its reply. A reply that links an image file is what already makes
+/// the phone show it (`of_answer`) and the terminal make the name clickable, so no image byte goes through the model. A file the phone would
+/// not show is refused here, with the reason.
+pub struct ShowPicture(pub std::sync::Arc<ma_core::Manager>);
+
+impl ma_proto::tool::ToolLayer for ShowPicture {
+    fn call(&self, ctx: &ma_proto::tool::CallCtx, _: &str, args: &Value) -> ma_proto::tool::ToolOut {
+        let cwd = self.0.pane(ctx.pane).ok().map(|p| p.launch().0);
+        let home = Pics::new().home;
+        show(args, &home, cwd.as_deref())
+    }
+}
+
+fn show(args: &Value, home: &Path, cwd: Option<&Path>) -> ma_proto::tool::ToolOut {
+    use ma_proto::tool::ToolOut;
+    let paths: Vec<&str> = args["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if paths.is_empty() || paths.len() > PER_ANSWER {
+        return ToolOut::err(format!("ERROR\tpaths: 1 to {PER_ANSWER} image files"));
+    }
+    let (mut lines, mut refused) = (vec![], vec![]);
+    for path in paths {
+        match showable(path, home, cwd) {
+            Some(real) => {
+                let name = real.file_name().map_or_else(String::new, |n| n.to_string_lossy().replace(['[', ']', '\n'], "_"));
+                lines.push(format!("- [{name}]({})", file_url(&real)));
+            }
+            None => refused.push(format!(
+                "ERROR\t{path}: not shown. It must be a png, jpg, gif or webp of at most 8 MB, and not under ~/Library or a dot folder of home (unless inside your own folder): copy it elsewhere, e.g. /tmp."
+            )),
+        }
+    }
+    if lines.is_empty() {
+        return ToolOut::err(refused.join("\n"));
+    }
+    let caption = args["caption"].as_str().unwrap_or("").replace('\n', " ");
+    let mut out = vec!["NOT SHOWN YET: put the lines below into your reply, unchanged.".to_string(), String::new()];
+    if !caption.trim().is_empty() {
+        out.extend([caption.trim().to_string(), String::new()]);
+    }
+    out.extend(lines);
+    out.extend(refused);
+    ToolOut::ok(out.join("\n"))
+}
+
+/// The file `path` names, when the phone would show it: the rule of a file an answer links.
+fn showable(path: &str, home: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if home.as_os_str().is_empty() || !(path.starts_with('/') || path.starts_with("~/")) {
+        return None;
+    }
+    from_link(path, home, cwd)?;
+    std::fs::canonicalize(path.strip_prefix("~/").map_or_else(|| PathBuf::from(path), |r| home.join(r))).ok()
+}
+
+/// A `file:` URL with every byte markdown or a terminal could misread written as %XX.
+fn file_url(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
 impl Default for Pics {
     fn default() -> Pics {
         Pics::new()
@@ -384,6 +451,32 @@ impl Default for Pics {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn show_picture_returns_links_the_phone_turns_into_pictures_and_refuses_what_it_would_not_show() {
+        let d = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::create_dir_all(home.join(".secret")).unwrap();
+        let (good, hidden, text) = (home.join("my shot (1).png"), home.join(".secret/a.png"), home.join("notes.png"));
+        std::fs::write(&good, png(40, 20)).unwrap();
+        std::fs::write(&hidden, png(40, 20)).unwrap();
+        std::fs::write(&text, "not a picture").unwrap();
+        let call = |paths: &[&Path]| show(&json!({"paths": paths, "caption": "the new screen"}), &home, None);
+
+        let out = call(&[&good, &hidden, &text]);
+        assert!(!out.is_error);
+        assert!(out.text.contains("the new screen"));
+        assert_eq!(out.text.matches("](file://").count(), 1, "{}", out.text);
+        assert_eq!(out.text.matches("ERROR").count(), 2, "{}", out.text);
+        // what claude copies into its reply is what the phone reads pictures from
+        let link = out.text.lines().find(|l| l.starts_with("- [")).unwrap();
+        let shown = Pics::with(&home, FEED_BYTES).of_answer(link, None);
+        assert_eq!((shown.len(), shown[0]["w"].as_u64()), (1, Some(40)), "{link}");
+
+        assert!(call(&[&hidden]).is_error);
+        assert!(show(&json!({"paths": []}), &home, None).is_error);
+        assert!(show(&json!({"paths": ["my shot (1).png"]}), &home, Some(&home)).is_error, "relative");
+    }
 
     /// A picture of the size, with detail so it does not compress to nothing.
     fn raster(w: u32, h: u32) -> image::RgbaImage {

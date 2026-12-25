@@ -173,7 +173,7 @@ fn spawn_worker(d: &Daemon, name: &str, script: &str) -> u32 {
 }
 
 #[test]
-fn master_pane_process_is_master_and_gets_the_13_master_tools() {
+fn master_pane_process_is_master_and_gets_the_14_master_tools() {
     let dir = PathBuf::from("/tmp/ma-mcp-fx-master-tools");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -188,7 +188,7 @@ fn master_pane_process_is_master_and_gets_the_13_master_tools() {
     assert_eq!(got, want, "MCP instructions differ from instructions.md");
     assert!(got.len() <= 3072 && got.contains("[master-agent events"), "{} bytes", got.len());
     let names = c.tools();
-    assert_eq!(names.len(), 13, "{names:?}");
+    assert_eq!(names.len(), 14, "{names:?}");
     assert!(names.contains(&"master_status".to_string()) && !names.contains(&"report".to_string()));
     let r = c.call("master_status", json!({}));
     assert_eq!(r["result"]["isError"], false, "{r}");
@@ -213,7 +213,7 @@ fn worker_cannot_call_master_tool() {
     assert_eq!(pane, 2);
     let mut c = McpClient::open(i, o);
     c.init();
-    assert_eq!(c.tools(), ["ask_master", "report"], "a worker sees two tools");
+    assert_eq!(c.tools(), ["show_picture", "ask_master", "report"], "a worker sees three tools");
     // a worker that calls a master tool anyway (a hand-written tools/call) is refused by the window, not by the schema list
     for tool in ["master_status", "worker_start", "worker_send"] {
         let r = c.call(tool, json!({}));
@@ -287,7 +287,7 @@ fn doctor_in_a_pane_reports_the_window_the_shim_and_the_mcp_server() {
     assert!(t.contains("OK   claude: 2.1.348 at "), "{t}");
     assert!(t.contains("OK   window: pane 1, role master, socket "), "{t}");
     assert!(t.contains("WARN shim: claude resolves to ") && t.contains("not the window's shim") && t.contains("absolute path"), "{t}");
-    assert!(t.contains("OK   mcp: master-agent answered, 13 tools"), "{t}");
+    assert!(t.contains("OK   mcp: master-agent answered, 14 tools"), "{t}");
     // each layer of the tool surface
     assert!(t.contains("OK   layer notes: answering, /") && t.contains("OK   layer workers: answering"), "{t}");
     assert!(t.contains("OK   layer events: answering") && t.contains("OK   layer gates: answering"), "{t}");

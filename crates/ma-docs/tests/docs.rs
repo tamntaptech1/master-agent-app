@@ -65,13 +65,14 @@ fn every_tool_of_defs_is_mentioned_in_the_instructions() {
     for d in defs() {
         assert!(ticks.contains(d.name), "tool `{}` is in defs() but not in instructions.md", d.name);
     }
-    assert_eq!(names_for(Role::Master).len() + names_for(Role::Worker).len(), defs().len());
+    let roles: BTreeSet<&str> = names_for(Role::Master).into_iter().chain(names_for(Role::Worker)).collect();
+    assert_eq!(roles.len(), defs().len(), "every tool is some role's");
 }
 
 #[test]
 fn the_master_index_lists_each_master_tool_once() {
     let index: Vec<&str> = INSTRUCTIONS.lines().filter_map(|l| l.strip_prefix("- `")).filter_map(|l| l.split('`').next()).collect();
-    assert_eq!(index, names_for(Role::Master), "the index lines are the 13 master tools, in defs() order");
+    assert_eq!(index, names_for(Role::Master), "the index lines are the 14 master tools, in defs() order");
 }
 
 #[test]

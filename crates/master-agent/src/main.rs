@@ -184,7 +184,8 @@ pub(crate) fn tool_layer(m: &std::sync::Arc<Manager>) -> std::sync::Arc<dyn ma_p
     // the open items of the master's focus, for the board: one thread that only reads (standalone window, daemon and `serve` all come through here)
     assembled.items.start();
     let workers = assembled.workers.clone();
-    let router: std::sync::Arc<dyn ma_proto::tool::ToolLayer> = std::sync::Arc::new(assembled.router);
+    let pictures = std::sync::Arc::new(remote::pics::ShowPicture(m.clone()));
+    let router: std::sync::Arc<dyn ma_proto::tool::ToolLayer> = std::sync::Arc::new(assembled.router.route(&["show_picture"], pictures));
     let _ = restart::TOOLS.set(restart::Tools { workers, events });
     router
 }

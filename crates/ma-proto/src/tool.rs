@@ -161,6 +161,7 @@ impl ToolDef {
 
 const M: &[Role] = &[Role::Master];
 const W: &[Role] = &[Role::Worker];
+const BOTH: &[Role] = &[Role::Master, Role::Worker];
 
 fn s(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
@@ -377,6 +378,12 @@ pub fn defs() -> &'static [ToolDef] {
             schema: || obj(vec![("text", s("one short line: the worker's name and what is needed or done; no secrets, no transcript text (the macOS notification is cut at 140 characters)")), ("level", e(&["info", "warn", "error"], "urgency"))], &["text"]),
         },
         ToolDef {
+            name: "show_picture",
+            roles: BOTH,
+            description: "Show the user image files (screenshot, mockup, chart) whenever they want to see one; they may be on their phone. Returns link lines you must copy into your reply: the phone app then shows the pictures in the chat and the terminal makes each file name clickable. Tool results are not visible to the user.",
+            schema: || obj(vec![("paths", arr("1 to 3 image files (png, jpg, gif, webp), absolute paths")), ("caption", s("one line about them"))], &["paths"]),
+        },
+        ToolDef {
             name: "ask_master",
             roles: W,
             description: "Ask the master a question. It arrives as an event; the answer comes back as a message typed into your session.",
@@ -401,7 +408,7 @@ pub fn defs_for(role: Role) -> impl Iterator<Item = &'static ToolDef> {
     defs().iter().filter(move |d| d.allows(role))
 }
 
-/// Names of the tools a role calls (master 12, worker 2).
+/// Names of the tools a role calls (master 14, worker 3).
 pub fn names_for(role: Role) -> Vec<&'static str> {
     defs_for(role).map(|d| d.name).collect()
 }
@@ -420,16 +427,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surface_is_13_master_and_2_worker_tools() {
+    fn surface_is_14_master_and_3_worker_tools() {
         assert_eq!(
             names_for(Role::Master),
-            ["master_start", "master_status", "worker_start", "worker_send", "worker_keys", "worker_read", "worker_stop", "worker_view", "memory", "items", "focus", "events", "notify_user"]
+            ["master_start", "master_status", "worker_start", "worker_send", "worker_keys", "worker_read", "worker_stop", "worker_view", "memory", "items", "focus", "events", "notify_user", "show_picture"]
         );
-        assert_eq!(names_for(Role::Worker), ["ask_master", "report"]);
+        assert_eq!(names_for(Role::Worker), ["show_picture", "ask_master", "report"]);
         let mut all: Vec<_> = defs().iter().map(|d| d.name).collect();
         all.sort();
         all.dedup();
-        assert_eq!(all.len(), 15, "names are unique");
+        assert_eq!(all.len(), 16, "names are unique");
     }
 
     #[test]
