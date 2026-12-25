@@ -19,6 +19,7 @@ The MCP server is `master`, so a tool is called `mcp__master__<name>`.
 | [`focus`](#focus) | master |
 | [`events`](#events) | master |
 | [`notify_user`](#notify_user) | master |
+| [`show_picture`](#show_picture) | master, worker |
 | [`ask_master`](#ask_master) | worker |
 | [`report`](#report) | worker |
 
@@ -193,6 +194,17 @@ Callable by: master.
 | --- | --- | --- | --- |
 | `level` | one of `info`, `warn`, `error` | no | urgency |
 | `text` | string | yes | one short line: the worker's name and what is needed or done; no secrets, no transcript text (the macOS notification is cut at 140 characters) |
+
+## show_picture
+
+Show the user image files (screenshot, mockup, chart) whenever they want to see one; they may be on their phone. Returns link lines you must copy into your reply: the phone app then shows the pictures in the chat and the terminal makes each file name clickable. Tool results are not visible to the user.
+
+Callable by: master, worker.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `caption` | string | no | one line about them |
+| `paths` | array of string | yes | 1 to 3 image files (png, jpg, gif, webp), absolute paths |
 
 ## ask_master
 
