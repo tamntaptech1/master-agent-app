@@ -1,10 +1,16 @@
-// Master Agent push relay (docs/hub/protocol.md, "Notifications"). It holds the APNs and FCM keys and nothing else: no storage, no logs
-// (wrangler.jsonc turns observability off, and nothing here writes to the console). The content of a notification arrives sealed by the
-// Mac and is passed on as it is; the only words the relay adds are "A master needs you" (and, to a phone that asks for its ticket,
-// "Notifications are on").
+// Master Agent relay (docs/hub/protocol.md, "Notifications" and "Remote access"). No storage, no logs (wrangler.jsonc turns
+// observability off, and nothing here writes to the console). Push: it holds the APNs and FCM keys; the content of a notification arrives
+// sealed by the Mac and is passed on as it is; the only words the relay adds are "A master needs you" (and, to a phone that asks for its
+// ticket, "Notifications are on"). Remote access: a room per Mac (room.js) that pipes what a phone and its Mac say to each other, sealed
+// end to end; who gets in: rooms.js; the subscription: pass.js.
 //
 // Who may push to a phone: whoever the phone gave its ticket to. A ticket is made only by sending it to the device token itself (register),
 // so knowing somebody's token is not enough, and nothing reaches Apple or Google from /v1/push without one.
+
+import { connect, ROUTE } from './rooms.js';
+import { pass } from './pass.js';
+import { utf8, b64u, unb64, hash, answer, readJson } from './util.js';
+export { Room } from './room.js';
 
 const APNS = {
   apns: { host: 'api.push.apple.com', key: 'APNS_KEY_PRODUCTION', kid: 'KID_PRODUCTION' },
@@ -20,14 +26,8 @@ export const MAX_SEALED = 3000;
 export const ALERT = 'A master needs you';
 export const WELCOME = 'Notifications are on';
 
-const utf8 = s => new TextEncoder().encode(s);
-const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
-const b64u = b => b64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const unb64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const pkcs8 = pem => unb64(pem.replace(/-----[^-]+-----|\s/g, ''));
 const now = () => Math.floor(Date.now() / 1000);
-
-const answer = (status, code, extra) => Response.json(code ? { code, ...extra } : {}, { status });
 
 // ---- tickets ------------------------------------------------------------------------------------------------------
 
@@ -147,31 +147,19 @@ async function within(limiter, key) {
   return (await limiter.limit({ key })).success;
 }
 
-async function hash(s) {
-  return b64u(await crypto.subtle.digest('SHA-256', utf8(s)));
-}
-
-async function body(req) {
-  const length = Number(req.headers.get('content-length'));
-  if (!(length > 0 && length <= MAX_BODY)) return null;
-  try {
-    const v = JSON.parse(await req.text());
-    return v && typeof v === 'object' ? v : null;
-  } catch {
-    return null;
-  }
-}
-
 const send = (env, service, token, message) => (service === 'fcm' ? fcm(env, token, message) : apns(env, service, token, message));
 
 async function handle(req, env) {
-  const path = new URL(req.url).pathname;
+  const url = new URL(req.url);
+  const path = url.pathname;
+  if (ROUTE.test(path)) return connect(req, env, url);
+  if (req.method === 'POST' && path === '/v1/pass') return pass(req, env);
   if (req.method !== 'POST' || !['/v1/register', '/v1/push', '/v1/clear'].includes(path)) return answer(404, 'not_found');
   // a missing or short secret hashes to a key anyone can work out: do nothing at all
   if (typeof env.TICKET_KEY !== 'string' || env.TICKET_KEY.length < MIN_TICKET_KEY) return answer(500, 'not_configured');
   const from = req.headers.get('cf-connecting-ip') || '?';
   if (!(await within(path === '/v1/register' ? env.REGISTER : env.PER_IP, from))) return answer(429, 'slow_down');
-  const v = await body(req);
+  const v = await readJson(req, MAX_BODY);
   if (!v) return answer(400, 'bad_request');
 
   if (path === '/v1/register') {

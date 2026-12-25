@@ -38,3 +38,15 @@ swift_class = "NotesPlugin"
 ns = "secretinput"
 swift_import = "Foundation"
 swift_class = "SecretPlugin"
+
+# the app's own: the remote access subscription and network changes (ios/App/RemotePlugin.swift)
+[[plugin]]
+ns = "remote"
+swift_import = "Foundation"
+swift_class = "RemotePlugin"
+
+# the app's own: the Mac's password in the Keychain behind Face ID (ios/App/UnlockPlugin.swift)
+[[plugin]]
+ns = "unlock"
+swift_import = "Foundation"
+swift_class = "UnlockPlugin"

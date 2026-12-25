@@ -21,12 +21,12 @@ fn close(p: &mut P) {
     p.hit(4.0, top + 4.0, 44.0, 44.0, "Close", Action::Back);
 }
 
-pub fn pairing(p: &mut P) {
+pub fn pairing(p: &mut P, anywhere: bool) {
     let c = p.c;
     let top = p.ui.insets.top;
     close(p);
     hero(p, top + 130.0, "wifi", c.cyan, mix(c.accent, c.surface, 0.12), mix(c.accent, c.line, 0.5));
-    headline(p, top + 236.0, "Pairing…", "Reaching your Mac. The phone and the Mac need to be on the same network.");
+    headline(p, top + 236.0, "Pairing…", if anywhere { "Reaching your Mac." } else { "Reaching your Mac. The phone and the Mac need to be on the same network." });
 }
 
 pub fn paired(app: &Phone, p: &mut P, mac_id: &str) {
@@ -139,9 +139,24 @@ pub fn mac(app: &Phone, p: &mut P, mac_id: &str) {
     if mac.net != Net::Online {
         y += master::offline(p, 16.0, y, w - 32.0, mac) + 16.0;
     }
+    if mac.can_unlock() {
+        y += home::unlock_button(p, 16.0, y, w - 32.0, mac) + 6.0;
+    }
     let can = mac.saved.mode == "control";
     let version = if mac.version.is_empty() { "—".to_string() } else { mac.version.clone() };
-    let rows = [("This phone", if can { "Control" } else { "View only" }.to_string()), ("master-agent", version), ("Masters", mac.saved.masters.len().to_string()), ("Notifications", if mac.saved.relay.is_some() || mac.sample { "Available" } else { "Not set up on this Mac" }.to_string())];
+    let anywhere = if mac.saved.outdated {
+        "Update master-agent on your Mac"
+    } else if mac.saved.remote.is_none() {
+        "Off on this Mac"
+    } else if mac.pass_needed {
+        "Needs Remote Access"
+    } else {
+        "On"
+    };
+    let mut rows = vec![("This phone", if can { "Control" } else { "View only" }.to_string()), ("master-agent", version), ("Masters", mac.saved.masters.len().to_string()), ("Notifications", if mac.saved.relay.is_some() || mac.sample { "Available" } else { "Not set up on this Mac" }.to_string())];
+    if !mac.sample {
+        rows.push(("From anywhere", anywhere.to_string()));
+    }
     p.boxed(16.0, y, w - 32.0, rows.len() as f32 * 48.0, 14.0, c.surface, c.line);
     for (i, (a, b)) in rows.iter().enumerate() {
         if i > 0 {
@@ -154,6 +169,10 @@ pub fn mac(app: &Phone, p: &mut P, mac_id: &str) {
     y += 24.0;
     if can {
         p.button("Drop to view only", 16.0, y, w - 32.0, 52.0, false, Action::ViewOnly(mac_id.to_string()));
+        y += 62.0;
+    }
+    if mac.saved.password {
+        p.button("Forget the Mac password", 16.0, y, w - 32.0, 52.0, false, Action::ForgetPassword(mac_id.to_string()));
         y += 62.0;
     }
     p.button("Forget this Mac", 16.0, y, w - 32.0, 52.0, false, Action::Forget(mac_id.to_string()));

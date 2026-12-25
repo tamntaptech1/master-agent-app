@@ -4,7 +4,7 @@ use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use std::io::Read as _;
 
 /// The newest protocol this binary speaks with a device.
@@ -53,6 +53,37 @@ pub fn salt(hub: &[u8], device: &[u8]) -> Vec<u8> {
 /// recorded the traffic still does not have it.
 pub fn device_key(shared: &[u8; 32], qr: &[u8; 32], salt: &[u8]) -> [u8; 32] {
     hkdf(&[shared.as_slice(), qr].concat(), salt, "ma-hub/1 device")
+}
+
+/// The keys of one connection with forward secrecy: the X25519 secret of the two sides' one-time keys, and the pairing's key, so that
+/// neither a stolen device key alone nor a stranger in the middle gets them.
+pub fn session_key(shared: &[u8; 32], device_key: &[u8; 32], salt: &[u8]) -> [u8; 32] {
+    hkdf(&[shared.as_slice(), device_key].concat(), salt, "ma-hub/1 session")
+}
+
+/// What a paired phone shows the relay to be let into its Mac's room: derived, so there is nothing new to keep.
+pub fn relay_token(device_key: &[u8; 32]) -> String {
+    B64URL.encode(hkdf(device_key, &[], "ma-hub/1 relay"))
+}
+
+/// The same for a phone that pairs, from the QR's secret: it lives as long as the code.
+pub fn pair_token(qr: &[u8; 32]) -> String {
+    B64URL.encode(hkdf(qr, &[], "ma-hub/1 relay-pair"))
+}
+
+/// What the relay keeps of a token.
+pub fn token_hash(token: &str) -> String {
+    B64URL.encode(Sha256::digest(token.as_bytes()))
+}
+
+/// A Mac's room at the relay: named after its public key, so that only it can take it.
+pub fn room_id(public_key: &[u8; 32]) -> String {
+    B64URL.encode(Sha256::digest(public_key))[..22].to_string()
+}
+
+/// What the Mac signs to prove the room is its own.
+pub fn signed_text(room: &str, path: &str, unix_s: u64) -> String {
+    format!("ma-relay/1\n{room}\n{path}\n{unix_s}")
 }
 
 /// The key that seals a phone's notifications: of its pairing, and of nothing else.

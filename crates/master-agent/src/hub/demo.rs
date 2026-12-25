@@ -3,7 +3,7 @@
 //! - `schema-migrate`: the first answer is refused as "the question changed" (another command takes its place), the next one is accepted;
 //! - an accepted answer sets the worker to work, and it asks again 10 seconds later;
 //! - `send` adds the message and a reply to the chat.
-use super::{ops, push, server, Paths};
+use super::{ops, push, server, unlock, Paths};
 use crate::remote;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -246,6 +246,23 @@ impl Window {
     }
 }
 
+/// The demo never touches the real screen: a made-up one, locked, whose password is `demo`, locked again half a minute after it opens.
+fn demo_screen(dir: &Path) -> Result<Arc<dyn unlock::Screen>> {
+    let at = dir.join("screen");
+    std::fs::create_dir_all(&at)?;
+    std::fs::write(at.join("password"), "demo")?;
+    std::fs::write(at.join("state"), "locked")?;
+    let state = at.join("state");
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if std::fs::read_to_string(&state).is_ok_and(|s| s == "unlocked") {
+            std::thread::sleep(Duration::from_secs(30));
+            let _ = std::fs::write(&state, "locked");
+        }
+    });
+    Ok(Arc::new(unlock::Fake { dir: at }))
+}
+
 /// One made-up window on the hub's socket until the hub is gone.
 fn window(sock: PathBuf, dir: PathBuf, mut w: Window) {
     let Ok(s) = UnixStream::connect(sock) else { return };
@@ -299,7 +316,7 @@ pub fn run(listen: SocketAddr) -> Result<()> {
     let dir = PathBuf::from(format!("/tmp/ma-hub-demo-{}", std::process::id()));
     let paths = Paths { dir: dir.join("hub"), sock: dir.join("hub.sock") };
     ma_core::server::bind(&paths.sock).and_then(|_| std::fs::remove_file(&paths.sock)).context("cannot use the demo folder")?;
-    let opts = server::Options { dir: paths.dir.clone(), sock: paths.sock.clone(), listen: Some(listen), web_listen: None, pair_ttl: Duration::from_secs(365 * 24 * 3600), reusable_code: true, name: Some("Demo Mac".into()) };
+    let opts = server::Options { dir: paths.dir.clone(), sock: paths.sock.clone(), listen: Some(listen), web_listen: None, pair_ttl: Duration::from_secs(365 * 24 * 3600), reusable_code: true, name: Some("Demo Mac".into()), screen: demo_screen(&dir)? };
     let push = push::configured(&Paths::from_env().dir);
     let hub = std::thread::spawn(move || server::run(opts, push, &|| crate::STOP.load(Ordering::SeqCst)));
     let t = Instant::now();
@@ -315,6 +332,7 @@ pub fn run(listen: SocketAddr) -> Result<()> {
     }
     let s = UnixStream::connect(&paths.sock)?;
     let v = super::admin(s, json!({"t": "admin", "cmd": "pair", "mode": "control"}))?;
+    super::admin(UnixStream::connect(&paths.sock)?, json!({"t": "admin", "cmd": "unlock", "on": true}))?;
     let url = v["pairing"]["url"].as_str().with_context(|| format!("not listening on {listen}: {}", v["error"]))?;
     println!("{}", remote::qr_ansi(&remote::qr_modules(url)));
     println!("Demo hub: sample data, the code stays good. Ctrl-C ends it.\n{url}");

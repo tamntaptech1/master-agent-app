@@ -1,5 +1,6 @@
 //! A pane's chat: what was said and done, then either the answer card or the composer.
 use super::*;
+use super::sideways::{Fixed, Row, Sideways};
 use crate::model::{Entry, Master, Pane};
 use crate::outbox::{Outgoing, Sent};
 use crate::{now_ms, Chat, Key, Mac, Net};
@@ -250,25 +251,23 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
     if !pane.chat {
         // no transcript: the pane's screen
         let lh = 17.0;
-        let content = chat.rows.len() as f32 * lh + 24.0;
+        let content = chat.rows.len() as f32 * lh + 30.0;
         p.ui.follow_end(&id);
         p.ui.scroll_dismisses_keyboard(&id);
         p.ui.scroll_area(&id, area, content, |ui, rect| {
             let mut p = P { ui, c, draw: true };
             let m = p.ui.snapshot();
-            for (i, row) in chat.rows.iter().enumerate() {
-                let y = rect.y + 12.0 + i as f32 * lh;
-                if y + lh >= area.y && y <= area.bottom() {
-                    p.mono_line(row, x, y, w, 11.5, c.dim);
-                }
-            }
+            let mut wide = Sideways::new(&app.slid, id.clone());
+            let rows = chat.rows.iter().enumerate().map(|(i, row)| Row { dy: i as f32 * lh, text: row.clone(), size: 11.5, color: c.dim }).collect();
+            wide.add(&mut p, Rect::new(x, rect.y + 12.0, w, chat.rows.len() as f32 * lh + 8.0), 0.0, c.chat, rows, Vec::new());
             p.ui.selectable_since(m, "screen", area, "");
+            wide.draw(&mut p, area);
         });
         return;
     }
     let blocks = blocks(chat, &sent, pane.busy());
     let measure_p = &mut P { ui: p.ui, c, draw: false };
-    let heights: Vec<f32> = blocks.iter().map(|b| block(app, measure_p, b, x, 0.0, w)).collect();
+    let heights: Vec<f32> = blocks.iter().map(|b| block(app, measure_p, b, x, 0.0, w, &mut Sideways::new(&app.slid, String::new()))).collect();
     let content = heights.iter().map(|h| h + 12.0).sum::<f32>() + 12.0;
     // older messages arrived above: how far down the old first line now is
     if let Some((k, entry)) = &app.anchor {
@@ -295,7 +294,8 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
         for (n, (b, h)) in blocks.iter().zip(&heights).enumerate() {
             if y + h >= area.y && y <= area.bottom() {
                 let m = p.ui.snapshot();
-                block(app, &mut p, b, x, y, w);
+                let mut wide = Sideways::new(&app.slid, format!("{}/{}", scroll_id(key), name(b, n)));
+                block(app, &mut p, b, x, y, w, &mut wide);
                 if !matches!(b, Block::Older) {
                     let (id, source) = match b {
                         Block::User(e) | Block::Text(e) => (format!("said:{}-{}", e.o, e.i), e.text.as_str()),
@@ -303,14 +303,25 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
                     };
                     p.ui.selectable_since(m, &id, Rect::new(x, y, w, *h), source);
                 }
+                wide.draw(&mut p, area);
             }
             y += h + 12.0;
         }
     });
 }
 
+/// A name a block keeps when older messages arrive above it.
+fn name(b: &Block, n: usize) -> String {
+    let e = match b {
+        Block::User(e) | Block::Events(e) | Block::Text(e) | Block::Diff(e, _) | Block::Plan(e) | Block::Pics(e, _) => e,
+        Block::Tools(run) => run[0].0,
+        _ => return n.to_string(),
+    };
+    format!("{}-{}", e.o, e.i)
+}
+
 /// Draws one block; returns its height.
-fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
+fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {
     let c = p.c;
     match b {
         Block::Older => {
@@ -347,13 +358,13 @@ fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32) -> f32 {
             }
             h + 20.0
         }
-        Block::Events(e) => super::events::draw(app, p, e, x, y, w),
+        Block::Events(e) => super::events::draw(app, p, e, x, y, w, wide),
         Block::Text(e) => {
             let pictures = crate::pictures::links(e);
-            markdown(p, &crate::links::prune(&e.text, |to| pictures.iter().any(|(path, _)| path == to)), x, y, w)
+            markdown(p, &crate::links::prune(&e.text, |to| pictures.iter().any(|(path, _)| path == to)), x, y, w, wide)
         }
-        Block::Tools(run) => tools(app, p, run, x, y, w),
-        Block::Diff(e, d) => diff(app, p, e, d, x, y, w),
+        Block::Tools(run) => tools(app, p, run, x, y, w, wide),
+        Block::Diff(e, d) => diff(app, p, e, d, x, y, w, wide),
         Block::Plan(e) => plan(p, e, x, y, w),
         Block::Pics(e, mine) => pictures(app, p, e, *mine, x, y, w),
         Block::Note(text, err) => {
@@ -419,7 +430,7 @@ fn pictures(app: &Phone, p: &mut P, e: &Entry, mine: bool, x: f32, y: f32, w: f3
     at - y - 8.0
 }
 
-pub(super) fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
+pub(super) fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {
     let c = p.c;
     let mut at = y;
     let mut para: Vec<&str> = Vec::new();
@@ -430,16 +441,11 @@ pub(super) fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32) -> f32 {
             para.clear();
         }
     };
-    let mono_box = |p: &mut P, rows: &[&str], at: &mut f32| {
-        let shown = rows.len().min(60);
-        let h = shown as f32 * 17.0 + 16.0 + if rows.len() > shown { 17.0 } else { 0.0 };
+    let mut mono_box = |p: &mut P, rows: &[&str], at: &mut f32| {
+        let h = rows.len() as f32 * 17.0 + 20.0;
         p.boxed(x, *at, w, h, 10.0, c.inset, c.line);
-        for (i, r) in rows.iter().take(shown).enumerate() {
-            p.mono_line(r, x + 10.0, *at + 10.0 + i as f32 * 17.0, w - 20.0, 12.0, c.fg);
-        }
-        if rows.len() > shown {
-            p.t(&format!("… {} more lines", rows.len() - shown), x + 10.0, *at + 8.0 + shown as f32 * 17.0, w - 20.0, 12.0, false, c.faint, L);
-        }
+        let rows = rows.iter().enumerate().map(|(i, r)| Row { dy: 9.0 + i as f32 * 17.0, text: r.to_string(), size: 12.0, color: c.fg }).collect();
+        wide.add(p, Rect::new(x + 1.0, *at + 1.0, w - 2.0, h - 2.0), 9.0, c.inset, rows, Vec::new());
         *at += h + 8.0;
     };
     while let Some(line) = lines.next() {
@@ -511,7 +517,8 @@ fn verb(cat: &str, n: usize, one: &str, running: bool, failed: bool) -> String {
     }
 }
 
-fn tools(app: &Phone, p: &mut P, run: &[(&Entry, Option<&Entry>)], x: f32, y: f32, w: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn tools(app: &Phone, p: &mut P, run: &[(&Entry, Option<&Entry>)], x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {
     let c = p.c;
     let id = format!("{}-{}", run[0].0.o, run[0].0.i);
     let open = app.expanded.contains(&id);
@@ -554,13 +561,14 @@ fn tools(app: &Phone, p: &mut P, run: &[(&Entry, Option<&Entry>)], x: f32, y: f3
 
     let mut h = 42.0;
     // the lines inside, when open
-    let mut inner: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut inner: Vec<(Vec<String>, Vec<String>, bool)> = Vec::new();
     if open {
         for (e, r) in run {
             let what = e.input.as_str().filter(|s| !s.is_empty()).unwrap_or(if e.target.is_empty() { &e.name } else { &e.target });
             let out: Vec<String> = r.map(|r| r.text.lines().take(8).map(String::from).collect()).unwrap_or_default();
-            h += 22.0 + out.len() as f32 * 16.0 + 6.0;
-            inner.push((what.lines().next().unwrap_or("").to_string(), out, r.is_some_and(|r| r.err)));
+            let what: Vec<String> = what.lines().map(String::from).collect();
+            h += call_h(what.len(), out.len());
+            inner.push((what, out, r.is_some_and(|r| r.err)));
         }
         h += 4.0;
     }
@@ -582,25 +590,34 @@ fn tools(app: &Phone, p: &mut P, run: &[(&Entry, Option<&Entry>)], x: f32, y: f3
     let mut at = y + 42.0;
     for (what, out, err) in inner {
         p.fill(x, at, w, 1.0, 0.0, c.line);
-        p.mono_line(&what, x + 12.0, at + 5.0, w - 24.0, 12.0, c.fg);
-        at += 22.0;
-        for l in out {
-            p.mono_line(&l, x + 12.0, at + 1.0, w - 24.0, 11.5, if err { c.bad_t } else { c.dim });
-            at += 16.0;
-        }
-        at += 6.0;
+        let tall = call_h(what.len(), out.len());
+        let under = what.len().max(1) as f32 * 17.0 + 5.0;
+        let rows = what
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Row { dy: 4.0 + i as f32 * 17.0, text, size: 12.0, color: c.fg })
+            .chain(out.into_iter().enumerate().map(|(i, text)| Row { dy: under + i as f32 * 16.0, text, size: 11.5, color: if err { c.bad_t } else { c.dim } }))
+            .collect();
+        wide.add(p, Rect::new(x + 1.0, at + 1.0, w - 2.0, tall - 1.0), 11.0, c.surface, rows, Vec::new());
+        at += tall;
     }
     h
 }
 
-fn diff(app: &Phone, p: &mut P, e: &Entry, d: &serde_json::Value, x: f32, y: f32, w: f32) -> f32 {
+/// The height of one call of an open run: what it was asked, what came back.
+fn call_h(what: usize, out: usize) -> f32 {
+    what.max(1) as f32 * 17.0 + out as f32 * 16.0 + 11.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff(app: &Phone, p: &mut P, e: &Entry, d: &serde_json::Value, x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {
     let c = p.c;
     let id = format!("{}-{}", e.o, e.i);
     let rows = d["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
     let shown = if app.expanded.contains(&id) { rows.len().min(400) } else { rows.len().min(14) };
     let hh = 36.0;
     let more = rows.len() > 14;
-    let h = hh + shown as f32 * 20.0 + 8.0 + if more { 28.0 } else { 0.0 };
+    let h = hh + shown as f32 * 20.0 + 14.0 + if more { 28.0 } else { 0.0 };
     p.boxed(x, y, w, h, 12.0, c.surface, c.line);
     let path = d["path"].as_str().unwrap_or(&e.target);
     let short: Vec<&str> = path.rsplit('/').take(2).collect();
@@ -609,8 +626,10 @@ fn diff(app: &Phone, p: &mut P, e: &Entry, d: &serde_json::Value, x: f32, y: f32
     p.t(&format!("+{}", d["add"].as_u64().unwrap_or(0)), x + w - 84.0, y + 9.5, 36.0, 12.5, true, c.add, R);
     p.t(&format!("−{}", d["del"].as_u64().unwrap_or(0)), x + w - 46.0, y + 9.5, 34.0, 12.5, true, c.del, R);
     p.fill(x, y + hh - 1.0, w, 1.0, 0.0, c.line);
+    let (mut code, mut gutter) = (Vec::new(), Vec::new());
     for (i, row) in rows.iter().take(shown).enumerate() {
         let ry = y + hh + 4.0 + i as f32 * 20.0;
+        let dy = i as f32 * 20.0 + 2.0;
         let op = row[0].as_str().unwrap_or(" ");
         let col = match op {
             "+" => c.add,
@@ -621,13 +640,15 @@ fn diff(app: &Phone, p: &mut P, e: &Entry, d: &serde_json::Value, x: f32, y: f32
             p.fill(x + 1.0, ry, w - 2.0, 20.0, 0.0, mix(col, c.surface, 0.13));
         }
         if let Some(n) = row[1].as_u64() {
-            p.mono(&n.to_string(), x + 10.0, ry + 2.3, 11.5, false, c.faint);
+            gutter.push(Fixed { dx: -44.0, dy: dy + 0.3, text: n.to_string(), size: 11.5, bold: false, color: c.faint });
         }
         if op != " " {
-            p.mono(op, x + 40.0, ry + 2.0, 12.0, true, col);
+            gutter.push(Fixed { dx: -14.0, dy, text: op.to_string(), size: 12.0, bold: true, color: col });
         }
-        p.mono_line(row[2].as_str().unwrap_or(""), x + 54.0, ry + 2.0, w - 62.0, 12.0, if op == " " { c.dim } else { c.fg });
+        code.push(Row { dy, text: row[2].as_str().unwrap_or("").to_string(), size: 12.0, color: if op == " " { c.dim } else { c.fg } });
     }
+    // the numbers and signs stay put, the code swipes beside them
+    wide.add(p, Rect::new(x + 54.0, y + hh + 4.0, w - 55.0, shown as f32 * 20.0 + 6.0), 0.0, c.surface, code, gutter);
     if more {
         let label = if app.expanded.contains(&id) { "Show less".to_string() } else { format!("Show all {} lines", rows.len()) };
         let by = y + h - 30.0;
@@ -640,14 +661,16 @@ fn diff(app: &Phone, p: &mut P, e: &Entry, d: &serde_json::Value, x: f32, y: f32
 fn plan(p: &mut P, e: &Entry, x: f32, y: f32, w: f32) -> f32 {
     let c = p.c;
     let todos = e.todos.as_array().map(Vec::as_slice).unwrap_or_default();
-    let h = 38.0 + todos.len() as f32 * 28.0 + 6.0;
+    // every word of a step: the plan is nowhere else on the phone
+    let tall: Vec<f32> = todos.iter().map(|t| wrap(t["text"].as_str().unwrap_or(""), w - 50.0, 14.0, t["status"] == "in_progress").len().max(1) as f32 * 19.6 + 8.4).collect();
+    let h = 38.0 + tall.iter().sum::<f32>() + 6.0;
     let done = todos.iter().filter(|t| t["status"] == "completed").count();
     p.boxed(x, y, w, h, 12.0, c.surface, c.line);
     p.t("Plan", x + 12.0, y + 10.0, 80.0, 13.0, true, c.fg, L);
     p.t(&format!("{done} of {}", todos.len()), x + w - 92.0, y + 10.0, 80.0, 13.0, false, c.dim, R);
     p.fill(x, y + 36.0, w, 1.0, 0.0, c.line);
-    for (i, t) in todos.iter().enumerate() {
-        let ry = y + 42.0 + i as f32 * 28.0;
+    let mut ry = y + 42.0;
+    for (t, tall) in todos.iter().zip(&tall) {
         let st = t["status"].as_str().unwrap_or("");
         match st {
             "completed" => p.ic("check", x + 11.0, ry + 4.0, 17.0, c.idle),
@@ -657,7 +680,8 @@ fn plan(p: &mut P, e: &Entry, x: f32, y: f32, w: f32) -> f32 {
                 p.dot(x + 15.6, ry + 8.6, 7.8, c.surface);
             }
         }
-        p.t(t["text"].as_str().unwrap_or(""), x + 38.0, ry + 3.0, w - 50.0, 14.0, st == "in_progress", if st == "completed" { c.dim } else { c.fg }, L);
+        p.para(t["text"].as_str().unwrap_or(""), x + 38.0, ry + 3.0, w - 50.0, 14.0, st == "in_progress", if st == "completed" { c.dim } else { c.fg }, usize::MAX, L);
+        ry += tall;
     }
     h
 }

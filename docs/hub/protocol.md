@@ -9,6 +9,7 @@ masteragent://pair#v=1&p=<port>&k=<secret, base64url without padding, 32 bytes>&
 ```
 
 - `a`: addresses to try in order (IP, `name.local`, tailnet name, tailnet IP). No scheme, no port.
+- `r`, `m`: the relay's address and this Mac's room there ([Remote access](#remote-access)). Only in a code that offers it; an older app ignores them.
 - One use, 2 minutes.
 
 A web browser gets the same secret as a link to the hub's own page: `http://<host>:<port>/#v=1&k=<secret>`. The status and the admin `pair` reply carry it as `pairing.web`, one link per address.
@@ -32,11 +33,11 @@ A message that starts with `{` is plain; anything else is sealed.
 | case | fields | key for `box` and `welcome` |
 |---|---|---|
 | pairing | `"pair":true`, `"epk":<base64 X25519 public key>`, `"box"` | the QR secret |
-| paired | `"device":<id>`, `"box"` | the device key |
+| paired | `"device":<id>`, `"box"`, `"epk":<base64 X25519 public key>` (optional on the Mac's network, **required through the relay**) | the device key |
 
 `box` = sealed `{"proto":[min,max],"name":"My iPhone","platform":"ios"}`.
 
-`welcome`: `{"t":"welcome","proto":1,"upgrade":null|"mac"|"app","mode":"control"|"view","device":<id>,"mac":{"id","name"},"addrs":["host:port",...],"relay":<url>|null,"version":"0.9.1","epk":<base64, pairing only>}`
+`welcome`: `{"t":"welcome","proto":1,"upgrade":null|"mac"|"app","mode":"control"|"view","device":<id>,"mac":{"id","name"},"addrs":["host:port",...],"relay":<url>|null,"remote":{"url","room"}|null,"version":"0.9.1","epk":<base64, pairing and forward secrecy>}`
 
 - `upgrade` not null: no common version. The named side must update; the connection reads only.
 - `denied` reasons: `code` (pairing code wrong, used or expired), `unpaired` (unknown, revoked or expired device, or wrong key: offer to pair again), `refused` (malformed), `busy` (64 devices are connected). `denied` is not sealed, so anyone who answers at the address can send it: a device **never deletes its key** because of it, and tries the next address. Only a `bye` with `revoked`, which is sealed, does that.
@@ -51,6 +52,9 @@ A message that starts with `{` is plain; anything else is sealed.
 | salt | hub nonce ‖ device nonce (64 bytes) |
 | direction keys | HKDF-SHA256(ikm = key, salt, info = `"ma-hub/1 c2s"` or `"ma-hub/1 s2c"`), 32 bytes |
 | device key | HKDF-SHA256(ikm = X25519 shared ‖ QR secret, salt = the pairing connection's salt, info = `"ma-hub/1 device"`) |
+| session key | HKDF-SHA256(ikm = X25519 shared of the two `epk` ‖ device key, salt = the connection's salt, info = `"ma-hub/1 session"`) |
+
+**Forward secrecy.** A paired device that sends `epk` gets the hub's own in the `welcome` (sealed with the device key); **after `welcome`** both sides switch to the session key (counters back to 0), so a device key stolen later opens nothing recorded after it. A hub that predates this answers without `epk`: the device goes on with the device key, except through the relay, where it must end the connection.
 
 On pairing, `box` and `welcome` use the QR secret; **after `welcome`** both sides switch to the device key (same salt, counters back to 0). Store the device id, the device key and the addresses in the Keychain / Keystore. A message that does not open ends the connection.
 
@@ -65,7 +69,9 @@ After `welcome`: one `master` per window, then `ready`.
 | `ready` | | the first set is complete |
 | `addrs` | `addrs` | the Mac's addresses changed: store them |
 | `mode` | `mode` | control ⇄ view, changed on the Mac |
+| `remote` | `remote` | [Remote access](#remote-access) was switched: `{"url","room"}` or `null` |
 | `reply` | `rid`, `ok`, ... | answers a request |
+| `screen` | `locked` | the phone app with `control` only, and only while the owner has unlocking on: `true` offers "Unlock Mac". Sent when it changes |
 | `bye` | `reason` | `revoked` (forget the key), `restarting` (reconnect), `too many requests` |
 
 ### master
@@ -81,7 +87,7 @@ After `welcome`: one `master` per window, then `ready`.
 | `ui` | `starting`, `idle`, `busy`, `permission`, `trust`, `dialog`, `held` |
 | `since_ms` | how long `ui` has been so, **at `at`** (not re-sent as it grows) |
 | `ended_ms`, `exit_status` | for a pane that ended (`ended_ms` is an age, like `since_ms`) |
-| `line`, `title` | what the pane is doing, in one line: its question; in a turn the running tool or claude's latest sentence; else the first line of its report or last reply. Then the terminal title (both redacted) |
+| `line`, `title` | what the pane is doing, in one line: its question; in a turn the running tool or claude's latest sentence; else the first line of its report or last reply. Then the terminal title, without claude's spinner glyph (both redacted) |
 | `draft`, `held` | text is typed on the Mac and not sent; a message of another session waits |
 | `chat` | `feed` has a transcript; else show `screen` |
 | `ask` | null, or `{"id","kind","title","body":[line],"options":[{"n","text","cursor"}],"blind"?}` |
@@ -113,12 +119,15 @@ After `welcome`: one `master` per window, then `ready`.
 | `logout` | | | this device is forgotten, the connection ends |
 | `revoke` | ✓ | `device` | |
 | `push_register` | | `ticket` (≤ 2048), or `null` to stop; `clears`: this app removes notifications when told to | |
+| `unlock` | ✓ | `password` (≤ 256 characters, none a control character) | after the attempt, up to 10 s |
 
 - **Feed.** No `after`: the last turns. Keep `offset`, pass it as `after` for what is new (poll while the chat is open). `reset`: replace. `more`: pass `start` as `before` for older. Items, keyed by (`o`, `i`), by `k`: `user` (`text`, `from`), `assistant` (`text`, `end`), `tool` (`id`, `name`, `cat`, `target`, `input`, `diff`, `todos`, `ask`), `result` (`id`, `text`, `err`, `cut`, `diff`, `pics`), `note` (`text`, `err`, `pic`). Pictures only for `control`.
 - **model.** A pane carries `model: {"id","name","effort"?}` as claude's transcript says it: the last answer's model and effort, or what `/model` or `/effort` wrote down since (the status line is the user's and is not touched). `null` until claude has answered, and absent from an older Mac: show nothing then. `id` is empty right after a command typed at the Mac (only the name is known), and `effort` is absent when the model has none or it is not known: after a resume, and after a command that changed the model without naming one. A resumed claude shows the last answer's model; `/clear` keeps what was there. `models` is what claude lists for that pane's account. `model` changes **that session only**, through claude's `/model` menu (`/model <name>` and `/effort <level>` would save a default for new sessions, so neither is used); it works while the pane is working, and is refused like a send at a dialog or over typed text.
 - **send** goes to a working pane at once (claude reads it at its next step; `queue` is only for older Macs, which refused a busy pane without it). It is refused at a dialog, a screen with no input box or a dead pane. Text typed on the Mac is set aside and comes back; in a working pane it refuses the message (`draft`).
 - **answer.** `ask.id` names the question *and what it asks about*. If the screen shows anything else, nothing is typed: `code:"dialog"`. Show "the question changed" with the new `ask`. A question is answered once: a second answer to it is refused the same way (for 5 s, or until the screen has moved on).
 - **keys**: `Up Down Left Right Enter Esc Tab Space Backspace C-c`. `Enter` and `Space` are refused (`blind`) on a screen that has neither the input box nor a question.
+
+- **unlock.** Only for a connection that said `platform: "ios"` and sent no `Origin`, so never a browser. The same **through the relay**: `screen` and `unlock` travel like every other message, sealed with the key of that connection (`epk` is required there), so the relay sees only ciphertext. Off until the owner runs `master-agent hub unlock on` at the Mac. The hub types (no window gets the request), only while the Mac says its screen is locked, asked again before every key; one attempt a request, never a second by itself. `ok` means the screen was seen unlocked. Codes: `off`, `app_only`, `not_locked` (nothing typed), `permission` (no Accessibility), `rejected` (typed, still locked), `interrupted`, `unconfirmed`, `failed`, `busy`, `limited` (10 s between attempts), `locked_out` (3 refused in a row, for all devices, until the Mac is unlocked there or unlocking is turned off and on).
 
 | `code` | |
 |---|---|
@@ -213,6 +222,97 @@ A notification goes once what it announced is over, or is being read. There is a
 | A Mac is forgotten | the app | all of that Mac's |
 
 The hub sends a clear (`POST <relay>/v1/clear` `{ticket, sealed}`) only to phones that registered with `clears`. A relay without that path answers 404: the hub says so once, and phones tidy up when the app is opened. **iOS does not guarantee a background push**: it is rate limited, held back in Low Power Mode, and not delivered to an app the user swiped away. Android does not handle `ma_clear` yet.
+
+## Remote access
+
+Away from the Mac's network the app reaches the hub through the relay ([`relay/`](../../relay/README.md)). What travels inside is this same protocol, sealed as ever: the relay passes it on and cannot read it. All of it is additive; the version stays 1.
+
+```
+phone ── wss ──> relay (one room per Mac) <── wss ── hub      1 control socket, idle
+                   phone socket ⇄ data socket                 + 1 data socket per connected phone
+```
+
+A Mac uses the relay only while remote access is on for a paired device or for the code on offer. The relay's address is the one of [Notifications](#notifications); `https://` means `wss://`, `http://127.0.0.1:` (tests) `ws://`.
+
+### Names
+
+All base64url is without padding.
+
+| | |
+|---|---|
+| Mac identity | an Ed25519 key pair; the seed is in the hub's `hub.json` (0600) |
+| room | the first 22 characters of base64url(SHA-256(public key)) |
+| relay token | base64url(HKDF-SHA256(ikm = device key, salt = empty, info = `"ma-hub/1 relay"`)) |
+| pairing token | the same with ikm = the QR secret, info = `"ma-hub/1 relay-pair"` |
+| hash | base64url(SHA-256(the token's text)) |
+
+### Sockets
+
+| `GET` (WebSocket upgrade) | Headers | Socket |
+|---|---|---|
+| `/v1/r/<room>/mac` | `x-ma-key`, `x-ma-time`, `x-ma-sig` | the Mac's control socket; a newer one replaces it |
+| `/v1/r/<room>/mac?c=<n>` | the same | the Mac's data socket for phone `n` |
+| `/v1/r/<room>` | `authorization: Bearer <relay token>`, `x-ma-pass` | a paired phone |
+| `/v1/r/<room>?pair=1` | `authorization: Bearer <pairing token>`, `x-ma-pass` if it has one | a phone that pairs |
+
+`x-ma-key` is the Ed25519 public key, `x-ma-time` unix seconds (±5 minutes), `x-ma-sig` the signature over `"ma-relay/1\n<room>\n<path and query>\n<time>"`. It is checked before the room is woken.
+
+On the control socket (text, JSON):
+
+| From | Message | |
+|---|---|---|
+| Mac | `{"allow":[hash,…],"pair":hash\|null}` | sent at connect and at every change: who may come in. A phone whose hash left the list is closed |
+| relay | `{"open":<n>}` | a phone waits: dial `…/mac?c=<n>`. From then on every message of one socket goes to the other; the hub speaks first, as on the LAN |
+
+A refused upgrade is an HTTP status with `{"code"}`:
+
+| Status | `code` | Phone's answer |
+|---|---|---|
+| 401 | `token`, `signature` | not (yet) allowed: retry, then the other addresses |
+| 402 | `pass` | fetch a new pass, else offer the subscription |
+| 404 | `offline` | the Mac is not connected to the relay (asleep, off, switched off) |
+| 429 | `slow_down` | back off |
+| 503 | `full` | 8 phones are in the room |
+
+Close codes: 4000 the other side ended, 4001 not allowed any more, 4008 a limit was passed, 4009 replaced by a newer control socket.
+
+### On the connection
+
+- `auth` of a paired device must carry `epk`; the hub refuses it otherwise (`refused`).
+- **Pairing:** the hub sends the `welcome` and then `bye` `restarting`: the device keeps its key and connects again, as a paired one. So pairing needs no subscription.
+- The app tries the Mac's addresses all at once and the relay one second later; the first sealed `welcome` wins. While on the relay it tries the addresses again when the network changes and every 60 s.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Phone → Mac message | 16 MiB |
+| Mac → phone message | 2 MiB |
+| Without a pass (pairing) | 64 KB together, 2 minutes |
+| Messages per socket | 50 a second |
+| Phones per room | 8 |
+| Bytes per room per day | 2 GiB (200 MiB for a sandbox pass), approximate |
+| Connects per address | 30 a minute, per Cloudflare location, approximate |
+
+A reply too big for "Mac → phone message" is not sent through the relay: the request is answered `ok: false`, `code: "too_big"` (it works on the Mac's network). An event that big is dropped.
+
+Messages are text. Keepalive is by WebSocket pings (the relay's runtime answers them without waking the room).
+
+### Subscription
+
+A relay with `REQUIRE_PASS` set lets a paired phone in only with a pass. The official one has it; a self-hosted one need not.
+
+```
+app ── StoreKit 2 signed transaction (JWS) ──> POST /v1/pass {"jws"} ──> {"pass","expires"}
+```
+
+| | |
+|---|---|
+| Checked | ES256 over the JWS; the certificate chain ends at Apple Root CA G3 and carries Apple's marker extensions; `bundleId`, `productId`, `expiresDate`, no `revocationDate`; `environment` `Production` or `Sandbox` |
+| Refused | 400 `bad_request`, 403 `invalid`, 402 `expired` |
+| Pass | base64url(`{"s":<hash of originalTransactionId>,"e":<unix seconds>,"t":1 if sandbox}`) `.` base64url(HMAC-SHA256(PASS_KEY, the first part)) |
+| Ends | 3 days after the period; a sandbox one after a day at most |
+| Stored | nothing |
 
 ## Limits and lifetime
 

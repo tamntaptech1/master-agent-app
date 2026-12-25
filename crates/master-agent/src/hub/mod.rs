@@ -8,10 +8,12 @@ mod net;
 mod ops;
 pub mod panel;
 mod push;
+mod relay;
 mod secret;
 mod server;
 mod status;
 mod store;
+mod unlock;
 mod wire;
 
 use anyhow::{bail, Context, Result};
@@ -144,6 +146,13 @@ pub enum Cmd {
     Https { state: String },
     /// The network served: lan, tailscale or both
     Net { net: String },
+    /// Reach this Mac from any network through the relay: on or off, for every device and the codes to come (or one device)
+    Remote { state: String, #[arg(long)] device: Option<String> },
+    /// Let the phone app unlock this Mac's screen (macOS; off until turned on here)
+    Unlock {
+        #[arg(value_parser = ["on", "off"])]
+        set: String,
+    },
     /// Sign a paired device out: its id from `status`, or `all`
     Revoke { device: String },
     /// A hub with made-up masters and workers, for developing an app against (its own folder and socket: nothing of yours)
@@ -167,8 +176,18 @@ fn print_status(v: &Value) {
     if v["notifications"] == false {
         println!("notifications: off, no relay address (write it to {})", Paths::from_env().dir.join(push::FILE).display());
     }
+    match (v["remote"]["relay"] == true, v["remote"]["on"] == true) {
+        (false, _) => println!("remote access: no relay set up"),
+        (true, false) => println!("remote access: off"),
+        (true, true) => println!("remote access: on, relay {}", v["remote"]["state"].as_str().unwrap_or("?")),
+    }
     if let Some(e) = v["error"].as_str() {
         println!("error: {e}");
+    }
+    match (v["unlock"] == true, v["can_type"] == true) {
+        (false, _) => println!("unlock from the phone: off"),
+        (true, true) => println!("unlock from the phone: on"),
+        (true, false) => println!("unlock from the phone: on, but this hub may not type: System Settings > Privacy & Security > Accessibility"),
     }
     for d in v["devices"].as_array().into_iter().flatten() {
         let seen = if d["connected"].as_u64().unwrap_or(0) > 0 {
@@ -177,6 +196,7 @@ fn print_status(v: &Value) {
             format!("seen {} min ago", crate::remote::unix_ms().saturating_sub(d["last_seen_ms"].as_u64().unwrap_or(0)) / 60_000)
         };
         let tail = match d["tailscale"].as_str() {
+            _ if d["remote"] == true && v["remote"]["relay"] == true => "  anywhere",
             Some("needs") => "  needs Tailscale on the phone",
             Some(_) => "  last came over Tailscale",
             None => "",
@@ -197,7 +217,7 @@ pub fn run(cmd: Cmd) -> Result<()> {
             }
             let listen = listen.filter(|l| !l.is_empty()).map(|l| address(&l)).transpose()?;
             let web_listen = web_listen.filter(|l| !l.is_empty()).map(|l| address(&l)).transpose()?;
-            let opts = server::Options { dir: paths.dir, sock: paths.sock, listen, web_listen, pair_ttl: Duration::from_secs(pair_ttl), reusable_code: false, name: None };
+            let opts = server::Options { dir: paths.dir, sock: paths.sock, listen, web_listen, pair_ttl: Duration::from_secs(pair_ttl), reusable_code: false, name: None, screen: unlock::screen() };
             let push = push::configured(&opts.dir);
             server::run(opts, push, &|| crate::STOP.load(Ordering::SeqCst))?;
         }
@@ -245,6 +265,19 @@ pub fn run(cmd: Cmd) -> Result<()> {
             }
             let s = connect(&paths).context("the hub did not start")?;
             print_status(&admin(s, json!({"t": "admin", "cmd": "net", "net": n}))?);
+        }
+        Cmd::Remote { state, device } => {
+            let on = match state.as_str() {
+                "on" => true,
+                "off" => false,
+                s => bail!("unknown state {s:?}: on or off"),
+            };
+            let s = connect(&paths).context("the hub did not start")?;
+            print_status(&admin(s, json!({"t": "admin", "cmd": "remote", "on": on, "device": device}))?);
+        }
+        Cmd::Unlock { set } => {
+            let s = connect(&paths).context("the hub did not start")?;
+            print_status(&admin(s, json!({"t": "admin", "cmd": "unlock", "on": set == "on"}))?);
         }
         Cmd::Revoke { device } => {
             let s = connect(&paths).context("the hub did not start")?;

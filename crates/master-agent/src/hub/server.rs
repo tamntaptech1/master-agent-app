@@ -7,21 +7,23 @@
 //! ```
 //! It listens on the network only while a device is paired or a code is on offer.
 use super::net;
+use super::relay;
 use super::store::{Config, Device, Store};
 use super::secret;
+use super::unlock::{self, Lock};
 use super::wire::{self, B64, B64URL};
 use crate::remote::{self, auth::clean_label, Mode, Tailnet};
 use base64::Engine as _;
 use crossbeam_channel::{after, bounded, select, unbounded, Receiver, Sender};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
@@ -40,6 +42,14 @@ const MAX_WAITING: usize = 32;
 const MAX_WAITING_IP: usize = 8;
 /// A bound on threads while dropped connections wind down.
 const MAX_THREADS: usize = 256;
+/// Connections through the relay that have not proved a key yet. They have no address of their own: the relay is their one bucket.
+const MAX_WAITING_RELAY: usize = 8;
+/// Over a phone's connection the hello may take longer.
+const HELLO_WAIT_RELAY: Duration = Duration::from_secs(10);
+/// The most devices the relay is told of (its limit): the most recently seen.
+const MAX_ALLOW: usize = 64;
+/// The biggest message the relay passes to a phone.
+const MAX_RELAY_DOWN: usize = 2 << 20;
 const MAX_PER_SEC: u32 = 300;
 /// Tried first when this hub has no port yet; taken: any free one. Kept from then on (hub.json).
 const PORT: u16 = 47832;
@@ -114,12 +124,16 @@ pub struct Options {
     pub reusable_code: bool,
     /// what a device calls this Mac, instead of its own name
     pub name: Option<String>,
+    /// the screen `unlock` types into
+    pub screen: Arc<dyn unlock::Screen>,
 }
 
 struct Code {
     secret: [u8; 32],
     mode: Mode,
     until: Instant,
+    /// it offers the relay: the QR carries it, and a phone that takes it may use it
+    remote: bool,
 }
 
 enum Out {
@@ -132,6 +146,12 @@ struct Phone {
     tx: Sender<Out>,
     /// for a device that stopped reading: its socket is shut, which ends its threads
     sock: TcpStream,
+    /// it came through the relay
+    relayed: bool,
+    /// the phone app, not a browser: it alone may unlock the screen
+    app: bool,
+    /// what it was last told of the screen ([tell_screen])
+    told_locked: bool,
 }
 
 impl Phone {
@@ -208,6 +228,14 @@ struct State {
     refused: Vec<Instant>,
     /// panes a phone refused to hear from again, until the hub restarts
     blocked: HashSet<u32>,
+    /// the relay's address and this Mac's room there; None: no relay is set up
+    relay_at: Option<(String, String)>,
+    /// what the watchers were last told of the relay
+    relay_state: relay::State,
+    unlock: unlock::Limits,
+    /// the screen as last looked at, while unlocking from the phone is on
+    locked: bool,
+    can_type: bool,
 }
 
 /// The secret a phone is asked for now.
@@ -251,6 +279,11 @@ struct Hub {
     quit: AtomicBool,
     /// watched by a device: the windows look more often
     watched: AtomicBool,
+    relay: OnceLock<relay::Remote>,
+    /// relay connections before their hello (oldest first), apart from the LAN's
+    waiting_relay: Mutex<Vec<(u64, TcpStream)>>,
+    /// keeps the Mac from sleeping while it is to be reached through the relay
+    awake: Mutex<Option<std::process::Child>>,
 }
 
 fn now_ms() -> u64 {
@@ -295,15 +328,37 @@ pub fn run(opts: Options, push: Box<dyn Push>, stop: &dyn Fn() -> bool) -> std::
             asks: HashMap::new(),
             refused: Vec::new(),
             blocked: HashSet::new(),
+            relay_at: None,
+            relay_state: relay::State::Off,
+            unlock: unlock::Limits::default(),
+            locked: false,
+            can_type: false,
         }),
         push,
         conns: AtomicUsize::new(0),
         waiting: Mutex::new(vec![]),
         quit: AtomicBool::new(false),
         watched: AtomicBool::new(false),
+        relay: OnceLock::new(),
+        waiting_relay: Mutex::new(vec![]),
+        awake: Mutex::new(None),
         store,
         opts,
     });
+    // the relay of remote access is the one of notifications, unless `remote.url` names another
+    if let Some(url) = super::push::remote_relay(&hub.opts.dir, hub.push.url()) {
+        let weak = Arc::downgrade(&hub);
+        let identity = relay::Identity::new(&hub.st.lock().unwrap().cfg.identity);
+        let remote = relay::Remote::start(&url, identity, move |data| {
+            if let Some(hub) = weak.upgrade() {
+                relayed(&hub, data);
+            }
+        });
+        if let Some(remote) = remote {
+            hub.st.lock().unwrap().relay_at = Some((remote.url.clone(), remote.room.clone()));
+            let _ = hub.relay.set(remote);
+        }
+    }
     {
         let hub = hub.clone();
         std::thread::spawn(move || local_accept(hub, listener));
@@ -312,6 +367,9 @@ pub fn run(opts: Options, push: Box<dyn Push>, stop: &dyn Fn() -> bool) -> std::
     let mut ticks = 0u64;
     while !hub.quit.load(Ordering::SeqCst) && !stop() {
         hub.tick();
+        if ticks.is_multiple_of(5) {
+            hub.look_at_screen();
+        }
         ticks += 1;
         if ticks.is_multiple_of(50) {
             if binary.replaced() {
@@ -409,7 +467,9 @@ impl Hub {
             }
         }
         let changed = self.listen(st);
-        if changed || spent || st.devices.len() != before {
+        let relay_state = self.relay.get().map_or(relay::State::Off, |r| r.state());
+        let relay_changed = std::mem::replace(&mut st.relay_state, relay_state) != relay_state;
+        if changed || spent || relay_changed || st.devices.len() != before {
             tell_watchers(st);
         }
     }
@@ -428,6 +488,20 @@ impl Hub {
         let web = remote::web_host(WEB_TARGET);
         let mut st = self.st.lock().unwrap();
         (st.tail, st.web_host) = (t, web);
+    }
+
+    /// Once a second while the owner has unlocking on: what the devices that may unlock are told.
+    fn look_at_screen(&self) {
+        if !self.st.lock().unwrap().cfg.unlock {
+            return;
+        }
+        let (lock, can_type) = (self.opts.screen.lock(), self.opts.screen.permitted());
+        let mut st = self.st.lock().unwrap();
+        (st.locked, st.can_type) = (lock == Lock::Locked, can_type);
+        if lock == Lock::Unlocked {
+            st.unlock.forgive();
+        }
+        tell_screen(&mut st);
     }
 
     fn save(&self, st: &mut State) {
@@ -496,6 +570,7 @@ impl Hub {
             None => stop_web(st),
         }
         st.bind_error = error;
+        self.sync_relay(st);
         let changed = st.plan != plan;
         if changed {
             st.plan = plan;
@@ -507,7 +582,73 @@ impl Hub {
         changed
     }
 
+    /// Tell the relay link who may come in, and keep the Mac awake while anybody may.
+    fn sync_relay(&self, st: &State) {
+        let Some(relay) = self.relay.get() else { return };
+        let now = now_ms();
+        let mut devices: Vec<&Device> = st.devices.iter().filter(|d| d.remote && !d.expired(now)).collect();
+        devices.sort_by_key(|d| std::cmp::Reverse(d.last_seen_ms));
+        let allow: Vec<String> = devices.iter().take(MAX_ALLOW).map(|d| wire::token_hash(&wire::relay_token(&d.key))).collect();
+        let pair = st.code.as_ref().filter(|c| c.remote && Instant::now() < c.until).map(|c| wire::token_hash(&wire::pair_token(&c.secret)));
+        let want = (!allow.is_empty() || pair.is_some()).then_some(relay::Want { allow, pair });
+        self.keep_awake(want.is_some());
+        relay.want(want);
+    }
+
+    /// `caffeinate -s`: no sleep while plugged in, and no say on battery. It watches this process, so that it never outlives the hub.
+    fn keep_awake(&self, on: bool) {
+        let mut awake = self.awake.lock().unwrap();
+        let running = awake.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        if on == running {
+            return;
+        }
+        if !on {
+            if let Some(mut c) = awake.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return;
+        }
+        // a test names a stand-in
+        let named = std::env::var_os("MASTER_AGENT_CAFFEINATE").filter(|_| cfg!(debug_assertions));
+        let Some(program) = named.or_else(|| cfg!(target_os = "macos").then(|| "/usr/bin/caffeinate".into())) else { return };
+        let null = std::process::Stdio::null;
+        *awake = std::process::Command::new(program).args(["-s", "-w", &std::process::id().to_string()]).stdin(null()).stdout(null()).stderr(null()).spawn().ok();
+    }
+
+    /// Remote access on or off: for every device and the codes to come (`device` None), or for one device.
+    fn set_remote(&self, st: &mut State, device: Option<&str>, on: bool) {
+        if device.is_none() {
+            st.cfg.remote = Some(on);
+            let _ = self.store.save_config(&st.cfg);
+            let relay = st.relay_at.is_some();
+            if let Some(c) = st.code.as_mut() {
+                c.remote = on && relay;
+            }
+        }
+        let mut changed = vec![];
+        for d in st.devices.iter_mut().filter(|d| device.is_none_or(|id| id == d.id) && d.remote != on) {
+            d.remote = on;
+            changed.push(d.id.clone());
+        }
+        for id in changed {
+            let remote = st.devices.iter().find(|d| d.id == id).map_or(Value::Null, |d| remote_of(st, d.remote));
+            for p in st.phones.values().filter(|p| p.device == id) {
+                p.send(Out::Msg(json!({"ev": "remote", "remote": remote})));
+                // switched off, the Mac closes what came through the relay: the app looks for it on the network
+                if !on && p.relayed {
+                    p.send(Out::Bye("restarting"));
+                }
+            }
+        }
+        self.save(st);
+    }
+
     fn shutdown(&self) {
+        if let Some(r) = self.relay.get() {
+            r.want(None);
+        }
+        self.keep_awake(false);
         let mut st = self.st.lock().unwrap();
         if st.dirty {
             self.save(&mut st);
@@ -529,6 +670,7 @@ impl Hub {
     /// A connection is no longer waiting for its hello: it proved a key, or it ended.
     fn proved(&self, ticket: u64) {
         self.waiting.lock().unwrap().retain(|w| w.0 != ticket);
+        self.waiting_relay.lock().unwrap().retain(|w| w.0 != ticket);
     }
 
     fn set_watched(&self, st: &State) {
@@ -554,6 +696,7 @@ impl Hub {
             st.code = None;
         }
         self.save(st);
+        self.sync_relay(st);
         self.set_watched(st);
     }
 
@@ -563,6 +706,7 @@ impl Hub {
         for p in st.phones.values().filter(|p| p.device == id) {
             p.send(Out::Msg(json!({"ev": "mode", "mode": mode.name()})));
         }
+        tell_screen(st);
         self.save(st);
     }
 }
@@ -571,13 +715,19 @@ fn addrs(st: &State) -> Vec<String> {
     st.plan.hosts.iter().map(|h| format!("{}:{}", h.name, st.cfg.port)).collect()
 }
 
+/// What a device is told of the relay: where it is and this Mac's room, when it may use it.
+fn remote_of(st: &State, allowed: bool) -> Value {
+    st.relay_at.as_ref().filter(|_| allowed).map_or(Value::Null, |(url, room)| json!({"url": url, "room": room}))
+}
+
 /// The URL of the code on offer: the secret, the port and every address. Built only for a window that asked to show it.
 fn code_url(st: &State, code: &Code) -> Option<String> {
     if st.listeners.is_empty() {
         return None;
     }
     let hosts: Vec<&str> = st.plan.hosts.iter().map(|h| h.name.as_str()).collect();
-    Some(format!("masteragent://pair#v=1&p={}&k={}&a={}", st.cfg.port, B64URL.encode(code.secret), hosts.join(",")))
+    let relay = st.relay_at.as_ref().filter(|_| code.remote).map_or_else(String::new, |(url, room)| format!("&r={url}&m={room}"));
+    Some(format!("masteragent://pair#v=1&p={}&k={}&a={}{relay}", st.cfg.port, B64URL.encode(code.secret), hosts.join(",")))
 }
 
 fn stop_web(st: &mut State) {
@@ -607,8 +757,10 @@ fn device_list(st: &State, you: Option<&str>) -> Vec<Value> {
         .iter()
         .map(|d| {
             let connected = st.phones.values().filter(|p| p.device == d.id).count();
+            let relayed = d.remote && st.relay_at.is_some();
             json!({"id": d.id, "label": d.label, "mode": d.mode.name(), "connected": connected, "created_ms": d.created_ms, "last_seen_ms": d.last_seen_ms,
-                   "tailscale": tailscale_need(&st.plan, d), "you": you == Some(d.id.as_str())})
+                   // with the relay it needs no Tailscale, whatever it last came over
+                   "tailscale": tailscale_need(&st.plan, d).filter(|_| !relayed), "remote": d.remote, "you": you == Some(d.id.as_str())})
         })
         .collect()
 }
@@ -623,10 +775,25 @@ fn status(st: &State) -> Value {
         "error": st.bind_error.clone().or_else(|| st.plan.error.clone()),
         "masters": st.sources.len(),
         "notifications": st.notifications,
+        "remote": {"on": st.cfg.remote.unwrap_or(true), "relay": st.relay_at.is_some(), "state": st.relay_state.name()},
+        "unlock": st.cfg.unlock,
+        "can_type": st.can_type,
         "pairing": pairing,
         "web_error": st.web.is_none().then(|| st.web_host.as_ref().err().map_or(remote::NO_HTTPS, String::as_str)),
         "devices": device_list(st, None),
     })
+}
+
+/// `locked`: the screen is locked and this device may unlock it. Said only when it changes, so a hub with the feature off says nothing.
+fn tell_screen(st: &mut State) {
+    let on = st.cfg.unlock && st.locked;
+    for p in st.phones.values_mut() {
+        let locked = on && p.app && st.devices.iter().any(|d| d.id == p.device && d.mode == Mode::Control);
+        if p.told_locked != locked {
+            p.told_locked = locked;
+            p.send(Out::Msg(json!({"ev": "screen", "locked": locked})));
+        }
+    }
 }
 
 fn tell_watchers(st: &State) {
@@ -734,7 +901,9 @@ fn admin(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: &Sender<Value>, v: &Va
         }
         "pair" => {
             let Ok(mode) = Mode::parse(v["mode"].as_str().unwrap_or("control")) else { return };
-            st.code = Some(Code { secret: wire::random(), mode, until: Instant::now() + hub.opts.pair_ttl });
+            // remote access is offered with a new code unless it was switched off
+            let remote = st.cfg.remote.unwrap_or(true) && st.relay_at.is_some();
+            st.code = Some(Code { secret: wire::random(), mode, until: Instant::now() + hub.opts.pair_ttl, remote });
             // the port and the addresses must exist before the code that carries them
             drop(st);
             hub.look_for_tailscale();
@@ -752,6 +921,10 @@ fn admin(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: &Sender<Value>, v: &Va
             st = hub.st.lock().unwrap();
             hub.listen(&mut st);
         }
+        "remote" => {
+            let Some(on) = v["on"].as_bool() else { return };
+            hub.set_remote(&mut st, v["device"].as_str(), on);
+        }
         "revoke" => {
             if let Some(id) = v["device"].as_str() {
                 hub.revoke(&mut st, Some(id));
@@ -764,6 +937,22 @@ fn admin(hub: &Arc<Hub>, conn: u64, pid: Option<u32>, tx: &Sender<Value>, v: &Va
             }
         }
         "quit" => hub.quit.store(true, Ordering::SeqCst),
+        "unlock" => {
+            let Some(on) = v["on"].as_bool() else { return };
+            st.cfg.unlock = on;
+            if let Err(e) = hub.store.save_config(&st.cfg) {
+                let _ = tx.send(json!({"t": "error", "error": format!("cannot save the setting: {e}")}));
+                return;
+            }
+            st.unlock.forgive();
+            if on {
+                hub.opts.screen.ask_permission();
+            }
+            drop(st);
+            hub.look_at_screen();
+            st = hub.st.lock().unwrap();
+            tell_screen(&mut st);
+        }
         _ => {
             let _ = tx.send(json!({"t": "error", "error": format!("unknown command {cmd:?}")}));
             return;
@@ -1128,38 +1317,118 @@ fn to_drop(ips: &[IpAddr], new: IpAddr) -> Option<usize> {
     (ips.len() >= MAX_WAITING).then_some(0)
 }
 
+/// How a device's messages travel: its own socket on the LAN, or the data socket the hub dialled to the relay.
+enum Way {
+    Lan(Box<WebSocket<remote::Pipe>>),
+    Relay { socket: relay::Socket, queued: VecDeque<Vec<u8>>, max: usize },
+}
+
 struct Ws {
-    ws: WebSocket<remote::Pipe>,
+    way: Way,
     channel: Option<wire::Channel>,
 }
 
 impl Ws {
+    /// What the reader thread handed over: bytes of the LAN's socket, or one whole message from the relay.
+    fn feed(&mut self, chunk: Vec<u8>) {
+        match &mut self.way {
+            Way::Lan(ws) => ws.get_mut().feed(chunk),
+            Way::Relay { queued, .. } => queued.push_back(chunk),
+        }
+    }
     /// A message of the hello, before there is a key.
     fn plain(&mut self, v: &Value) -> bool {
-        self.ws.send(Message::text(v.to_string())).is_ok()
+        match &mut self.way {
+            Way::Lan(ws) => ws.send(Message::text(v.to_string())).is_ok(),
+            Way::Relay { socket, .. } => socket.send(v.to_string()),
+        }
     }
     fn put(&mut self, v: &Value) -> bool {
         let Some(c) = &mut self.channel else { return false };
-        let s = c.seal(&v.to_string());
-        self.ws.write(Message::text(s)).is_ok()
+        let mut plain = v.to_string();
+        // the relay cuts a connection for a message this big: a request that cannot be answered through it says so instead
+        if matches!(self.way, Way::Relay { .. }) && plain.len() / 3 * 4 + 32 > MAX_RELAY_DOWN {
+            if v["ev"] != "reply" {
+                return true;
+            }
+            plain = json!({"ev": "reply", "rid": v["rid"], "ok": false, "code": "too_big", "error": "too much to send through the relay: open it on the same Wi-Fi"}).to_string();
+        }
+        let s = c.seal(&plain);
+        match &mut self.way {
+            Way::Lan(ws) => ws.write(Message::text(s)).is_ok(),
+            Way::Relay { socket, .. } => socket.send(s),
+        }
     }
     /// The next whole text message of what was fed; None: nothing yet; Err: over.
     fn text(&mut self) -> Result<Option<String>, ()> {
-        match self.ws.read() {
-            Ok(Message::Text(t)) => Ok(Some(t.as_str().to_string())),
-            Ok(Message::Close(_)) => Err(()),
-            Ok(_) => Ok(None),
-            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(_) => Err(()),
+        match &mut self.way {
+            Way::Lan(ws) => match ws.read() {
+                Ok(Message::Text(t)) => Ok(Some(t.as_str().to_string())),
+                Ok(Message::Close(_)) => Err(()),
+                Ok(_) => Ok(None),
+                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(_) => Err(()),
+            },
+            Way::Relay { queued, max, .. } => match queued.pop_front() {
+                Some(m) if m.len() <= *max => String::from_utf8(m).map(Some).map_err(|_| ()),
+                Some(_) => Err(()),
+                None => Ok(None),
+            },
+        }
+    }
+    /// false: the connection is over.
+    fn flush(&mut self) -> bool {
+        match &mut self.way {
+            Way::Lan(ws) => ws.flush().is_ok(),
+            Way::Relay { .. } => true,
+        }
+    }
+    fn close(&mut self) {
+        match &mut self.way {
+            Way::Lan(ws) => {
+                let _ = ws.close(None);
+                let _ = ws.flush();
+            }
+            Way::Relay { socket, .. } => socket.close(),
         }
     }
     fn limit(&mut self, mode: Mode) {
         let n = if mode == Mode::Control { remote::MAX_FRAME } else { remote::SMALL_FRAME };
-        self.ws.set_config(|c| {
-            c.max_message_size = Some(n);
-            c.max_frame_size = Some(n);
-        });
+        match &mut self.way {
+            Way::Lan(ws) => ws.set_config(|c| {
+                c.max_message_size = Some(n);
+                c.max_frame_size = Some(n);
+            }),
+            Way::Relay { max, .. } => *max = n,
+        }
     }
+}
+
+/// One phone's connection through the relay, from the data socket to its end.
+fn relayed(hub: &Arc<Hub>, data: relay::Data) {
+    let Ok(kill) = data.kill.try_clone() else { return };
+    if hub.conns.fetch_add(1, Ordering::SeqCst) >= MAX_THREADS {
+        hub.conns.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let ticket = {
+        let mut st = hub.st.lock().unwrap();
+        st.next += 1;
+        st.next
+    };
+    {
+        let mut waiting = hub.waiting_relay.lock().unwrap();
+        if waiting.len() >= MAX_WAITING_RELAY {
+            let _ = waiting.remove(0).1.shutdown(Shutdown::Both);
+        }
+        waiting.push((ticket, kill));
+    }
+    let way = Way::Relay { socket: data.socket, queued: VecDeque::new(), max: remote::SMALL_FRAME };
+    let mut ws = Ws { way, channel: None };
+    session(hub, &mut ws, &data.incoming, data.kill, From { tailnet: false, relayed: true, browser: false }, ticket);
+    ws.close();
+    hub.proved(ticket);
+    hub.conns.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// One device's connection, from its HTTP upgrade to its end.
@@ -1201,10 +1470,9 @@ fn device(hub: &Arc<Hub>, mut tcp: TcpStream, tailnet: bool, ticket: u64, web: b
     });
     let cfg = WebSocketConfig::default().max_message_size(Some(remote::SMALL_FRAME)).max_frame_size(Some(remote::SMALL_FRAME));
     if let Ok(ws) = tungstenite::accept_with_config(remote::Pipe::new(head, out), Some(cfg)) {
-        let mut ws = Ws { ws, channel: None };
-        session(hub, &mut ws, &brx, kill, tailnet, ticket);
-        let _ = ws.ws.close(None);
-        let _ = ws.ws.flush();
+        let mut ws = Ws { way: Way::Lan(Box::new(ws)), channel: None };
+        session(hub, &mut ws, &brx, kill, From { tailnet, relayed: false, browser: h.origin.is_some() }, ticket);
+        ws.close();
     }
     let _ = tcp.shutdown(Shutdown::Both);
 }
@@ -1215,6 +1483,8 @@ struct Paired {
     proto: u32,
     /// too old a side: it reads, it changes nothing
     readonly: bool,
+    /// the phone app, not a browser
+    app: bool,
     rx: Receiver<Out>,
 }
 
@@ -1223,16 +1493,33 @@ fn deny<T>(ws: &mut Ws, why: &str) -> Option<T> {
     None
 }
 
+/// Which way a connection came.
+#[derive(Clone, Copy)]
+struct From {
+    tailnet: bool,
+    relayed: bool,
+    /// a browser opened it: it sent an Origin, which it cannot leave out
+    browser: bool,
+}
+
+/// The hub's half of a one-time X25519 exchange with `theirs`: its public key and the shared secret. None: not a key to use.
+fn ephemeral(theirs: &str) -> Option<([u8; 32], [u8; 32])> {
+    let theirs: [u8; 32] = B64.decode(theirs).ok()?.try_into().ok()?;
+    let mine = x25519_dalek::StaticSecret::from(wire::random::<32>());
+    let shared = mine.diffie_hellman(&x25519_dalek::PublicKey::from(theirs));
+    shared.was_contributory().then(|| (x25519_dalek::PublicKey::from(&mine).to_bytes(), shared.to_bytes()))
+}
+
 /// The hello: who the device is (a paired one by its key, a new one by the code), the welcome, and everything the windows hold.
-fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, tailnet: bool) -> Option<Paired> {
+fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, from: From) -> Option<Paired> {
     let nonce = wire::random::<32>();
     if !ws.plain(&json!({"t": "hub", "proto": [wire::PROTO_MIN, wire::PROTO], "nonce": B64.encode(nonce)})) {
         return None;
     }
-    let deadline = after(HELLO_WAIT);
+    let deadline = after(if from.relayed { HELLO_WAIT_RELAY } else { HELLO_WAIT });
     let auth: Value = loop {
         select! {
-            recv(brx) -> chunk => ws.ws.get_mut().feed(chunk.ok()?),
+            recv(brx) -> chunk => ws.feed(chunk.ok()?),
             recv(deadline) -> _ => return None,
         }
         if let Some(t) = ws.text().ok()? {
@@ -1269,22 +1556,21 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
     let (proto, upgrade) = wire::negotiate((wire::PROTO_MIN, wire::PROTO), range);
     let mut welcome = json!({"t": "welcome", "proto": proto, "upgrade": upgrade, "mac": {"id": st.cfg.id, "name": hub.name}, "addrs": addrs(&st), "relay": hub.push.url(), "version": env!("CARGO_PKG_VERSION")});
 
+    let tailnet = from.tailnet;
     let (device, mode, next) = if pairing {
-        let epk: [u8; 32] = B64.decode(auth["epk"].as_str().unwrap_or("")).ok().and_then(|v| v.try_into().ok()).or_else(|| deny(ws, "refused"))?;
-        let mine = x25519_dalek::StaticSecret::from(wire::random::<32>());
-        let shared = mine.diffie_hellman(&x25519_dalek::PublicKey::from(epk));
-        if !shared.was_contributory() {
-            return deny(ws, "refused");
-        }
+        let Some((public, shared)) = ephemeral(auth["epk"].as_str().unwrap_or("")) else { return deny(ws, "refused") };
         let code = st.code.as_ref()?;
-        let (secret, mode) = (code.secret, code.mode);
-        let key = wire::device_key(shared.as_bytes(), &secret, &salt);
+        let (secret, mode, remote) = (code.secret, code.mode, code.remote);
+        if from.relayed && !remote {
+            return deny(ws, "code");
+        }
+        let key = wire::device_key(&shared, &secret, &salt);
         let id = wire::hex(&wire::random::<8>());
-        st.devices.push(Device { id: id.clone(), key, label: clean_label(said["name"].as_str().unwrap_or("")), mode, created_ms: now, last_seen_ms: now, tailnet, push: None, clears: false });
+        st.devices.push(Device { id: id.clone(), key, label: clean_label(said["name"].as_str().unwrap_or("")), mode, created_ms: now, last_seen_ms: now, tailnet, push: None, clears: false, remote });
         if !hub.opts.reusable_code {
             st.code = None;
         }
-        welcome["epk"] = B64.encode(x25519_dalek::PublicKey::from(&mine).as_bytes()).into();
+        welcome["epk"] = B64.encode(public).into();
         let label = st.devices.last().map(|d| d.label.clone()).unwrap_or_default();
         eprintln!("hub: a new device was paired: {label} ({}), id {id}", mode.name());
         for s in st.sources.values() {
@@ -1293,12 +1579,28 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
         (id, mode, Some(wire::Channel::new(&key, &salt, true)))
     } else {
         let d = st.devices.iter_mut().find(|d| Some(d.id.as_str()) == auth["device"].as_str())?;
+        if from.relayed && !d.remote {
+            return deny(ws, "refused");
+        }
         (d.last_seen_ms, d.tailnet) = (now, tailnet);
-        (d.id.clone(), d.mode, None)
+        let (id, mode, key) = (d.id.clone(), d.mode, d.key);
+        // forward secrecy: asked for by the device, and required of one that comes through the relay
+        let next = match auth["epk"].as_str() {
+            Some(theirs) => {
+                let Some((public, shared)) = ephemeral(theirs) else { return deny(ws, "refused") };
+                welcome["epk"] = B64.encode(public).into();
+                Some(wire::Channel::new(&wire::session_key(&shared, &key, &salt), &salt, true))
+            }
+            None if from.relayed => return deny(ws, "refused"),
+            None => None,
+        };
+        (id, mode, next)
     };
     welcome["device"] = device.clone().into();
     welcome["mode"] = mode.name().into();
+    welcome["remote"] = remote_of(&st, st.devices.iter().any(|d| d.id == device && d.remote));
     hub.save(&mut st);
+    hub.sync_relay(&st);
 
     // the welcome is sealed with the key the device already has; a new device switches to its own key after it
     ws.channel = Some(channel);
@@ -1309,6 +1611,12 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
     if next.is_some() {
         ws.channel = next;
     }
+    // pairing through the relay needs no subscription, so it carries nothing: the phone comes back as a paired one
+    if pairing && from.relayed {
+        let _ = ws.put(&json!({"ev": "bye", "reason": "restarting"}));
+        tell_watchers(&st);
+        return None;
+    }
     st.next += 1;
     let conn = st.next;
     let (tx, rx) = bounded::<Out>(QUEUE);
@@ -1317,27 +1625,30 @@ fn hello(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, 
         let _ = tx.try_send(Out::Msg(json!({"ev": "master", "master": s.master(id)})));
     }
     let _ = tx.try_send(Out::Msg(json!({"ev": "ready"})));
+    // a browser says what it likes in `platform`, but it cannot leave out its Origin
+    let app = !from.browser && said["platform"] == "ios";
     if let Some(a) = st.secret.as_ref().filter(|a| a.tx.is_some() && mode == Mode::Control && upgrade.is_none()) {
         let _ = tx.try_send(Out::Msg(a.event()));
     }
-    st.phones.insert(conn, Phone { device: device.clone(), tx, sock });
+    st.phones.insert(conn, Phone { device: device.clone(), tx, sock, relayed: from.relayed, app, told_locked: false });
+    tell_screen(&mut st);
     hub.set_watched(&st);
     tell_watchers(&st);
-    Some(Paired { conn, device, proto, readonly: upgrade.is_some(), rx })
+    Some(Paired { conn, device, proto, readonly: upgrade.is_some(), app, rx })
 }
 
-fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, tailnet: bool, ticket: u64) {
-    let Some(me) = hello(hub, ws, brx, sock, tailnet) else { return };
+fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream, from: From, ticket: u64) {
+    let Some(me) = hello(hub, ws, brx, sock, from) else { return };
     hub.proved(ticket);
     let mut last_in = Instant::now();
     let mut rate = (Instant::now(), 0u32);
-    'conn: while ws.ws.flush().is_ok() {
+    'conn: while ws.flush() {
         select! {
             recv(brx) -> chunk => {
                 let Ok(chunk) = chunk else { break };
                 // a big message (an image) takes a while: bytes arriving are a connection that lives
                 last_in = Instant::now();
-                ws.ws.get_mut().feed(chunk);
+                ws.feed(chunk);
                 loop {
                     let text = match ws.text() {
                         Ok(Some(t)) => t,
@@ -1345,7 +1656,11 @@ fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream
                         Err(()) => break 'conn,
                     };
                     // a message that does not open ends the connection without an answer
-                    let Some(v) = ws.channel.as_mut().and_then(|c| c.open(&text).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { break 'conn };
+                    let Some(mut plain) = ws.channel.as_mut().and_then(|c| c.open(&text).ok()) else { break 'conn };
+                    let parsed = serde_json::from_str::<Value>(&plain);
+                    // it may hold the Mac's password
+                    unlock::wipe(&mut plain);
+                    let Ok(mut v) = parsed else { break 'conn };
                     if rate.0.elapsed() >= Duration::from_secs(1) {
                         rate = (Instant::now(), 0);
                     }
@@ -1354,7 +1669,11 @@ fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream
                         let _ = ws.put(&json!({"ev": "bye", "reason": "too many requests"}));
                         break 'conn;
                     }
-                    if !request(hub, ws, &me, &v) {
+                    let go_on = request(hub, ws, &me, &v);
+                    if let Some(Value::String(password)) = v.get_mut("password") {
+                        unlock::wipe(password);
+                    }
+                    if !go_on {
                         break 'conn;
                     }
                 }
@@ -1469,6 +1788,47 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
             hub.save(&mut st);
             return reply(ws, &rid, done);
         }
+        // typed by the hub itself: the password reaches no window, no file and no log
+        "unlock" => {
+            if me.readonly {
+                return reply(ws, &rid, no("version", "one side is too old to change anything"));
+            }
+            if mode != Mode::Control {
+                return reply(ws, &rid, no("view_only", "this device may only view"));
+            }
+            if !me.app {
+                return reply(ws, &rid, no("app_only", "only the phone app can unlock the Mac"));
+            }
+            if !st.cfg.unlock {
+                return reply(ws, &rid, no("off", "Unlocking from the phone is off. On the Mac: master-agent hub unlock on"));
+            }
+            let Some(password) = v["password"].as_str().filter(|p| unlock::usable(p)) else { return reply(ws, &rid, no("bad_request", "not a password this Mac can type")) };
+            if let Err((code, error)) = st.unlock.begin(Instant::now()) {
+                return reply(ws, &rid, no(code, error));
+            }
+            let label = st.devices.iter().find(|d| d.id == me.device).map(|d| d.label.clone()).unwrap_or_default();
+            // typing takes seconds: never on the connection's thread, never under the lock
+            let (hub, conn, device, mut password) = (hub.clone(), me.conn, me.device.clone(), password.to_string());
+            std::thread::spawn(move || {
+                let outcome = unlock::attempt(&*hub.opts.screen, &password);
+                unlock::wipe(&mut password);
+                eprintln!("hub: unlock asked by {label} ({device}): {outcome:?}");
+                let mut st = hub.st.lock().unwrap();
+                st.unlock.end(outcome);
+                if let Some(phone) = st.phones.get(&conn) {
+                    let mut a = match outcome.error() {
+                        None => json!({"ok": true}),
+                        Some((code, error)) => json!({"ok": false, "code": code, "error": error}),
+                    };
+                    a["ev"] = "reply".into();
+                    a["rid"] = rid;
+                    phone.send(Out::Msg(a));
+                }
+                drop(st);
+                hub.look_at_screen();
+            });
+            return true;
+        }
         _ => return reply(ws, &rid, no("unknown_op", "this Mac does not know this request")),
     }
     if writes && me.readonly {
@@ -1508,7 +1868,7 @@ mod tests {
 
     #[test]
     fn the_device_list_says_when_the_phone_needs_tailscale() {
-        let mut d = Device { id: "a".into(), key: [0; 32], label: "p".into(), mode: Mode::View, created_ms: 0, last_seen_ms: 0, tailnet: false, push: None, clears: false };
+        let mut d = Device { id: "a".into(), key: [0; 32], label: "p".into(), mode: Mode::View, created_ms: 0, last_seen_ms: 0, tailnet: false, push: None, clears: false, remote: false };
         assert_eq!(tailscale_need(&plan(&[true, true]), &d), Some("needs"), "no other address is served");
         assert_eq!(tailscale_need(&plan(&[false, true]), &d), None, "it came over the LAN");
         d.tailnet = true;

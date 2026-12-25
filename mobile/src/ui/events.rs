@@ -1,4 +1,5 @@
 //! The window's events in the master's chat: one card each, two lines until it is opened.
+use super::sideways::Sideways;
 use super::*;
 use crate::events::{Card, Tone};
 use crate::model::Entry;
@@ -18,16 +19,17 @@ fn split(s: &str, w: f32) -> (&str, &str) {
 }
 
 /// Draws the cards of an entry; returns their height.
-pub fn draw(app: &Phone, p: &mut P, e: &Entry, x: f32, y: f32, w: f32) -> f32 {
+pub fn draw(app: &Phone, p: &mut P, e: &Entry, x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {
     let mut at = y;
     for (n, card) in crate::events::parse(&e.text).iter().enumerate() {
         let id = format!("ev-{}-{}-{n}", e.o, e.i);
-        at += one(p, card, id.clone(), app.expanded.contains(&id), x, at, w) + 8.0;
+        at += one(p, card, id.clone(), app.expanded.contains(&id), x, at, w, wide) + 8.0;
     }
     (at - y - 8.0).max(0.0)
 }
 
-fn one(p: &mut P, card: &Card, id: String, open: bool, x: f32, y: f32, w: f32) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn one(p: &mut P, card: &Card, id: String, open: bool, x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {
     let c = p.c;
     let (tx, tw) = (x + 38.0, w - 52.0);
     let text = crate::events::summary(&card.body);
@@ -39,12 +41,12 @@ fn one(p: &mut P, card: &Card, id: String, open: bool, x: f32, y: f32, w: f32) -
             lines.push(fit(rest, tw, 14.0, false));
         }
     }
-    let body = |p: &mut P, at: f32| -> f32 {
+    let mut body = |p: &mut P, at: f32| -> f32 {
         if card.plain {
             // a command: as it is written
             p.para(&card.body.replace('\t', " "), x + 14.0, at, w - 28.0, 14.0, false, c.fg, 200, L)
         } else {
-            super::chat::markdown(p, &crate::links::prune(&crate::events::readable(&card.body), |_| false), x + 14.0, at, w - 28.0)
+            super::chat::markdown(p, &crate::links::prune(&crate::events::readable(&card.body), |_| false), x + 14.0, at, w - 28.0, wide)
         }
     };
     let h = if open {

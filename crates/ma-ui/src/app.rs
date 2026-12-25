@@ -812,6 +812,7 @@ impl App {
             remote::Act::Revoke(id) => h.revoke(&id),
             remote::Act::RevokeAll => h.revoke_all(),
             remote::Act::SetControl(id, control) => h.set_control(&id, control),
+            remote::Act::Anywhere(id, on) => h.set_anywhere(id.as_deref(), on),
         }
     }
 
@@ -823,11 +824,13 @@ impl App {
         if v.page == remote::Page::Devices {
             return popup_wrapped(buf, body, "paired devices", &remote::device_lines(&st, v), None);
         }
-        // room for the QR: its rows and columns plus the text around it and the box's border
-        let fits = |m: &Vec<Vec<bool>>| Some(remote::qr_size(m)).filter(|(rows, cols)| body.height >= rows + 16 && body.width >= cols + 6);
+        // room for the QR: its rows and columns plus the text around it and the box's border; a low window drops the explanations first
         let modules = if v.web { v.web_link(&st).map(|w| &w.modules) } else { st.pairing.as_ref().map(|p| &p.modules) };
-        let qr = modules.and_then(|m| Some((m, fits(m)?)));
-        popup_wrapped(buf, body, "phone and browser", &remote::code_lines(&st, v, qr.map(|q| q.1)), qr)
+        let size = modules.map(|m| remote::qr_size(m));
+        let short = size.is_some_and(|(rows, _)| body.height < rows + remote::ROWS_FULL);
+        let fits = size.filter(|(rows, cols)| body.height >= rows + remote::ROWS_SHORT && body.width >= cols + 6);
+        let qr = modules.and_then(|m| Some((m, fits?)));
+        popup_wrapped(buf, body, "phone and browser", &remote::code_lines(&st, v, qr.map(|q| q.1), short), qr)
     }
 
     fn update_do(&mut self, action: &str) {

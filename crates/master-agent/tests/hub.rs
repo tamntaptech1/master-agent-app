@@ -338,14 +338,28 @@ fn connect(addr: &str, with: With, proto: (u32, u32)) -> Result<Phone, String> {
 
 /// `origin`: what a browser sends; None: the app.
 fn connect_from(addr: &str, origin: Option<&str>, with: With, proto: (u32, u32)) -> Result<Phone, String> {
+    connect_as(addr, with, proto, "test", origin)
+}
+
+fn connect_as(addr: &str, with: With, proto: (u32, u32), platform: &str, origin: Option<&str>) -> Result<Phone, String> {
+    let headers: Vec<(&'static str, String)> = origin.map(|o| ("origin", o.to_string())).into_iter().collect();
+    greet(addr, "/hub", &headers, false, with, proto, platform)
+}
+
+/// One connection, to the hub itself or to its room at a relay. `forward`: a paired phone asks for keys of this connection alone.
+/// A refused upgrade is its status, as "http 404".
+fn greet(addr: &str, path: &str, headers: &[(&'static str, String)], forward: bool, with: With, proto: (u32, u32), platform: &str) -> Result<Phone, String> {
     use tungstenite::client::IntoClientRequest as _;
     let tcp = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut request = format!("ws://{addr}/hub").into_client_request().unwrap();
-    if let Some(o) = origin {
-        request.headers_mut().insert("Origin", o.parse().unwrap());
+    let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+    for (name, value) in headers {
+        request.headers_mut().insert(*name, value.parse().unwrap());
     }
-    let (mut ws, _) = tungstenite::client(request, tcp).map_err(|e| e.to_string())?;
+    let (mut ws, _) = tungstenite::client(request, tcp).map_err(|e| match e {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => format!("http {}", r.status().as_u16()),
+        e => e.to_string(),
+    })?;
     let plain = |ws: &mut tungstenite::WebSocket<TcpStream>| -> Result<String, String> {
         loop {
             if let tungstenite::Message::Text(t) = ws.read().map_err(|e| e.to_string())? {
@@ -357,7 +371,7 @@ fn connect_from(addr: &str, origin: Option<&str>, with: With, proto: (u32, u32))
     assert_eq!(hello["t"], "hub");
     let nonce = wire::random::<32>();
     let salt = wire::salt(&wire::B64.decode(hello["nonce"].as_str().unwrap()).unwrap(), &nonce);
-    let said = json!({"proto": [proto.0, proto.1], "name": "Test phone", "platform": "test"}).to_string();
+    let said = json!({"proto": [proto.0, proto.1], "name": "Test phone", "platform": platform}).to_string();
     let mut auth = json!({"t": "auth", "nonce": wire::B64.encode(nonce)});
     let mine = x25519_dalek::StaticSecret::from(wire::random::<32>());
     let psk = match &with {
@@ -368,6 +382,9 @@ fn connect_from(addr: &str, origin: Option<&str>, with: With, proto: (u32, u32))
         }
         With::Key(k) => {
             auth["device"] = k.device.clone().into();
+            if forward {
+                auth["epk"] = wire::B64.encode(x25519_dalek::PublicKey::from(&mine).as_bytes()).into();
+            }
             k.key
         }
     };
@@ -388,7 +405,17 @@ fn connect_from(addr: &str, origin: Option<&str>, with: With, proto: (u32, u32))
             ch = wire::Channel::new(&key, &salt, false);
             Kept { addr: addr.into(), device: welcome["device"].as_str().unwrap().into(), key }
         }
-        With::Key(k) => k.clone(),
+        With::Key(k) => {
+            if let Some(epk) = welcome["epk"].as_str() {
+                assert!(forward, "keys for this connection were not asked for");
+                let epk: [u8; 32] = wire::B64.decode(epk).unwrap().try_into().unwrap();
+                let shared = mine.diffie_hellman(&x25519_dalek::PublicKey::from(epk));
+                ch = wire::Channel::new(&wire::session_key(shared.as_bytes(), &k.key, &salt), &salt, false);
+            } else {
+                assert!(!forward, "no forward secrecy: {welcome}");
+            }
+            k.clone()
+        }
     };
     Ok(Phone { ws, ch, welcome, kept, masters: BTreeMap::new(), events: vec![], ready: false, rid: 0 })
 }
@@ -976,8 +1003,12 @@ struct LocalRelay {
 
 impl LocalRelay {
     fn start() -> LocalRelay {
+        LocalRelay::start_with(&[])
+    }
+
+    fn start_with(env: &[(&str, &str)]) -> LocalRelay {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../relay/test/local.mjs");
-        let mut child = Command::new("node").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("node runs the relay");
+        let mut child = Command::new("node").arg(script).envs(env.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("node runs the relay");
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let url = format!("http://127.0.0.1:{}", lines.next().expect("the relay's port").unwrap());
         let sent = Arc::new(Mutex::new(vec![]));
@@ -1962,4 +1993,358 @@ fn a_button_with_an_emoji_in_its_name_can_be_pressed() {
     let asked = phone.event("secret");
     assert_eq!(asked["rows"].as_array().unwrap().last().unwrap(), &json!(["Then", "the button “Sign in \u{27a1}” is pressed"]), "{asked}");
     drop(asker);
+}
+
+// ---- remote access ------------------------------------------------------------------------------------------------
+
+/// A hub that knows `relay`, with a stand-in for caffeinate that writes down how it was run.
+fn remote_hub(w: &World, relay: &str) -> Proc {
+    remote_hub_with(w, relay, &[])
+}
+
+fn remote_hub_with(w: &World, relay: &str, env: &[(&str, String)]) -> Proc {
+    std::fs::create_dir_all(w.dir.join("hub")).unwrap();
+    std::fs::write(w.dir.join("hub/relay.url"), format!("{relay}\n")).unwrap();
+    let awake = w.dir.join("caffeinate");
+    script(&awake, format!("#!/bin/sh\necho \"$$ $@\" >> {}/awake\nexec sleep 600\n", w.dir.display()));
+    w.hub_with(&[env, &[("MASTER_AGENT_CAFFEINATE", awake.display().to_string())]].concat())
+}
+
+/// What the QR says of the relay: (its address, the room, the code's secret).
+fn offered(url: &str) -> Option<(String, String, [u8; 32])> {
+    let q: BTreeMap<&str, &str> = url.split_once('#').unwrap().1.split('&').filter_map(|p| p.split_once('=')).collect();
+    Some((q.get("r")?.to_string(), q.get("m")?.to_string(), parse(url).1))
+}
+
+/// A phone away from the Mac, through the relay at `url`.
+fn away(url: &str, room: &str, with: With, pass: Option<&str>) -> Result<Phone, String> {
+    away_as(url, room, with, pass, "test")
+}
+
+fn away_as(url: &str, room: &str, with: With, pass: Option<&str>, platform: &str) -> Result<Phone, String> {
+    let addr = url.strip_prefix("http://").unwrap();
+    let (query, token) = match &with {
+        With::Code(secret) => ("?pair=1", wire::pair_token(secret)),
+        With::Key(k) => ("", wire::relay_token(&k.key)),
+    };
+    let mut headers = vec![("authorization", format!("Bearer {token}"))];
+    headers.extend(pass.map(|p| ("x-ma-pass", p.to_string())));
+    greet(addr, &format!("/v1/r/{room}{query}"), &headers, true, with, (wire::PROTO_MIN, wire::PROTO), platform)
+}
+
+/// The Mac tells the relay who may come in a moment after it decides.
+fn away_soon(url: &str, room: &str, kept: &Kept, pass: Option<&str>) -> Phone {
+    let t = Instant::now();
+    loop {
+        match away(url, room, With::Key(kept), pass) {
+            Ok(p) => return p,
+            Err(e) => assert!(t.elapsed() < WAIT, "never let in: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn refused_away(url: &str, room: &str, kept: &Kept, status: &str) {
+    let want = format!("http {status}");
+    until(&want, || away(url, room, With::Key(kept), None).err().filter(|e| *e == want));
+}
+
+fn png(bytes: usize) -> String {
+    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+    b.resize(bytes, 0);
+    wire::B64.encode(b)
+}
+
+/// The pass condition of remote access: a phone that was never on the Mac's network pairs with the code, then works through the relay with
+/// keys of each connection, and loses the way in as soon as the Mac says so.
+#[test]
+fn a_phone_away_from_the_mac_pairs_and_works_through_the_relay() {
+    let w = World::new("remote");
+    let relay = LocalRelay::start();
+    let hub = remote_hub(&w, &relay.url);
+    let _alpha = w.window("alpha", None, &[]);
+    w.wait_masters(1);
+    assert!(!w.dir.join("awake").exists(), "nobody to reach the Mac: it may sleep");
+
+    let url = w.pairing_url("control");
+    let (at, room, secret) = offered(&url).unwrap_or_else(|| panic!("a new code offers the relay: {url}"));
+    assert_eq!((at.as_str(), room.len()), (relay.url.as_str(), 22));
+    let mut pairing = until("the code at the relay", || away(&at, &room, With::Code(secret), None).ok());
+    assert_eq!(pairing.welcome["remote"], json!({"url": at, "room": room}));
+    let kept = pairing.kept.clone();
+    // pairing carries nothing but the key: the phone comes back as a paired one
+    let after = pairing.end();
+    assert_eq!(after.iter().map(|e| (e["ev"].clone(), e["reason"].clone())).collect::<Vec<_>>(), [(json!("bye"), json!("restarting"))]);
+    assert_eq!(w.status()["devices"][0]["remote"], true);
+
+    let mut phone = away_soon(&at, &room, &kept, None);
+    phone.wait("the window", |p| (p.ready && p.masters.len() == 1).then_some(()));
+    let (id, pane) = phone.wait_pane("alpha", "an idle master", |p| p["ui"] == "idle");
+    let send = |text: &str, images: Vec<String>| json!({"op": "send", "master": id, "pane": pane["pane"], "text": text, "images": images});
+    assert_eq!(phone.request(send("from far away", vec![]))["ok"], true);
+    until("the message at claude", || w.log("alpha.log").contains("from far away").then_some(()));
+    phone.wait_pane("alpha", "idle again", |p| p["ui"] == "idle");
+    // the most the app may attach: 8 MiB of pictures, about 11 MiB sealed
+    let r = phone.request(send("two big pictures", vec![png(4 << 20), png((4 << 20) - 16)]));
+    assert_eq!((r["ok"].as_bool(), r["images"].as_u64()), (Some(true), Some(2)), "{r}");
+
+    // the relay path asks for keys of its own
+    let token = wire::relay_token(&kept.key);
+    let plain = greet(at.strip_prefix("http://").unwrap(), &format!("/v1/r/{room}"), &[("authorization", format!("Bearer {token}"))], false, With::Key(&kept), (1, 1), "test");
+    assert_eq!(plain.err().as_deref(), Some("refused"));
+    // on the network a phone may ask for them too, and an app from before does not
+    let addr = url.split("&a=").nth(1).unwrap().split('&').next().unwrap().to_string();
+    let port = url.split("&p=").nth(1).unwrap().split('&').next().unwrap();
+    let near = Kept { addr: format!("{addr}:{port}"), ..kept.clone() };
+    let mut lan = greet(&near.addr, "/hub", &[], true, With::Key(&near), (1, 1), "test").unwrap();
+    assert_eq!(lan.request(json!({"op": "ping", "ts": 1}))["ts"], 1);
+    let mut old = resume(&near).unwrap();
+    assert!(old.welcome["epk"].is_null() && old.request(json!({"op": "ping", "ts": 2}))["ts"] == 2);
+
+    // the Mac stays awake while it can be reached this way
+    let ran = until("caffeinate", || Some(w.log("awake")).filter(|t| !t.is_empty()));
+    assert!(ran.trim().ends_with(&format!("-s -w {}", hub.0.id())), "{ran}");
+    let caffeinate: i32 = ran.split(' ').next().unwrap().parse().unwrap();
+
+    // switched off: what came through the relay is closed, and the phone on the network is told
+    w.admin(json!({"t": "admin", "cmd": "remote", "on": false}));
+    let gone = phone.end();
+    assert!(gone.iter().any(|e| e["ev"] == "remote" && e["remote"].is_null()) && gone.iter().any(|e| e["ev"] == "bye"), "{gone:?}");
+    lan.wait("the switch", |p| p.events.iter().any(|e| e["ev"] == "remote" && e["remote"].is_null()).then_some(()));
+    refused_away(&at, &room, &kept, "404");
+    until("the Mac to be allowed to sleep", || (unsafe { libc::kill(caffeinate, 0) } != 0).then_some(()));
+    assert!(offered(&w.pairing_url("control")).is_none(), "switched off, a new code does not offer it either");
+    w.admin(json!({"t": "admin", "cmd": "cancel"}));
+
+    w.admin(json!({"t": "admin", "cmd": "remote", "on": true}));
+    lan.wait("the switch", |p| p.events.iter().any(|e| e["ev"] == "remote" && e["remote"]["room"] == room.as_str()).then_some(()));
+    let mut phone = away_soon(&at, &room, &kept, None);
+    phone.wait("the window", |p| (p.ready && p.masters.len() == 1).then_some(()));
+
+    // revoked: told so, and not let in again
+    let device = w.status()["devices"][0]["id"].clone();
+    w.admin(json!({"t": "admin", "cmd": "revoke", "device": device}));
+    assert!(phone.end().iter().any(|e| e["ev"] == "bye" && e["reason"] == "revoked"));
+    refused_away(&at, &room, &kept, "404");
+}
+
+#[test]
+fn a_device_paired_before_remote_access_stays_off_until_it_is_switched_on() {
+    let w = World::new("before");
+    let relay = LocalRelay::start();
+    let _hub = remote_hub(&w, &relay.url);
+    let _alpha = w.window("alpha", None, &[]);
+    w.wait_masters(1);
+    w.admin(json!({"t": "admin", "cmd": "remote", "on": false}));
+    let old = pair(&w.pairing_url("control")).kept.clone();
+    // the hub as an update finds it: the switch never touched
+    let v: Value = serde_json::from_str(&w.log("hub/hub.json")).unwrap();
+    assert_eq!(v["remote"], false);
+    assert!(v["identity"].is_string());
+
+    w.admin(json!({"t": "admin", "cmd": "remote", "on": true}));
+    w.admin(json!({"t": "admin", "cmd": "remote", "on": false, "device": w.status()["devices"][0]["id"]}));
+    let (at, room, secret) = offered(&w.pairing_url("control")).expect("a new code offers the relay");
+    until("the code at the relay", || away(&at, &room, With::Code(secret), None).ok());
+    assert!(resume(&old).unwrap().welcome["remote"].is_null(), "the old one was not switched on by a new code");
+    until("the new one in the list", || (w.status()["devices"].as_array().unwrap().len() == 2).then_some(()));
+    refused_away(&at, &room, &old, "401");
+    let device = w.status()["devices"].as_array().unwrap().iter().find(|d| d["remote"] == false).unwrap()["id"].clone();
+    w.admin(json!({"t": "admin", "cmd": "remote", "on": true, "device": device}));
+    assert_eq!(resume(&old).unwrap().welcome["remote"]["room"], room.as_str());
+    away_soon(&at, &room, &old, None);
+}
+
+#[test]
+fn with_a_subscription_asked_for_pairing_is_free_and_working_needs_a_pass_and_a_relay_that_restarts_is_found_again() {
+    let w = World::new("paid");
+    let env = [("MA_REQUIRE_PASS", "1"), ("MA_FAKE_PASS", "1")];
+    let relay = LocalRelay::start_with(&env);
+    let _hub = remote_hub(&w, &relay.url);
+    let _alpha = w.window("alpha", None, &[]);
+    w.wait_masters(1);
+    let (at, room, secret) = offered(&w.pairing_url("control")).unwrap();
+    let kept = until("the code at the relay", || away(&at, &room, With::Code(secret), None).ok()).kept.clone();
+    refused_away(&at, &room, &kept, "402");
+
+    let part = |v: Value| wire::B64URL.encode(v.to_string());
+    let soon = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64) + 3_600_000;
+    let jws = format!("{}.{}.sig", part(json!({"alg": "ES256"})), part(json!({"expiresDate": soon})));
+    let body = json!({"jws": jws}).to_string();
+    let out = Command::new("curl").args(["-sS", "-H", "content-type: application/json", "--data-binary", &body, &format!("{at}/v1/pass")]).output().unwrap();
+    let pass = serde_json::from_slice::<Value>(&out.stdout).unwrap()["pass"].as_str().expect("a pass").to_string();
+    let mut phone = away_soon(&at, &room, &kept, Some(&pass));
+    phone.wait("the window", |p| (p.ready && p.masters.len() == 1).then_some(()));
+
+    let port = at.rsplit(':').next().unwrap().to_string();
+    drop(relay);
+    assert!(phone.next().is_none() || !phone.end().iter().any(|e| e["ev"] == "bye"), "the relay is gone");
+    until("the hub to notice", || (w.status()["remote"]["state"] != "connected").then_some(()));
+    let _relay = LocalRelay::start_with(&[env[0], env[1], ("MA_RELAY_PORT", &port)]);
+    let mut phone = away_soon(&at, &room, &kept, Some(&pass));
+    phone.wait("the window", |p| (p.ready && p.masters.len() == 1).then_some(()));
+    until("the panel to hear", || (w.status()["remote"]["state"] == "connected").then_some(()));
+}
+
+#[test]
+fn without_a_relay_nothing_offers_one() {
+    let w = World::new("norelay");
+    let _hub = w.hub();
+    let url = w.pairing_url("control");
+    assert!(offered(&url).is_none(), "{url}");
+    assert_eq!(w.status()["remote"]["relay"], false);
+    let phone = pair(&url);
+    assert!(phone.welcome["remote"].is_null());
+}
+
+// ---- unlocking the screen ----------------------------------------------------------------------------------------------------------
+
+/// The app on a phone paired now; `browser`: the web page instead, at its own listener.
+fn app_phone(w: &World, mode: &str, platform: &str, browser: bool) -> Phone {
+    let (addrs, secret) = parse(&w.pairing_url(mode));
+    let (addr, origin) = if browser {
+        let (web, _) = parse_web(w.status()["pairing"]["web"][0].as_str().expect("a browser link"));
+        (web.clone(), Some(format!("https://{web}")))
+    } else {
+        (addrs[0].clone(), None)
+    };
+    connect_as(&addr, With::Code(secret), (wire::PROTO_MIN, wire::PROTO), platform, origin.as_deref()).unwrap()
+}
+
+fn files_holding(dir: &Path, secret: &str, found: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            files_holding(&p, secret, found);
+        } else if p.is_file() && std::fs::read(&p).is_ok_and(|b| b.windows(secret.len()).any(|w| w == secret.as_bytes())) {
+            found.push(p);
+        }
+    }
+}
+
+/// The pass condition of unlock: off until turned on at the Mac, typed only into a locked screen, only for the app with control, once a tap,
+/// with a true answer, and the password nowhere on the Mac. The screen is a stand-in: nothing is typed anywhere real.
+#[test]
+fn the_app_unlocks_a_locked_screen_and_nothing_else_ever_types() {
+    const PASSWORD: &str = "Mật khẩu s3cret-7731";
+    let w = World::new("unlock");
+    let screen = w.folder("screen");
+    let state = |s: &str| std::fs::write(screen.join("state"), s).unwrap();
+    let keys = || std::fs::read_to_string(screen.join("keys")).unwrap_or_default();
+    std::fs::write(screen.join("password"), PASSWORD).unwrap();
+    state("locked");
+    let log = std::fs::File::create(w.dir.join("hub.out")).unwrap();
+    let _hub = Proc(w.command("hub", &["hub", "run"]).env("MASTER_AGENT_FAKE_SCREEN", &screen).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    until("the hub's socket", || UnixStream::connect(w.sock()).ok());
+    // a pane runs what a claude might: it may not switch this on
+    let nosy = w.dir.join("nosy");
+    script(&nosy, format!("#!/bin/sh\n{BIN} hub unlock on > {d}/pane.txt 2>&1\necho done >> {d}/pane.txt\nexec {d}/claude \"$@\"\n", d = w.dir.display()));
+    let _alpha = w.window("alpha", Some(&nosy), &[]);
+    w.wait_masters(1);
+    let refused = until("the pane's attempt", || Some(w.log("pane.txt")).filter(|t| t.contains("done")));
+    assert!(refused.contains("may not manage"), "{refused}");
+    assert_eq!(w.status()["unlock"], false, "off by default");
+
+    let unlock = |p: &mut Phone, password: &str| p.request(json!({"op": "unlock", "password": password}));
+    let mut phone = app_phone(&w, "control", "ios", false);
+    phone.wait("the windows", |p| p.ready.then_some(()));
+    assert_eq!(unlock(&mut phone, PASSWORD)["code"], "off");
+    assert!(!phone.events.iter().any(|e| e["ev"] == "screen"), "a hub with it off says nothing of the screen");
+
+    assert_eq!(w.admin(json!({"t": "admin", "cmd": "unlock", "on": true}))["unlock"], true);
+    let locked = |p: &Phone| p.events.iter().rev().find(|e| e["ev"] == "screen").map(|e| e["locked"] == true);
+    phone.wait("the lock", |p| locked(p).filter(|l| *l));
+
+    // who may not: view only, something that is not the app, and a browser that says it is
+    for (mode, platform, browser, code) in [("view", "ios", false, "view_only"), ("control", "web", false, "app_only"), ("control", "ios", true, "app_only")] {
+        let mut other = app_phone(&w, mode, platform, browser);
+        assert_eq!(unlock(&mut other, PASSWORD)["code"], code);
+        assert!(!other.events.iter().any(|e| e["ev"] == "screen"), "{code}");
+    }
+    assert_eq!(unlock(&mut phone, "two\nlines")["code"], "bad_request");
+    assert_eq!(keys(), "", "nothing was typed so far");
+
+    state("unlocked");
+    let r = unlock(&mut phone, PASSWORD);
+    assert_eq!((r["ok"].as_bool(), r["code"].as_str()), (Some(false), Some("not_locked")), "{r}");
+    assert_eq!(keys(), "", "an unlocked screen is never typed into");
+    phone.wait("unlocked", |p| locked(p).filter(|l| !*l));
+
+    std::thread::sleep(Duration::from_secs(10));
+    state("locked");
+    let r = unlock(&mut phone, "a wrong one");
+    assert_eq!((r["ok"].as_bool(), r["code"].as_str()), (Some(false), Some("rejected")), "{r}");
+    assert_eq!(keys().matches("enter").count(), 1, "one tap, one try");
+    assert_eq!(unlock(&mut phone, PASSWORD)["code"], "limited");
+
+    std::thread::sleep(Duration::from_secs(10));
+    let r = unlock(&mut phone, PASSWORD);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(screen.join("state")).unwrap(), "unlocked");
+    phone.wait("unlocked", |p| locked(p).filter(|l| !*l));
+
+    let out = w.log("hub.out");
+    assert!(out.contains("unlock asked by Test phone") && out.contains("Rejected") && out.contains("Unlocked"), "{out}");
+    let mut found = vec![];
+    files_holding(&w.dir, "s3cret-7731", &mut found);
+    assert_eq!(found, vec![screen.join("password")], "the password is in no file of the Mac but the stand-in's own");
+    evidence("unlock-hub.log", &out);
+}
+
+/// Unlocking works through the relay as on the network, and the relay only ever carries ciphertext: the password, the request that holds
+/// it and the word of a locked screen are in nothing it is given or passes on, nor in any log or file of the Mac.
+#[test]
+fn through_the_relay_the_app_unlocks_and_the_relay_sees_only_ciphertext() {
+    const PASSWORD: &str = "s3cret-9902";
+    let w = World::new("unlockfar");
+    let tap = w.dir.join("relay.tap");
+    let relay = LocalRelay::start_with(&[("MA_RELAY_TAP", tap.to_str().unwrap())]);
+    let screen = w.folder("screen");
+    std::fs::write(screen.join("password"), PASSWORD).unwrap();
+    std::fs::write(screen.join("state"), "locked").unwrap();
+    let _hub = remote_hub_with(&w, &relay.url, &[("MASTER_AGENT_FAKE_SCREEN", screen.display().to_string())]);
+    assert_eq!(w.admin(json!({"t": "admin", "cmd": "unlock", "on": true}))["unlock"], true);
+
+    let (at, room, secret) = offered(&w.pairing_url("control")).unwrap();
+    let kept = until("the code at the relay", || away_as(&at, &room, With::Code(secret), None, "ios").ok()).kept.clone();
+    let mut far = until("the paired phone at the relay", || away_as(&at, &room, With::Key(&kept), None, "ios").ok());
+    far.wait("the lock", |p| p.events.iter().any(|e| e["ev"] == "screen" && e["locked"] == true).then_some(()));
+    let r = far.request(json!({"op": "unlock", "password": PASSWORD}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(std::fs::read_to_string(screen.join("state")).unwrap(), "unlocked");
+
+    let seen = std::fs::read_to_string(&tap).unwrap();
+    // the tap does see the wire: the two plain messages of a hello, and sealed ones both ways
+    assert!(seen.contains(r#"\"t\":\"hub\""#) && seen.contains(r#"\"t\":\"auth\""#), "{seen}");
+    let messages: Vec<Value> = seen.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["data"].is_string()).collect();
+    let sealed = |way: &str| messages.iter().filter(|v| v[way].is_string() && wire::B64.decode(v["data"].as_str().unwrap()).is_ok()).count();
+    assert!(sealed("in") >= 2 && sealed("out") >= 2, "{seen}");
+    for plain in [PASSWORD, "password", "unlock\\\"", "locked"] {
+        assert!(!seen.contains(plain), "the relay saw {plain:?}: {seen}");
+    }
+    // nor is it there under the base64 the messages travel in
+    for v in &messages {
+        if let Ok(bytes) = wire::B64.decode(v["data"].as_str().unwrap()) {
+            assert!(!bytes.windows(PASSWORD.len()).any(|b| b == PASSWORD.as_bytes()), "a message that is not sealed: {v}");
+        }
+    }
+    let mut found = vec![];
+    files_holding(&w.dir, PASSWORD, &mut found);
+    assert_eq!(found, vec![screen.join("password")], "the password is in no file of the Mac or the relay but the stand-in's own");
+    evidence("unlock-relay-tap.jsonl", &seen);
+}
+
+/// The relay of remote access may be another than the one of notifications (remote.url): the code and the welcome name each where it is.
+#[test]
+fn another_relay_for_remote_access_leaves_notifications_where_they_are() {
+    let w = World::new("twoRelays");
+    let push = LocalRelay::start();
+    let meet = LocalRelay::start();
+    std::fs::create_dir_all(w.dir.join("hub")).unwrap();
+    std::fs::write(w.dir.join("hub/remote.url"), format!("{}\n", meet.url)).unwrap();
+    let _hub = remote_hub(&w, &push.url);
+    let (at, room, secret) = offered(&w.pairing_url("control")).unwrap();
+    assert_eq!(at, meet.url);
+    let phone = until("the code at the other relay", || away(&at, &room, With::Code(secret), None).ok());
+    assert_eq!((phone.welcome["relay"].as_str(), phone.welcome["remote"]["url"].as_str()), (Some(push.url.as_str()), Some(meet.url.as_str())));
 }

@@ -7,6 +7,15 @@ Watch your masters and workers, answer their questions and send them messages fr
 1. On the Mac: `Ctrl-]` then `m`, `a`, `s` (control) or `v` (view only). A QR code appears.
 2. In the app: **Pair a Mac**, point the camera at the code.
 
+## Away from your Mac
+
+| Where the phone is | What it takes |
+|---|---|
+| Same Wi-Fi, or Tailscale | nothing: free |
+| Any other network | **Remote Access**: $0.99 a month, 7 days free for new subscribers. In the app: **Get** on the Mac's card, or Settings |
+
+A Mac paired before this needs a new code (`s` or `v` on the panel) once. The Mac must be awake; it stays so while plugged in. [Terms](TERMS.md), [privacy](PRIVACY.md).
+
 No Mac at hand: **Try the demo**, or point **Pair a Mac** at [the demo code](assets/demo-qr.png). The demo is made-up sample data inside the app: nothing is sent, no key is made or changed, and the code never expires.
 
 | Problem | Try |
@@ -24,7 +33,7 @@ The UI is Rust ([RustCanvas](https://github.com/trmquang93/rustcanvas)); `ios/` 
 ```sh
 ./setup.sh <path to a rustcanvas checkout>            # at the commit in RUSTCANVAS_REV (RUSTCANVAS_ANY=1: any)
 cargo test                                             # the app, headless
-MA_HUB_BIN=../target/debug/master-agent cargo test     # and against a real hub (`hub demo`)
+MA_HUB_BIN=../target/debug/master-agent cargo test     # and against a real hub (`hub demo`); remote access also needs `node`
 ./build-ios.sh && (cd ios && xcodegen generate)        # then build the MasterAgent scheme
 ```
 

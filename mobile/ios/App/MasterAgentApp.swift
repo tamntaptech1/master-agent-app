@@ -6,6 +6,10 @@ struct MasterAgentApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var push
 
     init() {
+        #if DEBUG
+        // Debug aid: `-relayOnly` leaves the Mac's own addresses alone, to see the way through the relay.
+        if ProcessInfo.processInfo.arguments.contains("-relayOnly") { setenv("MA_RELAY_ONLY", "1", 1) }
+        #endif
         // before the first view makes the Rust app, which asks it things at once
         setNative(native: PhoneNative())
     }
