@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
 ### Added
 - **`show_picture`**, a tool of the master and the workers: ask to see a picture and it is shown in the phone app's chat, and its file name is a link in the terminal (a click opens it in Preview). Windows that were already open get it after a restart.
 - Phone app: **Unlock Mac** while the Mac's screen is locked: Face ID, then the hub types the password kept in the iPhone's Keychain. macOS only, off until `master-agent hub unlock on` at the Mac, needs Accessibility. Works through the relay too: the password is sealed end to end and the relay sees only ciphertext. See [docs/hub](docs/hub/README.md#unlock-the-mac-from-the-phone-macos).
@@ -274,6 +276,7 @@ First public release.
 ### Known limits
 - macOS only; Claude Code only. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+[0.12.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.12.0
 [0.11.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.11.0
 [0.10.0]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.10.0
 [0.9.3]: https://github.com/trmquang93/master-agent-app/releases/tag/v0.9.3
