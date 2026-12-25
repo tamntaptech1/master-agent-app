@@ -250,6 +250,8 @@ enum Pending {
     Models(Key),
     Model(Key),
     Send(Key),
+    /// one picture a feed left for later; `open`: a tap on its link waits to show it
+    Pic { key: Key, id: String, open: bool },
     Answer(Key),
     Keys,
     Ticket,
@@ -456,6 +458,8 @@ pub struct Phone {
     anchor_dy: Cell<Option<f32>>,
     /// how far each code box was swiped when last drawn (`ui::sideways`)
     slid: std::cell::RefCell<HashMap<String, f32>>,
+    /// pictures of the open chat that came into view without their bytes (entry, id): asked for at the next tick
+    wanted: std::cell::RefCell<Vec<((u64, u64), String)>>,
 }
 
 const PUSH_KEYS: &str = "push.keys";
@@ -532,6 +536,7 @@ impl App for Phone {
             anchor: None,
             anchor_dy: Cell::new(None),
             slid: Default::default(),
+            wanted: Default::default(),
         }
     }
 
@@ -573,6 +578,12 @@ impl App for Phone {
         if let Some(dy) = self.anchor_dy.take() {
             if let Some((key, _)) = self.anchor.take() {
                 cx.scroll_by(&ui::scroll_id(&key), dy);
+            }
+        }
+        let wanted = std::mem::take(&mut *self.wanted.borrow_mut());
+        if let Some(key) = self.open_chat().cloned() {
+            for (entry, id) in wanted {
+                self.ask_picture(key.clone(), entry, id, false, cx);
             }
         }
     }
@@ -1011,6 +1022,47 @@ impl Phone {
         }
     }
 
+    /// The view saw a picture it does not have: it is asked for at the next tick, unless it is on its way or the Mac is away.
+    pub(crate) fn want_picture(&self, ui: &mut Ui<Action>, entry: (u64, u64), id: &str) {
+        let Some(key) = self.open_chat() else { return };
+        if self.asking(key, id) || !self.mac(&key.mac).is_some_and(|m| m.net == Net::Online) {
+            return;
+        }
+        self.wanted.borrow_mut().push((entry, id.to_string()));
+        ui.animate_until(self.now + 100);
+    }
+
+    fn asking(&self, key: &Key, id: &str) -> bool {
+        self.pending.values().any(|(_, p)| matches!(p, Pending::Pic { key: k, id: x, .. } if k == key && x == id))
+    }
+
+    /// The Mac finds the picture again in its transcript, by the entry and the id: no file is named.
+    fn ask_picture(&mut self, key: Key, (o, i): (u64, u64), id: String, open: bool, cx: &mut Cx) {
+        if self.asking(&key, &id) || !self.mac(&key.mac).is_some_and(|m| m.net == Net::Online) {
+            return;
+        }
+        let (mac, req) = (key.mac.clone(), json!({"op": "pic", "master": key.master, "pane": key.pane, "o": o, "i": i, "pic": id}));
+        self.request(&mac, req, Pending::Pic { key, id, open }, cx);
+    }
+
+    /// The name the canvas draws picture `id` of a chat by, once it is here.
+    fn picture_named(&self, key: &Key, id: &str) -> Option<String> {
+        self.chats.get(key)?.items.iter().find_map(|e| pictures::listed(e).into_iter().find(|p| p.id == id)?.name)
+    }
+
+    /// A tap on a link of an answer that names a picture: shown, or asked for first.
+    fn open_picture_link(&mut self, to: &str, cx: &mut Cx) {
+        let Some(key) = self.open_chat().cloned() else { return };
+        let found = self.chats.get(&key).and_then(|c| {
+            c.items.iter().rev().find_map(|e| pictures::listed(e).into_iter().find(|p| p.path == Some(to)).map(|p| ((e.o, e.i), p.id.to_string(), p.name)))
+        });
+        let Some((entry, id, name)) = found else { return };
+        match name.or_else(|| self.picture_named(&key, &id)) {
+            Some(name) => self.act(Action::ViewPic(name), cx),
+            None => self.ask_picture(key, entry, id, true, cx),
+        }
+    }
+
     /// The chat on screen, if any (on a tablet too: it is the top of the stack).
     pub fn open_chat(&self) -> Option<&Key> {
         match self.nav.top() {
@@ -1062,8 +1114,8 @@ impl Phone {
             Action::OpenLink(to) => {
                 if links::web(&to) {
                     cx.open_url(&to);
-                } else if let Some(name) = self.open_chat().and_then(|k| self.chats.get(k)).and_then(|c| c.items.iter().rev().flat_map(pictures::links).find(|(p, _)| *p == to)).map(|(_, name)| name) {
-                    self.act(Action::ViewPic(name), cx);
+                } else {
+                    self.open_picture_link(&to, cx);
                 }
             }
             Action::Back => {
@@ -2416,6 +2468,18 @@ impl Phone {
                     };
                     self.say(why, cx);
                 }
+            }
+            Pending::Pic { key, id, open } => {
+                let Some(chat) = self.chats.get_mut(&key) else { return };
+                pictures::fill(&mut chat.items, &id, Some(&msg["pic"]).filter(|p| ok && p["d"].is_string()));
+                if open && self.open_chat() == Some(&key) {
+                    self.sync_pictures(cx);
+                    match self.picture_named(&key, &id) {
+                        Some(name) => self.act(Action::ViewPic(name), cx),
+                        None => self.say("That picture is not there any more.", cx),
+                    }
+                }
+                cx.animate(50.0);
             }
             Pending::Send(key) => {
                 let rid = msg["rid"].as_u64().unwrap_or_default();

@@ -13,6 +13,8 @@ use std::path::Path;
 const TAIL_BYTES: u64 = 256 * 1024;
 const TAIL_ITEMS: usize = 60;
 const TAIL_CHARS: usize = 100_000;
+/// How far back a page reads at most to make up for records that are mostly pictures.
+const LOOK_BYTES: u64 = 64 << 20;
 const DELTA_ITEMS: usize = 200;
 const ANSWER_CHARS: usize = 4000;
 const RESULT_CHARS: usize = 600;
@@ -615,6 +617,31 @@ pub fn items_of_with(offset: u64, record: &Value, mut pics: Option<&mut Pics>) -
     out
 }
 
+/// The one picture `id` of the item (`o`, `i`), made from that record of the transcript again by the rules of the feed: a phone names no file.
+pub fn picture(path: &Path, o: u64, i: u64, id: &str, mut pics: Pics) -> Option<Value> {
+    if o > std::fs::metadata(path).ok()?.len() {
+        return None;
+    }
+    let mut span = TAIL_BYTES;
+    loop {
+        let from = o.saturating_sub(span);
+        let (records, _) = lines_in(path, from, o)?;
+        if let Some((_, _, r)) = records.last().filter(|(_, end, _)| *end == o) {
+            let mut item = items_of_with(o, r, Some(&mut pics)).into_iter().nth(usize::try_from(i).ok()?)?;
+            let one = item["pic"].take();
+            let found = match item["pics"].take() {
+                Value::Array(a) => a,
+                _ => vec![one],
+            };
+            return found.into_iter().find(|p| p["id"] == id && p["d"].is_string());
+        }
+        if from == 0 {
+            return None;
+        }
+        span = span.saturating_mul(4);
+    }
+}
+
 /// The characters a diff on an item adds to a feed (counted in the same budget as text).
 fn diff_chars(v: &Value) -> usize {
     let rows: usize = v["diff"]["rows"].as_array().map_or(0, |r| r.iter().map(|x| x[2].as_str().map_or(0, |t| t.chars().count() + 8)).sum());
@@ -709,6 +736,15 @@ fn lines_in(path: &Path, from: u64, to: u64) -> Option<(Vec<(u64, u64, Value)>, 
     Some((records, pos))
 }
 
+/// The base64 of the pictures a record holds.
+fn picture_bytes(v: &Value) -> u64 {
+    match v {
+        Value::Object(m) => m.iter().map(|(k, v)| match v.as_str() { Some(s) if k == "data" || k == "base64" => s.len() as u64, _ => picture_bytes(v) }).sum(),
+        Value::Array(a) => a.iter().map(picture_bytes).sum(),
+        _ => 0,
+    }
+}
+
 /// The newest whole records that end by `to`, at most TAIL_ITEMS items / TAIL_CHARS characters (one record always fits): their items, where the
 /// first one's line starts (0: nothing older is left) and where the last complete line ends. A record is never split, so pages join exactly.
 fn page(path: &Path, to: u64, pics: Option<&mut Pics>) -> Option<(Vec<Value>, u64, u64)> {
@@ -730,8 +766,10 @@ fn page(path: &Path, to: u64, pics: Option<&mut Pics>) -> Option<(Vec<Value>, u6
             }
             first = k;
         }
-        // nothing to show in this window (one huge line, or only records that are not turns): look further back
-        if first == records.len() && from > 0 {
+        // a picture in a record is megabytes: it takes no room of a page, or a turn with a few screenshots would not fit one
+        let words: u64 = records.iter().map(|(start, end, r)| (end - start).saturating_sub(picture_bytes(r))).sum();
+        // nothing to show in this window (one huge line, or only records that are not turns), or mostly pictures: look further back
+        if from > 0 && (first == records.len() || (!full && words < TAIL_BYTES / 2 && span < LOOK_BYTES)) {
             span = span.saturating_mul(4);
             continue;
         }
@@ -1252,15 +1290,37 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_pictures_take_the_budget_and_the_older_ones_stay_a_note() {
+    fn records_full_of_pictures_do_not_push_a_turn_off_its_page() {
+        let shot = |n: usize| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": format!("t{n}"), "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(TAIL_BYTES as usize)}}]}]}}).to_string();
+        let mut lines = vec![json!({"type": "user", "message": {"content": "shoot"}}).to_string()];
+        lines.extend((0..10).map(shot));
+        let p = write_file("heavy", &lines);
+        let f = read(&p, None).unwrap();
+        assert_eq!((f.items.len(), f.items[0]["text"].as_str(), f.more), (11, Some("shoot"), false), "the whole turn is one page");
+    }
+
+    #[test]
+    fn the_newest_pictures_are_carried_and_an_older_one_is_made_from_its_record_when_asked_for() {
         use base64::Engine as _;
         let one = super::super::pics::shrink(&crate::remote::secret::B64.decode(pic_png(500, 500)).unwrap()).unwrap().d.len();
         let lines: Vec<String> = (0..4).map(|i| json!({"type": "user", "message": {"content": [{"type": "text", "text": format!("p{i}")}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": pic_png(500 + i, 500)}}]}}).to_string()).collect();
         let p = write_file("pics", &lines);
         let f = read_with(&p, None, Some(Pics::with(&std::env::temp_dir(), one * 2 + one / 2))).unwrap();
-        let have: Vec<bool> = f.items.iter().filter(|v| v["k"] == "note").map(|v| v.get("pic").is_some()).collect();
-        assert_eq!(have, [false, false, true, true]);
+        let notes: Vec<&Value> = f.items.iter().filter(|v| v["k"] == "note").collect();
+        assert_eq!(notes.iter().map(|v| v["pic"]["d"].is_string()).collect::<Vec<_>>(), [false, false, true, true]);
+        assert!(notes.iter().all(|v| v["pic"]["id"].is_string() && v["pic"]["w"].as_u64() > Some(0)), "none is left out: {notes:?}");
         assert!(read(&p, None).unwrap().items.iter().all(|v| v.get("pic").is_none()), "the plain read has none");
+
+        // the oldest one, asked for by its item and id
+        let (o, i, id) = (notes[0]["o"].as_u64().unwrap(), notes[0]["i"].as_u64().unwrap(), notes[0]["pic"]["id"].as_str().unwrap());
+        let ask = |o: u64, i: u64, id: &str| picture(&p, o, i, id, Pics::only(id));
+        let got = ask(o, i, id).unwrap();
+        assert_eq!((got["id"].as_str(), got["w"].as_u64()), (Some(id), Some(500)));
+        assert!(got["d"].as_str().is_some_and(|d| !d.is_empty()));
+        // only what that record holds: another record's id, a place inside a line, past the end, another item
+        let other = notes[1]["pic"]["id"].as_str().unwrap();
+        assert!(ask(o, i, other).is_none() && ask(o - 3, i, id).is_none() && ask(1 << 40, i, id).is_none() && ask(o, 0, id).is_none() && ask(o, 99, id).is_none());
+        assert!(ask(o, i, "/etc/hosts").is_none());
     }
 
 }

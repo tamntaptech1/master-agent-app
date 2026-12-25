@@ -36,6 +36,17 @@ pub fn handle(m: &Manager, images: &remote::images::Store, req: &Value) -> Value
                 None => json!({"ok": true, "none": true}),
             }
         }
+        // one picture a feed left for later: found in the transcript again, never by a name the phone gives
+        "pic" => {
+            if req["pics"] != true {
+                return no("view_only", "this device may only view");
+            }
+            let (Some(o), Some(i), Some(id)) = (req["o"].as_u64(), req["i"].as_u64(), req["pic"].as_str()) else { return no("bad_request", "which picture?") };
+            match transcript().and_then(|p| remote::feed::picture(&p, o, i, id, remote::pics::Pics::only(id))) {
+                Some(p) => json!({"ok": true, "pic": p}),
+                None => no("image", "that picture is not there any more"),
+            }
+        }
         // for a pane without a transcript, or a question whose choices cannot be read
         "screen" => {
             let lines = req["lines"].as_u64().map_or(60, |n| n as usize).clamp(1, SCREEN_LINES);

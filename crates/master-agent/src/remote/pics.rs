@@ -3,6 +3,10 @@
 //! makes the picture: it checks the bytes, decodes, shrinks to at most `SIDE` px on the long side, and encodes a small JPEG (the EXIF of the source is gone, an
 //! animation is its first frame), which goes to the phone inside the sealed feed. Redaction reads text, not pixels: a picture can show what the text never
 //! held, so only a phone that may control gets one; a view-only phone gets the note "[image]".
+//!
+//! No picture is left out. A feed carries the newest ones themselves (`FEED_BYTES`); each older one is only its size and its `id` (a hash of the source), and
+//! the phone asks for it when it comes into view. That request names a record and an id, never a file: the source is found in the transcript again, by the same
+//! rules (`feed::picture`).
 use super::images::{self, Kind};
 use super::secret::B64;
 use base64::Engine as _;
@@ -18,16 +22,12 @@ use std::sync::Mutex;
 pub const SIDE: u32 = 1024;
 /// One picture after encoding (the JPEG, not its base64).
 pub const ITEM_BYTES: usize = 150_000;
-/// All the pictures of one feed answer, as base64: the newest ones win, older ones stay "[image]".
+/// The pictures one feed answer carries itself, as base64: the newest ones win, older ones are asked for one by one.
 pub const FEED_BYTES: usize = 640_000;
 /// A source bigger than this is not decoded (a screenshot is well under it).
 pub const SOURCE_BYTES: usize = 8 * 1024 * 1024;
 /// More pixels than this are refused before any pixel is decoded (a small file can claim a huge picture).
 pub const SOURCE_PIXELS: u64 = 40_000_000;
-/// Pictures taken from one tool result.
-pub const PER_RESULT: usize = 2;
-/// Pictures taken from one answer of claude.
-pub const PER_ANSWER: usize = 3;
 /// A file an answer names is looked at full screen (a mockup sheet), so it is kept sharper than a tool's screenshot. The page takes less than 400 000 of base64.
 pub const LINKED_SIDE: u32 = 1600;
 pub const LINKED_BYTES: usize = 280_000;
@@ -47,20 +47,23 @@ impl Pic {
 
 /// The JPEG of a source: None for anything that is not a PNG, JPEG, WebP or GIF by its own first bytes, a truncated or corrupt one, one too big or too wide, and one
 /// that does not fit `ITEM_BYTES` even smaller.
+#[cfg(test)]
 pub fn shrink(bytes: &[u8]) -> Option<Pic> {
     shrink_to(bytes, SIDE, ITEM_BYTES)
 }
 
-fn shrink_to(bytes: &[u8], side: u32, most: usize) -> Option<Pic> {
+/// The size a source says it has, from its header: None for what is not one of the four kinds, or too big to be decoded.
+fn dims(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() > SOURCE_BYTES || !matches!(images::sniff(bytes), Ok(Kind::Png | Kind::Jpeg | Kind::Gif | Kind::Webp)) {
         return None;
     }
-    let reader = |b: &[u8]| image::ImageReader::new(Cursor::new(b.to_vec())).with_guessed_format().ok();
-    let (w, h) = reader(bytes)?.into_dimensions().ok()?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > SOURCE_PIXELS {
-        return None;
-    }
-    let mut rd = reader(bytes)?;
+    let (w, h) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= SOURCE_PIXELS).then_some((w, h))
+}
+
+fn shrink_to(bytes: &[u8], side: u32, most: usize) -> Option<Pic> {
+    dims(bytes)?;
+    let mut rd = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(512 << 20);
     rd.limits(limits);
@@ -121,20 +124,48 @@ fn key_of(parts: &[&[u8]]) -> u64 {
     h.finish()
 }
 
+/// A picture that may be shown: the bytes of a whole header of one of the four kinds, and how sharp it goes out.
+struct Source {
+    bytes: Vec<u8>,
+    w: u32,
+    h: u32,
+    side: u32,
+    most: usize,
+}
+impl Source {
+    fn new(bytes: Vec<u8>, side: u32, most: usize) -> Option<Source> {
+        let (w, h) = dims(&bytes)?;
+        Some(Source { bytes, w, h, side, most })
+    }
+    /// The same bytes are the same picture, wherever they were found.
+    fn id(&self) -> String {
+        format!("{:016x}", key_of(&[&self.bytes]))
+    }
+    fn shrink(&self) -> Option<Pic> {
+        cached(key_of(&[&self.side.to_le_bytes(), &self.bytes]), || shrink_to(&self.bytes, self.side, self.most))
+    }
+    /// The picture left for later: the size it will have, and nothing of its pixels.
+    fn later(&self) -> Value {
+        let long = self.w.max(self.h);
+        let cut = |n: u32| if long > self.side { (u64::from(n) * u64::from(self.side) / u64::from(long)).max(1) as u32 } else { n };
+        json!({"t": "image/jpeg", "w": cut(self.w), "h": cut(self.h)})
+    }
+}
+
 /// What an image block of a record says it is: base64 data and a media type of the four kinds.
-fn from_block(b: &Value) -> Option<Pic> {
+fn from_block(b: &Value) -> Option<Source> {
     let s = &b["source"];
     let (mt, data) = (s["media_type"].as_str()?, s["data"].as_str()?);
     if s["type"] != "base64" || !["image/png", "image/jpeg", "image/gif", "image/webp"].contains(&mt) || data.len() / 4 * 3 > SOURCE_BYTES + 3 {
         return None;
     }
-    cached(key_of(&[mt.as_bytes(), data.as_bytes()]), || shrink(&B64.decode(data).ok()?))
+    Source::new(B64.decode(data).ok()?, SIDE, ITEM_BYTES)
 }
 
 /// A file a result's text names, if the rule lets it be read: an absolute path with no `..`, none of whose parts is a link (what the file system says the path is must be
 /// the path as written), an image by name, inside the home folder; inside the worker's own folder anywhere, elsewhere in home only when no part starts with a dot and it
 /// is not under Library. A regular file of at most `SOURCE_BYTES`, opened without following a link.
-fn from_path(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
+fn from_path(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Source> {
     let p = Path::new(path);
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     if !p.is_absolute() || !IMAGE_EXT.contains(&ext.as_str()) || p.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
@@ -151,8 +182,7 @@ fn from_path(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
             return None;
         }
     }
-    let bytes = read_file(&real)?;
-    cached(key_of(&[path.as_bytes(), &bytes]), || shrink(&bytes))
+    Source::new(read_file(&real)?, SIDE, ITEM_BYTES)
 }
 
 /// The bytes of a regular file of at most `SOURCE_BYTES`, never through a link.
@@ -200,7 +230,7 @@ fn linked_in(text: &str) -> Vec<(String, String)> {
             None if path.contains("://") => return,
             None => path,
         };
-        if written.len() < 1024 && found.len() < 8 && image_name(Path::new(&path)) && !found.iter().any(|(w, _)| w == written) {
+        if written.len() < 1024 && image_name(Path::new(&path)) && !found.iter().any(|(w, _)| w == written) {
             found.push((written.to_string(), path));
         }
     };
@@ -261,7 +291,7 @@ fn linked_in(text: &str) -> Vec<(String, String)> {
 /// A file an answer names, if the rule lets it be read. An answer of claude is what the person is reading, so the file may lie anywhere (a worktree, another disk),
 /// but: what the file system says it is (links followed) must be an image by name and by its bytes; a relative path stays inside the worker's folder; in the home
 /// folder nothing under Library, a dot folder or a photo library, unless it is inside the worker's own folder.
-fn from_link(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
+fn from_link(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Source> {
     let p = match path.strip_prefix("~/") {
         Some(r) => home.join(r),
         None => PathBuf::from(path),
@@ -283,8 +313,7 @@ fn from_link(path: &str, home: &Path, cwd: Option<&Path>) -> Option<Pic> {
             return None;
         }
     }
-    let bytes = read_file(&real)?;
-    cached(key_of(&[b"linked", &bytes]), || shrink_to(&bytes, LINKED_SIDE, LINKED_BYTES))
+    Source::new(read_file(&real)?, LINKED_SIDE, LINKED_BYTES)
 }
 
 /// The paths a text names: whole words that start with a slash and end in an image extension (a path with a space in it is not read).
@@ -295,43 +324,66 @@ fn paths_in(text: &str) -> Vec<String> {
         if w.starts_with('/') && w.len() < 1024 && !out.iter().any(|o| o == w) {
             out.push(w.to_string());
         }
-        if out.len() >= 8 {
-            break;
-        }
     }
     out
 }
 
-/// What one answer may carry: the pictures a phone with control may see, and what is left of their budget.
+/// The pictures of one answer: those a phone with control may see, and what is left of the budget for the ones carried in it.
 pub struct Pics {
     home: PathBuf,
     left: usize,
+    /// only the picture of this id is made (the answer to one request); without it, all are listed
+    want: Option<String>,
 }
 
 impl Pics {
     /// The home folder is the user's, resolved once; with none (or "/") no file is ever read.
     pub fn new() -> Pics {
         let home = std::env::var_os("HOME").and_then(|h| std::fs::canonicalize(h).ok()).filter(|h| h.components().count() > 1).unwrap_or_default();
-        Pics { home, left: FEED_BYTES }
+        Pics { home, left: FEED_BYTES, want: None }
+    }
+
+    /// For the one picture `id`.
+    pub fn only(id: &str) -> Pics {
+        Pics { want: Some(id.to_string()), ..Pics::new() }
     }
 
     #[cfg(test)]
     pub fn with(home: &Path, left: usize) -> Pics {
-        Pics { home: std::fs::canonicalize(home).unwrap(), left }
+        Pics { home: std::fs::canonicalize(home).unwrap(), left, want: None }
     }
 
-    fn take(&mut self, p: Pic) -> Option<Value> {
-        if p.d.len() > self.left {
-            return None;
+    /// Adds the source's picture to `out`, once: itself while the budget lasts, else its size. Each has its `id`.
+    fn take(&mut self, s: Source, out: &mut Vec<Value>) {
+        let id = s.id();
+        if self.want.as_ref().is_some_and(|w| *w != id) {
+            return;
         }
-        self.left -= p.d.len();
-        Some(p.value())
+        // the same picture again is not carried twice
+        let mut v = if out.iter().any(|v| v["id"] == id.as_str()) || (self.want.is_none() && self.left == 0) {
+            s.later()
+        } else {
+            let Some(p) = s.shrink() else { return };
+            if self.want.is_none() && p.d.len() > self.left {
+                // the older ones are not made at all
+                self.left = 0;
+                s.later()
+            } else {
+                self.left = self.left.saturating_sub(p.d.len());
+                p.value()
+            }
+        };
+        v["id"] = id.into();
+        out.push(v);
     }
 
     /// The picture of an image block of a message.
     pub fn block(&mut self, b: &Value) -> Option<Value> {
-        let p = from_block(b)?;
-        self.take(p)
+        let mut out = vec![];
+        if let Some(s) = from_block(b) {
+            self.take(s, &mut out);
+        }
+        out.pop()
     }
 
     /// The pictures of the files an answer of claude names, each with `p`: the path as the answer writes it.
@@ -340,13 +392,14 @@ impl Pics {
         if self.home.as_os_str().is_empty() {
             return out;
         }
+        // every name is listed, also a second one of the same file: each link of the answer opens its picture
         for (written, path) in linked_in(text) {
-            if out.len() >= PER_ANSWER {
-                break;
+            let had = out.len();
+            if let Some(s) = from_link(&path, &self.home, cwd.map(Path::new)) {
+                self.take(s, &mut out);
             }
-            if let Some(mut v) = from_link(&path, &self.home, cwd.map(Path::new)).and_then(|p| self.take(p)) {
-                v["p"] = written.into();
-                out.push(v);
+            if out.len() > had {
+                out[had]["p"] = written.into();
             }
         }
         out
@@ -356,20 +409,20 @@ impl Pics {
     pub fn of_result(&mut self, content: &Value, text: &str, cwd: Option<&str>) -> Vec<Value> {
         let mut out = vec![];
         for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "image") {
-            if out.len() < PER_RESULT {
-                out.extend(self.block(b));
+            if let Some(s) = from_block(b) {
+                self.take(s, &mut out);
             }
         }
         if !self.home.as_os_str().is_empty() {
             for path in paths_in(text) {
-                if out.len() >= PER_RESULT {
-                    break;
-                }
-                if let Some(p) = from_path(&path, &self.home, cwd.map(Path::new)) {
-                    out.extend(self.take(p));
+                if let Some(s) = from_path(&path, &self.home, cwd.map(Path::new)) {
+                    self.take(s, &mut out);
                 }
             }
         }
+        // a file the result names and also carries as a block is one picture
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|v| seen.insert(v["id"].to_string()));
         out
     }
 }
@@ -390,8 +443,8 @@ impl ma_proto::tool::ToolLayer for ShowPicture {
 fn show(args: &Value, home: &Path, cwd: Option<&Path>) -> ma_proto::tool::ToolOut {
     use ma_proto::tool::ToolOut;
     let paths: Vec<&str> = args["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    if paths.is_empty() || paths.len() > PER_ANSWER {
-        return ToolOut::err(format!("ERROR\tpaths: 1 to {PER_ANSWER} image files"));
+    if paths.is_empty() {
+        return ToolOut::err("ERROR\tpaths: at least one image file".to_string());
     }
     let (mut lines, mut refused) = (vec![], vec![]);
     for path in paths {
@@ -665,42 +718,66 @@ mod tests {
             assert!(get(&outside.join(f), None).is_none(), "{f}");
         }
         std::fs::write(outside.join("wide.png"), png(3200, 1000)).unwrap();
-        assert_eq!(get(&outside.join("wide.png"), None).map(|p| p.w), Some(LINKED_SIDE), "cut to size");
+        assert_eq!(get(&outside.join("wide.png"), None).and_then(|s| s.shrink()).map(|p| p.w), Some(LINKED_SIDE), "cut to size");
+    }
+
+    /// The pictures of the list that the feed carries itself.
+    fn carried(list: &[Value]) -> usize {
+        list.iter().filter(|v| v["d"].is_string()).count()
     }
 
     #[test]
-    fn an_answer_carries_its_files_up_to_three_and_within_the_budget() {
+    fn an_answer_lists_every_file_it_names_once_and_carries_them_within_the_budget() {
         let (_t, h) = home();
         std::fs::create_dir_all(h.join("Desktop")).unwrap();
-        for n in ["a", "b", "c", "d"] {
-            std::fs::write(h.join(format!("Desktop/{n}.png")), png(80, 80)).unwrap();
-        }
         let d = h.join("Desktop").display().to_string();
-        let text = format!("[a]({d}/a.png) [b]({d}/b.png) [c]({d}/c.png) [d]({d}/d.png)");
+        let mut text = String::new();
+        for n in 0..12 {
+            std::fs::write(h.join(format!("Desktop/{n}.png")), png(80 + n, 80)).unwrap();
+            text += &format!("[{n}]({d}/{n}.png) ");
+        }
+        // the same picture under another name: its link is listed, its bytes are not sent twice
+        std::fs::write(h.join("Desktop/again.png"), png(80, 80)).unwrap();
+        text += &format!("[again]({d}/again.png)");
         let got = Pics::with(&h, FEED_BYTES).of_answer(&text, None);
-        assert_eq!(got.len(), PER_ANSWER);
-        assert_eq!(got[0]["p"], format!("{d}/a.png"));
-        assert!(Pics::with(&h, 10).of_answer(&text, None).is_empty(), "no budget, no picture");
+        assert_eq!((got.len(), carried(&got)), (13, 12), "no cap on the number, and no picture sent twice");
+        assert_eq!((got[0]["p"].as_str(), got[12]["id"] == got[0]["id"]), (Some(format!("{d}/0.png").as_str()), true));
+        // with no budget left every picture is still listed, by its size and id alone
+        let later = Pics::with(&h, 10).of_answer(&text, None);
+        assert_eq!((later.len(), carried(&later)), (13, 0));
+        assert!(later.iter().zip(&got).all(|(a, b)| a["id"] == b["id"] && a["w"] == b["w"] && a["h"] == b["h"] && a["p"] == b["p"]), "{later:?}");
+        // and one of them is made when its id is asked for
+        let one = Pics { want: Some(later[11]["id"].as_str().unwrap().into()), ..Pics::with(&h, FEED_BYTES) }.of_answer(&text, None);
+        assert_eq!((one.len(), one[0]["d"] == got[11]["d"], one[0]["p"] == got[11]["p"]), (1, true, true));
     }
 
     #[test]
-    fn a_result_gives_its_blocks_and_the_files_it_names_up_to_two_and_the_budget_is_kept() {
+    fn a_result_lists_its_blocks_and_every_file_it_names_and_the_budget_is_kept() {
         let (_t, h) = home();
         std::fs::create_dir_all(h.join("Desktop")).unwrap();
-        for n in ["a", "b", "c"] {
-            std::fs::write(h.join(format!("Desktop/{n}.png")), png(80, 80)).unwrap();
+        let mut text = String::from("saved");
+        for n in 0..10 {
+            std::fs::write(h.join(format!("Desktop/{n}.png")), png(80 + n, 80)).unwrap();
+            text += &format!(" {}/{n}.png,", h.join("Desktop").display());
         }
-        let text = format!("saved {d}/a.png and \"{d}/b.png\", then {d}/c.png.", d = h.join("Desktop").display());
-        let mut p = Pics::with(&h, FEED_BYTES);
-        assert_eq!(p.of_result(&json!([{"type": "text", "text": text}]), &text, None).len(), PER_RESULT);
-        let mut p = Pics::with(&h, FEED_BYTES);
         let blocks = json!([block("image/png", &png(60, 60)), block("image/png", &png(61, 61)), block("image/png", &png(62, 62))]);
-        assert_eq!(p.of_result(&blocks, "", None).len(), PER_RESULT);
-        // what is left of the budget is what the next one gets
+        let got = Pics::with(&h, FEED_BYTES).of_result(&blocks, &text, None);
+        assert_eq!((got.len(), carried(&got)), (13, 13));
+        // a file that is also the result's block is one picture
+        std::fs::write(h.join("Desktop/shot.png"), png(60, 60)).unwrap();
+        let said = format!("saved {}/shot.png", h.join("Desktop").display());
+        assert_eq!(Pics::with(&h, FEED_BYTES).of_result(&blocks, &said, None).len(), 3);
+        // what is left of the budget is what the next one gets; the rest wait to be asked for
         let one = shrink(&png(60, 60)).unwrap().d.len();
         let mut p = Pics::with(&h, one + one / 2);
-        assert!(p.block(&block("image/png", &png(60, 60))).is_some());
-        assert!(p.block(&block("image/png", &png(60, 60))).is_none(), "the budget is spent");
-        assert_eq!(paths_in("a /x/y.png, (/z/w.jpg) 'rel/p.png' /q/r.txt").len(), 3);
+        let got = p.of_result(&blocks, "", None);
+        assert_eq!((got.len(), carried(&got)), (3, 1));
+        assert_eq!((got[2]["w"].as_u64(), got[2]["h"].as_u64()), (Some(62), Some(62)), "its size is known before it is made");
+        assert!(p.block(&block("image/png", &png(63, 63))).is_some_and(|v| v["d"].is_null() && v["id"].is_string()), "the budget is spent");
+        // a picture too wide says the size it will have
+        let wide = Pics::with(&h, 0).of_result(&json!([block("image/png", &png(3000, 1500))]), "", None);
+        assert_eq!((wide[0]["w"].as_u64(), wide[0]["h"].as_u64()), (Some(u64::from(SIDE)), Some(512)));
+        let many: String = (0..40).map(|n| format!("/x/{n}.png ")).collect();
+        assert_eq!(paths_in(&format!("{many}a /x/y.png, (/z/w.jpg) 'rel/p.png' /q/r.txt")).len(), 43);
     }
 }

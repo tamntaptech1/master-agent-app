@@ -454,7 +454,7 @@
             "type": "string"
           },
           "paths": {
-            "description": "1 to 3 image files (png, jpg, gif, webp), absolute paths",
+            "description": "image files (png, jpg, gif, webp), absolute paths",
             "items": {
               "type": "string"
             },
@@ -480,7 +480,7 @@
             "type": "string"
           },
           "paths": {
-            "description": "1 to 3 image files (png, jpg, gif, webp), absolute paths",
+            "description": "image files (png, jpg, gif, webp), absolute paths",
             "items": {
               "type": "string"
             },
