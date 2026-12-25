@@ -1,6 +1,7 @@
 //! A pane's chat: what was said and done, then either the answer card or the composer.
 use super::*;
 use super::sideways::{Fixed, Row, Sideways};
+use std::collections::HashSet;
 use crate::model::{Entry, Master, Pane};
 use crate::outbox::{Outgoing, Sent};
 use crate::{now_ms, Chat, Key, Mac, Net};
@@ -151,8 +152,8 @@ enum Block<'a> {
     Diff(&'a Entry, serde_json::Value),
     Plan(&'a Entry),
     Note(String, bool),
-    /// the pictures of an entry; true: the person sent them
-    Pics(&'a Entry, bool),
+    /// the pictures of one turn, one row; true: those the person sent, in a row on their side
+    Pics(Vec<&'a Entry>, bool),
 }
 
 /// `working`: what is on its way waits under all that happens meanwhile; else it stands where it was sent.
@@ -171,7 +172,28 @@ fn blocks<'a>(chat: &'a Chat, sent: &[&'a Outgoing], working: bool) -> Vec<Block
             out.push(Block::Tools(std::mem::take(run)));
         }
     }
+    // the entries whose pictures wait for their row: of the turn, and of the message the person just sent
+    let (mut turn, mut own): (Vec<&Entry>, Vec<&Entry>) = (Vec::new(), Vec::new());
+    fn row<'a>(out: &mut Vec<Block<'a>>, list: &mut Vec<&'a Entry>, mine: bool) {
+        if !list.is_empty() {
+            out.push(Block::Pics(std::mem::take(list), mine));
+        }
+    }
+    // a turn runs from one prompt to the next; a record of a prompt may hold its pictures before its words
+    let prompts: HashSet<u64> = chat.items.iter().filter(|e| e.k == "user").map(|e| e.o).collect();
+    let mut prompt = None;
     for e in &chat.items {
+        if prompts.contains(&e.o) && prompt != Some(e.o) {
+            prompt = Some(e.o);
+            flush(&mut out, &mut run);
+            row(&mut out, &mut own, true);
+            row(&mut out, &mut turn, false);
+        }
+        // a picture the person sent: with their words, on their side
+        let mine = e.k == "note" && crate::pictures::stands_for_one(e) && (!own.is_empty() || prompts.contains(&e.o) || matches!(out.last(), Some(Block::User(_))));
+        if !mine && own.first().is_some_and(|u| u.o != e.o) {
+            row(&mut out, &mut own, true);
+        }
         match e.k.as_str() {
             "tool" => {
                 let result = results.get(e.id.as_str()).copied();
@@ -187,11 +209,8 @@ fn blocks<'a>(chat: &'a Chat, sent: &[&'a Outgoing], working: bool) -> Vec<Block
                 } else {
                     run.push((e, result));
                 }
-                // what a tool saw shows under it, like the phone page
-                if let Some(r) = result.filter(|r| crate::pictures::stands_for_one(r)) {
-                    flush(&mut out, &mut run);
-                    out.push(Block::Pics(r, false));
-                }
+                // what a tool saw goes to the turn's row
+                turn.extend(result.filter(|r| crate::pictures::stands_for_one(r)));
             }
             "user" => {
                 flush(&mut out, &mut run);
@@ -200,16 +219,17 @@ fn blocks<'a>(chat: &'a Chat, sent: &[&'a Outgoing], working: bool) -> Vec<Block
             "assistant" => {
                 flush(&mut out, &mut run);
                 out.push(Block::Text(e));
-                // the files it names show under it
-                if !crate::pictures::of(e).is_empty() {
-                    out.push(Block::Pics(e, false));
+                // the files it names go to the turn's row
+                if !crate::pictures::listed(e).is_empty() {
+                    turn.push(e);
                 }
             }
             "note" => {
                 flush(&mut out, &mut run);
-                if crate::pictures::stands_for_one(e) {
-                    let mine = matches!(out.last(), Some(Block::User(_) | Block::Pics(_, true))) || chat.items.iter().any(|u| u.k == "user" && u.o == e.o);
-                    out.push(Block::Pics(e, mine));
+                if mine {
+                    own.push(e);
+                } else if crate::pictures::stands_for_one(e) {
+                    turn.push(e);
                 } else {
                     out.push(Block::Note(e.text.clone(), e.err));
                 }
@@ -218,12 +238,14 @@ fn blocks<'a>(chat: &'a Chat, sent: &[&'a Outgoing], working: bool) -> Vec<Block
         }
         if sent.iter().any(|o| here(o, e)) {
             flush(&mut out, &mut run);
+            row(&mut out, &mut own, true);
+            row(&mut out, &mut turn, false);
             out.extend(sent.iter().copied().filter(|o| here(o, e)).map(Block::Outgoing));
         }
     }
-    if !run.is_empty() {
-        out.push(Block::Tools(run));
-    }
+    flush(&mut out, &mut run);
+    row(&mut out, &mut own, true);
+    row(&mut out, &mut turn, false);
     out.extend(sent.iter().copied().filter(|o| !chat.items.iter().any(|e| here(o, e))).map(Block::Outgoing));
     out
 }
@@ -275,7 +297,7 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
             let has = |b: &Block| match b {
                 Block::User(e) | Block::Events(e) => (e.o, e.i) == *entry,
                 Block::Tools(run) => run.iter().any(|(e, _)| (e.o, e.i) == *entry),
-                Block::Diff(e, _) | Block::Plan(e) | Block::Pics(e, _) => (e.o, e.i) == *entry,
+                Block::Diff(e, _) | Block::Plan(e) => (e.o, e.i) == *entry,
                 Block::Text(e) => (e.o, e.i) == *entry,
                 _ => false,
             };
@@ -296,7 +318,8 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
                 let m = p.ui.snapshot();
                 let mut wide = Sideways::new(&app.slid, format!("{}/{}", scroll_id(key), name(b, n)));
                 block(app, &mut p, b, x, y, w, &mut wide);
-                if !matches!(b, Block::Older) {
+                // a row of pictures swipes; there is nothing in it to select
+                if !matches!(b, Block::Older | Block::Pics(..)) {
                     let (id, source) = match b {
                         Block::User(e) | Block::Text(e) => (format!("said:{}-{}", e.o, e.i), e.text.as_str()),
                         _ => (format!("block:{n}"), ""),
@@ -313,7 +336,8 @@ fn history(app: &Phone, p: &mut P, area: Rect, key: &Key, mac: &Mac, pane: &Pane
 /// A name a block keeps when older messages arrive above it.
 fn name(b: &Block, n: usize) -> String {
     let e = match b {
-        Block::User(e) | Block::Events(e) | Block::Text(e) | Block::Diff(e, _) | Block::Plan(e) | Block::Pics(e, _) => e,
+        Block::User(e) | Block::Events(e) | Block::Text(e) | Block::Diff(e, _) | Block::Plan(e) => e,
+        Block::Pics(list, mine) => return format!("pics{}-{}-{}", u8::from(*mine), list[0].o, list[0].i),
         Block::Tools(run) => run[0].0,
         _ => return n.to_string(),
     };
@@ -360,13 +384,13 @@ fn block(app: &Phone, p: &mut P, b: &Block, x: f32, y: f32, w: f32, wide: &mut S
         }
         Block::Events(e) => super::events::draw(app, p, e, x, y, w, wide),
         Block::Text(e) => {
-            let pictures = crate::pictures::links(e);
-            markdown(p, &crate::links::prune(&e.text, |to| pictures.iter().any(|(path, _)| path == to)), x, y, w, wide)
+            let pictures = crate::pictures::listed(e);
+            markdown(p, &crate::links::prune(&e.text, |to| pictures.iter().any(|x| x.path == Some(to))), x, y, w, wide)
         }
         Block::Tools(run) => tools(app, p, run, x, y, w, wide),
         Block::Diff(e, d) => diff(app, p, e, d, x, y, w, wide),
         Block::Plan(e) => plan(p, e, x, y, w),
-        Block::Pics(e, mine) => pictures(app, p, e, *mine, x, y, w),
+        Block::Pics(list, mine) => pictures(app, p, list, *mine, x, y, w, &name(b, 0)),
         Block::Note(text, err) => {
             let col = if *err { c.bad_t } else { c.faint };
             p.para(text, x, y, w, 13.0, false, col, 6, C)
@@ -393,41 +417,101 @@ fn bubble(p: &mut P, text: &str, from: Option<&str>, x: f32, y: f32, w: f32) -> 
     head + bh
 }
 
-/// The pictures of an entry, small: a tap opens one full screen. Returns the height.
-fn pictures(app: &Phone, p: &mut P, e: &Entry, mine: bool, x: f32, y: f32, w: f32) -> f32 {
+/// A place in a row: its width and height, and the picture in it with its drawn size (None: what the Mac did not send).
+type Place<'a> = (f32, f32, Option<(crate::pictures::Listed<'a>, (f32, f32))>);
+
+/// The height of a row of several pictures.
+const ROW_H: f32 = 200.0;
+
+/// The pictures of a turn, small, in one row that swipes sideways, each once: a tap opens one full screen. One picture alone is as large as
+/// the chat lets it be. Those without their bytes are asked for as they come into view. Returns the height.
+#[allow(clippy::too_many_arguments)]
+fn pictures(app: &Phone, p: &mut P, list: &[&Entry], mine: bool, x: f32, y: f32, w: f32, id: &str) -> f32 {
     let c = p.c;
     let (most_w, most_h) = ((w * 0.78).min(320.0), 260.0);
-    let mut shown: Vec<Option<(String, (u32, u32))>> = crate::pictures::of(e).into_iter().map(|(name, _)| app.pictures.get(&name).filter(|s| s.0 > 0 && s.1 > 0).map(|s| (name, *s))).collect();
-    if shown.is_empty() {
-        shown.push(None);
-    }
-    let mut at = y;
-    for pic in shown {
-        let (pw, ph) = match &pic {
-            Some((_, (pw, ph))) => {
-                let scale = (most_w / *pw as f32).min(most_h / *ph as f32).min(1.0);
-                ((*pw as f32 * scale).max(44.0), (*ph as f32 * scale).max(44.0))
-            }
-            None => (most_w.min(260.0), 56.0),
-        };
-        let px = if mine { x + w - pw - 2.0 } else { x };
-        match pic {
-            Some((name, _)) => {
-                p.boxed(px, at, pw + 2.0, ph + 2.0, 4.0, c.surface, c.line2);
-                if p.draw {
-                    p.ui.sprite(&name, Rect::new(px + 1.0, at + 1.0, pw, ph));
-                }
-                p.hit(px, at, pw + 2.0, ph + 2.0, "Open the picture", Action::ViewPic(name));
-            }
-            None => {
-                p.boxed(px, at, pw + 2.0, ph, 12.0, c.surface, c.line);
-                p.ic("image", px + 14.0, at + 16.0, 24.0, c.faint);
-                p.t("Picture not sent to this phone", px + 48.0, at + 19.0, pw - 56.0, 13.0, false, c.faint, L);
+    let mut shown: Vec<crate::pictures::Listed> = Vec::new();
+    let mut missing = false;
+    for e in list {
+        let listed = crate::pictures::listed(e);
+        missing |= listed.is_empty();
+        for new in listed {
+            match shown.iter_mut().find(|s| (!new.id.is_empty() && s.id == new.id) || (new.d.is_some() && s.d == new.d)) {
+                Some(s) if s.name.is_none() && new.name.is_some() => *s = new,
+                Some(_) => {}
+                None => shown.push(new),
             }
         }
-        at += ph + 10.0;
     }
-    at - y - 8.0
+    let row = shown.len() + usize::from(missing) > 1;
+    let mut boxes: Vec<Place> = Vec::new();
+    for s in shown {
+        let held = s.name.as_ref().and_then(|n| app.pictures.get(n)).copied();
+        // the canvas could not draw it
+        if held == Some((0, 0)) {
+            missing = true;
+            continue;
+        }
+        let (pw, ph) = held.or(Some(s.size).filter(|s| s.0 > 0 && s.1 > 0)).unwrap_or((4, 3));
+        let (pw, ph) = (pw as f32, ph as f32);
+        let tall = if row { ROW_H } else { most_h };
+        let scale = (most_w / pw).min(tall / ph).min(1.0);
+        let pic = (pw * scale, ph * scale);
+        let size = if row { (pic.0.max(72.0), ROW_H) } else { (pic.0.max(44.0), pic.1.max(44.0)) };
+        boxes.push((size.0, size.1, Some((s, pic))));
+    }
+    if missing || boxes.is_empty() {
+        boxes.push((most_w.min(260.0), if boxes.is_empty() { 56.0 } else { ROW_H }, None));
+    }
+    let h = boxes.iter().map(|b| b.1).fold(0.0, f32::max) + 2.0;
+    let total = boxes.iter().map(|b| b.0 + 2.0).sum::<f32>() + 8.0 * (boxes.len() - 1) as f32;
+    if !p.draw {
+        return h;
+    }
+    let screen = p.ui.viewport;
+    let slid = total > w;
+    let draw = |p: &mut P, left: f32| {
+        let mut px = left;
+        for (bw, bh, what) in &boxes {
+            let (bx, bw, bh) = (px, *bw, *bh);
+            px += bw + 10.0;
+            // off the screen: nothing to draw, nothing to ask for
+            if bx > screen.w * 1.5 || bx + bw < -screen.w * 0.5 {
+                continue;
+            }
+            match what {
+                Some((s, (pw, ph))) => {
+                    p.boxed(bx, y, bw + 2.0, bh + 2.0, 4.0, c.surface, c.line2);
+                    match &s.name {
+                        Some(name) if app.pictures.contains_key(name) => {
+                            p.ui.sprite(name, Rect::new(bx + 1.0 + (bw - pw) / 2.0, y + 1.0 + (bh - ph) / 2.0, *pw, *ph));
+                            p.hit(bx, y, bw + 2.0, bh + 2.0, "Open the picture", Action::ViewPic(name.clone()));
+                        }
+                        _ => {
+                            p.ic("image", bx + bw / 2.0 - 11.0, y + bh / 2.0 - 20.0, 24.0, c.faint);
+                            let say = if s.gone { "Not available" } else { "Loading…" };
+                            p.t(say, bx + 2.0, y + bh / 2.0 + 10.0, bw - 2.0, 12.0, false, c.faint, C);
+                            if !s.gone && s.name.is_none() && y < screen.h && y + bh > 0.0 && bx < screen.w && bx + bw > 0.0 {
+                                if let Some(e) = list.iter().find(|e| crate::pictures::listed(e).iter().any(|l| l.id == s.id)) {
+                                    app.want_picture(p.ui, (e.o, e.i), s.id);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    p.boxed(bx, y, bw + 2.0, bh, 12.0, c.surface, c.line);
+                    p.ic("image", bx + 14.0, y + bh / 2.0 - 12.0, 24.0, c.faint);
+                    p.t("Picture not sent to this phone", bx + 48.0, y + bh / 2.0 - 9.0, bw - 56.0, 13.0, false, c.faint, L);
+                }
+            }
+        }
+    };
+    if slid {
+        p.ui.hscroll_area_bare(id, Rect::new(x, y, w, h), total, |ui, rect| draw(&mut P { ui, c, draw: true }, rect.x));
+    } else {
+        draw(p, if mine { x + w - total } else { x });
+    }
+    h
 }
 
 pub(super) fn markdown(p: &mut P, s: &str, x: f32, y: f32, w: f32, wide: &mut Sideways) -> f32 {

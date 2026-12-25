@@ -1709,7 +1709,7 @@ fn session(hub: &Arc<Hub>, ws: &mut Ws, brx: &Receiver<Vec<u8>>, sock: TcpStream
 }
 
 /// The fields of a request that a window gets: nothing else of what the device wrote.
-const FORWARDED: [&str; 12] = ["pane", "after", "before", "lines", "text", "images", "queue", "keys", "ask", "choice", "value", "effort"];
+const FORWARDED: [&str; 15] = ["pane", "after", "before", "lines", "text", "images", "queue", "keys", "ask", "choice", "value", "effort", "o", "i", "pic"];
 
 fn reply(ws: &mut Ws, rid: &Value, mut a: Value) -> bool {
     a["ev"] = "reply".into();
@@ -1768,7 +1768,7 @@ fn request(hub: &Arc<Hub>, ws: &mut Ws, me: &Paired, v: &Value) -> bool {
             tell_watchers(&st);
             return ok && id != me.device;
         }
-        "feed" | "screen" | "send" | "keys" | "answer" | "commands" | "models" | "model" | "secret" => {}
+        "feed" | "pic" | "screen" | "send" | "keys" | "answer" | "commands" | "models" | "model" | "secret" => {}
         // hearing of questions is reading: a view-only device may, too
         "push_register" => {
             let ticket = match &v["ticket"] {

@@ -266,10 +266,13 @@ em { font-style: normal; }
 .plan .completed { color: var(--faint); }
 .plan .in_progress { font-weight: 700; }
 .plan .in_progress i { background: var(--busy); border-color: var(--busy); }
-.pics { display: flex; flex-wrap: wrap; gap: 8px; }
-.pics.mine { justify-content: flex-end; }
+.pics { display: flex; flex: none; align-items: center; gap: 8px; overflow-x: auto; }
+.pics > * { flex: none; }
+.pics.mine > :first-child { margin-left: auto; }
 .pic { max-width: min(78%, 320px); display: block; }
-.pic img { display: block; max-width: 100%; max-height: 260px; width: auto; height: auto; border-radius: 10px; border: 1px solid var(--line); }
+.pic img, .later { display: block; max-width: 100%; max-height: 260px; width: auto; height: auto; border-radius: 10px; border: 1px solid var(--line); }
+.later { max-width: min(78%, 320px); background: var(--surface); }
+.pics.many .pic img, .pics.many .later { max-height: 200px; }
 .nopic { color: var(--faint); font-size: 13px; }
 
 /* the markdown of an answer (md.js) */

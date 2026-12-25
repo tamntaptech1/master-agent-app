@@ -204,7 +204,7 @@ Callable by: master, worker.
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
 | `caption` | string | no | one line about them |
-| `paths` | array of string | yes | 1 to 3 image files (png, jpg, gif, webp), absolute paths |
+| `paths` | array of string | yes | image files (png, jpg, gif, webp), absolute paths |
 
 ## ask_master
 

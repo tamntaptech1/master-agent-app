@@ -641,9 +641,49 @@
   const picSrc = (x) => 'data:' + (x.t && /^image\/(jpeg|png)$/.test(x.t) ? x.t : 'image/jpeg') + ';base64,' + x.d;
   const picsOf = (e) => (e.pics || (e.pic ? [e.pic] : []));
   const view = (x) => { S.viewer = { src: picSrc(x), zoom: false }; render(); };
-  const pictures = (list, key, mine) => h('div.pics' + (mine ? '.mine' : ''), { key }, list.map((x) => (picOk(x)
-    ? h('button.pic', { type: 'button', click: () => view(x) }, h('img', { src: picSrc(x), width: x.w || null, height: x.h || null, alt: 'Picture' }))
-    : h('p.nopic', null, 'Picture not sent to this browser'))));
+  // The pictures of a turn (or of one message of the person's) in one row that scrolls sideways, each once. One the feed left for later
+  // (its size and id, no bytes) is a blank of that size: the Mac is asked for it when it scrolls into view.
+  function pictures(list, mine) {
+    const shots = [], seen = new Map();
+    let missing = false;
+    for (const e of list) {
+      if (!picsOf(e).length) missing = true;
+      for (const x of picsOf(e)) {
+        const k = x.id || x.d, at = seen.get(k);
+        if (at === undefined) { seen.set(k, shots.length); shots.push({ x, e }); } else if (!picOk(shots[at].x) && picOk(x)) shots[at] = { x, e };
+      }
+    }
+    const one = ({ x, e }) => {
+      const key = 'p:' + (x.id || e.o + ':' + e.i);
+      if (picOk(x)) return h('button.pic', { key, type: 'button', click: () => view(x) }, h('img', { src: picSrc(x), width: x.w || null, height: x.h || null, alt: 'Picture' }));
+      if (!x.id || x.gone) return h('p.nopic', { key }, x.gone ? 'Picture not available' : 'Picture not sent to this browser');
+      return h('canvas.later', { key: key + ':later', width: x.w || 4, height: x.h || 3, 'data-o': e.o, 'data-i': e.i, 'data-pic': x.id, 'aria-label': 'Picture loading' });
+    };
+    const all = shots.map(one).concat(missing ? [h('p.nopic', { key: 'missing' }, 'Picture not sent to this browser')] : []);
+    return h('div.pics' + (mine ? '.mine' : '') + (all.length > 1 ? '.many' : ''), { key: (mine ? 'own:' : 'pics:') + list[0].o + ':' + list[0].i }, all);
+  }
+
+  // asks the Mac for one picture of the open chat, by the entry that lists it and its id; `show`: open it when it is here
+  async function fetchPic(o, i, id, show) {
+    const at = shownChat();
+    if (!at || !online()) return;
+    const key = chatKey(at.win, at.pane), c = chatOf(key);
+    c.asking = c.asking || new Set();
+    if (c.asking.has(id)) return;
+    c.asking.add(id);
+    const r = await request({ op: 'pic', master: at.win, pane: at.pane, o, i, pic: id });
+    c.asking.delete(id);
+    if (r.code === 'offline') return;
+    let got = null;
+    for (const e of c.items) for (const x of picsOf(e)) if (x.id === id) {
+      if (r.ok && r.pic) { Object.assign(x, { d: r.pic.d, w: r.pic.w, h: r.pic.h }); got = x; } else if (!x.d) x.gone = true;
+    }
+    if (show) { const now = shownChat(); if (got && now && chatKey(now.win, now.pane) === key) return view(got); if (!got) toast('That picture is not there any more.'); }
+    render();
+  }
+  const seer = 'IntersectionObserver' in globalThis ? new IntersectionObserver((list) => {
+    for (const x of list) if (x.isIntersecting) { seer.unobserve(x.target); const d = x.target.dataset; fetchPic(Number(d.o), Number(d.i), d.pic); }
+  }) : null;
 
   const VERBS = { read: ['Read', 'Reading', 'read', 'file'], edit: ['Edited', 'Editing', 'edit', 'file'], search: ['Searched', 'Searching', 'search', 'time'], list: ['Listed', 'Listing', 'list', 'folder'],
     run: ['Ran', 'Running', 'run', 'command'], fetch: ['Fetched', 'Fetching', 'fetch', 'page'], web: ['Searched the web', 'Searching the web', 'search the web', 'time'],
@@ -755,7 +795,10 @@
       todos.map((t) => h('div.' + t.status, null, t.status === 'completed' ? icon('check', 'ok') : h('i'), h('span', null, t.text))));
   }
   // a link of an answer that no browser can follow is only its label, unless it names a picture that came with the answer: then it opens it
-  const follow = (e) => (target) => { const x = picsOf(e).find((p) => p.p === target && picOk(p)); return x ? () => view(x) : null; };
+  const follow = (e) => (target) => {
+    const x = picsOf(e).find((p) => p.p === target && (picOk(p) || (p.id && !p.gone)));
+    return x ? () => (picOk(x) ? view(x) : fetchPic(e.o, e.i, x.id, true)) : null;
+  };
 
   function blocks(c) {
     const results = new Map(c.items.filter((e) => e.k === 'result').map((e) => [e.id, e]));
@@ -765,16 +808,26 @@
     let run = [];
     const flush = () => {
       if (!run.length) return;
-      const key = 'run:' + run[0].e.o + ':' + run[0].e.i;
-      out.push(tools(run, key));
-      const pics = run.flatMap((x) => (x.res && (picsOf(x.res).length ? picsOf(x.res) : String(x.res.text || '').includes('[image]') ? [null] : [])) || []);
-      if (pics.length) out.push(pictures(pics, key + ':pics'));
+      out.push(tools(run, 'run:' + run[0].e.o + ':' + run[0].e.i));
       run = [];
     };
+    // the entries whose pictures wait for their row: of the turn, and of the message the person just sent
+    const turn = [], own = [];
+    const row = (list, mine) => { if (list.length) out.push(pictures(list.splice(0), mine)); };
+    const shows = (e) => picsOf(e).length > 0 || ((e.k === 'note' || e.k === 'result') && e.text === '[image]');
+    // a turn runs from one prompt to the next; a record of a prompt may hold its pictures before its words
+    const prompts = new Set(c.items.filter((e) => e.k === 'user').map((e) => e.o));
+    let prompt = null;
     for (const e of c.items) {
       const key = e.k + ':' + e.o + ':' + e.i;
+      if (prompts.has(e.o) && prompt !== e.o) { prompt = e.o; flush(); row(own, true); row(turn, false); }
+      // a picture the person sent: with their words, on their side
+      const mine = e.k === 'note' && shows(e) && (own.length > 0 || prompts.has(e.o) || String(out[out.length - 1]?.className || '').startsWith('user'));
+      if (!mine && own.length && own[0].o !== e.o) row(own, true);
       if (e.k === 'tool') {
         const res = results.get(e.id);
+        // what a tool saw goes to the turn's row
+        if (res && shows(res)) turn.push(res);
         if (e.cat === 'todo') { if (e === lastPlan) { flush(); out.push(plan(e.todos, key)); } continue; }
         const d = (res && res.diff) || e.diff;
         if (e.cat === 'edit' && d && !(res && res.err)) { flush(); out.push(diffCard(d, key)); continue; }
@@ -790,14 +843,17 @@
         out.push(h('div.user', { key }, from ? h('small', null, 'from ' + from) : null, h('p', null, String(e.text).split('\n').slice(0, 40).join('\n'))));
       } else if (e.k === 'assistant') {
         out.push(h('div.say', { key }, globalThis.mdRender(e.text, follow(e))));
-        if (picsOf(e).length) out.push(pictures(picsOf(e), key + ':pics'));
+        if (picsOf(e).length) turn.push(e);
       } else if (e.k === 'note') {
-        // "[image]" stands for a picture: shown, or said to be withheld; the person's own sit on their side
-        if (e.pic || e.text === '[image]') out.push(pictures([e.pic], key + ':pic', c.items.some((u) => u.k === 'user' && u.o === e.o)));
+        // "[image]" stands for a picture: shown, or said to be withheld
+        if (mine) own.push(e);
+        else if (shows(e)) turn.push(e);
         else out.push(h('div.sysnote' + (e.err ? '.bad' : ''), { key }, e.text));
       }
     }
     flush();
+    row(own, true);
+    row(turn, false);
     return out;
   }
 
@@ -925,6 +981,7 @@
       } else if (!was) e.scrollTop = S.scroll.get(id) || 0;
     }
     for (const e of root.querySelectorAll('[data-path]')) fitPath(e);
+    if (seer) for (const e of root.querySelectorAll('canvas[data-pic]')) seer.observe(e);
     // the message box grows with its words, up to five lines (CSS caps it)
     for (const e of root.querySelectorAll('.composer textarea')) { e.style.height = 'auto'; e.style.height = e.scrollHeight + 'px'; }
     const at = shownChat(), key = at ? chatKey(at.win, at.pane) : '';

@@ -1,5 +1,6 @@
 //! The pictures of a chat. The Mac sends them as small JPEGs inside the feed (to a phone that may control; see
-//! crates/master-agent/src/remote/pics.rs); the canvas draws PNGs, so each is converted once and kept while its chat is.
+//! crates/master-agent/src/remote/pics.rs); the canvas draws PNGs, so each is converted once and kept while its chat is. A feed carries only the newest
+//! ones: the others are a size and an id, asked for when they come into view.
 use crate::model::Entry;
 use base64::Engine as _;
 use serde_json::Value;
@@ -9,23 +10,63 @@ use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options:
 const MAX_BASE64: usize = 2_000_000;
 const MAX_SIDE: usize = 4096;
 
-/// The pictures of one entry: the name each is drawn by, and its base64.
-pub fn of(e: &Entry) -> Vec<(String, &str)> {
+/// One picture of an entry, as the Mac listed it.
+pub struct Listed<'a> {
+    /// the name it is drawn by, once its base64 is here
+    pub name: Option<String>,
+    pub d: Option<&'a str>,
+    /// the same id is the same picture; "" from a Mac that says none
+    pub id: &'a str,
+    /// the path an answer writes for it
+    pub path: Option<&'a str>,
+    /// pixels, (0, 0) when not said
+    pub size: (u32, u32),
+    /// it was asked for and the Mac has it no longer
+    pub gone: bool,
+}
+
+/// The pictures of one entry, in order: those here, and those still to be asked for.
+pub fn listed(e: &Entry) -> Vec<Listed<'_>> {
     let one = std::iter::once(&e.pic).filter(|p| p.is_object());
     let many = e.pics.as_array().into_iter().flatten();
     one.chain(many)
         .enumerate()
         .filter_map(|(n, p): (usize, &Value)| {
-            let d = p["d"].as_str().filter(|d| !d.is_empty() && d.len() <= MAX_BASE64 && d.is_ascii())?;
-            Some((format!("pic:{}.{}.{n}.{}.{}", e.o, e.i, d.len(), &d[d.len().saturating_sub(24)..]), d))
+            let d = p["d"].as_str().filter(|d| !d.is_empty() && d.len() <= MAX_BASE64 && d.is_ascii());
+            let id = p["id"].as_str().unwrap_or("");
+            (d.is_some() || !id.is_empty()).then(|| Listed {
+                name: d.map(|d| format!("pic:{}.{}.{n}.{}.{}", e.o, e.i, d.len(), &d[d.len().saturating_sub(24)..])),
+                d,
+                id,
+                path: p["p"].as_str(),
+                size: (p["w"].as_u64().unwrap_or(0).min(MAX_SIDE as u64) as u32, p["h"].as_u64().unwrap_or(0).min(MAX_SIDE as u64) as u32),
+                gone: p["gone"] == true,
+            })
         })
         .collect()
 }
 
-/// The pictures of the files an answer names: the path as written, and the name it is drawn by.
-pub fn links(e: &Entry) -> Vec<(String, String)> {
-    let named = e.pics.as_array().into_iter().flatten().enumerate();
-    of(e).into_iter().filter_map(|(name, d)| named.clone().find(|(_, p)| p["d"].as_str() == Some(d)).and_then(|(_, p)| p["p"].as_str()).map(|p| (p.to_string(), name))).collect()
+/// The pictures of one entry that are here: the name each is drawn by, and its base64.
+pub fn of(e: &Entry) -> Vec<(String, &str)> {
+    listed(e).into_iter().filter_map(|p| Some((p.name?, p.d?))).collect()
+}
+
+/// The answer to a request: every entry that lists picture `id` without its bytes gets them, or (`None`) learns that they are gone.
+pub fn fill(items: &mut [Entry], id: &str, got: Option<&Value>) {
+    for e in items {
+        for p in e.pics.as_array_mut().into_iter().flatten().chain(std::iter::once(&mut e.pic)) {
+            if p["id"] == id && p["d"].is_null() {
+                match got {
+                    Some(g) => {
+                        for k in ["d", "w", "h"] {
+                            p[k] = g[k].clone();
+                        }
+                    }
+                    None => p["gone"] = true.into(),
+                }
+            }
+        }
+    }
 }
 
 /// The entry stands for a picture: one the phone has, or one the Mac did not send.

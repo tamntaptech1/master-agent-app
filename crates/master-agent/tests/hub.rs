@@ -635,6 +635,15 @@ fn the_mac_enforces_view_only_refuses_a_changed_question_and_revokes() {
     };
     assert!(pics(&mut a), "a device that controls is sent the picture");
     assert!(!pics(&mut b), "a view-only one is told there is one, and gets no pixel");
+    // one picture asked for: found again from the record the phone names, never by a path, and only for a device that may control
+    let items = a.request(to(json!({"op": "feed"})))["items"].as_array().unwrap().clone();
+    let note = items.iter().find(|i| i["pic"].is_object()).unwrap();
+    let one = |id: &Value| to(json!({"op": "pic", "o": note["o"], "i": note["i"], "pic": id}));
+    let got = a.request(one(&note["pic"]["id"]));
+    assert_eq!((got["ok"].as_bool(), &got["pic"]["d"]), (Some(true), &note["pic"]["d"]), "{got}");
+    assert_eq!(b.request(one(&note["pic"]["id"]))["code"], "view_only");
+    assert_eq!(a.request(one(&json!("/etc/hosts")))["code"], "image");
+    assert_eq!(a.request(to(json!({"op": "pic", "path": "/etc/hosts"})))["code"], "bad_request");
 
     // view only: it sees, it changes nothing
     let (_, seen) = b.wait_pane("alpha", "the question on the viewer", |p| p["ask"].is_object());
